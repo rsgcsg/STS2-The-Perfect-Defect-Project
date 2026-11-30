@@ -113,7 +113,7 @@ class LearnerConfig:
     # Explicit full learner checkpoint artifact id to continue this run from
     # (a new machine or a new 5 h allocation); never picked implicitly.
     resume_checkpoint: str | None = None
-    # Exact prior producer and exact critic old/new values for an intentional upgrade.
+    # Exact prior producer for an intentional upgrade; legacy critic changes are separate.
     resume_source: dict[str, str] | None = None
     resume_critic_changes: dict[str, Any] | None = None
     # Segment learner (RL5-METHODS C): the CP a continuation starts from and each declared
@@ -124,6 +124,8 @@ class LearnerConfig:
     # is continued (its run, generation, recipe and producer are not compared). A CP of a
     # run with this set is never a resume source.
     serve_checkpoint: str | None = None
+    eval_only: bool = False
+    eval_use_ema: bool = False
     # Explicitly publish restored weights before actors receive another version.
     republish_on_resume: bool = False
     tensorboard_steps: int = 10
@@ -161,6 +163,10 @@ class LearnerConfig:
                                          FORWARD_IMPLEMENTATION_DEFAULTS.items()
                                          if performance[key] != default})
         return value
+
+    @property
+    def is_eval_only(self) -> bool:
+        return self.eval_only or self.serve_checkpoint is not None
 
     def bind_actors(self, actors: int) -> LearnerConfig:
         """Freeze the original queue capacity from an actual deployment fact."""

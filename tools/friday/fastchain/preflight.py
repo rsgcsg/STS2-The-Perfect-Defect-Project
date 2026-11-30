@@ -310,7 +310,8 @@ def required_features(plan: dict[str, Any],
         need["kl_stop_scope"] = "KL stop over control-arm rows (ticket K)"
     if k["lr_warmup_steps"]:
         need["lr_warmup_steps"] = "lr warm-up (ticket K)"
-    if k["combat_end_kappa"] != 1:
+    changes = (k.get("declared_changes") or {}).get("changes") or {}
+    if changes.get("segments.combat_end_kappa", {}).get("new", k["combat_end_kappa"]) != 1:
         need["combat_end_kappa"] = "combat-end settlement of combat rows' advantages (11-26)"
     if k["value_config_input"]:
         need["value_config_input"] = "value heads read the sampling config (owner 11-19)"
@@ -394,6 +395,7 @@ def check_frozen_recipe(plan: dict[str, Any], facts: dict[str, Any]) -> Result:
             "generation": "-", "warmup_artifact_id": base["segments"].get("warmup_artifact_id"),
             "rendezvous_path": "-", "ranks": plan["placement"]["ranks"],
             "resume_checkpoint": None})
+        learner_config.validate_recipe(effective)
     except ValueError as error:  # e.g. own with the gate's explore_ratio_floor 0.3 kept
         floor = (base.get("loss") or {}).get("explore_ratio_floor")
         gate_floor = (plan["knobs"].get("arm_policy_update") == "own" and bool(floor)
@@ -455,11 +457,15 @@ def check_declared_changes(plan: dict[str, Any], facts: dict[str, Any]) -> Resul
     base, frozen = facts.get("gate_learner_base"), facts.get("frozen_recipe")
     if base is None or frozen is None:
         return Result("declared_changes", False, "no gate learner-base.json or frozen config")
-    new, _ = learner_config.learner_base(base, frozen, plan["knobs"], {
-        "run_name": "preflight", "peer_dir": "-", "start_package": "-",
-        "wall_seconds": plan["wall_seconds"], "device": plan["placement"]["learner_device"],
-        "generation": "-", "warmup_artifact_id": None, "rendezvous_path": "-",
-        "ranks": plan["placement"]["ranks"], "resume_checkpoint": cp})
+    try:
+        new, _ = learner_config.learner_base(base, frozen, plan["knobs"], {
+            "run_name": "preflight", "peer_dir": "-", "start_package": "-",
+            "wall_seconds": plan["wall_seconds"], "device": plan["placement"]["learner_device"],
+            "generation": "-", "warmup_artifact_id": None, "rendezvous_path": "-",
+            "ranks": plan["placement"]["ranks"], "resume_checkpoint": cp})
+        learner_config.validate_recipe(new)
+    except ValueError as error:
+        return Result("declared_changes", False, str(error))
     def same(a: Any, b: Any) -> bool:  # as the learner (recipe_changes._same): 0.0 != False
         return a == b and (type(a) is bool) == (type(b) is bool)
 
@@ -890,14 +896,33 @@ def check_resume(plan: dict[str, Any], facts: dict[str, Any]) -> Result:
     left."""
     k, chain, cp = plan["knobs"], plan.get("chain"), plan.get("resume_checkpoint")
     bad = []
+    source = plan.get("resume_source")
+    if source:
+        binding = facts.get("resume_checkpoint_binding") or {}
+        if k["eval_only"] or not cp or k["producer_identity"] != "checkout":
+            bad.append("--resume-source needs a training --resume-checkpoint "
+                       "and producer_identity=checkout")
+        elif not binding:
+            bad.append(f"cannot verify CP {cp} producer: "
+                       f"{facts.get('resume_checkpoint_config_error', 'not read')}")
+        elif binding["producer"] != source or binding["manifest_producer"] != source:
+            bad.append(f"CP {cp} producer does not match --resume-source")
+        elif binding["run"] != plan["site"]["run_name"]:
+            bad.append(f"CP {cp} belongs to run {binding['run']!r}, expected "
+                       f"{plan['site']['run_name']!r}")
+    if k.get("eval_use_ema") and not (k["eval_only"] and cp):
+        bad.append("eval_use_ema needs eval_only and --resume-checkpoint")
     if k["eval_only"] and cp:  # served in a fresh run: the learner's own refusals, now
         bad += served_checkpoint_problems(plan, facts)
     if not cp and facts.get("start_model") is None:
         bad.append(f"fresh start without a start package: no model.json in site "
                    f"start_package {plan['site']['start_package']}")
+    served = (f" (evaluation weight source: {'ema' if k.get('eval_use_ema') else 'weights'})"
+              if k["eval_only"] else "")
     if chain is None:
         return Result("resume", not bad, "; ".join(bad) or
-                      (f"start from CP {cp}" if cp else "fresh start from the start package"))
+                      (f"start from CP {cp}" if cp else "fresh start from the start package")
+                      + served)
     if plan["checkpoints_void"]:
         bad.append("a chain needs real CPs (producer_identity = checkout)")
     if plan["wall_seconds"] < k["min_generation_seconds"]:
@@ -906,34 +931,28 @@ def check_resume(plan: dict[str, Any], facts: dict[str, Any]) -> Result:
     return Result("resume", not bad, "; ".join(bad) or
                   f"chain {chain['id']} generation {chain['generation']}, "
                   f"{plan['wall_seconds']} s of the window left, from "
-                  f"{cp or 'the start package'}")
+                  f"{cp or 'the start package'}{served}")
 
 
 def served_checkpoint_problems(plan: dict[str, Any], facts: dict[str, Any]) -> list[str]:
     """eval_only --resume-checkpoint (LearnerConfig.serve_checkpoint): what the learner
-    refuses at start, from the CP header (no torch): not a self-contained CP, restore
-    parents, a CP of an evaluation run is fine (same weights), heads whose value-config input
-    differs from this run's (stpd.rl.recipe_changes.served_checkpoint_refusal)."""
-    from stpd.rl.recipe_changes import served_checkpoint_refusal
+    refuses at start, from the manifest and CP header (no torch)."""
+    from stpd.rl.checkpoint_schema import READABLE_SCHEMAS
 
     cp, served = plan["resume_checkpoint"], facts.get("served_checkpoint") or {}
-    if "config" not in served:
+    if "kind" not in served:
         return [f"served CP {cp}: {served.get('error', 'not read')}"]
     if served["kind"] != "checkpoint" or served["parents"]:
         return [f"served CP {cp}: manifest kind {served['kind']!r}, {served['parents']} "
                 "parents (the learner needs a self-contained CP without parents)"]
-    base, frozen = facts.get("gate_learner_base"), facts.get("frozen_recipe")
-    if base is None or frozen is None:
-        return ["no gate learner-base.json or frozen config"]
-    config, _ = learner_config.learner_base(base, frozen, plan["knobs"], {
-        "run_name": "preflight", "peer_dir": "-", "start_package": "-",
-        "wall_seconds": plan["wall_seconds"], "device": plan["placement"]["learner_device"],
-        "generation": "-", "warmup_artifact_id": None, "rendezvous_path": "-",
-        "ranks": plan["placement"]["ranks"], "resume_checkpoint": cp,
-        "served_config": served["config"]})
-    refusal = served_checkpoint_refusal(served["config"],
-                                        config["segments"]["value_config_input"])
-    return [f"served CP {cp}: {refusal}"] if refusal else []
+    schema = served["schema"]
+    if not isinstance(schema, str) or schema not in READABLE_SCHEMAS:
+        return [f"served CP {cp}: unsupported checkpoint schema {schema!r}"]
+    if "config" not in served:
+        return [f"served CP {cp}: {served.get('error', 'not read')}"]
+    if plan["knobs"].get("eval_use_ema") and not served["has_ema"]:
+        return [f"served CP {cp}: missing ema"]
+    return []
 
 
 def check_queue(facts: dict[str, Any]) -> Result:

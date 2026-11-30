@@ -40,6 +40,8 @@ DECLARABLE: dict[str, str] = {
     "segments.value_target": "value/advantage targets of fresh segments; the old "
                              "generation's held segments and spill are discarded, the new "
                              "intake starts empty (and clears its spill directory)",
+    "segments.combat_end_kappa": "combat advantage targets of fresh segments; no stored rows",
+    "segments.dataset_rows": "batch membership of fresh segments; no optimizer shape change",
     "segments.gae_lambda": "advantage targets of fresh segments (learner and remote "
                            "prepare read it from this run's config); no stored rows",
     "segments.value_config_input": "off -> on only: the CP's value heads get the zero "
@@ -59,6 +61,7 @@ DECLARABLE: dict[str, str] = {
 # digest): a missing key means this value.
 RECIPE_DEFAULTS: dict[str, Any] = {
     "segments.value_target": "segment",
+    "segments.combat_end_kappa": 1.0,
     "segments.kl_stop_scope": "all",
     "loss.explore_ratio_floor": 0.0,
     "segments.value_config_input": False,

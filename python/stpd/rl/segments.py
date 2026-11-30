@@ -16,6 +16,8 @@ import threading
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from spireagent.json_boundary import BoundaryError
+
 _SEGMENT_ID = operator.itemgetter("segment_id")
 # rl-inference-4 sampling.arm_id (an arm id never contains "+": `<arm>+save` is derived)
 _ARM_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -101,6 +103,10 @@ class SegmentConfig:
     central_scoring: bool = False
 
     def __post_init__(self) -> None:
+        if (type(self.combat_end_kappa) in (int, float)
+                and 0 <= self.combat_end_kappa < 1 and self.value_target != "game"):
+            raise ValueError('invalid_segment_configuration: combat_end_kappa < 1 '
+                             'needs segments.value_target "game"')
         positive = (self.steps, self.dataset_rows, self.minibatches, self.epochs,
             self.episode_rows, self.capacity_rows, self.terminal_games,
             self.hp_battles, self.terminal_uses, self.hp_uses,
@@ -114,7 +120,6 @@ class SegmentConfig:
                 or self.value_target not in ("segment", "game")
                 or type(self.combat_end_kappa) not in (int, float)
                 or not 0 <= self.combat_end_kappa <= 1
-                or (self.combat_end_kappa < 1 and self.value_target != "game")
                 or self.capacity_victim not in ("oldest", "hash")
                 or self.kl_stop_scope not in ("all", "control")
                 or type(self.lr_warmup_steps) is not int or self.lr_warmup_steps < 0
@@ -155,6 +160,12 @@ class SegmentConfig:
                 or any(not isinstance(seed, str) or not seed for seed in self.excluded_seeds)
                 or len(self.excluded_seeds) != len(set(self.excluded_seeds))):
             raise ValueError("invalid_segment_configuration")
+
+
+def validate_optimizer_configuration(lr: float, weight_decay: float) -> None:
+    if (type(lr) not in (int, float) or not 0 < lr < 1
+            or type(weight_decay) not in (int, float) or not 0 <= weight_decay < 1):
+        raise BoundaryError("rl_learner", "invalid_optimizer_configuration")
 
 
 def minibatch_members(count: int, parts: int = 4) -> list[list[int]]:

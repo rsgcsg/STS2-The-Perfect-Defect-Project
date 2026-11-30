@@ -9,9 +9,14 @@ import pytest
 from rl_actor_test_runtime import isolated_actor_runtime as isolated_actor_runtime
 from test_rl41_w1 import assert_tree, configuration, deliver
 
+from spireagent.artifact_contracts import Manifest, Producer
+from spireagent.json_boundary import BoundaryError, FrozenObject
+from spireagent.rl_exchange import Exchange
 from stpd.rl import recipe_changes
-from stpd.rl.checkpoint_state import decode_state
-from stpd.rl.segment_learner import SegmentLearner
+from stpd.rl.checkpoint_codec import decode_checkpoint, encode_checkpoint
+from stpd.rl.checkpoint_state import SCHEMA, decode_state, encode_state
+from stpd.rl.fast_source import IntakeDecision
+from stpd.rl.segment_learner import FAST_INSTANCE_ADMISSION, SegmentLearner
 
 LOCKED = "self_contained_resume_source_config_or_generation_changed"
 
@@ -61,10 +66,69 @@ def continuation(config, cp_id, generation="g-new", declared=None, **changes):
                                      **segments), **changes)
 
 
+def publish_cp(config, raw, producer):
+    store = Exchange(config.peer, config.run).store
+    payload = store.put_bytes("checkpoint", raw, "application/vnd.stpd.tensor-tree")
+    manifest = Manifest("checkpoint", producer, payloads=(payload,),
+                        parameters=FrozenObject.of({"schema": SCHEMA}))
+    store.publish(manifest)
+    return manifest.artifact_id
+
+
 def declaration(cp_id, **changes):
     return {"checkpoint_artifact_id": cp_id,
             "changes": {key.replace("__", "."): {"old": old, "new": new}
                         for key, (old, new) in changes.items()}}
+
+
+def test_recipe_a2_preserves_adam_weights_and_ema_across_producers(tmp_path, monkeypatch):
+    import stpd.rl.segment_learner as module
+
+    config, io, _, cp = trained_cp(tmp_path, monkeypatch)
+    prior = Producer("example/repository", "a" * 40, "b" * 64)
+    current = Producer("example/repository", "c" * 40, "d" * 64)
+    # Use a real trained optimizer with Recipe A's config shape, including the omitted kappa.
+    old = cp.config
+    old["segments"].update(dataset_rows=4096, value_target="game", capacity_rows=65536)
+    del old["segments"]["combat_end_kappa"]
+    old["loss"].update(hp_advantage_coef=0.003, noncombat_log_barrier_coef=0.02)
+    cp = dataclasses.replace(cp, producer=prior.to_dict())
+    cp_id = publish_cp(config, encode_state(cp), prior)
+    changes = declaration(
+        cp_id, segments__combat_end_kappa=(1.0, 0.5), segments__dataset_rows=(4096, 8192),
+        loss__hp_advantage_coef=(0.003, 0.0), loss__noncombat_log_barrier_coef=(0.02, 0.0),
+        loss__entropy_coef=(0.01, 0.007))
+    new = continuation(config, cp_id, declared=changes, **{
+        "segments.combat_end_kappa": 0.5, "segments.dataset_rows": 8192,
+        "segments.value_target": "game", "segments.capacity_rows": 65536,
+        "loss.entropy_coef": 0.007})
+    monkeypatch.setattr(module, "source_identity", lambda _: current)
+    for source in (None, current.to_dict(), {**prior.to_dict(), "uv_lock_sha256": "f" * 64}):
+        with pytest.raises(ValueError, match=LOCKED):
+            SegmentLearner(dataclasses.replace(new, resume_source=source),
+                           tmp_path / "refused", io)
+    migrated = dataclasses.replace(new, resume_source=prior.to_dict())
+    owner = SegmentLearner(migrated, tmp_path / "migrated", io)
+    try:
+        assert_tree(owner.model.state_dict(), cp.weights)
+        assert_tree(owner.ema, cp.ema)
+        assert_tree(owner.optimizer.state_dict(), cp.optimizer)
+        assert owner.updates == cp.counters.updates == 1
+        assert owner.restored_checkpoint["producer"] == prior.to_dict()
+        assert owner.recipe_changes == changes["changes"]
+        owner.checkpoint(final=True)
+        record, next_cp = read_cp(owner)
+        assert next_cp.producer == current.to_dict()
+    finally:
+        owner.close()
+    next_config = continuation(new, record["checkpoint_artifact_id"], generation="g-next",
+                               declared=changes)
+    owner = SegmentLearner(next_config, tmp_path / "next", io)
+    try:
+        assert owner.recipe_changes is None
+        assert_tree(owner.optimizer.state_dict(), cp.optimizer)
+    finally:
+        owner.close()
 
 
 def test_accepted_change_keeps_model_and_optimizer_state_and_applies_the_new_values(
@@ -380,3 +444,66 @@ def test_served_checkpoint_refusal_is_the_value_config_input_only():
         {"segments": {"value_config_input": True}, "lr": 1.0}, True) is None
     assert recipe_changes.served_checkpoint_refusal({"segments": {}}, True).startswith(
         "value_config_input_differs_from_restored_heads")
+
+
+@pytest.mark.parametrize("use_ema", [False, True])
+def test_eval_serves_selected_checkpoint_weights_and_reports_source(tmp_path, monkeypatch,
+                                                                  use_ema):
+    config, io, cp_id, cp = trained_cp(tmp_path, monkeypatch)
+    assert any(not cp.weights[name].equal(value) for name, value in cp.ema.items())
+    config = dataclasses.replace(config, run="eval-run", serve_checkpoint=cp_id, eval_only=True,
+                                 eval_use_ema=use_ema)
+    owner = SegmentLearner(config, tmp_path / "evaluation", io)
+    try:
+        assert_tree(owner.model.state_dict(), cp.ema if use_ema else cp.weights)
+        (owner.work / "STOP").touch()
+        source = "ema" if use_ema else "weights"
+        summary = owner.run()
+        assert summary["eval_weight_source"] == source and summary["updates"] == 0
+        event, = [event for event in owner.exchange.event_records()
+                  if event["kind"] == "evaluation_model_loaded"]
+        assert event["weight_source"] == source and event["checkpoint_artifact_id"] == cp_id
+    finally:
+        owner.close()
+
+
+def test_eval_ema_missing_fails_explicitly_and_plain_weights_still_load(tmp_path, monkeypatch):
+    config, io, _, cp = trained_cp(tmp_path, monkeypatch)
+    state = decode_checkpoint(encode_state(cp))
+    del state["ema"]
+    cp_id = publish_cp(config, encode_checkpoint(state), Producer.decode(cp.producer))
+    config = dataclasses.replace(config, run="eval-run", serve_checkpoint=cp_id)
+    with pytest.raises(ValueError, match="served_checkpoint_missing_ema"):
+        SegmentLearner(dataclasses.replace(config, eval_use_ema=True), tmp_path / "bad", io)
+    owner = SegmentLearner(config, tmp_path / "legacy", io)
+    try:
+        assert_tree(owner.model.state_dict(), cp.weights)
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("serve_cp", [False, True])
+def test_eval_learner_refuses_training_attestation_and_admission(tmp_path, monkeypatch, serve_cp):
+    config, io, cp_id = initialized_cp(tmp_path, monkeypatch)
+    config = dataclasses.replace(
+        config, run="eval-run", eval_only=not serve_cp,
+        serve_checkpoint=cp_id if serve_cp else None)
+    owner = SegmentLearner(config, tmp_path / "evaluation", io)
+    try:
+        # The guard must run before forwarding training attestation to a data-plane shard.
+        owner.shards = object()
+        try:
+            assert owner.control({"operation": FAST_INSTANCE_ADMISSION}) == {
+                "admitted": False, "reason": "eval_only_refuses_training_segments"}
+        finally:
+            owner.shards = None
+        for operation in ("episode_open", "begin", "commit"):
+            with pytest.raises(BoundaryError, match="eval_only_refuses_training_segments"):
+                owner.control({"operation": operation})
+        with pytest.raises(BoundaryError, match="eval_only_refuses_training_segments"):
+            owner._fast_apply(IntakeDecision(admit=[(None, {})]))
+        with pytest.raises(BoundaryError, match="eval_only_refuses_training_segments"):
+            owner._fast_apply(IntakeDecision(auxiliary=[("terminal", "episode", [])]))
+        assert owner.queue.occupied == 0 and owner.updates == 0
+    finally:
+        owner.close()

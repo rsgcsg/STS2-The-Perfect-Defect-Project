@@ -19,9 +19,8 @@ from torch import Tensor
 
 from spireagent.rl_contracts import RunSequence
 
-# RL4.1 self-contained format, registered in the shared VERSION-SLOT before publication.
-SCHEMA = "stpd/rl-segment-checkpoint-3"
-READABLE_SCHEMAS = frozenset(("stpd/rl-segment-checkpoint-2", SCHEMA))
+from .checkpoint_schema import READABLE_SCHEMAS as READABLE_SCHEMAS
+from .checkpoint_schema import SCHEMA as SCHEMA
 
 
 # W1 owns this payload; W3 transports the completed CP through original Store/R2.
@@ -245,7 +244,8 @@ def encode_state(checkpoint: SelfContainedCheckpoint) -> bytes:
     return encode_checkpoint(state)
 
 
-def decode_state(raw: bytes, *, expected_schema: str | None = None) -> SelfContainedCheckpoint:
+def decode_state(raw: bytes, *, expected_schema: str | None = None,
+                 serving: bool = False) -> SelfContainedCheckpoint:
     from stpd.rl.checkpoint_codec import decode_checkpoint
 
     value = decode_checkpoint(raw)
@@ -254,6 +254,8 @@ def decode_state(raw: bytes, *, expected_schema: str | None = None) -> SelfConta
         raise ValueError("explicit_self_contained_checkpoint_required")
     if expected_schema is not None and schema != expected_schema:
         raise ValueError("checkpoint_schema_binding_changed")
+    if serving:
+        value.setdefault("ema", {})  # plain weight serving does not restore EMA state
     if schema == "stpd/rl-segment-checkpoint-2":
         if "input_pipeline" in value:
             raise ValueError("checkpoint_v2_has_no_input_pipeline")

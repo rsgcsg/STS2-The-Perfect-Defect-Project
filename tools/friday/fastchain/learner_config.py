@@ -45,13 +45,15 @@ ALLOWED_DRIFT = {
 DECLARABLE = ("lr", "segments.head_lr", "loss.entropy_coef", "loss.hp_coef",
               "loss.hp_advantage_coef", "loss.hp_advantage_scope", "loss.explore_ratio_floor",
               "segments.target_kl",
-              "segments.kl_stop_scope", "segments.value_target", "segments.gae_lambda",
+              "segments.kl_stop_scope", "segments.value_target", "segments.combat_end_kappa",
+              "segments.dataset_rows", "segments.gae_lambda",
               "segments.value_config_input", "loss.arm_policy_update",
               "loss.logit_mean_penalty_coef", "loss.noncombat_log_barrier_coef",
               "segments.observe_arms")
 # A key missing from a learner config (a CP's or this run's) means this value: the learner's
 # own defaults (SegmentConfig, LossConfig; _resume_config adds the loss pair to older CPs).
 CONFIG_DEFAULTS = {"segments.value_target": "segment", "segments.kl_stop_scope": "all",
+                   "segments.combat_end_kappa": 1.0,
                    "loss.hp_advantage_coef": 0.0, "loss.hp_advantage_scope": "combat_ticket",
                    "loss.explore_ratio_floor": 0.0, "segments.value_config_input": False,
                    "loss.arm_policy_update": "normal", "loss.logit_mean_penalty_coef": 0.0,
@@ -181,6 +183,9 @@ def build(base: dict[str, Any], knobs: dict[str, Any], run: dict[str, Any]) -> d
     CP's config keeps (lineage)."""
     config = copy.deepcopy(base)
     config.pop("peer", None)  # never carry the gate's archive subtree
+    config.pop("resume_source", None)  # only the launcher's explicit CP binding can set it
+    config.pop("eval_only", None)
+    config.pop("eval_use_ema", None)
     config.update({
         "run": run["run_name"], "deadline_at": None, "operating_budget": None,
         "operating_budget_parent": None, "resume_checkpoint": run["resume_checkpoint"],
@@ -236,13 +241,9 @@ def build(base: dict[str, Any], knobs: dict[str, Any], run: dict[str, Any]) -> d
         config["segments"]["kl_stop_scope"] = knobs["kl_stop_scope"]
     if knobs.get("lr_warmup_steps", 0):
         config["segments"]["lr_warmup_steps"] = knobs["lr_warmup_steps"]
-    # Combat-end settlement (segments.combat_end_kappa): the same rule (1 = off = left out);
-    # the learner refuses k < 1 without "game" value targets, this says so before launch.
+    # Combat-end settlement (segments.combat_end_kappa): 1 = off = left out.
     if knobs.get("combat_end_kappa", 1.0) != 1:
         config["segments"]["combat_end_kappa"] = knobs["combat_end_kappa"]
-        if config["segments"].get("value_target", "segment") != "game":
-            raise ValueError("combat_end_kappa < 1 needs the gate's segments.value_target "
-                             '"game" (the settled tail is stitched over the whole game)')
     # The value-config input (owner 11-19): the same rule (off = key left out).
     if knobs.get("value_config_input", False):
         config["segments"]["value_config_input"] = True
@@ -262,6 +263,12 @@ def build(base: dict[str, Any], knobs: dict[str, Any], run: dict[str, Any]) -> d
         config["performance"]["score_head_fp32"] = True
     if run.get("window"):
         config.update(run["window"])
+    if run.get("resume_source"):
+        config["resume_source"] = run["resume_source"]
+    if knobs.get("eval_only"):
+        config["eval_only"] = True
+        if knobs.get("eval_use_ema") and run["resume_checkpoint"]:
+            config["eval_use_ema"] = True
     if knobs.get("eval_only") and run["resume_checkpoint"]:
         # A CP of any run served in a fresh run (LearnerConfig.serve_checkpoint): its
         # weights and heads, no restore, no fitted heads; value_config_input is its heads'.
@@ -272,14 +279,22 @@ def build(base: dict[str, Any], knobs: dict[str, Any], run: dict[str, Any]) -> d
         config["segments"]["value_config_input"] = (run["served_config"].get(
             "segments") or {}).get("value_config_input", False)
     # RL5-METHODS C: written only when declared (an older learner refuses the key).
-    config = apply_declared(config, knobs.get("declared_changes") or {})
-    # "own" and the gate's (or a declared) explore_ratio_floor > 0 are alternatives; the
-    # learner refuses both too (LossConfig), this says so before anything starts.
-    if (config["loss"].get("arm_policy_update", "normal") == "own"
-            and config["loss"].get("explore_ratio_floor", 0.0)):
-        raise ValueError("loss.arm_policy_update own refuses loss.explore_ratio_floor > 0 "
-                         "(the two are alternatives): set the floor to 0")
-    return config
+    return apply_declared(config, knobs.get("declared_changes") or {})
+
+
+def validate_recipe(config: dict[str, Any]) -> None:
+    """Validate the effective recipe using the learner's Torch-free config types."""
+    from stpd.rl.loss_config import LossConfig
+    from stpd.rl.segments import SegmentConfig, validate_optimizer_configuration
+
+    validate_optimizer_configuration(config.get("lr", 1e-5), config.get("weight_decay", 0.0))
+    try:
+        SegmentConfig(**config["segments"])
+        loss = LossConfig(**config["loss"])
+    except TypeError as error:
+        raise ValueError(f"invalid learner recipe: {error}") from error
+    if loss.mode != "ppo":
+        raise ValueError("RL41_requires_PPO_without_legacy_objectives")
 
 
 def input_cause(failure: Any) -> str | None:

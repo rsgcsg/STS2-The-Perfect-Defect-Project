@@ -159,6 +159,8 @@ def learner() -> None:
                                          == "placeholder"})
     gate = Path(site("gate_dir"))
     resume = os.environ.get("FC_RESUME_CHECKPOINT") or None
+    resume_source = json.loads(os.environ.get("FC_RESUME_SOURCE") or "null")
+    serve = K["eval_only"] and resume is not None
     restored_config = None
     if resume:
         # The CP's own config: its deadline/budget decide which window the learner accepts
@@ -168,11 +170,11 @@ def learner() -> None:
 
         from spireagent.rl_exchange import Exchange
         exchange = Exchange({"kind": "local", "directory": site("peer_dir")}, site("run_name"))
-        restored = SegmentLearner._read_checkpoint(SimpleNamespace(exchange=exchange), resume)
+        restored = SegmentLearner._read_checkpoint(
+            SimpleNamespace(exchange=exchange), resume, **({"serving": True} if serve else {}))
         restored_config = restored.config
         del restored
     window = None
-    serve = K["eval_only"] and resume is not None  # a fresh run serving the CP's weights
     if os.environ.get("FC_CHAIN_ID"):  # a generation of a resume chain (supervise.py)
         cp_config = (None if restored_config is None or serve else
                      {k: restored_config.get(k) for k in ("deadline_at", "operating_budget")})
@@ -198,7 +200,8 @@ def learner() -> None:
                                if site("warmup_file") else None),
         "rendezvous_path": str(RUN / "inference.json"), "ranks": int(os.environ["FC_RANKS"]),
         # A resumed generation (supervisor): the newest valid CP of the previous one.
-        "resume_checkpoint": resume, "window": window, "served_config": restored_config})
+        "resume_checkpoint": resume, "resume_source": resume_source,
+        "window": window, "served_config": restored_config})
     if filled:
         jline(RUN / "learner-events.jsonl", {"t": time.time(), "kind": "harness_gate_filled",
                                              "loss": filled})
@@ -335,6 +338,11 @@ def learner() -> None:
         # C): the run record checks it against the plan's resume CP.
         jline(events, {"t": time.time(), "kind": "checkpoint_restored",
                        **owner.restored_checkpoint})
+    if K["eval_only"]:
+        loaded = {"kind": "evaluation_model_loaded", "checkpoint_artifact_id": resume,
+                  "weight_source": owner.eval_weight_source}
+        jline(events, {"t": time.time(), **loaded})
+        print(json.dumps(loaded), flush=True)
     original = owner._event
 
     # c3c17: the event log no longer opens/appends/closes an NFS file on the learner

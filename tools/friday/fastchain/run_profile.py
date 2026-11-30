@@ -369,6 +369,8 @@ def cross_problems(values: dict[str, Any]) -> list[str]:
         out += eval_only_problems(values)
     elif observe and len(observe) == len(values["exploration_ladder"]):
         out.append("exploration_ladder: every arm has learn_policy = false (no policy rows)")
+    if values.get("eval_use_ema") and not values["eval_only"]:
+        out.append("eval_use_ema needs eval_only = true")
     low = values["sampling_temperature_min"]
     for arm, spec in sorted(values["exploration_ladder"].items()):
         greedy = [name for name in ("combat", "noncombat")
@@ -610,6 +612,7 @@ KNOBS: dict[str, Callable[[Any], str | None]] = {
     "disk_stop_free_pct": _int(1, 99),
     "eval_suite": _str_or_empty,
     "eval_only": _bool,  # play, never train: one greedy game per seed of the eval list
+    "eval_use_ema": _bool,
     "eval_not_started_retries": _int(0, 10),  # eval_only: requeues of a never-started seed
     "eval_a10_enabled": _bool,
     "eval_a10_suite": _str_or_empty,

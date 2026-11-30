@@ -118,6 +118,7 @@ def build_plan(runtag: str, knobs: dict[str, Any], site: dict[str, Any], *, card
                probe_rows: list[dict[str, Any]], fallback: bool = False,
                probe_only: bool = False, long_run: bool = False,
                resume_checkpoint: str | None = None,
+               resume_source: dict[str, str] | None = None,
                chain: dict[str, Any] | None = None) -> dict[str, Any]:
     """`chain` (supervise.py): {"id", "deadline_at", "total_seconds", "generation"[,
     "train_target_seconds"]}; the wall is then what is left of the chain's window (its
@@ -211,6 +212,7 @@ def build_plan(runtag: str, knobs: dict[str, Any], site: dict[str, Any], *, card
                                   else knobs["driver_steady_seconds"]),
         "producer_identity": knobs["producer_identity"], "probe_only": probe_only,
         "resume_checkpoint": resume_checkpoint, "chain": chain,
+        **({"resume_source": resume_source} if resume_source is not None else {}),
         "checkpoints_void": knobs["producer_identity"] == "placeholder",
         "placement": place.as_dict(), "layout_spec": spec, "name": place.name,
         "target": target, "gpu_nodes_free_now": free_now,
@@ -308,6 +310,8 @@ def eval_list(path: Path | None, knobs: dict[str, Any], checkpoint: str | None,
     if path is None or bool(checkpoint) == start_package:
         raise run_profile.ProfileError("eval_only needs --eval-manifest (the frozen eval list) "
                                        "and one of --resume-checkpoint / --eval-start-package")
+    if knobs.get("eval_use_ema") and not checkpoint:
+        raise run_profile.ProfileError("eval_use_ema needs --resume-checkpoint")
     from spireagent.workbench.reference_suite import load_manifest
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     _, frozen = load_manifest(path, sha)
@@ -317,7 +321,19 @@ def eval_list(path: Path | None, knobs: dict[str, Any], checkpoint: str | None,
             f"--eval-manifest {frozen['suite_id']} A{frozen['ascension']} "
             f"({len(frozen['seeds'])} seeds): needs eval_suite, eval_seeds, ascension_mix")
     return {"manifest": str(path), "sha256": sha, "suite": frozen["suite_id"],
-            "ascension": frozen["ascension"], "seeds": frozen["seeds"][:knobs["eval_seeds"]]}
+            "ascension": frozen["ascension"], "seeds": frozen["seeds"][:knobs["eval_seeds"]],
+            "weight_source": "ema" if knobs.get("eval_use_ema") else "weights"}
+
+
+def parse_resume_source(value: str) -> dict[str, str]:
+    from spireagent.artifact_contracts import Producer
+
+    try:
+        return Producer.decode(json.loads(value)).to_dict()
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "expected a producer JSON object with repository, source_revision and "
+            "uv_lock_sha256") from error
 
 
 def job_env(plan: dict[str, Any]) -> str:
@@ -347,6 +363,8 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_GENERATION": f"g-fc-{plan['runtag']}", "FC_NAME": plan["name"],
         "FC_ENV_NODES": plan["env_nodes_max"],  # R7: each node takes 1/N of rate and cap
         "FC_RESUME_CHECKPOINT": plan.get("resume_checkpoint") or "",
+        "FC_RESUME_SOURCE": json.dumps(plan["resume_source"], separators=(",", ":"))
+        if plan.get("resume_source") else "",
         "FC_SEED_START": plan["seed_start"],
         "FC_EVAL_SEEDS_FILE": f"{plan['run']}/eval-seeds.txt" if plan.get("eval_only") else "",
         "FC_DRIVER_STEADY_SECONDS": plan["driver_steady_seconds"],
@@ -414,13 +432,23 @@ def resume_checkpoint_facts(plan: dict[str, Any], peer_dir: Path) -> dict[str, A
     """RL5-METHODS C: the CP's recipe, only when a declared change needs it (none = today).
     A failed read names the CP and the error type, never the store path."""
     declared = plan["knobs"].get("declared_changes") or {}
-    if not declared or plan.get("resume_checkpoint") != declared["checkpoint"]:
+    cp = plan.get("resume_checkpoint")
+    if not cp or (cp != declared.get("checkpoint") and not plan.get("resume_source")):
         return {}
     try:
-        return {"resume_checkpoint_config": checkpoint_config(peer_dir, declared["checkpoint"])}
+        fields = dict(checkpoint_tree(peer_dir, cp)["value"])
+        facts = {"resume_checkpoint_config": tree_value(fields["config"])}
+        if plan.get("resume_source"):
+            manifest = json.loads((peer_dir / "manifests" / f"{cp}.json").read_bytes())
+            facts["resume_checkpoint_binding"] = {
+                "producer": tree_value(fields["producer"]),
+                "manifest_producer": manifest["producer"],
+                "run": tree_value(fields["identity"])["run"],
+            }
+        return facts
     except (OSError, ValueError, KeyError, TypeError) as error:
         return {"resume_checkpoint_config_error": f"{type(error).__name__} reading checkpoint "
-                f"{declared['checkpoint']} (missing or not a self-contained learner CP)"}
+                f"{cp} (missing or not a self-contained learner CP)"}
 
 
 def served_checkpoint_facts(plan: dict[str, Any], peer_dir: Path) -> dict[str, Any]:
@@ -430,14 +458,19 @@ def served_checkpoint_facts(plan: dict[str, Any], peer_dir: Path) -> dict[str, A
     cp = plan.get("resume_checkpoint")
     if not (plan["knobs"]["eval_only"] and cp):
         return {}
+    facts: dict[str, Any] = {}
     try:
         manifest = json.loads((peer_dir / "manifests" / f"{cp}.json").read_bytes())
-        return {"served_checkpoint": {"kind": manifest["kind"],
-                                      "parents": len(manifest.get("parents") or []),
-                                      "config": checkpoint_config(peer_dir, cp)}}
+        facts.update(kind=manifest["kind"], parents=len(manifest.get("parents") or []),
+                     schema=(manifest.get("parameters") or {}).get("schema"))
+        fields = dict(checkpoint_tree(peer_dir, cp)["value"])
+        ema = fields.get("ema", {})
+        facts.update(has_ema=ema.get("kind") == "mapping" and bool(ema["value"]),
+                     config=tree_value(fields["config"]))
     except (OSError, ValueError, KeyError, TypeError) as error:
-        return {"served_checkpoint": {"error": f"{type(error).__name__} reading checkpoint "
-                                      f"{cp} (missing or not a self-contained learner CP)"}}
+        facts["error"] = (f"{type(error).__name__} reading checkpoint "
+                          f"{cp} (missing or not a self-contained learner CP)")
+    return {"served_checkpoint": facts}
 
 
 def warmup_package(peer_dir: Path, artifact_id: str) -> str:
@@ -1016,6 +1049,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--probe-json", type=Path)
     parser.add_argument("--resume-checkpoint", help="start from this CP (first start from a "
                         "no-shard CP: --set shards_adopt_unsharded_checkpoint=true)")
+    parser.add_argument("--resume-source", type=parse_resume_source,
+                        help="exact prior producer JSON for this training checkpoint")
     parser.add_argument("--chain-json", type=Path,
                         help="supervise.py only: this run is one generation of a chain")
     parser.add_argument("--eval-manifest", type=Path, help="eval_only: the frozen eval list")
@@ -1030,6 +1065,10 @@ def main(argv: list[str] | None = None) -> int:
         profile = run_profile.load_profile(args.profile, args.overrides)
         site = run_profile.load_site(args.site)
         knobs = run_profile.values(profile)
+        if args.resume_source and (not args.resume_checkpoint or knobs["eval_only"]
+                                   or knobs["producer_identity"] != "checkout"):
+            raise run_profile.ProfileError("--resume-source needs a training --resume-checkpoint "
+                                           "and producer_identity=checkout")
         gpu = site["gpu_types"].get(args.card_type)
         if gpu is None:
             raise SystemExit(f"card type {args.card_type} not in the site profile")
@@ -1040,6 +1079,7 @@ def main(argv: list[str] | None = None) -> int:
                           env_cores=args.env_cores, smoke=args.smoke, probe_rows=rows,
                           fallback=args.fallback, probe_only=args.probe_only,
                           long_run=args.long_run, resume_checkpoint=args.resume_checkpoint,
+                          resume_source=args.resume_source,
                           chain=(json.loads(args.chain_json.read_text())
                                  if args.chain_json else None))
         if knobs["eval_only"]:
@@ -1054,6 +1094,8 @@ def main(argv: list[str] | None = None) -> int:
                                      "wall_seconds", "gpu_pending_max_seconds",
                                      "producer_identity", "checkpoints_void")}
     summary["placement"] = plan["placement"]
+    if plan.get("eval_only"):
+        summary["eval_weight_source"] = plan["eval_only"]["weight_source"]
     summary["commands"] = cmds
     if args.command == "plan":
         if args.out:

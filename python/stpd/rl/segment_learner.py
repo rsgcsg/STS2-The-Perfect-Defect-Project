@@ -152,7 +152,13 @@ from .prepared_batch import (
     PrepareRequest,
 )
 from .reward import REWARD_SPEC
-from .segments import OPERATIONAL_FIELDS, AuxiliaryPool, SegmentQueue, minibatch_members
+from .segments import (
+    OPERATIONAL_FIELDS,
+    AuxiliaryPool,
+    SegmentQueue,
+    minibatch_members,
+    validate_optimizer_configuration,
+)
 from .sgd_process import (
     INIT_SCHEMA,
     STATE_SCHEMA,
@@ -570,6 +576,8 @@ def _resume_config(value: dict[str, Any]) -> dict[str, Any]:
         "resume_source",
         "resume_recipe_changes",
         "serve_checkpoint",
+        "eval_only",
+        "eval_use_ema",
         "republish_on_resume",
         "start_package",
         "start_artifact_id",
@@ -702,6 +710,12 @@ class SegmentLearner:
     def __init__(self, config: LearnerConfig, work: Path, io: SegmentLearnerIO) -> None:
         if config.segments is None or config.anchor is not None or config.critic is not None:
             raise BoundaryError("rl_learner", "explicit_segment_config_without_legacy_objectives")
+        if type(config.eval_only) is not bool or type(config.eval_use_ema) is not bool:
+            raise ValueError("eval_only_and_eval_use_ema_must_be_bool")
+        if config.eval_use_ema and not config.serve_checkpoint:
+            raise ValueError("eval_use_ema_requires_serve_checkpoint")
+        if config.is_eval_only and config.resume_checkpoint:
+            raise ValueError("serve_checkpoint_excludes_resume_and_fitted_heads")
         settings = config.segments
         self.dataplane = copy.deepcopy(io.dataplane)
         # `dataplane.shards` > 0: the fast data plane (hand-off receive, intake,
@@ -766,10 +780,7 @@ class SegmentLearner:
             raise BoundaryError("rl_learner", "prepared_loss_compile_retired_after_G0")
         if config.loss.mode != "ppo":
             raise BoundaryError("rl_learner", "RL41_requires_PPO_without_legacy_objectives")
-        if (type(config.lr) not in (int, float) or not 0 < config.lr < 1
-                or type(config.weight_decay) not in (int, float)
-                or not 0 <= config.weight_decay < 1):
-            raise BoundaryError("rl_learner", "invalid_optimizer_configuration")
+        validate_optimizer_configuration(config.lr, config.weight_decay)
         self.config, self.settings, self.work, self.io = config, settings, work, io
         work.mkdir(parents=True, exist_ok=True)
         self.producer = source_identity(ROOT)
@@ -986,7 +997,8 @@ class SegmentLearner:
         self.recipe_changes: dict[str, Any] | None = None
         if config.serve_checkpoint and (restored is not None or self.settings.warmup_artifact_id):
             raise ValueError("serve_checkpoint_excludes_resume_and_fitted_heads")
-        if restored is not None and restored.config.get("serve_checkpoint"):
+        if restored is not None and (restored.config.get("serve_checkpoint")
+                                     or restored.config.get("eval_only")):
             raise ValueError("evaluation_run_checkpoint_is_never_a_resume_source")
         if restored is not None and not declared:
             if (
@@ -1321,6 +1333,10 @@ class SegmentLearner:
         ).result()
         self.published_updates = initial["updates"]
         self.published_at[self.version] = time.time()
+        if self.config.is_eval_only:
+            self._event("evaluation_model_loaded",
+                        checkpoint_artifact_id=self.config.serve_checkpoint,
+                        weight_source=self.eval_weight_source)
         # Which CP this learner actually restored (checked against the plan in the run record)
         # and, at a declared continuation, each change and the lr applied. The fast chain
         # writes it into the run's learner-events.jsonl (roles.py) for the run record.
@@ -1954,18 +1970,21 @@ class SegmentLearner:
             "model.tensor-tree", "model.json", "heads.tensor-tree",
             "model-manifest.json", "heads-manifest.json")], publication
 
-    def _read_checkpoint(self, artifact_id: str) -> SelfContainedCheckpoint:
+    @property
+    def eval_weight_source(self) -> str:
+        return "ema" if self.config.eval_use_ema else "weights"
+
+    def _read_checkpoint(self, artifact_id: str, *,
+                         serving: bool = False) -> SelfContainedCheckpoint:
         manifest = self.exchange.store.get_manifest(artifact_id)
-        if (
-            manifest.kind != "checkpoint"
-            or manifest.parameters.value().get("schema") not in READABLE_SCHEMAS
-        ):
+        schema = manifest.parameters.value().get("schema")
+        if manifest.kind != "checkpoint" or schema not in READABLE_SCHEMAS:
             raise ValueError("self_contained_checkpoint_required_convert_CP16_explicitly")
         # This is the entire restore IO: one manifest and its own payload.
         checkpoint = decode_state(
             self.exchange.store.bytes(
                 manifest.payload("checkpoint"), maximum=manifest.payload("checkpoint").size
-            ), expected_schema=manifest.parameters.value()["schema"],
+            ), expected_schema=schema, serving=serving,
         )
         if manifest.parents:
             raise ValueError("self_contained_checkpoint_has_no_restore_parents")
@@ -1975,13 +1994,16 @@ class SegmentLearner:
         if self.config.serve_checkpoint:
             # eval_only: the CP read by its content id (manifest and payload verified),
             # its weights only; the heads check below compares its value-config input.
-            served = self._read_checkpoint(self.config.serve_checkpoint)
+            served = self._read_checkpoint(self.config.serve_checkpoint, serving=True)
             refusal = recipe_changes.served_checkpoint_refusal(
                 served.config, self.settings.value_config_input)
             if refusal:
                 raise ValueError(refusal)
+            state = served.ema if self.config.eval_use_ema else served.weights
+            if self.config.eval_use_ema and not state:
+                raise ValueError("served_checkpoint_missing_ema")
             model = construct_model(served.construction)
-            model.load_state_dict(served.weights, strict=True)
+            model.load_state_dict(state, strict=True)
             return model
         if self.config.start_package:
             package = Path(self.config.start_package)
@@ -2429,6 +2451,8 @@ class SegmentLearner:
         operation = request["operation"]
         if operation in (FAST_INSTANCE_ADMISSION, FAST_INSTANCE_EXCLUDED):
             return self._fast_control(operation, request)
+        if self.config.is_eval_only and operation in ("episode_open", "begin", "commit"):
+            raise BoundaryError("rl_learner", "eval_only_refuses_training_segments")
         if self.wal is not None:
             if operation == "stop":
                 with (self.input_gate if self.wal is not None else nullcontext()), self.condition:
@@ -2605,6 +2629,8 @@ class SegmentLearner:
     # -- fast_chain (WP8): sealed segments from the assembler, no actor lease -------------
     def _fast_control(self, operation: str, request: dict[str, Any]) -> dict[str, Any]:
         """Non-mutation actor requests: never journaled, never replayed by the client."""
+        if self.config.is_eval_only and operation == FAST_INSTANCE_ADMISSION:
+            return {"admitted": False, "reason": "eval_only_refuses_training_segments"}
         if self.shards is not None:
             return cast(dict[str, Any], self.shards.control(operation, request))
         if self.fast_intake is None:
@@ -2735,6 +2761,8 @@ class SegmentLearner:
                 for record in active["segments"]}
 
     def _fast_apply(self, decision: IntakeDecision) -> None:
+        if self.config.is_eval_only and (decision.admit or decision.auxiliary):
+            raise BoundaryError("rl_learner", "eval_only_refuses_training_segments")
         assert self.fast_intake is not None and self.fast_sources is not None
         if (decision.exclude_instance is None and not decision.admit
                 and not decision.auxiliary):
@@ -4258,6 +4286,9 @@ class SegmentLearner:
             del configuration["resume_recipe_changes"]
         if configuration["serve_checkpoint"] is None:  # the same: training CPs unchanged
             del configuration["serve_checkpoint"]
+        for key in ("eval_only", "eval_use_ema"):
+            if not configuration[key]:
+                del configuration[key]
         if configuration["operating_budget"] is not None:
             active = (time.monotonic() - self.active_training_began
                       if self.active_training_began is not None else self.active_training_seconds)
@@ -4699,6 +4730,8 @@ class SegmentLearner:
         if self.sgd is not None:
             summary["sgd_process"] = {"implementation": "alternative:sgd_process",
                                       "exit": self.sgd.exit, "failure": self.sgd_failure}
+        if self.config.is_eval_only:
+            summary["eval_weight_source"] = self.eval_weight_source
         dropped = window_end_drop(self.window_end, self.queue.leases, self.actor_episodes,
                                   fenced=self.input_fenced)
         if dropped is not None:

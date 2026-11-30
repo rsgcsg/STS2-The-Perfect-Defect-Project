@@ -2713,6 +2713,19 @@ def test_chain_resumes_a_fence_from_the_newest_cp_in_a_new_run_and_generation(tm
     assert 'restore_last_checkpoint' in final['first_cause']['failure']
 
 
+def test_chain_forwards_prior_producer_only_when_restoring_the_start_checkpoint(tmp_path):
+    chain, cluster = chain_for(tmp_path, [FENCE, {}])
+    chain.args.resume_checkpoint = 'cp-prior'
+    chain.args.resume_source = {'repository': 'example/repository',
+                                'source_revision': 'a' * 40, 'uv_lock_sha256': 'b' * 64}
+    assert chain.run() == 0
+    first, second = cluster.argvs
+    assert first[first.index('--resume-checkpoint') + 1] == 'cp-prior'
+    assert json.loads(first[first.index('--resume-source') + 1]) == chain.args.resume_source
+    assert second[second.index('--resume-checkpoint') + 1] == 'cp-lr1'
+    assert '--resume-source' not in second
+
+
 def test_chain_writes_the_run_record_at_checkpoints_resume_and_end(tmp_path):
     chain, cluster = chain_for(tmp_path, [FENCE, {}])
     launch_main = cluster.launch_main
@@ -4225,6 +4238,57 @@ def test_preflight_compares_declared_values_type_strict_like_the_learner():
     assert not result.ok and 'declared old False, CP has 0.0' in result.detail
 
 
+def test_recipe_a2_preflight_checks_effective_recipe_and_cp_producer(tmp_path):
+    cp = 'c' * 64
+    prior = {'repository': 'example/repository', 'source_revision': 'a' * 40,
+             'uv_lock_sha256': 'b' * 64}
+    plan = long_run_plan(FASTCHAIN / 'rl5-recipe-a.toml', long_run_site(tmp_path))
+    plan.update(resume_checkpoint=cp, resume_source=prior)
+    plan['knobs']['hp_potion_mode'] = 'points'  # c_hp is off in this fixture
+    frozen = json.loads((FASTCHAIN.parents[2] / plan['knobs']['frozen_learner_config'])
+                        .read_text())
+    gate = copy.deepcopy(frozen)
+    old = {**frozen, 'run': plan['site']['run_name']}
+    changes = {
+        'segments.combat_end_kappa': {'old': 1.0, 'new': 0.5},
+        'segments.dataset_rows': {'old': 4096, 'new': 8192},
+        'loss.hp_advantage_coef': {'old': 0.003, 'new': 0.0},
+        'loss.noncombat_log_barrier_coef': {'old': 0.02, 'new': 0.0},
+        'loss.entropy_coef': {'old': 0.01, 'new': 0.007},
+    }
+    plan['knobs']['declared_changes'] = {'checkpoint': cp, 'changes': changes}
+    fake_cp_peer(tmp_path, cp, old, producer=prior)
+    facts = {**good_facts(plan), 'gate_learner_base': gate, 'frozen_recipe': frozen,
+             **launch.resume_checkpoint_facts(plan, tmp_path)}
+    for result in (preflight.check_frozen_recipe(plan, facts),
+                   preflight.check_declared_changes(plan, facts),
+                   preflight.check_resume(plan, facts)):
+        assert result.ok, result.detail
+    assert launch.parse_resume_source(json.dumps(prior)) == prior
+    assert 'FC_RESUME_SOURCE=' in launch.job_env(plan)
+    result = preflight.check_resume(
+        {**plan, 'resume_source': {**prior, 'source_revision': 'f' * 40}}, facts)
+    assert not result.ok and 'producer does not match' in result.detail
+    result = preflight.check_resume(
+        {**plan, 'site': {**plan['site'], 'run_name': 'different'}}, facts)
+    assert not result.ok and 'belongs to run' in result.detail
+    config, _ = learner_config.learner_base(gate, frozen, plan['knobs'],
+                                           {**RUN, 'resume_source': prior})
+    assert config['resume_source'] == prior
+    assert config['segments']['dataset_rows'] == 8192
+    assert config['segments']['combat_end_kappa'] == 0.5
+    for key, change, diagnostic in (
+        ('segments.value_target', {'old': 'game', 'new': 'segment'}, 'combat_end_kappa'),
+        ('segments.dataset_rows', {'old': 4096, 'new': 0}, 'invalid_segment_configuration'),
+        ('loss.entropy_coef', {'old': 0.01, 'new': -1}, 'invalid_PPO_configuration'),
+    ):
+        plan['knobs']['declared_changes'] = {
+            'checkpoint': cp, 'changes': {**changes, key: change}}
+        for result in (preflight.check_frozen_recipe(plan, facts),
+                       preflight.check_declared_changes(plan, facts)):
+            assert not result.ok and diagnostic in result.detail, result.detail
+
+
 def env_side_chain(tmp_path, gpu_polls=None, drain=False, drain_at=None, env_dies=True,
                    squeue_fails=(), gpu_files=(), scancel_rc=0, **sets):
     """A chain whose env array is gone right after the start while the GPU job runs (V6
@@ -5403,7 +5467,8 @@ def test_eval_only_still_checks_the_heads_match_the_served_start_package(tmp_pat
     assert not by_name(preflight.checks(plan, facts))['warmup_artifact'].ok
 
 
-def fake_cp_peer(peer, cp_id, config, kind='checkpoint', parents=()):
+def fake_cp_peer(peer, cp_id, config, kind='checkpoint', parents=(),
+                 schema='stpd/rl-segment-checkpoint-3', ema=False, producer=None):
     """A peer store holding only a CP's header (launch.checkpoint_tree reads no more)."""
     def node(value):
         if isinstance(value, dict):
@@ -5411,7 +5476,12 @@ def fake_cp_peer(peer, cp_id, config, kind='checkpoint', parents=()):
         if isinstance(value, list):
             return {'kind': 'list', 'value': [node(v) for v in value]}
         return {'kind': 'scalar', 'value': value}
-    header = json.dumps({'tree': node({'config': config})}).encode()
+    state = {'config': config}
+    if producer is not None:
+        state.update(producer=producer, identity={'run': config['run']})
+    if ema:
+        state['ema'] = {'model.weight': 'tensor placeholder'}
+    header = json.dumps({'tree': node(state)}).encode()
     raw = launch.CHECKPOINT_MAGIC + len(header).to_bytes(8, 'little') + header
     for sub in ('manifests', 'payload-indexes/v1', 'objects/sha256'):
         (peer / sub).mkdir(parents=True, exist_ok=True)
@@ -5419,7 +5489,8 @@ def fake_cp_peer(peer, cp_id, config, kind='checkpoint', parents=()):
     (peer / 'payload-indexes/v1' / f"{'2' * 64}.json").write_text(json.dumps(
         {'chunks': [{'sha256': '1' * 64}]}))
     (peer / 'manifests' / f'{cp_id}.json').write_text(json.dumps({
-        'kind': kind, 'parents': list(parents),
+        'kind': kind, 'parents': list(parents), 'parameters': {'schema': schema},
+        'producer': producer,
         'payloads': [{'role': 'checkpoint', 'sha256': '2' * 64}]}))
 
 
@@ -5448,6 +5519,8 @@ def test_eval_only_serves_a_cp_of_another_lineage_in_a_fresh_learner_run(tmp_pat
     learner, _ = learner_config.learner_base(long_run_gate(), TWO_CELL_FROZEN,
                                              plan['knobs'], run)
     assert (learner['serve_checkpoint'], learner['resume_checkpoint']) == (cp, None)
+    assert learner['eval_only'] and 'eval_use_ema' not in learner
+    assert 'weight source: weights' in results['resume'].detail
     assert learner['segments']['warmup_artifact_id'] is None  # the CP's own heads
     assert learner['segments']['value_config_input'] is False  # = the CP's heads
     assert learner['operating_budget_parent'] is None  # a fresh window, nothing inherited
@@ -5469,6 +5542,40 @@ def test_eval_only_serves_a_cp_of_another_lineage_in_a_fresh_learner_run(tmp_pat
     built, _ = learner_config.learner_base(long_run_gate(), TWO_CELL_FROZEN,
                                            training['knobs'], run)
     assert built['resume_checkpoint'] == cp and 'serve_checkpoint' not in built
+
+
+@pytest.mark.parametrize('schema, ema, use_ema, error', [
+    ('stpd/rl-segment-checkpoint-2', False, False, None),
+    ('stpd/rl-segment-checkpoint-3', True, True, None),
+    ('stpd/rl-segment-checkpoint-3', False, True, 'missing ema'),
+    ('stpd/rl-segment-checkpoint-unknown', True, False, 'unsupported checkpoint schema'),
+    (None, True, False, 'unsupported checkpoint schema'),
+])
+def test_eval_preflight_checks_manifest_schema_and_ema(tmp_path, schema, ema, use_ema, error):
+    cp = 'c' * 64
+    old = copy.deepcopy(TWO_CELL_FROZEN)
+    fake_cp_peer(tmp_path, cp, old, schema=schema, ema=ema)
+    plan = long_run_plan(EVAL_ONLY, long_run_site(tmp_path))
+    plan['resume_checkpoint'] = cp
+    plan['knobs']['eval_use_ema'] = use_ema
+    result = preflight.check_resume(plan, launch.served_checkpoint_facts(plan, tmp_path))
+    assert result.ok == (error is None)
+    assert (error or f"weight source: {'ema' if use_ema else 'weights'}") in result.detail
+    if use_ema:
+        built = learner_config.build(long_run_gate(), plan['knobs'],
+                                     {**RUN, 'resume_checkpoint': cp, 'served_config': old})
+        assert built['eval_only'] and built['eval_use_ema'] is True
+
+
+def test_ema_override_requires_an_evaluation_checkpoint(tmp_path):
+    with pytest.raises(run_profile.ProfileError, match='eval_use_ema needs eval_only'):
+        run_profile.load_profile(PROFILE, ['eval_use_ema=true'])
+    plan = long_run_plan(EVAL_ONLY, long_run_site(tmp_path))
+    plan['knobs']['eval_use_ema'] = True
+    result = preflight.check_resume(plan, good_facts(plan))
+    assert not result.ok and '--resume-checkpoint' in result.detail
+    with pytest.raises(run_profile.ProfileError, match='eval_use_ema needs --resume-checkpoint'):
+        launch.eval_list(tmp_path / 'eval.json', plan['knobs'], None, True)
 
 
 def test_eval_only_cross_rules_refuse_training_shaped_settings():

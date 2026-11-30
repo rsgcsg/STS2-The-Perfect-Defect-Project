@@ -450,6 +450,9 @@ class Chain:
                 "--long-run", "--chain-json", str(chain_json)]
         argv += ["--layout", self.args.layout] if self.args.layout else []
         argv += ["--resume-checkpoint", checkpoint] if checkpoint else []
+        resume_source = getattr(self.args, "resume_source", None)
+        if resume_source and checkpoint == self.args.resume_checkpoint:
+            argv += ["--resume-source", json.dumps(resume_source)]
         if self.knobs["eval_only"]:
             argv += ["--eval-manifest", str(Path(self.args.eval_manifest).resolve())]
             argv += ["--eval-start-package"] if self.args.eval_start_package else []
@@ -991,6 +994,8 @@ class Chain:
             + CHAIN_SLACK_SECONDS,
             "train_target_seconds": self.knobs["train_target_seconds"],
             "start_checkpoint": self.args.resume_checkpoint,
+            **({"resume_source": self.args.resume_source}
+               if getattr(self.args, "resume_source", None) else {}),
             "identity": identity(self.args.profile, self.args.site, self.args.set,
                                  source_identity(self.site)),
             "generations": [], "resumes_at": [], "log": []}
@@ -1147,6 +1152,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--layout")
     parser.add_argument("--set", action="append", default=[])
     parser.add_argument("--resume-checkpoint")
+    parser.add_argument("--resume-source", type=launch.parse_resume_source,
+                        help="exact prior producer JSON for the starting training checkpoint")
     parser.add_argument("--eval-execution", type=Path)
     parser.add_argument("--eval-manifest", type=Path)
     parser.add_argument("--eval-start-package", action="store_true",
@@ -1178,7 +1185,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("chain: lowercase letters, digits and '-', at most 30")
     if re.search(r"-r\d+$", args.chain):  # generation names are CHAIN-rN (review D4)
         parser.error("chain: must not end in -rN (that names a generation of another chain)")
-    eval_only = run_profile.values(run_profile.load_profile(args.profile, args.set))["eval_only"]
+    knobs = run_profile.values(run_profile.load_profile(args.profile, args.set))
+    eval_only = knobs["eval_only"]
+    if args.resume_source and (not args.resume_checkpoint or eval_only
+                               or knobs["producer_identity"] != "checkout"):
+        parser.error("--resume-source needs a training --resume-checkpoint "
+                     "and producer_identity=checkout")
+    if knobs.get("eval_use_ema") and not args.resume_checkpoint:
+        parser.error("eval_use_ema needs --resume-checkpoint")
     if eval_only and (args.eval_execution or not args.eval_manifest
                       or bool(args.resume_checkpoint) == args.eval_start_package):
         parser.error("eval_only takes --eval-manifest (the list it plays), no --eval-execution, "
