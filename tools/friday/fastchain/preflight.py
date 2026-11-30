@@ -485,6 +485,8 @@ def check_declared_changes(plan: dict[str, Any], facts: dict[str, Any]) -> Resul
             bad.append(f"{key}: declared new {change['new']!r}, this run has {have_new!r}")
         if same(have_old, have_new):
             bad.append(f"{key}: {have_old!r} in both the CP and this run")
+        if key == "segments.value_config_input" and have_new is not True:
+            bad.append(f"{key}: only off -> on is allowed")
     return Result("declared_changes", not bad, "; ".join(bad) if bad else
                   f"from CP {cp}: " + ", ".join(shown) + " (model and optimizer state kept; "
                   "the learner checks the full recipe again at start)")
