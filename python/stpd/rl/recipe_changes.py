@@ -41,6 +41,7 @@ DECLARABLE: dict[str, str] = {
                              "generation's held segments and spill are discarded, the new "
                              "intake starts empty (and clears its spill directory)",
     "segments.combat_end_kappa": "combat advantage targets of fresh segments; no stored rows",
+    "segments.advantage_norm": "normalization of fresh learning policy rows, with no optimizer state",
     "segments.dataset_rows": "batch membership of fresh segments; no optimizer shape change",
     "segments.gae_lambda": "advantage targets of fresh segments (learner and remote "
                            "prepare read it from this run's config); no stored rows",
@@ -62,6 +63,7 @@ DECLARABLE: dict[str, str] = {
 RECIPE_DEFAULTS: dict[str, Any] = {
     "segments.value_target": "segment",
     "segments.combat_end_kappa": 1.0,
+    "segments.advantage_norm": "joint",
     "segments.kl_stop_scope": "all",
     "loss.explore_ratio_floor": 0.0,
     "segments.value_config_input": False,

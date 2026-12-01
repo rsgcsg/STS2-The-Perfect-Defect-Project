@@ -1529,12 +1529,16 @@ def assemble(
     group_shards: int = 1,
     prepared_bucket_rows: int = ROW_BUCKET_ROWS,
     observe_arms: tuple[str, ...] = (),
+    advantage_norm: str = "joint",
 ) -> PreparedBatch:
     """`observe_arms` (`segments.observe_arms`, empty = off): the advantage normalisation
     reads only the learning policy rows (`loss.learning_policy_mask`); an observation row's
     normalised advantage is 0, like every other row without policy weight. Its raw
-    advantage, value targets and metadata are unchanged."""
+    advantage, value targets and metadata are unchanged. `by_combat` uses class statistics
+    for each class with at least 32 learning rows, and joint statistics for smaller classes."""
     began = time.perf_counter()
+    if advantage_norm not in ("joint", "by_combat"):
+        raise ValueError("invalid_advantage_norm")
     if prepared_layout not in PREPARED_LAYOUTS:
         raise ValueError("unsupported_prepared_layout")
     if (type(prepared_bucket_rows) is not int or prepared_bucket_rows < 1
@@ -1631,18 +1635,27 @@ def assemble(
     multi = raw_advantages[learning]
     mean = float(multi.mean()) if len(multi) else 0.0
     scale = max(float(multi.std(unbiased=False)), 1e-8) if len(multi) else 1.0
-    advantages[:n][learning] = (multi - mean) / scale
+    normalized = (multi - mean) / scale
     decision_classes = None
     combat_flags = [row.get("in_combat") for row, learns in
                     zip(metadata, learning.tolist(), strict=True) if learns]
-    if combat_flags and all(isinstance(flag, bool) for flag in combat_flags):
+    have_combat_flags = all(isinstance(flag, bool) for flag in combat_flags)
+    if advantage_norm == "by_combat" and not have_combat_flags:
+        raise ValueError("advantage_norm_by_combat_requires_boolean_in_combat_on_learning_rows")
+    if combat_flags and have_combat_flags:
         combat = torch.tensor(combat_flags, dtype=torch.bool)
         decision_classes = {}
         for label, mask in (("combat", combat), ("noncombat", ~combat)):
             values = multi[mask].double()
-            decision_classes[label] = (len(values),
-                                       float(values.mean()) if len(values) else None,
-                                       float(values.std(unbiased=False)) if len(values) else None)
+            if not len(values):
+                decision_classes[label] = (0, None, None)
+                continue
+            group_mean = float(values.mean())
+            group_std = float(values.std(unbiased=False))
+            decision_classes[label] = (len(values), group_mean, group_std)
+            if advantage_norm == "by_combat" and len(values) >= 32:
+                normalized[mask] = ((values - group_mean) / max(group_std, 1e-8)).to(multi.dtype)
+    advantages[:n][learning] = normalized
     hp_std = hp_share = None  # read-only diagnostics of c_hp * A_hp (A2)
     if len(multi) and any(source.hp_advantages is not None for source in ppo):
         hp = torch.cat([source.raw_advantages.new_zeros(source.raw_advantages.shape)
@@ -1890,6 +1903,7 @@ class BatchPreparer:
         prepared_layout: str = "padded-v1",
         prepared_bucket_rows: int = ROW_BUCKET_ROWS,
         observe_arms: tuple[str, ...] = (),
+        advantage_norm: str = "joint",
     ) -> None:
         if prepared_layout not in PREPARED_LAYOUTS:
             raise ValueError("unsupported_prepared_layout")
@@ -1915,6 +1929,8 @@ class BatchPreparer:
             self.options["prepared_bucket_rows"] = prepared_bucket_rows
         if observe_arms:
             self.options["observe_arms"] = tuple(observe_arms)
+        if advantage_norm != "joint":
+            self.options["advantage_norm"] = advantage_norm
         self.pending: Future[PreparedBatch] | None = None
 
     def submit(

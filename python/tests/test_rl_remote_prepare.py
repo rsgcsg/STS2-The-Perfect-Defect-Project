@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses as dc
 import mmap
 import pickletools
+import random
 import threading
 import time
 from multiprocessing import AuthenticationError
@@ -14,11 +15,14 @@ import pytest
 from test_rl41_w1 import model as model
 from test_rl41_w1 import request, segment
 from test_rl_binary_preparation import BytesProvider, admit, labels_for, prepare
+from test_rl_fast_source import COMPILER, Game, envelope_for
 from test_rl_tensor_segment import encoder
 
+from spireagent.rl_contracts import RunSequence
+from spireagent.rl_dataplane_ports import BinaryRef
 from stpd.rl import remote_prepare
 from stpd.rl.binary_preparation import prepared_digest
-from stpd.rl.prepared_batch import AuxiliarySelection
+from stpd.rl.prepared_batch import AuxiliarySelection, BatchMember, PrepareRequest
 
 
 @pytest.fixture
@@ -100,6 +104,43 @@ def test_remote_assembly_hands_off_the_local_bytes_and_reuses_sources(model, tmp
     assert stats["tasks"] == 2 and stats["sources_sent"] == 2
     assert any(row["pool"] == "remote_assembly" and row["tasks"] == 2
                for row in summary["workers"])
+
+
+def test_remote_assembly_receives_advantage_norm(model, tmp_path, host):
+    _state, endpoint = host
+    game = Game()
+    game.open("g1")
+    for row in range(64):
+        game.step("g1", in_combat=row < 32, terminal=row == 63)
+    game.close("g1", "terminal")
+    sealed, = game.sealed
+    envelope = envelope_for(sealed)
+    ref = BinaryRef(envelope["format"], "run-1/gen-1/mixed", sealed.sha256, len(sealed.data))
+    member = BatchMember(sealed.segment_id, ref, "g1", 64,
+                         envelope["mu"]["snapshot_sha256"], "intent-g1")
+    req = PrepareRequest(RunSequence("run-1", "gen-1", 1), (member,), (),
+                         (tuple(range(64)),), (), COMPILER.identity,
+                         random.Random(1).getstate(), 128 * 1024**2)
+    provider = BytesProvider()
+    provider.packets[ref] = sealed.data
+
+    def digest(name, **options):
+        preparer = prepare(model, tmp_path / name, provider, handoff=True,
+                           prepared_layout="rows-v2", **options)
+        try:
+            preparer.prefetch(ref, envelope)
+            handoff = preparer.submit(req).result(timeout=120)
+            return _digest(handoff)
+        finally:
+            preparer.shutdown(wait=True, cancel_futures=True)
+
+    joint = digest("joint")
+    local = digest("local", advantage_norm="by_combat")
+    remote = digest("remote", advantage_norm="by_combat",
+                    remote_prepare={"endpoints": [endpoint], "connections": 1,
+                                    "client_processes": 1})
+    assert joint != local
+    assert remote == local
 
 
 def test_remote_failure_fails_that_batch_without_local_fallback(model, tmp_path, host):

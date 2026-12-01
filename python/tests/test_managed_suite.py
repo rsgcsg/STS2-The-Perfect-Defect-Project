@@ -309,7 +309,7 @@ def test_suite_configuration_tamper_rejected(tmp_path, monkeypatch, field, value
 
 
 def _uncached_membership(seed):
-    # The pre-index query, kept verbatim as the reference for the cached index.
+    # Scan the frozen manifests independently of the cached index.
     from stpd.evaluation import suites
 
     canonical = suites.require_canonical_game_seed(seed)
@@ -329,8 +329,12 @@ def _uncached_membership(seed):
     curve += (a300["suite_id"],) if canonical in a300["seeds"] else ()
     sealed = tuple(m["suite_id"] for m in (suites.rl5_int_sealed_manifest("v0.111.0", a)
                                            for a in (0, 10)) if canonical in m["seeds"])
+    holdout_ids = [f"{suites.RL5_RECIPE_A_HOLDOUT_SEED_NAMESPACE}-a{a}" for a in (0, 10)]
+    holdout = tuple(suite_id for suite_id in holdout_ids
+                    if canonical in suites.rl5_recipe_a_holdout_manifest(
+                        "v0.111.0", suite_id)["seeds"])
     return (legacy + ((suites.FOUR_AGENT_SUITE_ID,) if canonical in reserved else ())
-            + checkpoint + t2 + curve + sealed)
+            + checkpoint + t2 + curve + sealed + holdout)
 
 
 def test_a0_300_extends_the_a0_100_and_is_disjoint_from_the_sealed_set():

@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from learner_config import DECLARABLE  # noqa: E402
+from learner_config import DECLARABLE, declared_knob_problems  # noqa: E402
 
 # evaluate.CLOSE_RESERVE_SECONDS (a test keeps them equal): wall kept after the last game start
 EVAL_CLOSE_RESERVE_SECONDS = 900
@@ -295,7 +295,7 @@ def _declared_changes(value: Any) -> str | None:
 
 def cross_problems(values: dict[str, Any]) -> list[str]:
     """Relations between knobs (a profile that breaks one is refused)."""
-    out = []
+    out = declared_knob_problems(values)
     if values["disk_stop_free_pct"] >= values["disk_warn_free_pct"]:
         out.append(f"disk_stop_free_pct {values['disk_stop_free_pct']} must be below "
                    f"disk_warn_free_pct {values['disk_warn_free_pct']}")
@@ -541,6 +541,7 @@ KNOBS: dict[str, Callable[[Any], str | None]] = {
     "lr_warmup_steps": _int(0, 1_000_000),
     # the learner's segments.combat_end_kappa (combat-end settlement; learner_config)
     "combat_end_kappa": _num(0, 1),
+    "advantage_norm": _choice("joint", "by_combat"),
     # the learner's segments.value_config_input (owner 11-19; learner_config)
     "value_config_input": _bool,
     # the learner's loss.arm_policy_update (owner 11-19; learner_config)

@@ -87,21 +87,24 @@ def test_recipe_a2_preserves_adam_weights_and_ema_across_producers(tmp_path, mon
     config, io, _, cp = trained_cp(tmp_path, monkeypatch)
     prior = Producer("example/repository", "a" * 40, "b" * 64)
     current = Producer("example/repository", "c" * 40, "d" * 64)
-    # Use a real trained optimizer with Recipe A's config shape, including the omitted kappa.
+    # Synthetic CP958 recipe with a real trained optimizer, and the new keys absent.
     old = cp.config
     old["segments"].update(dataset_rows=4096, value_target="game", capacity_rows=65536)
     del old["segments"]["combat_end_kappa"]
+    del old["segments"]["advantage_norm"]
     old["loss"].update(hp_advantage_coef=0.003, noncombat_log_barrier_coef=0.02)
-    cp = dataclasses.replace(cp, producer=prior.to_dict())
+    cp = dataclasses.replace(cp, producer=prior.to_dict(),
+                             identity=dataclasses.replace(cp.identity, sequence=958))
     cp_id = publish_cp(config, encode_state(cp), prior)
     changes = declaration(
         cp_id, segments__combat_end_kappa=(1.0, 0.5), segments__dataset_rows=(4096, 8192),
-        loss__hp_advantage_coef=(0.003, 0.0), loss__noncombat_log_barrier_coef=(0.02, 0.0),
-        loss__entropy_coef=(0.01, 0.007))
+        segments__advantage_norm=("joint", "by_combat"),
+        loss__hp_advantage_coef=(0.003, 0.0), loss__noncombat_log_barrier_coef=(0.02, 0.005))
     new = continuation(config, cp_id, declared=changes, **{
         "segments.combat_end_kappa": 0.5, "segments.dataset_rows": 8192,
+        "segments.advantage_norm": "by_combat",
         "segments.value_target": "game", "segments.capacity_rows": 65536,
-        "loss.entropy_coef": 0.007})
+        "loss.hp_advantage_coef": 0.0, "loss.noncombat_log_barrier_coef": 0.005})
     monkeypatch.setattr(module, "source_identity", lambda _: current)
     for source in (None, current.to_dict(), {**prior.to_dict(), "uv_lock_sha256": "f" * 64}):
         with pytest.raises(ValueError, match=LOCKED):
@@ -114,11 +117,17 @@ def test_recipe_a2_preserves_adam_weights_and_ema_across_producers(tmp_path, mon
         assert_tree(owner.ema, cp.ema)
         assert_tree(owner.optimizer.state_dict(), cp.optimizer)
         assert owner.updates == cp.counters.updates == 1
+        assert owner.checkpoint_sequence == 958
+        assert owner.input_preparer.options["advantage_norm"] == "by_combat"
         assert owner.restored_checkpoint["producer"] == prior.to_dict()
         assert owner.recipe_changes == changes["changes"]
         owner.checkpoint(final=True)
         record, next_cp = read_cp(owner)
         assert next_cp.producer == current.to_dict()
+        assert next_cp.identity.sequence == 959
+        for key, change in changes["changes"].items():
+            section, field = key.split(".")
+            assert next_cp.config[section][field] == change["new"]
     finally:
         owner.close()
     next_config = continuation(new, record["checkpoint_artifact_id"], generation="g-next",
@@ -126,9 +135,16 @@ def test_recipe_a2_preserves_adam_weights_and_ema_across_producers(tmp_path, mon
     owner = SegmentLearner(next_config, tmp_path / "next", io)
     try:
         assert owner.recipe_changes is None
+        assert_tree(owner.model.state_dict(), cp.weights)
+        assert_tree(owner.ema, cp.ema)
         assert_tree(owner.optimizer.state_dict(), cp.optimizer)
+        assert owner.updates == cp.counters.updates
     finally:
         owner.close()
+    back = continuation(next_config, record["checkpoint_artifact_id"], generation="g-back",
+                        **{"segments.advantage_norm": "joint"})
+    with pytest.raises(ValueError, match=LOCKED):
+        SegmentLearner(back, tmp_path / "back", io)
 
 
 def test_accepted_change_keeps_model_and_optimizer_state_and_applies_the_new_values(

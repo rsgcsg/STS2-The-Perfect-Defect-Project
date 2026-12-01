@@ -311,8 +311,10 @@ def required_features(plan: dict[str, Any],
     if k["lr_warmup_steps"]:
         need["lr_warmup_steps"] = "lr warm-up (ticket K)"
     changes = (k.get("declared_changes") or {}).get("changes") or {}
-    if changes.get("segments.combat_end_kappa", {}).get("new", k["combat_end_kappa"]) != 1:
+    if k["combat_end_kappa"] != 1 or "segments.combat_end_kappa" in changes:
         need["combat_end_kappa"] = "combat-end settlement of combat rows' advantages (11-26)"
+    if k.get("advantage_norm", "joint") == "by_combat" or "segments.advantage_norm" in changes:
+        need["advantage_norm"] = "normalization of learning policy advantages by combat class"
     if k["value_config_input"]:
         need["value_config_input"] = "value heads read the sampling config (owner 11-19)"
     if k["arm_policy_update"] != "normal":
@@ -411,7 +413,7 @@ def check_frozen_recipe(plan: dict[str, Any], facts: dict[str, Any]) -> Result:
         # serve the start package / CP weights, heads checked by warmup_artifact)
         owned = [f"{s}.{k} = {effective[s][k]!r} (gate)" for s, k in (
             ("segments", "kl_stop_scope"), ("segments", "lr_warmup_steps"),
-            ("segments", "combat_end_kappa"),
+            ("segments", "combat_end_kappa"), ("segments", "advantage_norm"),
             ("segments", "value_config_input"), ("segments", "observe_arms"),
             ("loss", "arm_policy_update")) if k in (base.get(s) or {})]
         return Result("frozen_recipe", True, "eval_only: the learner never trains; "
@@ -439,6 +441,8 @@ def check_declared_changes(plan: dict[str, Any], facts: dict[str, Any]) -> Resul
     if not declared:
         return Result("declared_changes", True, "none: the recipe must equal the CP's"
                       if cp else "none")
+    if problems := learner_config.declared_knob_problems(plan["knobs"]):
+        return Result("declared_changes", False, "; ".join(problems))
     named = declared["checkpoint"]
     if not cp:
         return Result("declared_changes", False, f"declared changes from CP {named} need "

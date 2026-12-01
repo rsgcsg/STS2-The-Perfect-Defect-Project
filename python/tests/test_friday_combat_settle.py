@@ -84,8 +84,9 @@ def test_kappa_needs_game_value_targets_and_the_gate_cannot_hold_it():
     k, frozen = second_training()
     gate = recipe_a_gate()
     gate['segments']['value_target'] = 'segment'
+    effective, _ = learner_config.learner_base(gate, frozen, k, RUN)
     with pytest.raises(ValueError, match='value_target'):
-        learner_config.learner_base(gate, frozen, k, RUN)
+        learner_config.validate_recipe(effective)
     gate = recipe_a_gate()
     gate['segments']['combat_end_kappa'] = 0.5
     with pytest.raises(ValueError, match='knob owns it'):

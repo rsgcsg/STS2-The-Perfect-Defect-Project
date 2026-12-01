@@ -186,8 +186,7 @@ def learner() -> None:
                                              "chain": os.environ["FC_CHAIN_ID"],
                                              "resume_checkpoint": resume,
                                              "checkpoint_window": cp_config, **window})
-    # The gate's recipe; loss keys it predates come from this source's frozen config: the
-    # same function preflight checked (A9 frozen_recipe).
+    # Use the same gate recipe and knob/declaration checks as preflight (A9 frozen_recipe).
     base, filled = learner_config.learner_base(
         json.loads((gate / "learner-base.json").read_bytes()),
         json.loads((Path(site("src_dir")) / K["frozen_learner_config"]).read_bytes()), K, {

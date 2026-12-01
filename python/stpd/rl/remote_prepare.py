@@ -412,6 +412,7 @@ class _Host:
         with output.open("xb") as stream:
             os.chmod(output, 0o600)
             stream.truncate(request.max_output_bytes + 64)
+        # The client forwards the learner's assembly options (including advantage_norm).
         # Timing fields use this host's clock; only the queue/worker split differs.
         call = (*args[:5], time.perf_counter(), str(output), True)
         try:

@@ -46,6 +46,7 @@ DECLARABLE = ("lr", "segments.head_lr", "loss.entropy_coef", "loss.hp_coef",
               "loss.hp_advantage_coef", "loss.hp_advantage_scope", "loss.explore_ratio_floor",
               "segments.target_kl",
               "segments.kl_stop_scope", "segments.value_target", "segments.combat_end_kappa",
+              "segments.advantage_norm",
               "segments.dataset_rows", "segments.gae_lambda",
               "segments.value_config_input", "loss.arm_policy_update",
               "loss.logit_mean_penalty_coef", "loss.noncombat_log_barrier_coef",
@@ -53,12 +54,27 @@ DECLARABLE = ("lr", "segments.head_lr", "loss.entropy_coef", "loss.hp_coef",
 # A key missing from a learner config (a CP's or this run's) means this value: the learner's
 # own defaults (SegmentConfig, LossConfig; _resume_config adds the loss pair to older CPs).
 CONFIG_DEFAULTS = {"segments.value_target": "segment", "segments.kl_stop_scope": "all",
-                   "segments.combat_end_kappa": 1.0,
+                   "segments.combat_end_kappa": 1.0, "segments.advantage_norm": "joint",
                    "loss.hp_advantage_coef": 0.0, "loss.hp_advantage_scope": "combat_ticket",
                    "loss.explore_ratio_floor": 0.0, "segments.value_config_input": False,
                    "loss.arm_policy_update": "normal", "loss.logit_mean_penalty_coef": 0.0,
                    "loss.noncombat_log_barrier_coef": 0.0, "segments.observe_arms": []}
 MISSING = "<missing>"
+
+
+def declared_knob_problems(knobs: dict[str, Any]) -> list[str]:
+    """Recipe keys owned by top-level knobs must record the same new value in both places."""
+    changes = (knobs.get("declared_changes") or {}).get("changes") or {}
+    problems = []
+    for knob in ("combat_end_kappa", "advantage_norm"):
+        key = f"segments.{knob}"
+        if key in changes:
+            new = changes[key]["new"]
+            value = knobs.get(knob, CONFIG_DEFAULTS[key])
+            if new != value or type(new) is bool:
+                problems.append(f"declared_changes {key} new {new!r} needs the "
+                                f"{knob} knob at the same value (have {value!r})")
+    return problems
 
 
 def config_value(config: dict[str, Any], key: str) -> Any:
@@ -181,6 +197,8 @@ def build(base: dict[str, Any], knobs: dict[str, Any], run: dict[str, Any]) -> d
     resume chain, window (`window(...)`). Optional start_model_sha256 (`start_fields`): the
     start package's package_sha256, which the learner verifies on a fresh start and every
     CP's config keeps (lineage)."""
+    if problems := declared_knob_problems(knobs):
+        raise ValueError("; ".join(problems))
     config = copy.deepcopy(base)
     config.pop("peer", None)  # never carry the gate's archive subtree
     config.pop("resume_source", None)  # only the launcher's explicit CP binding can set it
@@ -222,6 +240,7 @@ def build(base: dict[str, Any], knobs: dict[str, Any], run: dict[str, Any]) -> d
     owned = (("segments", "kl_stop_scope", knobs.get("kl_stop_scope", "all")),
              ("segments", "lr_warmup_steps", knobs.get("lr_warmup_steps", 0)),
              ("segments", "combat_end_kappa", knobs.get("combat_end_kappa", 1.0)),
+             ("segments", "advantage_norm", knobs.get("advantage_norm", "joint")),
              ("segments", "value_config_input", knobs.get("value_config_input", False)),
              ("segments", "observe_arms", observe_arms(knobs.get("exploration_ladder") or {})),
              ("loss", "arm_policy_update", knobs.get("arm_policy_update", "normal")))
@@ -244,6 +263,8 @@ def build(base: dict[str, Any], knobs: dict[str, Any], run: dict[str, Any]) -> d
     # Combat-end settlement (segments.combat_end_kappa): 1 = off = left out.
     if knobs.get("combat_end_kappa", 1.0) != 1:
         config["segments"]["combat_end_kappa"] = knobs["combat_end_kappa"]
+    if knobs.get("advantage_norm", "joint") != "joint":
+        config["segments"]["advantage_norm"] = knobs["advantage_norm"]
     # The value-config input (owner 11-19): the same rule (off = key left out).
     if knobs.get("value_config_input", False):
         config["segments"]["value_config_input"] = True

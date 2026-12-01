@@ -4124,6 +4124,40 @@ def test_declared_changes_knob_is_validated_at_load():
             run_profile.load_profile(PROFILE, [bad])
 
 
+@pytest.mark.parametrize(('knob', 'old', 'new'), [
+    ('combat_end_kappa', 1.0, 0.5),
+    ('advantage_norm', 'joint', 'by_combat'),
+])
+def test_declared_segment_knobs_must_match_the_effective_profile(knob, old, new):
+    change = (f'declared_changes={{ checkpoint = "cp-src", changes = {{ "segments.{knob}" = '
+              f'{{ old = {json.dumps(old)}, new = {json.dumps(new)} }} }} }}')
+    with pytest.raises(run_profile.ProfileError, match=f'{knob} knob'):
+        run_profile.load_profile(PROFILE, [change])
+    profile = run_profile.load_profile(PROFILE, [change, f'{knob}={json.dumps(new)}'])
+    values = run_profile.values(profile)
+    assert values[knob] == new
+    plan = declared_plan(values['declared_changes'])
+    for result in (preflight.check_frozen_recipe(plan, good_facts(plan)),
+                   preflight.check_declared_changes(plan, good_facts(plan))):
+        assert not result.ok and f'{knob} knob' in result.detail
+    with pytest.raises(ValueError, match=f'{knob} knob'):
+        learner_config.build(gate_base(), {**values, knob: old}, RUN)
+
+
+def test_advantage_norm_preflight_checks_source_when_enabled_or_declared():
+    assert 'advantage_norm' not in preflight.required_features({'knobs': knobs()})
+    for k in (
+        knobs(advantage_norm='by_combat'),
+        knobs(declared_changes={'checkpoint': 'cp-src', 'changes': {
+            'segments.advantage_norm': {'old': 'by_combat', 'new': 'joint'}}}),
+    ):
+        plan = {'knobs': k}
+        assert 'advantage_norm' in preflight.required_features(plan)
+        missing = preflight.check_features(plan, {})
+        assert missing.warn and 'advantage_norm' in missing.detail
+        assert launch.source_features(FASTCHAIN.parents[2])['advantage_norm']
+
+
 def declared_plan(declared, resume='cp-src', generation=None):
     chain = None if generation is None else {'id': 'c-t1', 'deadline_at': 10**10,
                                              'total_seconds': 72000, 'generation': generation}
@@ -4249,21 +4283,21 @@ def test_recipe_a2_preflight_checks_effective_recipe_and_cp_producer(tmp_path):
                         .read_text())
     gate = copy.deepcopy(frozen)
     old = {**frozen, 'run': plan['site']['run_name']}
+    assert {'combat_end_kappa', 'advantage_norm'}.isdisjoint(gate['segments'])
     changes = {
         'segments.combat_end_kappa': {'old': 1.0, 'new': 0.5},
+        'segments.advantage_norm': {'old': 'joint', 'new': 'by_combat'},
         'segments.dataset_rows': {'old': 4096, 'new': 8192},
         'loss.hp_advantage_coef': {'old': 0.003, 'new': 0.0},
-        'loss.noncombat_log_barrier_coef': {'old': 0.02, 'new': 0.0},
-        'loss.entropy_coef': {'old': 0.01, 'new': 0.007},
+        'loss.noncombat_log_barrier_coef': {'old': 0.02, 'new': 0.005},
     }
-    plan['knobs']['declared_changes'] = {'checkpoint': cp, 'changes': changes}
+    plan['knobs'].update(advantage_norm='by_combat', combat_end_kappa=0.5,
+                         declared_changes={'checkpoint': cp, 'changes': changes})
     fake_cp_peer(tmp_path, cp, old, producer=prior)
     facts = {**good_facts(plan), 'gate_learner_base': gate, 'frozen_recipe': frozen,
              **launch.resume_checkpoint_facts(plan, tmp_path)}
-    for result in (preflight.check_frozen_recipe(plan, facts),
-                   preflight.check_declared_changes(plan, facts),
-                   preflight.check_resume(plan, facts)):
-        assert result.ok, result.detail
+    results = preflight.checks(plan, facts)
+    assert all(result.ok for result in results), preflight.report(results)
     assert launch.parse_resume_source(json.dumps(prior)) == prior
     assert 'FC_RESUME_SOURCE=' in launch.job_env(plan)
     result = preflight.check_resume(
@@ -4277,6 +4311,9 @@ def test_recipe_a2_preflight_checks_effective_recipe_and_cp_producer(tmp_path):
     assert config['resume_source'] == prior
     assert config['segments']['dataset_rows'] == 8192
     assert config['segments']['combat_end_kappa'] == 0.5
+    assert config['segments']['advantage_norm'] == 'by_combat'
+    assert config['loss']['hp_advantage_coef'] == 0.0
+    assert config['loss']['noncombat_log_barrier_coef'] == 0.005
     for key, change, diagnostic in (
         ('segments.value_target', {'old': 'game', 'new': 'segment'}, 'combat_end_kappa'),
         ('segments.dataset_rows', {'old': 4096, 'new': 0}, 'invalid_segment_configuration'),

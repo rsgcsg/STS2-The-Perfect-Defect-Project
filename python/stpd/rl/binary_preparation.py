@@ -838,6 +838,7 @@ class BinaryBatchPreparer:
             "group_shards",
             "prepared_bucket_rows",
             "observe_arms",
+            "advantage_norm",
         }
         if set(existing_assembly_options) - allowed:
             raise TypeError("unknown_binary_assembly_options")

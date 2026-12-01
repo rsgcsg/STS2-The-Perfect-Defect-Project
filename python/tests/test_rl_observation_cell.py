@@ -243,6 +243,70 @@ def test_decision_class_advantages_use_learning_rows_and_survive_transport(model
     assert sum(group["rows"] for group in expected.values()) == fields["multi_rows"]
 
 
+@pytest.mark.parametrize(("noncombat_rows", "constant"), [(32, False), (31, False), (32, True)])
+def test_advantage_normalization_by_combat(model, noncombat_rows, constant):
+    # Synthetic policy advantages with clearly different location and scale in each class.
+    value = w1.segment(model, rows=32 + noncombat_rows, forced=False)
+    source = w1.source(model, value)
+    combat = torch.arange(32, dtype=torch.float32) - 15.5
+    noncombat = torch.arange(noncombat_rows, dtype=torch.float32) * (0 if constant else 2) + 50.0
+    raw = torch.cat((combat, noncombat))
+    source = replace(source, raw_advantages=raw, metadata=tuple(
+        {**row, "in_combat": i < 32} for i, row in enumerate(source.metadata)))
+    request = w1.request([value])
+    joint = bp.assemble(request, (source,), advantage_norm="joint")
+    default = bp.assemble(request, (source,))
+    by_combat = bp.assemble(request, (source,), advantage_norm="by_combat")
+
+    old = (raw - float(raw.mean())) / max(float(raw.std(unbiased=False)), 1e-8)
+    assert torch.equal(joint.advantages.view(torch.int32), old.view(torch.int32))
+    assert torch.equal(joint.advantages.view(torch.int32), default.advantages.view(torch.int32))
+    assert by_combat.normalization == joint.normalization
+    assert by_combat.normalization.decision_classes == {
+        "combat": (32, float(combat.double().mean()), float(combat.double().std(unbiased=False))),
+        "noncombat": (noncombat_rows, float(noncombat.double().mean()),
+                      float(noncombat.double().std(unbiased=False))),
+    }
+    assert (joint.advantages[:32].sign() != combat.sign()).any()
+    groups = [(by_combat.advantages[:32], combat)]
+    if noncombat_rows == 32:
+        groups.append((by_combat.advantages[32:], noncombat))
+    else:
+        assert torch.equal(by_combat.advantages[32:], joint.advantages[32:])
+    for normalized, original in groups:
+        assert float(normalized.mean()) == pytest.approx(0.0, abs=1e-7)
+        expected_std = 1.0 if original.std(unbiased=False) > 0 else 0.0
+        assert float(normalized.std(unbiased=False)) == pytest.approx(expected_std)
+        assert torch.equal(normalized.sign(), (original - original.mean()).sign())
+
+
+@pytest.mark.parametrize("flag", [{}, {"in_combat": 1}, {"in_combat": "true"}])
+def test_by_combat_requires_a_boolean_flag_on_learning_rows(model, flag):
+    values, sources = _arm_sources(model, ["control", "greedy"])
+    control, observed = sources
+    metadata = tuple({**row, "in_combat": True} for row in control.metadata)
+    first = {key: value for key, value in metadata[0].items() if key != "in_combat"}
+    control = replace(control, metadata=({**first, **flag}, *metadata[1:]))
+    with pytest.raises(ValueError, match="advantage_norm_by_combat_requires_boolean_in_combat"):
+        bp.assemble(w1.request(values), (control, observed), advantage_norm="by_combat",
+                    observe_arms=("greedy",))
+    # The observed policy rows have no combat flag and are excluded before validation.
+    control = replace(control, metadata=metadata)
+    ready = bp.assemble(w1.request(values), (control, observed), advantage_norm="by_combat",
+                        observe_arms=("greedy",))
+    assert not ready.advantages[len(metadata):].any()
+
+
+def test_advantage_norm_default_keeps_the_old_recipe():
+    config = {"loss": asdict(LossConfig()), "segments": asdict(SegmentConfig())}
+    old = {**config, "segments": {key: value for key, value in config["segments"].items()
+                                  if key != "advantage_norm"}}
+    assert config["segments"]["advantage_norm"] == "joint"
+    assert _resume_config(config) == _resume_config(old)
+    with pytest.raises(ValueError, match="invalid_segment_configuration"):
+        SegmentConfig(advantage_norm="per_row")
+
+
 def test_no_observed_arm_is_the_normalisation_before_it(model):
     values, sources = _arm_sources(model, ["control", "bold"])
     request = w1.request(values)

@@ -604,6 +604,8 @@ def _resume_config(value: dict[str, Any]) -> dict[str, Any]:
     # Combat-end settlement: the same (1 = off).
     if value["segments"].get("combat_end_kappa", 1.0) == 1:
         value["segments"].pop("combat_end_kappa", None)
+    if value["segments"].get("advantage_norm", "joint") == "joint":
+        value["segments"].pop("advantage_norm", None)
     # The value-config input: the same (off = the heads before it).
     if value["segments"].get("value_config_input", False) is False:
         value["segments"].pop("value_config_input", None)
@@ -1129,6 +1131,8 @@ class SegmentLearner:
         if settings.observe_arms:
             # Only when on: default options stay byte-equal (as prepared_bucket_rows).
             preparation_options["observe_arms"] = tuple(settings.observe_arms)
+        if settings.advantage_norm != "joint":
+            preparation_options["advantage_norm"] = settings.advantage_norm
         if (self.sgd_options is not None and self.sgd_options.compile is not None
                 and not self.performance.prepared_compile):
             raise BoundaryError("rl_learner", "sgd_compile_options_require_prepared_compile")

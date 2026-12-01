@@ -407,11 +407,16 @@ RL5 整链（env → 推理 → 组装 → 数据面 → 备料 → 训练 → �
        只许 `lr`、`segments.head_lr`、`loss.entropy_coef`、`loss.hp_coef`、
        `loss.hp_advantage_coef`（c_hp，血量优势系数；不是 HP 头损失权重 `loss.hp_coef`）、`loss.hp_advantage_scope`、`segments.target_kl`、
        `segments.kl_stop_scope`、`segments.value_target`、`segments.gae_lambda`、
-       `segments.combat_end_kappa`（旧 CP 缺键按 1.0）、`segments.dataset_rows`、
+       `segments.combat_end_kappa`（旧 CP 缺键按 1.0）、`segments.advantage_norm`（旧 CP 缺键按
+       `"joint"`）、`segments.dataset_rows`、
        `loss.explore_ratio_floor`、`segments.value_config_input`、`loss.arm_policy_update`、
        `loss.logit_mean_penalty_coef`、`loss.noncombat_log_barrier_coef`、`segments.observe_arms`；每个键为什么
        可以改，写在 `python/stpd/rl/recipe_changes.py`。改 `segments.kl_stop_scope` 时，旋钮
-       `kl_stop_scope` 也要设成同一个新值。`segments.value_config_input`（价值头读本局采样配置）
+       `kl_stop_scope` 也要设成同一个新值。`combat_end_kappa` 和 `advantage_norm` 同样需要把
+       顶层旋钮设成声明的新值，并去掉 gate 中与旋钮冲突的旧值。
+       `advantage_norm = "by_combat"` 按战斗与非战斗分别归一化参与策略
+       学习的行，每类不足 32 行时该类用全批统计，学习行缺少布尔 `in_combat` 时备料报错。
+       `segments.value_config_input`（价值头读本局采样配置）
        只许从关到开（false -> true），旋钮 `value_config_input` 设 true；接上的 CP 的两个价值头
        加上全零的新权重，输出和原来完全一样，优化器给新权重从零起状态。每行（含辅助的结局/血量行）用它自己那局的采样配置；没有记录配置的行直接报错，不当对照臂（所以只用于快链）。`loss.arm_policy_update`（owner 11-19）：`normal`（默认，今天的规则）= 每行都更新 T=1 的正常策略；`own` = 每行更新它自己那格（cell）的策略 pi_cell = (1-m)·softmax(logits/T) + m/候选数，(T, m) 取本局采样配置里该行决策类的值，和推理服务采样的公式一致，所以权重没变时每格的 ratio 都是 1；裁剪、目标和 KL 估计对所有行同一条规则（KL 停止用 `kl_stop_scope` all 才有意义），熵奖励仍算在正常策略上。`own` 和 `loss.explore_ratio_floor` > 0 二选一，同时设直接拒绝；旋钮 `arm_policy_update` 设成同一个新值；没有记录采样配置的行直接报错。模型结构、奖励表、片段格式和
        `lr_warmup_steps` 仍锁定。批几何只开放每批目标行数 `dataset_rows`。
