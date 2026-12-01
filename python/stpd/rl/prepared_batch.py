@@ -86,6 +86,9 @@ class AdvantageNormalization:
     # c_hp * A_hp and its share Cov(c_hp A_hp, A) / Var(A) of the advantage variance.
     hp_std: float | None = None
     hp_share: float | None = None
+    # Complete combat/noncombat classification of the same policy-learning rows.
+    # Each value is (row count, raw mean, raw population std).
+    decision_classes: dict[str, tuple[int, float | None, float | None]] | None = None
 
 
 @dataclass(frozen=True)

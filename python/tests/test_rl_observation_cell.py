@@ -20,6 +20,7 @@ from test_rl_rows_forward import prepared
 
 from stpd.rl import batch_preparation as bp
 from stpd.rl import recipe_changes
+from stpd.rl.learning_diagnostics import advantage_fields
 from stpd.rl.loss import (
     LossConfig,
     batched_segment_loss,
@@ -206,6 +207,7 @@ def test_observed_rows_leave_the_advantage_normalisation(model):
     mean, scale = float(multi.mean()), max(float(multi.std(unbiased=False)), 1e-8)
     assert observed.normalization.multi_rows == int(learn.sum())
     assert observed.normalization.mean == mean and observed.normalization.scale == scale
+    assert "decision_classes" not in advantage_fields(observed.normalization)
     assert torch.equal(observed.advantages[:n][learn], (multi - mean) / scale)
     assert not observed.advantages[:n][~learn].any()  # observation rows: 0, no policy weight
     # the plain normalisation (every policy row) differs: the bug this guards against
@@ -218,6 +220,27 @@ def test_observed_rows_leave_the_advantage_normalisation(model):
     assert torch.equal(again.advantages, observed.advantages)
     for a, b in zip(again.minibatches, observed.minibatches, strict=True):
         assert torch.equal(a.tensors["advantages"], b.tensors["advantages"])
+
+
+def test_decision_class_advantages_use_learning_rows_and_survive_transport(model):
+    values, sources = _arm_sources(model, ["control", "greedy"])
+    sources = tuple(replace(source, metadata=tuple(
+        {**row, "in_combat": index % 2 == 0} for index, row in enumerate(source.metadata)))
+        for source in sources)
+    batch = bp.assemble(w1.request(values), sources, observe_arms=("greedy",))
+    control = sources[0]
+    policy = batch.policy_mask[:len(control.metadata)]
+    combat = torch.tensor([row["in_combat"] for row in control.metadata])
+    expected = {}
+    for label, mask in (("combat", combat), ("noncombat", ~combat)):
+        raw = control.raw_advantages[policy & mask].double()
+        assert len(raw)
+        expected[label] = {"rows": len(raw), "mean": float(raw.mean()),
+                           "std": float(raw.std(unbiased=False))}
+    received = bp.unpack_transport(bp.pack_transport(batch))
+    fields = advantage_fields(received.normalization)
+    assert fields["decision_classes"] == expected
+    assert sum(group["rows"] for group in expected.values()) == fields["multi_rows"]
 
 
 def test_no_observed_arm_is_the_normalisation_before_it(model):

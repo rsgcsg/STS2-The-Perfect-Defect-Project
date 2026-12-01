@@ -190,10 +190,17 @@ def advantage_fields(normalization: Any) -> dict[str, Any]:
     """A dataset's multi-choice advantages before the one normalization
     (`prepared_batch.AdvantageNormalization`: mean and population std, floor 1e-8);
     with c_hp > 0 that advantage already includes c_hp * A_hp (fast_source), and
-    `hp_std` / `hp_share` give that part's std and its share of Var(A) (None at c_hp 0)."""
-    return {"multi_rows": normalization.multi_rows, "mean": normalization.mean,
-            "std": normalization.scale, "variance": normalization.scale ** 2,
-            "hp_std": normalization.hp_std, "hp_share": normalization.hp_share}
+    `hp_std` / `hp_share` give that part's std and its share of Var(A) (None at c_hp 0).
+    Combat/noncombat statistics use the same learning rows before normalization."""
+    fields = {"multi_rows": normalization.multi_rows, "mean": normalization.mean,
+              "std": normalization.scale, "variance": normalization.scale ** 2,
+              "hp_std": normalization.hp_std, "hp_share": normalization.hp_share}
+    if normalization.decision_classes is not None:
+        fields["decision_classes"] = {
+            label: {"rows": rows, "mean": mean, "std": std}
+            for label, (rows, mean, std) in normalization.decision_classes.items()
+        }
+    return fields
 
 
 def headline(statistics: dict[str, dict[str, list[float]]]) -> dict[str, float | None]:

@@ -1632,6 +1632,17 @@ def assemble(
     mean = float(multi.mean()) if len(multi) else 0.0
     scale = max(float(multi.std(unbiased=False)), 1e-8) if len(multi) else 1.0
     advantages[:n][learning] = (multi - mean) / scale
+    decision_classes = None
+    combat_flags = [row.get("in_combat") for row, learns in
+                    zip(metadata, learning.tolist(), strict=True) if learns]
+    if combat_flags and all(isinstance(flag, bool) for flag in combat_flags):
+        combat = torch.tensor(combat_flags, dtype=torch.bool)
+        decision_classes = {}
+        for label, mask in (("combat", combat), ("noncombat", ~combat)):
+            values = multi[mask].double()
+            decision_classes[label] = (len(values),
+                                       float(values.mean()) if len(values) else None,
+                                       float(values.std(unbiased=False)) if len(values) else None)
     hp_std = hp_share = None  # read-only diagnostics of c_hp * A_hp (A2)
     if len(multi) and any(source.hp_advantages is not None for source in ppo):
         hp = torch.cat([source.raw_advantages.new_zeros(source.raw_advantages.shape)
@@ -1772,7 +1783,7 @@ def assemble(
         td_mask,
         terminal_mask,
         hp_mask,
-        AdvantageNormalization(len(multi), mean, scale, hp_std, hp_share),
+        AdvantageNormalization(len(multi), mean, scale, hp_std, hp_share, decision_classes),
         tuple(minibatches),
         time.time(),
         0,
