@@ -21,6 +21,12 @@ RL5_A10_CURVE_SUITE_ID = "managed-rl5-learning-curve-50-20261114-Defect-a10"
 RL5_A0_CURVE_300_SUITE_ID = "managed-rl5-learning-curve-300-20261117-Defect-a0"
 RL5_INT_SEALED_PREFIX = "managed-rl5-int-sealed-20261112-Defect"
 RL5_INT_SEALED_COUNTS = {0: 300, 10: 100}
+RL5_RECIPE_A_HOLDOUT_SEED_NAMESPACE = "managed-rl5-recipe-a-holdout-600-20261128-Defect"
+RL5_RECIPE_A_HOLDOUT_SUITE_IDS = {
+    f"{RL5_RECIPE_A_HOLDOUT_SEED_NAMESPACE}-a{ascension}{suffix}": (ascension, start, end)
+    for ascension in (0, 10)
+    for suffix, start, end in (("", 1, 600), ("-part1", 1, 300), ("-part2", 301, 600))
+}
 
 
 def checkpoint_reference_manifest(game_version: str, character: str = "Defect",
@@ -85,6 +91,21 @@ def rl5_a0_curve_300_manifest(game_version: str) -> dict[str, Any]:
                                 "derive_game_seed(suite_id, ordinal_1_based)"),
             "seeds": first["seeds"] + [derive_game_seed(RL5_A0_CURVE_300_SUITE_ID, i)
                                        for i in range(101, 301)]}
+
+
+def rl5_recipe_a_holdout_manifest(game_version: str, suite_id: str) -> dict[str, Any]:
+    """Freeze the same 600 Defect seeds at A0 and A10, in two execution halves."""
+    four_agent_reference_manifest(game_version)
+    ascension, first, last = RL5_RECIPE_A_HOLDOUT_SUITE_IDS[suite_id]
+    return {"schema": "stpd/evaluation-suite-v1", "suite_id": suite_id, "version": "1.0.0",
+            "game_version": game_version, "character": "Defect", "ascension": ascension,
+            "host": "Managed", "purpose": "fixed_evaluation_only", "episode_count": last - first + 1,
+            "seed_derivation": (
+                f'derive_game_seed("{RL5_RECIPE_A_HOLDOUT_SEED_NAMESPACE}", ordinal_1_based), '
+                f"ordinals {first}..{last}"),
+            "seeds": [derive_game_seed(RL5_RECIPE_A_HOLDOUT_SEED_NAMESPACE, i)
+                      for i in range(first, last + 1)],
+            "collection_training_RL": "forbidden"}
 
 
 def rl5_int_sealed_manifest(game_version: str, ascension: int = 0) -> dict[str, Any]:
@@ -224,6 +245,9 @@ def _membership_index() -> dict[str, tuple[str, ...]]:
         (a300["suite_id"], a300["seeds"]),
         *((m["suite_id"], m["seeds"]) for m in (rl5_int_sealed_manifest("v0.111.0", a)
                                                 for a in RL5_INT_SEALED_COUNTS)),
+        *((suite_id, rl5_recipe_a_holdout_manifest("v0.111.0", suite_id)["seeds"])
+          for suite_id, (_, first, last) in RL5_RECIPE_A_HOLDOUT_SUITE_IDS.items()
+          if first == 1 and last == 600),
     ]
     index: dict[str, list[str]] = {}
     for suite_id, seeds in sets:

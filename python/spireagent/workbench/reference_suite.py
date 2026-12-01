@@ -33,12 +33,14 @@ from stpd.evaluation.suites import (
     RL3_LEARNING_CURVE_SUITE_ID,
     RL5_A0_CURVE_300_SUITE_ID,
     RL5_A10_CURVE_SUITE_ID,
+    RL5_RECIPE_A_HOLDOUT_SUITE_IDS,
     checkpoint_reference_manifest,
     diagnostic_reference_manifest,
     four_agent_reference_manifest,
     rl3_learning_curve_manifest,
     rl5_a0_curve_300_manifest,
     rl5_a10_curve_manifest,
+    rl5_recipe_a_holdout_manifest,
     t2_managed_manifest,
 )
 from stpd.game_seed import derive_game_seed, require_canonical_game_seed
@@ -65,12 +67,17 @@ def load_manifest(path: Path, sha256: str) -> tuple[bytes, dict[str, Any]]:
         version, ascension = value.get("game_version"), value.get("ascension")
         if not isinstance(version, str) or type(ascension) is not int:
             _reject("manifest_configuration_changed")
+        suite_id = value.get("suite_id")
+        if not isinstance(suite_id, str):
+            _reject("manifest_configuration_changed")
         expected_t2 = (rl3_learning_curve_manifest(version)
-                       if value.get("suite_id") == RL3_LEARNING_CURVE_SUITE_ID
+                       if suite_id == RL3_LEARNING_CURVE_SUITE_ID
                        else rl5_a0_curve_300_manifest(version)
-                       if value.get("suite_id") == RL5_A0_CURVE_300_SUITE_ID
+                       if suite_id == RL5_A0_CURVE_300_SUITE_ID
                        else rl5_a10_curve_manifest(version)
-                       if value.get("suite_id") == RL5_A10_CURVE_SUITE_ID
+                       if suite_id == RL5_A10_CURVE_SUITE_ID
+                       else rl5_recipe_a_holdout_manifest(version, suite_id)
+                       if suite_id in RL5_RECIPE_A_HOLDOUT_SUITE_IDS
                        else t2_managed_manifest(version, ascension))
         if json_bytes(value) != json_bytes(expected_t2):
             _reject("manifest_configuration_changed")
