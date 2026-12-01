@@ -950,6 +950,27 @@ test("projects shop entries from native actionability and keeps purchase identit
   assert.equal(rawRequests.some((request) => request.args?.room_ref === "room-a"), true);
 });
 
+test("explicit incomplete combat refresh asks the native for an observation without submitting an action", async () => {
+  const incomplete = { ...eventState(), decision: "combat_play", is_play_phase: true,
+    combat_hud_complete: false, hand: [], enemies: [] };
+  const calls = [];
+  const session = new ManagedPlayerEnvironmentSession({ ...projectionIdentity, process: {
+    async request(request) {
+      calls.push(request.cmd);
+      if (request.cmd === "start_run") return incomplete;
+      if (request.cmd === "observe_decision") return eventState();
+      throw new Error(`unexpected native command ${request.cmd}`);
+    }
+  } });
+  const first = await session.mount({ seed: "COMBAT-REFRESH" });
+  assert.equal(first.status, "visible_unsupported");
+  assert.ok(first.completeness.missing.includes("complete_visible_combat_context"));
+  assert.equal(await session.refreshSettling(), first);
+  const refreshed = await session.refreshSettling({ refreshIncompleteCombat: true });
+  assert.equal(refreshed.interaction.kind, "event_option");
+  assert.deepEqual(calls, ["start_run", "observe_decision"]);
+});
+
 test("state-bound run-deck reads pass the strict SDK and reject stale tokens", async () => {
   const process = {
     async request(request) {

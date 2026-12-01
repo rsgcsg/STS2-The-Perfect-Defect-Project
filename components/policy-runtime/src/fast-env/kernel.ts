@@ -303,10 +303,10 @@ class GameRun {
     this.#outcome(pending.row_id, pending.step_index, fallback.status, { reason: fallback.reason });
   }
 
-  async #capture(): Promise<Source> {
+  async #capture(refreshIncompleteCombat = false): Promise<Source> {
     const started = performance.now();
     try {
-      const full = await this.native.capture();
+      const full = await this.native.capture(refreshIncompleteCombat);
       if (captureOverCapacity(full, this.ctx.manifest.limits.max_capture_bytes)) throw new GameEnd("not_started", "capture_capacity");
       return { full, frame: this.native.frame() };
     } catch (error) {
@@ -575,9 +575,22 @@ class GameRun {
       if (row && this.#pendingOutcome) this.#pendingOutcome.receipt_sha256 = receiptSha;
       const since = performance.now();
       source = await this.#capture();
-      while (source.full.basis.snapshot.status === "settling") {
-        if (performance.now() - since >= this.ctx.config.settling_timeout_ms) throw new GameEnd("not_started", "managed_settling_stalled");
-        stats.settle_waits += 1; await this.ctx.sleep(50); source = await this.#capture();
+      // A delivered end_turn can expose a transient combat frame with an incomplete HUD.
+      // Read the same episode again within the existing deadline, without repeating the action.
+      const endTurn = decoded.delivery === "delivered" && step.verb === "end_turn";
+      for (;;) {
+        const basis = source.full.basis;
+        const interaction = basis.snapshot.interaction as { kind?: string; stage?: string } | undefined;
+        const completeness = basis.snapshot.completeness as { missing?: string[] } | undefined;
+        const incompleteCombat = endTurn && basis.capture_status === "partial"
+          && interaction?.kind === "combat_turn" && (interaction.stage === "settling"
+            || completeness?.missing?.includes("complete_visible_combat_context") === true);
+        if (basis.snapshot.status !== "settling" && !incompleteCombat) break;
+        if (performance.now() - since >= this.ctx.config.settling_timeout_ms)
+          throw new GameEnd("not_started", "managed_settling_stalled");
+        stats.settle_waits += 1;
+        await this.ctx.sleep(50);
+        source = await this.#capture(incompleteCombat);
       }
       this.#pendingSource = source;
       if (source.full.basis.capture_status !== "complete") throw new GameEnd("not_started", "post_delivery_capture_incomplete");

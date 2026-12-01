@@ -3139,9 +3139,12 @@ export class ManagedPlayerEnvironmentSession {
     return this.#projection.snapshot;
   }
 
-  async refreshSettling({ timeoutMs = 10_000 } = {}) {
+  async refreshSettling({ timeoutMs = 10_000, refreshIncompleteCombat = false } = {}) {
     const snapshot = this.observe();
-    if (this.#tainted || snapshot.status !== "settling") return snapshot;
+    const pendingCombat = refreshIncompleteCombat && snapshot.interaction.kind === "combat_turn"
+      && (snapshot.interaction.stage === "settling"
+        || snapshot.completeness.missing.includes("complete_visible_combat_context"));
+    if (this.#tainted || snapshot.status !== "settling" && !pendingCombat) return snapshot;
     let state;
     try {
       state = await this.#nativeState({ cmd: "observe_decision" }, timeoutMs);

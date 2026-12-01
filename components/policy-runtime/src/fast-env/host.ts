@@ -21,7 +21,7 @@ export interface SlotNative {
   loadSave(input: { save: Record<string, unknown>; r7: boolean }): Promise<NativeEpisode>;
   /** A sealed public basis of the current state: light-checked every capture, fully
    * verified on the sampled ones (throws SampledCheckFailure when that disagrees). */
-  capture(): Promise<FullPublicBasis>;
+  capture(refreshIncompleteCombat?: boolean): Promise<FullPublicBasis>;
   /** How many captures of the current episode got the full check so far. */
   fullChecks(): number;
   /** Submits one Host BoundAction. Resolves with the Host's original receipt object. */
@@ -287,10 +287,11 @@ export class HostSlotNative implements SlotNative {
       start: this.started.session.episodeStart ?? null };
   }
 
-  async capture(): Promise<FullPublicBasis> {
+  async capture(refreshIncompleteCombat = false): Promise<FullPublicBasis> {
     // The Host always runs the light check here (every semantic gate, no strict shape
     // decode); the sampled captures re-hash the bytes, re-parse them and decode strictly.
     const result = await this.driver.handle({ command: "capture", request_id: rid(), full_check: false,
+      ...(refreshIncompleteCombat ? { refresh_incomplete_combat: true } : {}),
       expected_runtime_instance_id: this.runtimeInstanceId, expected_game_continuity_id: this.#continuity }, CLIENT);
     if (result?.type !== "capture_result") throw new Error("fast_env_capture_response_type");
     const full = result.full as FullPublicBasis;

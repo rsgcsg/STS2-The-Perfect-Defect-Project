@@ -76,6 +76,7 @@ interface NativeHooks {
   internReceipts?: boolean;
   /** E5 counters this native's Host session reports. */
   projectionMemo?: () => { hits: number; misses: number; checks: number };
+  incompleteCombatAfterFirstStep?: "until_refresh" | "always";
 }
 
 /** A scripted state: "map:N" is a settled map (one option) on floor N. */
@@ -117,6 +118,7 @@ class FakeNative implements SlotNative {
   shutdowns: boolean[] = [];
   captures = 0;
   checked = 0;
+  combatRefreshes = 0;
   fullChecks() { return this.checked; }
   constructor(readonly id: number, private readonly hooks: NativeHooks) {}
   async init(): Promise<this> {
@@ -144,8 +146,9 @@ class FakeNative implements SlotNative {
     const episode = await this.reset();
     return { ...episode, start: { kind: "from_save", save_sha256: String(input.save.sha256) } };
   }
-  async capture() {
+  async capture(refreshIncompleteCombat = false) {
     this.captures += 1;
+    if (refreshIncompleteCombat) this.combatRefreshes += 1;
     if (this.hooks.captureThrows?.(this.captures)) throw new Error("fixture_native_dead");
     const full = await this.transport.capture({ timeoutMs: 2000 });
     this.checked += 1;
@@ -160,6 +163,12 @@ class FakeNative implements SlotNative {
     }
     if (this.hooks.settlingAfterStep !== undefined && this.source.steps >= this.hooks.settlingAfterStep)
       (full.basis.snapshot as { status: string }).status = "settling";
+    const incomplete = this.hooks.incompleteCombatAfterFirstStep;
+    if (this.source.steps === 1 && (incomplete === "always" || incomplete === "until_refresh" && !refreshIncompleteCombat)) {
+      full.basis.capture_status = "partial";
+      full.basis.snapshot.status = "visible_unsupported";
+      full.basis.snapshot.completeness = { status: "partial", missing: ["complete_visible_combat_context"] };
+    }
     return full;
   }
   async step(input: { requestId: string; expectedSnapshotId: string; boundActionId: string }): Promise<unknown> {
@@ -1152,6 +1161,24 @@ describe("fast-env failure paths", () => {
     expect(linkOf(h.linkMessages, "step_outcome", closed.game_instance_id)).toEqual([expect.objectContaining({ status: "unknown", reason: "native_crash" })]);
     expect(linkOf(h.linkMessages, "episode_close", closed.game_instance_id)).toEqual([expect.objectContaining({ reason: "unknown" })]);
     expect(h.natives[0]!.shutdowns).toEqual([true]);
+  });
+
+  it.each(["until_refresh", "always"] as const)("recaptures a partial combat frame after a delivered end turn (%s)", async incomplete => {
+    const h = await harness({
+      hooks: () => ({ script: step => step === 0 ? "single" : step === 1 ? "multi" : "terminal",
+        incompleteCombatAfterFirstStep: incomplete }),
+      edit: config => { config.inference.single_choice = "omit"; config.settling_timeout_ms = 120; }
+    });
+    h.open(0);
+    const closed = await h.next(event => event.event === "closed");
+    if (incomplete === "until_refresh") {
+      expect(closed).toMatchObject({ reason: "terminal", native_steps: 2 });
+      expect(h.natives[0]!.combatRefreshes).toBe(1);
+    } else {
+      expect(closed).toMatchObject({ reason: "unknown", native_steps: 1, native: "replaced",
+        detail: "delivered_successor_unreadable:managed_settling_stalled" });
+      expect(h.natives[0]!.combatRefreshes).toBeGreaterThan(0);
+    }
   });
 
   it("status never reads native metrics during a game (one request at a time on the Host channel)", async () => {
