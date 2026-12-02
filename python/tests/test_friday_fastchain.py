@@ -4171,7 +4171,7 @@ def declared_plan(declared, resume='cp-src', generation=None):
 
 def cp_config(**changes):
     """A CP's config as the learner stores it: the built learner config (no declaration)."""
-    config = learner_config.build(gate_base(), knobs(), RUN)
+    config = learner_config.build(gate_base(), knobs(), {**RUN, 'warmup_artifact_id': 'f' * 64})
     for key, value in changes.items():
         *parents, last = key.split('.')
         node = config
@@ -4261,7 +4261,10 @@ def test_a_failed_cp_read_names_the_cp_not_the_store_path(tmp_path):
     assert 'secret-site-peer' not in error
     result = preflight.check_declared_changes(plan, {**good_facts(plan), **facts})
     assert not result.ok and 'secret-site-peer' not in result.detail
-    assert launch.resume_checkpoint_facts(declared_plan({}), peer) == {}  # nothing read
+    assert launch.resume_checkpoint_facts(declared_plan({}, resume=None), peer) == {}  # fresh start
+    plain_facts = launch.resume_checkpoint_facts(declared_plan({}), peer)
+    assert 'cp-src' in plain_facts['resume_checkpoint_config_error']
+    assert 'secret-site-peer' not in plain_facts['resume_checkpoint_config_error']
 
 
 def test_preflight_compares_declared_values_type_strict_like_the_learner():
@@ -4283,7 +4286,8 @@ def test_recipe_a2_preflight_checks_effective_recipe_and_cp_producer(tmp_path):
     frozen = json.loads((FASTCHAIN.parents[2] / plan['knobs']['frozen_learner_config'])
                         .read_text())
     gate = copy.deepcopy(frozen)
-    old = {**frozen, 'run': plan['site']['run_name']}
+    old = {**copy.deepcopy(frozen), 'run': plan['site']['run_name']}
+    old['segments']['warmup_artifact_id'] = 'f' * 64
     assert {'combat_end_kappa', 'advantage_norm'}.isdisjoint(gate['segments'])
     changes = {
         'segments.combat_end_kappa': {'old': 1.0, 'new': 0.5},

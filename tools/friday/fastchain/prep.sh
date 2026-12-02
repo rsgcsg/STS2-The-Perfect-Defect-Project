@@ -31,9 +31,11 @@ MINFREE=""; [ "${FC_PREP_MIN_FREE_BYTES:-0}" -gt 0 ] && MINFREE="--scratch-min-f
 # This group's workers, scratch and cpus, and this host's index n (the hosts of the groups
 # before it come first, then the array index, so ready-<n> and prep-host-<n>.log stay unique).
 read -r W TB C n <<< "$($PY -c "import json,os; gs=json.loads(os.environ['FC_PREP_GROUPS_JSON']); g=int(os.environ['FC_PREP_GROUP']); x=gs[g]; print(x['workers'], x['scratch'], x['cpus'], sum(y['nodes'] for y in gs[:g]) + int(os.environ.get('SLURM_ARRAY_TASK_ID', '0')))")"
+PIDS=(); PID_IDX=()
 for h in $(scontrol show hostnames $SLURM_JOB_NODELIST); do
   # srun does not inherit --cpus-per-task (c3c25: every host ran on 1 CPU): pass it.
   srun --nodes=1 --ntasks=1 --cpus-per-task=$C -w $h bash -c "T=$TB/fc-prep-\$SLURM_JOB_ID-h$n; trap \"rm -rf \$T\" EXIT; echo \$(hostname -s) \$(nproc) \$(grep -m1 \"model name\" /proc/cpuinfo | cut -d: -f2); $PY $H/preflight.py prep-host --run $RUN --path \$T --index $n || exit 9; (while sleep 30; do echo LOAD \$(date +%s) \$(cat /proc/loadavg) tmp_avail_kb=\$(df --output=avail \$T | tail -1) scratch_kb=\$(du -sk \$T 2>/dev/null | cut -f1); done) & exec $PY -u -m stpd.rl.remote_prepare --scratch \$T --decode-workers $W --assembly-workers $W --cache-bytes 1 --codec $FC_REMOTE_PREPARE_CODEC $MINFREE --ready-file $R/ready-$n" > $RUN/prep-host-$n.log 2>&1 &
+  PIDS+=($!); PID_IDX+=($n)
   n=$((n+1))
 done
 echo "prep group $FC_PREP_GROUP host index $((n-1)) start=$(date -Is)"
@@ -67,6 +69,30 @@ launcher_gone() {
 }
 while ! learner_done; do
   sleep 15
+  learner_done && break
+  for i in "${!PIDS[@]}"; do
+    if ! kill -0 "${PIDS[$i]}" 2>/dev/null; then
+      wait "${PIDS[$i]}" 2>/dev/null; PRC=$?
+      learner_done && break 2
+      read -r V D <<< "$(gpu_job_state $GPU)"
+      learner_done && break 2
+      if [ "$V" = gone ]; then
+        echo "GPU job $GPU gone ($D) while prep host index ${PID_IDX[$i]} exited (rc=$PRC) $(date -Is)"
+        break 2
+      fi
+      if [ -e "$RUN/prep-refused/${PID_IDX[$i]}" ]; then
+        echo "prep host index ${PID_IDX[$i]} refused self (rc=$PRC; see prep-refused/${PID_IDX[$i]}) $(date -Is)"
+        RC=$PRC; [ "$RC" -eq 0 ] && RC=9
+        break 2
+      fi
+      if [ "$V" != live ]; then
+        echo "prep host index ${PID_IDX[$i]} exited unexpectedly (rc=$PRC; GPU job state $V: $D) $(date -Is)" | tee $RUN/prep-stopped-$FC_PREP_GROUP
+      else
+        echo "prep host index ${PID_IDX[$i]} exited unexpectedly (rc=$PRC) while learner active $(date -Is)" | tee $RUN/prep-stopped-$FC_PREP_GROUP
+      fi
+      RC=5; break 2
+    fi
+  done
   if launcher_gone; then
     echo "launcher gone before the GPU start (launcher-alive $(launcher_beat)): prep group $FC_PREP_GROUP stopped $(date -Is)" | tee $RUN/prep-stopped-$FC_PREP_GROUP
     RC=4; break

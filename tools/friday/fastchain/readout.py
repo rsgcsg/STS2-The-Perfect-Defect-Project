@@ -545,7 +545,7 @@ def value_summary(sums: list[float], scale: float = 1.0) -> dict[str, Any]:
             "mae": absolute / rows * scale}
 
 
-LEARNING_KEYS = ("t", "stepped", *LEARNING_SCALARS, "value_statistics", "advantage_raw",
+LEARNING_KEYS = ("t", "stepped", "kl_stopped", *LEARNING_SCALARS, "value_statistics", "advantage_raw",
                  "exploration", "policy_by_arm", "explore_floor_by_arm", "gradient_clipped",
                  "value_target",
                  "value_calibration", "policy_entropy", "first_use_mu_age_seconds",
@@ -657,7 +657,7 @@ class _Learning:
     """PPO scalars (mean per attempt) and pooled value/HP sums of progress attempts."""
 
     def __init__(self) -> None:
-        self.attempts = self.stepped = self.datasets = 0
+        self.attempts = self.stepped = self.datasets = self.kl_stopped = 0
         self.scalars = {name: [0.0, 0] for name in LEARNING_SCALARS}
         self.pooled: dict[str, dict[str, list[float]]] = {}
         self.raw_mean = self.raw_std = 0.0
@@ -693,6 +693,7 @@ class _Learning:
     def add(self, e: dict[str, Any]) -> None:
         self.attempts += 1
         self.stepped += bool(e.get("stepped"))
+        self.kl_stopped += bool(e.get("kl_stopped"))
         for name, total in self.scalars.items():
             if isinstance(e.get(name), (int, float)):
                 total[0] += e[name]
@@ -920,7 +921,12 @@ class _Learning:
         return out
 
     def result(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"attempts": self.attempts, "stepped": self.stepped}
+        out: dict[str, Any] = {
+            "attempts": self.attempts, "stepped": self.stepped,
+            "kl_stopped_attempts": self.kl_stopped,
+            "kl_stop_ratio": self.kl_stopped / self.attempts if self.attempts else None,
+            "score_diagnostic_attempts": self.scalars["score_row_mean_p50"][1],
+        }
         for name, (total, count) in self.scalars.items():
             out[name] = total / count if count else None
         # "td" = vs lambda-return, "terminal" = vs final outcome, "hp" in HP points.
@@ -1158,6 +1164,10 @@ class Readout:
         self.boundary_latest: deque[tuple[float, Any]] = deque()
         self.kl_stopped = self.handoff_lost = 0
         self.kl_no_control = 0  # ticket K: attempts whose KL stop had no control-arm row
+        # #632: completed 5-minute (300 s) windows anchored at training/progress start
+        self.kl_stop_anchor: float | None = None
+        self.kl_stop_max_t: float | None = None
+        self.kl_stop_5m_bins: dict[int, list[int]] = {}
         self.checkpoints: list[dict[str, Any]] = []
         self.restored: dict[str, Any] | None = None  # the learner's checkpoint_restored
         # stepped attempts: run sums, the best window and the latest window
@@ -1230,14 +1240,37 @@ class Readout:
         for game in sorted(games, key=lambda g: g["t"]):  # rolling = last N by close time
             self._game(game)
 
+    @staticmethod
+    def _finite_event_t(raw_t: Any, *, kind: Any) -> float:
+        if not isinstance(raw_t, (int, float)) or isinstance(raw_t, bool):
+            raise ValueError(f"learner-events.jsonl {kind!r} event has invalid timestamp t={raw_t!r}")
+        try:
+            t = float(raw_t)
+        except OverflowError as error:
+            raise ValueError(
+                f"learner-events.jsonl {kind!r} event has out-of-range timestamp t={raw_t!r}"
+            ) from error
+        if not math.isfinite(t):
+            raise ValueError(f"learner-events.jsonl {kind!r} event has non-finite timestamp t={raw_t!r}")
+        return t
+
     # ---------------- folding ----------------
     def _event(self, e: dict[str, Any]) -> None:
         kind = e.get("kind")
         self.compile.add(e)
+        raw_t = e.get("t")
+        if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool):
+            try:
+                t_val = float(raw_t)
+            except OverflowError:
+                t_val = None
+            if t_val is not None and math.isfinite(t_val):
+                if self.kl_stop_max_t is None or t_val > self.kl_stop_max_t:
+                    self.kl_stop_max_t = t_val
         if kind == "progress":
             self._progress(e)
         elif kind == "training_started" and self.t0 is None:
-            self.t0 = e["t"]
+            self.t0 = self._finite_event_t(e.get("t"), kind=kind)
         elif kind == "checkpoint_published":
             self.checkpoints.append({"checkpoint_artifact_id": e.get("checkpoint_artifact_id"),
                                      "sequence": e.get("sequence"), "t": e.get("t")})
@@ -1248,9 +1281,19 @@ class Readout:
 
     def _progress(self, e: dict[str, Any]) -> None:
         """Every attempt (KL-stopped included: their numbers are pre-step)."""
+        t = self._finite_event_t(e.get("t"), kind="progress")
         self.learning.add(e)
-        _window(self.learning_latest, e["t"], _slim(e), self.window)
-        self.kl_stopped += bool(e.get("kl_stopped"))
+        _window(self.learning_latest, t, _slim(e), self.window)
+        stopped = bool(e.get("kl_stopped"))
+        self.kl_stopped += stopped
+        if self.kl_stop_anchor is None:
+            self.kl_stop_anchor = float(self.t0) if self.t0 is not None else t
+        if self.kl_stop_max_t is None or t > self.kl_stop_max_t:
+            self.kl_stop_max_t = t
+        bucket = max(0, int((t - self.kl_stop_anchor) // 300.0))
+        pair = self.kl_stop_5m_bins.setdefault(bucket, [0, 0])
+        pair[0] += 1
+        pair[1] += int(stopped)
         self.kl_no_control += e.get("kl_stop_basis") == "all_rows_no_control"
         timing = e.get("sgd_timing")
         if isinstance(timing, dict) and isinstance(timing.get("boundary_sections"), dict):
@@ -1522,6 +1565,27 @@ class Readout:
                 "queued_rows": z.get("queued_rows")})
         return out
 
+    def _kl_stop_completed_5m_windows(self) -> list[dict[str, Any]]:
+        """#632: completed 5-minute (300 s) windows anchored at run start, each with its
+        denominator (`attempts`). A window `b` is completed once `kl_stop_max_t` reaches
+        `anchor + (b + 1) * 300` so partial boundary straddles cannot fire false alarms."""
+        if self.kl_stop_anchor is None or self.kl_stop_max_t is None:
+            return []
+        out: list[dict[str, Any]] = []
+        for b in sorted(self.kl_stop_5m_bins):
+            if self.kl_stop_max_t < self.kl_stop_anchor + (b + 1) * 300.0:
+                continue
+            n, k = self.kl_stop_5m_bins[b]
+            if n > 0:
+                out.append({"window": b, "attempts": n, "kl_stopped": k, "ratio": k / n})
+        return out
+
+    def _kl_stop_2x5m_alarm(self, threshold: float = 0.20) -> bool:
+        """#632: True when two consecutive completed 5-minute windows each strictly exceed
+        `threshold` KL-stop ratio."""
+        hot = {w["window"] for w in self._kl_stop_completed_5m_windows() if w["ratio"] > threshold}
+        return any((b + 1) in hot for b in hot)
+
     def throughput(self, train: dict[str, Any]) -> dict[str, Any]:
         """Training rows/h with and without aux rows (best window, latest window, whole run),
         first use and intake. First use and admitted rows are deltas over the same span."""
@@ -1553,6 +1617,9 @@ class Readout:
             "run_training_rows_td_only": s["td"],
             "run_training_rows_aux": s["aux"] if complete else None,
             "updates": s["count"], "kl_stopped_attempts": self.kl_stopped,
+            "kl_stop_ratio": (self.kl_stopped / self.learning.attempts
+                              if self.learning.attempts else None),
+            "kl_stop_2x5m_alarm": self._kl_stop_2x5m_alarm(),
             "kl_stop_no_control_attempts": self.kl_no_control,
             "first_use_rows_total": last.get("first_use"),
             "first_use_multi_rows_total": last.get("first_use_multi"),
@@ -1583,7 +1650,9 @@ class Readout:
         for _, e in self.learning_latest:
             latest.add(e)
         return {"latest_window_seconds": self.window, "latest": latest.result(),
-                "run_mean": self.learning.result()}
+                "run_mean": self.learning.result(),
+                "kl_stop_2x5m_alarm": self._kl_stop_2x5m_alarm(),
+                "kl_stop_5m_windows": self._kl_stop_completed_5m_windows()}
 
     def value_target_intake(self) -> dict[str, Any]:
         """"game" value targets (#564), latest learner status: the intake's held rows and
@@ -1860,6 +1929,15 @@ def render_record(r: dict[str, Any]) -> list[str]:
                    + (f" ({p['kl_stop_no_control_attempts']} without a control-arm row: "
                       "all-rows KL)" if p.get("kl_stop_no_control_attempts") else ""))
     learning = r.get("learning") or {}
+    rm = learning.get("run_mean") or {}
+    if rm.get("attempts"):
+        ratio = rm.get("kl_stop_ratio")
+        kl_line = (f"KL-stop (#632): {rm.get('kl_stopped_attempts', 0)}/{rm['attempts']} attempts"
+                   + (f" ({100 * ratio:.1f}%)" if ratio is not None else "")
+                   + f"; score diagnostic samples {rm.get('score_diagnostic_attempts', 0)}")
+        if learning.get("kl_stop_2x5m_alarm"):
+            kl_line += " | ALARM: >20% KL-stop for 2 consecutive 5m windows"
+        out.append(kl_line)
     for label, key in (("latest", "latest"), ("run mean", "run_mean")):
         x = learning.get(key)
         if not x:

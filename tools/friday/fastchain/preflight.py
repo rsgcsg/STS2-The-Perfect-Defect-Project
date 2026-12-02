@@ -374,6 +374,14 @@ def check_producer(plan: dict[str, Any], facts: dict[str, Any]) -> Result:
                   "--probe-only for a measurement run whose CPs are void")
 
 
+def _effective_warmup_artifact_id(base: dict[str, Any], facts: dict[str, Any]) -> Any:
+    """Match roles.py's warmup_artifact_id (site warmup_file -> facts.warmup_artifact.id)
+    when collected; otherwise fall back to the gate base value for unit tests."""
+    if "warmup_artifact" in facts:
+        return (facts["warmup_artifact"] or {}).get("id")
+    return (base.get("segments") or {}).get("warmup_artifact_id")
+
+
 def check_frozen_recipe(plan: dict[str, Any], facts: dict[str, Any]) -> Result:
     """A9: the learner config this run will write equals the frozen long-run parameters,
     except the operational/speed keys in learner_config.ALLOWED_DRIFT."""
@@ -394,7 +402,7 @@ def check_frozen_recipe(plan: dict[str, Any], facts: dict[str, Any]) -> Result:
         effective, filled = learner_config.learner_base(base, frozen, plan["knobs"], {
             "run_name": "preflight", "peer_dir": "-", "start_package": "-",
             "wall_seconds": plan["wall_seconds"], "device": plan["placement"]["learner_device"],
-            "generation": "-", "warmup_artifact_id": base["segments"].get("warmup_artifact_id"),
+            "generation": "-", "warmup_artifact_id": _effective_warmup_artifact_id(base, facts),
             "rendezvous_path": "-", "ranks": plan["placement"]["ranks"],
             "resume_checkpoint": None})
         learner_config.validate_recipe(effective)
@@ -465,8 +473,9 @@ def check_declared_changes(plan: dict[str, Any], facts: dict[str, Any]) -> Resul
         new, _ = learner_config.learner_base(base, frozen, plan["knobs"], {
             "run_name": "preflight", "peer_dir": "-", "start_package": "-",
             "wall_seconds": plan["wall_seconds"], "device": plan["placement"]["learner_device"],
-            "generation": "-", "warmup_artifact_id": None, "rendezvous_path": "-",
-            "ranks": plan["placement"]["ranks"], "resume_checkpoint": cp})
+            "generation": "-", "warmup_artifact_id": _effective_warmup_artifact_id(base, facts),
+            "rendezvous_path": "-", "ranks": plan["placement"]["ranks"],
+            "resume_checkpoint": cp})
         learner_config.validate_recipe(new)
     except ValueError as error:
         return Result("declared_changes", False, str(error))
@@ -474,6 +483,12 @@ def check_declared_changes(plan: dict[str, Any], facts: dict[str, Any]) -> Resul
         return a == b and (type(a) is bool) == (type(b) is bool)
 
     bad, shown = [], []
+    if "warmup_artifact" in facts:
+        old_warmup = (old.get("segments") or {}).get("warmup_artifact_id")
+        new_warmup = (new.get("segments") or {}).get("warmup_artifact_id")
+        if not same(old_warmup, new_warmup):
+            bad.append(f"segments.warmup_artifact_id changes {old_warmup!r} -> {new_warmup!r} "
+                       "(non-declarable; learner refuses resume)")
     for key in learner_config.DECLARABLE:
         have_old = learner_config.config_value(old, key)
         have_new = learner_config.config_value(new, key)
@@ -916,6 +931,23 @@ def check_resume(plan: dict[str, Any], facts: dict[str, Any]) -> Result:
         elif binding["run"] != plan["site"]["run_name"]:
             bad.append(f"CP {cp} belongs to run {binding['run']!r}, expected "
                        f"{plan['site']['run_name']!r}")
+    declared = k.get("declared_changes") or {}
+    declared_active = bool(declared and cp and cp == declared.get("checkpoint"))
+    if cp and not k["eval_only"] and not declared_active:
+        if "resume_checkpoint_config_error" in facts and not source:
+            bad.append(f"cannot read CP {cp}'s config from the site peer: "
+                       f"{facts['resume_checkpoint_config_error']}")
+        elif "resume_checkpoint_config" in facts and "warmup_artifact" in facts:
+            cp_cfg = facts["resume_checkpoint_config"]
+            cp_segments = cp_cfg.get("segments") if isinstance(cp_cfg, dict) else None
+            if not isinstance(cp_cfg, dict) or not isinstance(cp_segments, dict):
+                bad.append(f"CP {cp} config is malformed (expected mapping with segments dict)")
+            else:
+                old_warmup = cp_segments.get("warmup_artifact_id")
+                new_warmup = (facts["warmup_artifact"] or {}).get("id")
+                if old_warmup != new_warmup or (type(old_warmup) is bool) != (type(new_warmup) is bool):
+                    bad.append(f"segments.warmup_artifact_id changes {old_warmup!r} -> {new_warmup!r} "
+                               f"(learner refuses resume; align site warmup_file with CP {cp})")
     if k.get("eval_use_ema") and not (k["eval_only"] and cp):
         bad.append("eval_use_ema needs eval_only and --resume-checkpoint")
     if k["eval_only"] and cp:  # served in a fresh run: the learner's own refusals, now

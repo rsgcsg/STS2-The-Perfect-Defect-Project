@@ -429,11 +429,12 @@ def checkpoint_config(peer_dir: Path, artifact_id: str) -> dict[str, Any]:
 
 
 def resume_checkpoint_facts(plan: dict[str, Any], peer_dir: Path) -> dict[str, Any]:
-    """RL5-METHODS C: the CP's recipe, only when a declared change needs it (none = today).
+    """Read the resumed CP's config for every training resume (preflight compares
+    segments.warmup_artifact_id and any active declared_changes against it, plus
+    producer/run binding for --resume-source). eval_only uses served_checkpoint_facts.
     A failed read names the CP and the error type, never the store path."""
-    declared = plan["knobs"].get("declared_changes") or {}
     cp = plan.get("resume_checkpoint")
-    if not cp or (cp != declared.get("checkpoint") and not plan.get("resume_source")):
+    if not cp or plan["knobs"].get("eval_only"):
         return {}
     try:
         fields = dict(checkpoint_tree(peer_dir, cp)["value"])
