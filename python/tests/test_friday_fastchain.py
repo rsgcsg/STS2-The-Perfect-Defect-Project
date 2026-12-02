@@ -2429,8 +2429,9 @@ def test_learner_window_follows_the_learner_restore_rules():
     with pytest.raises(ValueError, match='no operating budget'):
         learner_config.window('c-x', 72000, 1e9, 'cp0', {'operating_budget': None,
                                                          'deadline_at': 5.0})
+    assert learner_config.window('c-x', 604800, 1e9, None, None)['operating_budget']['total_seconds'] == 604800
     with pytest.raises(ValueError):
-        learner_config.window('c-x', 80000, 1e9, None, None)
+        learner_config.window('c-x', 604801, 1e9, None, None)
 
 
 def harness_references(name):
@@ -4646,8 +4647,10 @@ def test_training_target_is_a_budget_without_a_deadline_and_preflight_checks_the
     assert f"export FC_CHAIN_DEADLINE={plan['chain']['deadline_at']}" in env
     assert plan['driver_steady_seconds'] == plan['knobs']['driver_steady_seconds']
     assert by_name([preflight.check_training_clock(plan)])['training_clock'].ok
-    over = chain_plan(long_wall_seconds=80000)
-    assert not preflight.check_training_clock(over).ok  # no target: the budget cap holds
+    over = chain_plan(long_wall_seconds=650000)
+    assert not preflight.check_training_clock(over).ok  # no target: the 1-week budget cap holds
+    week = chain_plan(long_wall_seconds=691200, train_target_seconds=604800)
+    assert preflight.check_training_clock(week).ok and week['wall_seconds'] == 604800
     # A 20 h target in a 23 h chain wall: no deadline; the job asks for the training left
     # (#604 M1) plus the end reserve, not the whole wall left.
     target = chain_plan(long_wall_seconds=82800, train_target_seconds=72000)

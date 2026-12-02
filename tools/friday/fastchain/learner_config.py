@@ -120,8 +120,8 @@ def window(chain_id: str, total_seconds: int, chain_deadline: float | None,
     no absolute deadline enters the learner or its CPs (RL4.2: a deadline in the CP capped
     the run at 17.7 h)."""
     budget = {"id": chain_id, "total_seconds": total_seconds, "consumed_seconds": 0}
-    if not 0 < total_seconds <= 72000:
-        raise ValueError(f"chain window {total_seconds} s outside 1..72000")
+    if not 0 < total_seconds <= 604800:
+        raise ValueError(f"chain window {total_seconds} s outside 1..604800")
     if checkpoint is None:
         return {"operating_budget": budget, "operating_budget_parent": None,
                 "deadline_at": chain_deadline}

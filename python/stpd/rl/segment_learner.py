@@ -956,7 +956,7 @@ class SegmentLearner:
             or not isinstance(budget["id"], str)
             or any(type(budget[k]) not in (int, float) or not math.isfinite(budget[k])
                    for k in ("total_seconds", "consumed_seconds"))
-            or budget["consumed_seconds"] < 0 or not 0 < budget["total_seconds"] <= 72000
+            or budget["consumed_seconds"] < 0 or not 0 < budget["total_seconds"] <= 604800
         ):
             raise ValueError("invalid_operating_budget")
         new_window = bool(cp_budget and budget and cp_budget["id"] != budget["id"])

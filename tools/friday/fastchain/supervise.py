@@ -9,7 +9,7 @@
                  [--dry-run]
     supervise.py stop CHAIN --site S     (the operator's stop; see below)
 
-One chain is one operating window: `long_wall_seconds` (<= 72000 s), one learner budget id
+One chain is one operating window: `long_wall_seconds` (<= 604800 s without target, <= 691200 s with target), one learner budget id
 (`c-CHAIN`) and one immutable deadline, kept by the learner across restorations
 (learner_config.window). Generation 0 is `launch.py submit CHAIN --long-run`; each later
 generation `CHAIN-rN` is a NEW run directory and a NEW training generation, started from

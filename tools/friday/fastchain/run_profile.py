@@ -569,13 +569,13 @@ KNOBS: dict[str, Callable[[Any], str | None]] = {
     "core_cap": _per_cards(_int(1)),
     "wall_seconds": _int(60),
     "smoke_wall_seconds": _int(60),
-    # 86400 (#603): a 20 h training target (train_target_seconds) plus about 4 h for
-    # start-ups, resumes and queue. Without a target the product budget cap (72000) holds
+    # 691200 (8 days): up to a 1-week training target (604800 s) plus 24 h for
+    # start-ups, resumes and queue. Without a target the product budget cap (604800) holds
     # (preflight training_clock); the site's partition limit is checked by time_limits.
-    "long_wall_seconds": _int(60, 86400),
+    "long_wall_seconds": _int(60, 691200),
     # #603: learner training seconds per chain (0 = off: the window is long_wall_seconds,
-    # as before); at most the product operating-budget cap
-    "train_target_seconds": _int(0, 72000),
+    # as before); at most the product operating-budget cap (1 week)
+    "train_target_seconds": _int(0, 604800),
     "train_target_end_reserve_seconds": _int(0, 7200),
     # #603: games one env driver starts per hour, at most (seed stream offsets, preflight)
     "seed_games_per_driver_hour": _num(1, 100000),

@@ -51,7 +51,7 @@ HEADROOM = 0.20  # sgd_process memory_headroom_fraction default
 # Linux sockaddr_un.sun_path is 108 bytes including the trailing NUL.
 UNIX_PATH_MAX = 107
 SLURM_JOB_ID_WIDTH = 10  # widest Slurm job id (32 bit): the env side's sockets carry one
-BUDGET_CAP_SECONDS = 72000  # the product operating-budget cap (SegmentLearner)
+BUDGET_CAP_SECONDS = 604800  # the product operating-budget cap (1 week, SegmentLearner)
 PREPARED_BATCH_HEADROOM = 1.15  # per-batch cap >= 1.15 x the largest measured batch
 
 
@@ -826,7 +826,7 @@ def check_time_limits(plan: dict[str, Any]) -> Result:
 
 def check_training_clock(plan: dict[str, Any]) -> Result:
     """#603. Without a target a chain's training window is its wall window, which is
-    also the product operating budget (<= 72000 s). With `train_target_seconds` the budget
+    also the product operating budget (<= 604800 s, 1 week). With `train_target_seconds` the budget
     is the target (learner training seconds, carried in the CPs across resumes) and
     `long_wall_seconds` only the chain's wall limit: generation 0 must be able to train
     the whole target in it; a later generation with less wall left than training left is
