@@ -646,21 +646,36 @@ def value_target_options(settings: Any, live_work: Path) -> dict[str, Any]:
 # selected-into-a-dataset and capacity-evicted rows by bucket, so a drop that
 # favours some part of the game shows in the run record.
 GAME_END_BUCKETS = ((128, "lt128"), (384, "128_383"), (768, "384_767"), (None, "ge768"))
+# Whole-episode released length in rows ("game" value targets only, #599): selected and
+# capacity-evicted rows by episode length bucket, providing a proper exposure denominator.
+GAME_LENGTH_BUCKETS = ((128, "lt128"), (384, "128_383"), (768, "384_767"), (None, "ge768"))
 
 
 def game_end_counters() -> dict[str, int]:
-    return {f"game_end_{name}_{kind}_rows": 0 for _, name in GAME_END_BUCKETS
-            for kind in ("selected", "evicted")}
+    out = {f"game_end_{name}_{kind}_rows": 0 for _, name in GAME_END_BUCKETS
+           for kind in ("selected", "evicted")}
+    out.update({f"game_length_{name}_{kind}_rows": 0 for _, name in GAME_LENGTH_BUCKETS
+                for kind in ("selected", "evicted")})
+    return out
 
 
 def count_game_end(counters: dict[str, int], records: Any, kind: str) -> None:
     for record in records:
-        distance = record.get("envelope", {}).get("rows_to_game_end")
-        if distance is None:
-            continue
-        name = next(name for bound, name in GAME_END_BUCKETS
-                    if bound is None or distance < bound)
-        counters[f"game_end_{name}_{kind}_rows"] += record["rows"]
+        envelope = record.get("envelope") or {}
+        distance = envelope.get("rows_to_game_end")
+        if distance is not None:
+            name = next(name for bound, name in GAME_END_BUCKETS
+                        if bound is None or distance < bound)
+            key = f"game_end_{name}_{kind}_rows"
+            if key in counters:
+                counters[key] += record["rows"]
+        total_rows = envelope.get("game_total_rows")
+        if type(total_rows) is int and total_rows > 0:
+            lname = next(name for bound, name in GAME_LENGTH_BUCKETS
+                         if bound is None or total_rows < bound)
+            lkey = f"game_length_{lname}_{kind}_rows"
+            if lkey in counters:
+                counters[lkey] += record["rows"]
 
 
 def lag_summary(values: list[int]) -> dict[str, Any]:

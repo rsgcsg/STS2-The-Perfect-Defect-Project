@@ -170,6 +170,9 @@ GAME_TARGET_KEYS = frozenset({"value_target_tail", "outcome_tail_weight", "rows_
 # Optional beside them (readout only, user 2026-11-24): the game's real reward v2.1 when its
 # last released segment is a terminal seal, else None (`learning_diagnostics.LOW_PROBABILITY`).
 GAME_REWARD_KEY = "game_reward"
+# Optional beside them (#599, readout only): total released rows of this game, so eviction
+# rates can be normalized by whole-episode length bucket rather than raw distance-to-end counts.
+GAME_LENGTH_KEY = "game_total_rows"
 SPILL_SUFFIX = ".held"
 _REASON = re.compile(r"[a-z0-9_]{1,64}")
 LABELS_SCHEMA = "stpd/rl-fast-instance-labels-1"
@@ -423,9 +426,11 @@ def decode_fast_packet(raw: bytes | memoryview, *, envelope: dict[str, Any],
         raise FastIntakeError("fast_source_requires_frame_compiler")
     keys = set(envelope)
     settle = envelope.get(COMBAT_SETTLE_KEY)  # combat-end settlement, "game" targets only
-    if (keys - {COMBAT_SETTLE_KEY} not in (ENVELOPE_KEYS, ENVELOPE_KEYS | GAME_TARGET_KEYS,
-                                          ENVELOPE_KEYS | GAME_TARGET_KEYS | {GAME_REWARD_KEY})
+    if (keys - {COMBAT_SETTLE_KEY, GAME_LENGTH_KEY} not in (
+            ENVELOPE_KEYS, ENVELOPE_KEYS | GAME_TARGET_KEYS,
+            ENVELOPE_KEYS | GAME_TARGET_KEYS | {GAME_REWARD_KEY})
             or (settle is not None and not keys >= GAME_TARGET_KEYS)
+            or (GAME_LENGTH_KEY in keys and not keys >= GAME_TARGET_KEYS)
             or envelope["format"] != FAST_FORMAT):
         raise FastIntakeError("fast_envelope_fields_changed")
     if len(raw) != envelope["packet_size"]:
@@ -496,6 +501,10 @@ def decode_fast_packet(raw: bytes | memoryview, *, envelope: dict[str, Any],
     if game_reward is not None and (type(game_reward) is not float
                                     or not math.isfinite(game_reward)):
         raise FastIntakeError("fast_game_reward_invalid")
+    if GAME_LENGTH_KEY in envelope:
+        game_total_rows = envelope[GAME_LENGTH_KEY]
+        if type(game_total_rows) is not int or game_total_rows <= 0:
+            raise FastIntakeError("fast_game_total_rows_invalid")
     # The game's own reward table (format 3 names the level; formats 1/2 are A0).
     targets, advantages = categorical_lambda_targets(
         probabilities, tail, terminal_class=terminal["class"] if terminal is not None else None,
@@ -1591,6 +1600,7 @@ class FastSegmentIntake:
         after = [0] * len(segments)  # rows of this game after each segment
         for position in range(len(segments) - 2, -1, -1):
             after[position] = after[position + 1] + segments[position + 1].rows
+        total_rows = after[0] + segments[0].rows
         last_header = segments[-1].header
         reward = (float(class_reward_values(ascension=segment_ascension(last_header))[
             last_header["seal"]["terminal"]["class"]])
@@ -1606,6 +1616,7 @@ class FastSegmentIntake:
                 envelope["outcome_tail_weight"] = weight
                 envelope["rows_to_game_end"] = after[position]
                 envelope[GAME_REWARD_KEY] = reward
+                envelope[GAME_LENGTH_KEY] = total_rows
                 if settles is not None:
                     settle, state = settles[position]
                     envelope[COMBAT_SETTLE_KEY] = {"kappa": self.combat_end_kappa,

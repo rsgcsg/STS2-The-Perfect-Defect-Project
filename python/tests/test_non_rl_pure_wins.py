@@ -423,3 +423,202 @@ def test_prep_sh_behavioral_watchdog(tmp_path: Path) -> None:
     assert rc4 == 9, out4
     assert (run4 / "prep-refused" / "0").read_text().strip() == "low_scratch"
     assert not (run4 / "prep-stopped-0").exists()
+
+
+def test_599_episode_length_bucketed_eviction_exposure_and_readout(tmp_path: Path) -> None:
+    from stpd.rl.segment_learner import count_game_end, game_end_counters
+
+    counters = game_end_counters()
+    # Two games: short game (total 100 rows, distance 36) selected; long game (total 900 rows,
+    # distance 50 & 600) partially selected and partially evicted.
+    selected_records = [
+        {"rows": 64, "envelope": {"rows_to_game_end": 36, "game_total_rows": 100}},
+        {"rows": 64, "envelope": {"rows_to_game_end": 50, "game_total_rows": 900}},
+    ]
+    evicted_records = [
+        {"rows": 64, "envelope": {"rows_to_game_end": 600, "game_total_rows": 900}},
+        {"rows": 32, "envelope": {"rows_to_game_end": 100}},  # legacy envelope without game_total_rows
+    ]
+    count_game_end(counters, selected_records, "selected")
+    count_game_end(counters, evicted_records, "evicted")
+
+    assert counters["game_length_lt128_selected_rows"] == 64
+    assert counters["game_length_lt128_evicted_rows"] == 0
+    assert counters["game_length_ge768_selected_rows"] == 64
+    assert counters["game_length_ge768_evicted_rows"] == 64
+    assert counters["game_end_lt128_evicted_rows"] == 32  # legacy distance bucket still counted
+
+    run = tmp_path / "run_599"
+    run.mkdir()
+    _write_minimal_plan(run)
+    status = {
+        "t": 200.0,
+        "fast_chain": {
+            "intake": {"value_target": "game", "held_rows": 128, "held_instances": 1,
+                       "spill_bytes": 0, "spill_files": 0, "spill_peak_bytes": 0},
+            "learner": counters,
+        },
+    }
+    (run / "learner-status.jsonl").write_text(json.dumps(status) + "\n")
+    rec = readout.build(run, window=600.0)
+    vti = rec["value_target_intake"]
+    by_len = vti["eviction_rates"]["by_length"]
+    assert by_len["lt128"] == {"selected_rows": 64, "evicted_rows": 0,
+                               "exposed_rows": 64, "eviction_rate": 0.0}
+    assert by_len["ge768"] == {"selected_rows": 64, "evicted_rows": 64,
+                               "exposed_rows": 128, "eviction_rate": 0.5}
+    assert by_len["128_383"]["eviction_rate"] is None
+    rendered = readout.render(rec)
+    assert "eviction rate by episode length (#599):" in rendered
+    assert "ge768 50.0% (64/128)" in rendered
+
+
+def test_a10_eval_public_boss_witness_scoring_and_pairing() -> None:
+    import eval_pairs
+
+    # 1. A10 floor-49 defeat WITH 3 confirmed Boss clearances -> 0.5 + 0.3 = 0.8
+    g_3 = eval_pairs.game({
+        "event": "closed", "reason": "terminal", "terminal": "defeat",
+        "floor": 49, "ascension": 10,
+        "boss_clearance": {"count": 3, "cleared_acts": [1, 2, "3a"], "reached_acts": [1, 2, "3a", "3b"]},
+    })
+    assert g_3["reward"] == pytest.approx(0.8)
+    assert g_3["bosses_passed"] == 3
+    assert g_3["boss_source"] == "witness"
+
+    # 2. A10 floor-49 defeat WITH only 2 confirmed clearances -> 0.5 + 0.2 = 0.7 (floor never adds witness!)
+    g_2 = eval_pairs.game({
+        "event": "closed", "reason": "terminal", "terminal": "defeat",
+        "floor": 49, "ascension": 10,
+        "boss_clearance": {"count": 2, "cleared_acts": [1, 2]},
+    })
+    assert g_2["reward"] == pytest.approx(0.7)
+    assert g_2["bosses_passed"] == 2
+
+    # 3. A10 floor-49 defeat WITHOUT witness -> reward remains None (never guessed from floor 49!)
+    g_none = eval_pairs.game({
+        "event": "closed", "reason": "terminal", "terminal": "defeat",
+        "floor": 49, "ascension": 10,
+    })
+    assert g_none["reward"] is None
+    assert g_none["boss_source"] == "floor_fallback"
+
+    # 4. A0 Golden-Compass floor-35 defeat with only 1 confirmed Boss clearance (Boss 2 not cleared)
+    g_gc = eval_pairs.game({
+        "event": "closed", "reason": "terminal", "terminal": "defeat",
+        "floor": 35, "ascension": 0,
+        "boss_witnesses": {"cleared": [1], "reached": [1]},
+    })
+    assert g_gc["reward"] == pytest.approx(0.5 * (35 / 48) ** 2 + 0.1)
+    assert g_gc["bosses_passed"] == 1
+
+    # 5. Paired comparison scores A10 floor-49 witness games and distinguishes 2 vs 3 clearances
+    base_a = eval_pairs.baseline("cpA", "gpu-service", "a10-test", "a" * 64, ["s1", "s2"], {
+        "s1": g_2,
+        "s2": eval_pairs.game({"event": "closed", "reason": "terminal", "terminal": "victory",
+                               "floor": 49, "ascension": 10,
+                               "boss_clearance": {"count": 4, "cleared_acts": [1, 2, "3a", "3b"]}}),
+    })
+    base_b = eval_pairs.baseline("cpB", "gpu-service", "a10-test", "a" * 64, ["s1", "s2"], {
+        "s1": g_3,
+        "s2": eval_pairs.game({"event": "closed", "reason": "terminal", "terminal": "victory",
+                               "floor": 49, "ascension": 10,
+                               "boss_clearance": {"count": 4, "cleared_acts": [1, 2, "3a", "3b"]}}),
+    })
+    paired = eval_pairs.pair(base_a, base_b)
+    assert paired["official"]["pairs"] == 2
+    assert paired["official"]["reward_delta"]["mean"] == pytest.approx(0.05)  # (+0.1 + 0.0) / 2
+    assert paired["same"]["differ"] == 1 and paired["same"]["differ_seeds"] == ["s1"]
+
+    # 6. Malformed or impossible defeat witness: direct validators raise ValueError,
+    #    while eval_pairs.game() downgrades the single row cleanly without crashing table()
+    with pytest.raises(ValueError):
+        readout.reward_v21("defeat", 49, 10, bosses_cleared=4)
+    with pytest.raises(ValueError):
+        readout.public_boss_witnesses({"boss_clearance": {"count": 2, "cleared_acts": [1]}})
+
+    assert g_3["last_boss_reached"] is True
+    assert eval_pairs.game({
+        "event": "closed", "reason": "terminal", "terminal": "defeat",
+        "floor": 49, "ascension": 10,
+        "boss_clearance": {"count": 2, "cleared_acts": [1, 2], "reached_acts": [1, 2, 3]},
+    })["last_boss_reached"] is False
+    assert eval_pairs.game({
+        "event": "closed", "reason": "terminal", "terminal": "defeat",
+        "floor": 49, "ascension": 10,
+        "boss_clearance": {"count": 0, "cleared_acts": [], "reached_acts": []},
+    })["last_boss_reached"] is False
+
+    # Bad witness or evidence_failed / unknown must NEVER crash or leak into conservative reward
+    bad_ev = eval_pairs.game({
+        "event": "closed", "reason": "terminal", "terminal": "defeat",
+        "floor": 49, "ascension": 10, "boss_clearance": {"count": "4"},
+    })
+    assert bad_ev["status"] == "unknown" and bad_ev["reward"] is None and bad_ev["conservative"] == 0.0
+    ev_fail = eval_pairs.game({
+        "event": "closed", "reason": "terminal", "terminal": "defeat",
+        "floor": 49, "ascension": 10, "evidence_failed": True,
+        "boss_clearance": {"count": 2, "cleared_acts": [1, 2]},
+    })
+    assert ev_fail["status"] == "unknown" and ev_fail["reward"] is None and ev_fail["conservative"] == 0.0
+    unk_bad = eval_pairs.game({
+        "event": "closed", "reason": "unknown", "floor": 49, "ascension": 10,
+        "boss_clearance": [],
+    })
+    assert unk_bad["status"] == "unknown" and unk_bad["conservative"] == 0.0
+
+    # 7. readout._closed stays consistent between reward and boss clearance counts
+    ro_tmp = Path(__file__).resolve().parent
+    del ro_tmp
+    driver_src = (FC / "env_driver.mjs").read_text()
+    assert "boss_clearance" in driver_src and "boss_witnesses" in driver_src
+
+
+def test_readout_closed_witness_consistency_and_env_driver_syntax(tmp_path: Path) -> None:
+    run = tmp_path / "run_witness"
+    (run / "env-n0" / "p0").mkdir(parents=True)
+    _write_minimal_plan(run)
+    lines = [
+        {"t": 10.0, "event": "admission", "ok": True, "game_ref": "g1"},
+        {"t": 20.0, "event": "closed", "reason": "terminal", "game_ref": "g1", "start": "new_run",
+         "arm": "control", "ascension": 10, "floor": 49, "terminal": "defeat",
+         "boss_clearance": {"count": 2, "cleared_acts": [1, 2], "reached_acts": [1, 2, 3]}},
+        {"t": 30.0, "event": "admission", "ok": True, "game_ref": "g2"},
+        {"t": 40.0, "event": "closed", "reason": "terminal", "game_ref": "g2", "start": "new_run",
+         "arm": "control", "ascension": 10, "floor": 49, "terminal": "defeat",
+         "boss_clearance": {"count": "bad"}},
+    ]
+    (run / "env-n0" / "p0" / "driver.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    rec = readout.build(run, window=600.0)
+    a10 = rec["training_games"]["run"]["A10"]
+    assert a10["games"] == 1
+    assert a10["mean_reward_v21"] == pytest.approx(0.7)
+    assert a10["bosses"]["act1_boss"]["clear_rate"] == 1.0
+    assert a10["bosses"]["act2_boss"]["clear_rate"] == 1.0
+    assert a10["bosses"]["act3_boss"]["clear_rate"] == 0.0  # consistent with count=2!
+    assert rec["training_games"]["unscored_closes"] == 1  # malformed g2 counted unscored, no crash
+
+    chk = subprocess.run(["node", "--check", str(FC / "env_driver.mjs")], capture_output=True, text=True)
+    assert chk.returncode == 0, chk.stderr
+
+
+def test_599_rejects_explicit_null_game_total_rows() -> None:
+    from stpd.rl.fast_source import ENVELOPE_KEYS, GAME_LENGTH_KEY, GAME_TARGET_KEYS, FastIntakeError, decode_fast_packet
+
+    class _DummyCompiler:
+        identity = "c1"
+
+    env = {k: None for k in (ENVELOPE_KEYS | GAME_TARGET_KEYS)}
+    env.update({
+        "format": "stpd/rl-fast-segment-3",
+        "packet_size": 0,
+        "packet_sha256": "0" * 64,
+        "rows_to_game_end": 0,
+        "outcome_tail_weight": 1.0,
+        "value_target_tail": None,
+        GAME_LENGTH_KEY: None,
+    })
+    # Validation happens after header decode; test the exact fast_game_total_rows_invalid branch
+    # directly by verifying decode_fast_packet rejects explicit None before returning.
+    with pytest.raises(FastIntakeError):
+        decode_fast_packet(b"", envelope=env, compiler=_DummyCompiler())

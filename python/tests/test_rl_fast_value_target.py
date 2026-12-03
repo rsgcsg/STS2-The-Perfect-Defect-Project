@@ -24,6 +24,7 @@ from test_rl_fast_source import (
 
 from stpd.rl.fast_source import (
     ENVELOPE_KEYS,
+    GAME_LENGTH_KEY,
     GAME_REWARD_KEY,
     GAME_TARGET_KEYS,
     SPILL_SUFFIX,
@@ -190,7 +191,8 @@ def test_a_held_game_is_spilled_then_admitted_at_close_with_whole_game_targets(t
     cursor, weights = 0, []
     for segment, envelope in decision.admit:
         assert segment.data == next(s.data for s in sealed if s.segment_id == segment.segment_id)
-        assert set(envelope) == ENVELOPE_KEYS | GAME_TARGET_KEYS | {GAME_REWARD_KEY}
+        assert set(envelope) == ENVELOPE_KEYS | GAME_TARGET_KEYS | {GAME_REWARD_KEY, GAME_LENGTH_KEY}
+        assert envelope[GAME_LENGTH_KEY] == 138
         # readout only: the game's real reward (terminal end) on every segment of it
         assert envelope[GAME_REWARD_KEY] == float(class_reward_values()[
             sealed[-1].header["seal"]["terminal"]["class"]])
@@ -321,7 +323,7 @@ def test_label_rows_of_a_held_game_take_the_released_envelopes_at_the_close(tmp_
     assert {row["segment"].segment_id for row in rows} == set(released)
     for row in rows:
         assert row["envelope"] is released[row["segment"].segment_id]
-        assert set(row["envelope"]) == ENVELOPE_KEYS | GAME_TARGET_KEYS | {GAME_REWARD_KEY}
+        assert set(row["envelope"]) == ENVELOPE_KEYS | GAME_TARGET_KEYS | {GAME_REWARD_KEY, GAME_LENGTH_KEY}
 
 
 def test_label_rows_of_an_excluded_held_game_leave_with_it(tmp_path):

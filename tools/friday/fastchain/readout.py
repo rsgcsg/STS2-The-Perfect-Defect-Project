@@ -1023,13 +1023,67 @@ class _Boundary:
         return out
 
 
-def reward_v21(terminal: str | None, floor: int, ascension: int) -> float | None:
-    """heads.class_reward_values of a natural end from its public final floor; None for an
-    A10 loss on floor 49+ (no class). The Golden-Compass floor-35 alternate (Boss 2 not
-    cleared) is not visible in a closed line; it counts as the normal floor-35 class."""
+def public_boss_witnesses(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Parse explicit public Boss-clearance witnesses from a closed/eval record, matching
+    `stpd.rl.reward.episode_reward`. Never guesses a witness from `floor`.
+
+    Accepts `boss_clearance` (`{"count": int, "cleared_acts"?: [...], "reached_acts"?: [...]}`)
+    or `boss_witnesses` (`{"cleared": [...], "reached"?: [...], "count"?: int}`).
+    Returns None when neither field is present; raises ValueError on malformed witness shapes.
+    """
+    raw = record.get("boss_clearance")
+    if raw is None:
+        raw = record.get("boss_witnesses")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"invalid public boss witness payload: expected dict, got {type(raw).__name__}")
+    cleared_raw = raw.get("cleared_acts") if "cleared_acts" in raw else raw.get("cleared")
+    reached_raw = raw.get("reached_acts") if "reached_acts" in raw else raw.get("reached")
+    if cleared_raw is not None:
+        if not isinstance(cleared_raw, list) or not all(
+                (type(x) is int or isinstance(x, str)) for x in cleared_raw):
+            raise ValueError(f"invalid public boss witness cleared list: {cleared_raw!r}")
+        if len(set(cleared_raw)) != len(cleared_raw):
+            raise ValueError(f"duplicate entries in public boss witness cleared list: {cleared_raw!r}")
+    if reached_raw is not None:
+        if not isinstance(reached_raw, list) or not all(
+                (type(x) is int or isinstance(x, str)) for x in reached_raw):
+            raise ValueError(f"invalid public boss witness reached list: {reached_raw!r}")
+    count = raw.get("count")
+    if count is None:
+        if cleared_raw is None:
+            raise ValueError("public boss witness payload needs `count` or `cleared`/`cleared_acts`")
+        count = len(cleared_raw)
+    if type(count) is not int or count < 0:
+        raise ValueError(f"invalid public boss witness count: {count!r}")
+    if cleared_raw is not None and count != len(cleared_raw):
+        raise ValueError(f"public boss witness count {count} != len(cleared) {len(cleared_raw)}")
+    return {"count": count, "cleared": cleared_raw, "reached": reached_raw}
+
+
+def reward_v21(terminal: str | None, floor: int, ascension: int,
+               *, bosses_cleared: int | None = None) -> float | None:
+    """Episode reward v2.1 (`stpd.rl.reward.episode_reward`):
+    - victory -> 1.0
+    - defeat with explicit public Boss witness (`bosses_cleared` int):
+        0.5 * min(floor / finish, 1.0)**2 + 0.1 * bosses_cleared
+      (A10 finish=49, boss_total=4 -> floor-49 loss with 3 confirmed clearances = 0.8,
+       with 2 = 0.7; reaching a floor never fabricates a witness).
+    - defeat without witness (`bosses_cleared is None`, legacy closed lines):
+      None for A10 floor 49+ (cannot tell 2 vs 3 Bosses cleared from floor alone);
+      otherwise floor-inferred fallback matching heads.class_reward_values."""
     if terminal == "victory":
         return 1.0
+    if type(floor) is not int or floor < 0:
+        return None
     finish = 49 if ascension == 10 else 48
+    boss_total = 4 if ascension == 10 else 3
+    if bosses_cleared is not None:
+        if type(bosses_cleared) is not int or not 0 <= bosses_cleared < boss_total:
+            raise ValueError(f"invalid defeat bosses_cleared={bosses_cleared!r} for A{ascension} "
+                             f"(expected 0..{boss_total - 1})")
+        return 0.5 * min(floor / finish, 1.0) ** 2 + 0.1 * bosses_cleared
     if ascension == 10 and floor >= 49:
         return None
     capped = min(floor, 48)
@@ -1399,10 +1453,27 @@ class Readout:
             return
         win = terminal == "victory"
         bosses = (*BOSS_FLOORS, 49) if ascension == 10 else BOSS_FLOORS
+        try:
+            witness = public_boss_witnesses(r)
+            bosses_cleared = witness["count"] if (witness is not None and not win) else None
+            reward = reward_v21(terminal, floor, ascension, bosses_cleared=bosses_cleared)
+        except ValueError:
+            self.arms.setdefault(arm, _Results(self.rolling)).unscored += 1
+            return
+        if witness is not None:
+            cleared_n = len(bosses) if win else witness["count"]
+            reached_list = witness["reached"]
+            if reached_list is not None:
+                reached_n = min(len(bosses), len(reached_list))
+                boss_flags = [(win or i < reached_n or i < cleared_n, win or i < cleared_n)
+                              for i in range(len(bosses))]
+            else:
+                boss_flags = [(win or i < cleared_n or floor >= b, win or i < cleared_n)
+                              for i, b in enumerate(bosses)]
+        else:
+            boss_flags = [(win or floor >= b, win or floor > b) for b in bosses]
         games.append({"t": r["t"], "arm": arm, "ascension": ascension, "floor": floor,
-                      "win": win,
-                      "reward": reward_v21(terminal, floor, ascension),
-                      "bosses": [(win or floor >= b, win or floor > b) for b in bosses]})
+                      "win": win, "reward": reward, "bosses": boss_flags})
 
     def _recipe(self, path: str, r: dict[str, Any], counted: bool) -> None:
         # The arm, ascension and K tables compare games started from scratch; a save start
@@ -1654,18 +1725,47 @@ class Readout:
                 "kl_stop_2x5m_alarm": self._kl_stop_2x5m_alarm(),
                 "kl_stop_5m_windows": self._kl_stop_completed_5m_windows()}
 
+    @staticmethod
+    def eviction_exposure(learner: dict[str, Any]) -> dict[str, Any]:
+        """#599: exposure (selected + evicted) and eviction rate by distance-to-end and by
+        whole-episode length bucket, so eviction bias is judged by rate rather than raw counts."""
+        buckets = ("lt128", "128_383", "384_767", "ge768")
+
+        def group(prefix: str) -> dict[str, dict[str, Any]]:
+            out: dict[str, dict[str, Any]] = {}
+            for name in buckets:
+                sel = int(learner.get(f"{prefix}_{name}_selected_rows", 0))
+                ev = int(learner.get(f"{prefix}_{name}_evicted_rows", 0))
+                exp = sel + ev
+                out[name] = {
+                    "selected_rows": sel,
+                    "evicted_rows": ev,
+                    "exposed_rows": exp,
+                    "eviction_rate": ev / exp if exp > 0 else None,
+                }
+            return out
+
+        return {"by_distance": group("game_end"), "by_length": group("game_length")}
+
     def value_target_intake(self) -> dict[str, Any]:
         """"game" value targets (#564), latest learner status: the intake's held rows and
         node-local spill, rows dropped per cause, chain ends, and the learner's selected /
-        capacity-evicted rows by distance to the game's end. Empty under "segment"."""
+        capacity-evicted rows by distance to the game's end and whole-episode length (#599).
+        Empty under "segment"."""
         intake, learner = self.intake_last, self.learner_last
         if intake.get("value_target") != "game":
             return {}
-        return {"intake": {k: v for k, v in sorted(intake.items())
-                           if k in ("held_rows", "held_instances") or k.startswith(
-                               ("spill_", "game_target_"))},
-                "learner": {k: v for k, v in sorted(learner.items())
-                            if k.startswith("game_end_")}}
+        learner_counts = {k: v for k, v in sorted(learner.items())
+                          if k.startswith(("game_end_", "game_length_"))}
+        out: dict[str, Any] = {
+            "intake": {k: v for k, v in sorted(intake.items())
+                       if k in ("held_rows", "held_instances") or k.startswith(
+                           ("spill_", "game_target_"))},
+            "learner": learner_counts,
+        }
+        if any(k.startswith("game_length_") for k in learner_counts):
+            out["eviction_rates"] = self.eviction_exposure(learner_counts)
+        return out
 
     def boundary_result(self) -> dict[str, Any]:
         """Once per dataset on its first step: total and mean per dataset, latest window
@@ -2040,6 +2140,16 @@ def render_record(r: dict[str, Any]) -> list[str]:
                       f"{intake.get('game_target_settle_lost_floor_battles', 0):,} (floor "
                       "missing)" if "game_target_settle_end_noncombat_battles" in intake
                       else ""))
+        ev_rates = game_targets.get("eviction_rates") or {}
+        by_len = ev_rates.get("by_length") or {}
+        if by_len:
+            parts = []
+            for bucket, info in by_len.items():
+                rate = info.get("eviction_rate")
+                exp = info.get("exposed_rows", 0)
+                parts.append(f"{bucket} {100 * rate:.1f}% ({info.get('evicted_rows', 0)}/{exp})"
+                             if rate is not None else f"{bucket} - (0/0)")
+            out.append("  eviction rate by episode length (#599): " + ", ".join(parts))
     games = r.get("training_games") or {}
     windows = [(games.get("rolling_games"), games.get("rolling") or {}),
                *((int(n), part) for n, part in (games.get("rolling_windows") or {}).items())]

@@ -18,11 +18,23 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from readout import BOSS_FLOORS, jsonl, reward_v21  # noqa: E402
+from readout import BOSS_FLOORS, jsonl, public_boss_witnesses, reward_v21  # noqa: E402
 
 UNPLAYED = {"result": None, "floor": None, "bosses_passed": 0, "last_boss_reached": False,
             "reward": None, "conservative": 0.0}
 UNSTARTED = {"status": "not_started"}
+
+
+def _last_boss_reached_from_witness(reached: list[Any], bosses: tuple[int, ...], asc: int) -> bool:
+    """Determine whether the final Boss was reached from an explicit public `reached` list."""
+    if not reached:
+        return False
+    final_floor = bosses[-1]
+    if asc == 10:
+        markers = {final_floor, 4, "4", "3b", "act3_boss2", "boss_4"}
+        return any(x in markers for x in reached) or len(set(reached)) >= 4
+    markers = {final_floor, 3, "3", "act3_boss", "boss_3"}
+    return any(x in markers for x in reached) or len(set(reached)) >= 3
 
 
 def game(r: dict[str, Any]) -> dict[str, Any]:  # a driver closed / open_refused line
@@ -33,13 +45,41 @@ def game(r: dict[str, Any]) -> dict[str, Any]:  # a driver closed / open_refused
     done = known and r.get("reason") == "terminal" and end in ("victory", "defeat")
     done = done and not r.get("evidence_failed")
     bosses, win = (*BOSS_FLOORS, 49) if asc == 10 else BOSS_FLOORS, done and end == "victory"
-    reward = reward_v21(end, floor, asc) if done else None
-    return {"status": "finished" if done else "unknown",
-            "result": ("win" if win else "loss") if done else None, "floor": floor,
-            "bosses_passed": sum(win or (known and floor > b) for b in bosses),
-            "last_boss_reached": win or (known and floor >= bosses[-1]), "reward": reward,
-            "conservative": reward if reward is not None
-            else (reward_v21("defeat", floor, asc) or 0.0) if known else 0.0}
+    if done:
+        try:
+            witness = public_boss_witnesses(r)
+            if witness is not None:
+                cleared = witness["count"]
+                reward = reward_v21(end, floor, asc, bosses_cleared=None if win else cleared)
+                bosses_passed = len(bosses) if win else cleared
+                reached = witness["reached"]
+                if reached is not None:
+                    last_boss_reached = win or _last_boss_reached_from_witness(reached, bosses, asc)
+                else:
+                    last_boss_reached = win or floor >= bosses[-1]
+                return {"status": "finished", "result": "win" if win else "loss", "floor": floor,
+                        "bosses_passed": bosses_passed, "boss_source": "witness",
+                        "last_boss_reached": last_boss_reached, "reward": reward,
+                        "conservative": reward if reward is not None else 0.0}
+        except ValueError:
+            return {"status": "unknown", "result": None, "floor": floor,
+                    "bosses_passed": 0, "boss_source": "invalid_witness",
+                    "last_boss_reached": False, "reward": None, "conservative": 0.0}
+        reward = reward_v21(end, floor, asc)
+        return {"status": "finished", "result": "win" if win else "loss", "floor": floor,
+                "bosses_passed": sum(win or floor > b for b in bosses),
+                "boss_source": "floor_fallback",
+                "last_boss_reached": win or floor >= bosses[-1], "reward": reward,
+                "conservative": reward if reward is not None else 0.0}
+    # Unknown or evidence_failed: never trust unverified Boss witnesses; conservative uses
+    # public floor only when evidence did not fail.
+    cons = ((reward_v21("defeat", floor, asc) or 0.0)
+            if (known and not r.get("evidence_failed")) else 0.0)
+    return {"status": "unknown", "result": None, "floor": floor,
+            "bosses_passed": sum(known and not r.get("evidence_failed") and floor > b for b in bosses),
+            "boss_source": "floor_fallback",
+            "last_boss_reached": known and not r.get("evidence_failed") and floor >= bosses[-1],
+            "reward": None, "conservative": cons}
 
 
 def baseline(checkpoint: str | None, path: str, suite: str, sha256: str | None,
@@ -122,8 +162,8 @@ def pair(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     ga, gb, seeds = a["games"], b["games"], a["seeds"]
     scored = [s for s in seeds if ga[s]["reward"] is not None and gb[s]["reward"] is not None]
     both = [s for s in seeds if ga[s]["status"] == gb[s]["status"] == "finished"]
-    differ = [s for s in both if (ga[s]["result"], ga[s]["floor"])
-              != (gb[s]["result"], gb[s]["floor"])]
+    differ = [s for s in both if (ga[s]["result"], ga[s]["floor"], ga[s]["bosses_passed"])
+              != (gb[s]["result"], gb[s]["floor"], gb[s]["bosses_passed"])]
     official = {"pairs": len(scored), "dropped": len(seeds) - len(scored),
                 "reward": [statistics.fmean(g[s]["reward"] for s in scored) for g in (ga, gb)]
                 if scored else None, "reward_delta": delta(ga, gb, scored, "reward"),

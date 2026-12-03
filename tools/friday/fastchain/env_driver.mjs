@@ -235,7 +235,11 @@ createInterface({ input: env.stdout }).on("line", line => {
   log({ event: event.event, slot: event.slot ?? null, reason: event.reason ?? null, detail: event.detail ?? null,
     ...(event.game_ref ? gameFacts(event.game_ref) : {}),
     ...(event.event === "closed" ? { arm: ARM, ascension: ASCENSION, replay_k: REPLAY_K, decisions: event.decisions ?? null,
-      floor: event.public_facts?.floor ?? null, terminal: event.terminal?.result ?? null, evidence_failed: event.evidence_failed ?? null } : {}) });
+      floor: event.public_facts?.floor ?? null, terminal: event.terminal?.result ?? null, evidence_failed: event.evidence_failed ?? null,
+      ...(event.boss_clearance !== undefined ? { boss_clearance: event.boss_clearance }
+        : event.public_facts?.boss_clearance !== undefined ? { boss_clearance: event.public_facts.boss_clearance } : {}),
+      ...(event.boss_witnesses !== undefined ? { boss_witnesses: event.boss_witnesses }
+        : event.public_facts?.boss_witnesses !== undefined ? { boss_witnesses: event.public_facts.boss_witnesses } : {}) } : {}) });
   if (event.event === "ready") {
     summary.ready_at = Date.now(); isReady = true;
     if (stopping) { stopSent = true; send({ cmd: "stop" }); return; }  // drained before ready
