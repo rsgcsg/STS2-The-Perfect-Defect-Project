@@ -124,6 +124,8 @@ class LearnerConfig:
     # is continued (its run, generation, recipe and producer are not compared). A CP of a
     # run with this set is never a resume source.
     serve_checkpoint: str | None = None
+    # True for any eval_only learner run (both serve_checkpoint and --eval-start-package).
+    eval_only: bool = False
     # Explicitly publish restored weights before actors receive another version.
     republish_on_resume: bool = False
     tensorboard_steps: int = 10

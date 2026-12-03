@@ -568,6 +568,7 @@ def _resume_config(value: dict[str, Any]) -> dict[str, Any]:
         "resume_source",
         "resume_recipe_changes",
         "serve_checkpoint",
+        "eval_only",
         "republish_on_resume",
         "start_package",
         "start_artifact_id",
@@ -979,7 +980,8 @@ class SegmentLearner:
         self.recipe_changes: dict[str, Any] | None = None
         if config.serve_checkpoint and (restored is not None or self.settings.warmup_artifact_id):
             raise ValueError("serve_checkpoint_excludes_resume_and_fitted_heads")
-        if restored is not None and restored.config.get("serve_checkpoint"):
+        if restored is not None and (restored.config.get("serve_checkpoint")
+                                     or restored.config.get("eval_only")):
             raise ValueError("evaluation_run_checkpoint_is_never_a_resume_source")
         if restored is not None and not declared:
             if (
@@ -2598,6 +2600,8 @@ class SegmentLearner:
     # -- fast_chain (WP8): sealed segments from the assembler, no actor lease -------------
     def _fast_control(self, operation: str, request: dict[str, Any]) -> dict[str, Any]:
         """Non-mutation actor requests: never journaled, never replayed by the client."""
+        if (self.config.eval_only or self.config.serve_checkpoint) and operation == FAST_INSTANCE_ADMISSION:
+            return {"admitted": False, "reason": "eval_only_refuses_training_segments"}
         if self.shards is not None:
             return cast(dict[str, Any], self.shards.control(operation, request))
         if self.fast_intake is None:

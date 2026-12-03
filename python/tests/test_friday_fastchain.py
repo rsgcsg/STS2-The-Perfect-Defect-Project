@@ -5403,7 +5403,8 @@ def test_eval_only_still_checks_the_heads_match_the_served_start_package(tmp_pat
     assert not by_name(preflight.checks(plan, facts))['warmup_artifact'].ok
 
 
-def fake_cp_peer(peer, cp_id, config, kind='checkpoint', parents=()):
+def fake_cp_peer(peer, cp_id, config, kind='checkpoint', parents=(),
+                 schema='stpd/rl-segment-checkpoint-3'):
     """A peer store holding only a CP's header (launch.checkpoint_tree reads no more)."""
     def node(value):
         if isinstance(value, dict):
@@ -5419,7 +5420,7 @@ def fake_cp_peer(peer, cp_id, config, kind='checkpoint', parents=()):
     (peer / 'payload-indexes/v1' / f"{'2' * 64}.json").write_text(json.dumps(
         {'chunks': [{'sha256': '1' * 64}]}))
     (peer / 'manifests' / f'{cp_id}.json').write_text(json.dumps({
-        'kind': kind, 'parents': list(parents),
+        'kind': kind, 'parents': list(parents), 'parameters': {'schema': schema},
         'payloads': [{'role': 'checkpoint', 'sha256': '2' * 64}]}))
 
 

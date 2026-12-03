@@ -432,8 +432,11 @@ def served_checkpoint_facts(plan: dict[str, Any], peer_dir: Path) -> dict[str, A
         return {}
     try:
         manifest = json.loads((peer_dir / "manifests" / f"{cp}.json").read_bytes())
+        params = manifest.get("parameters")
+        schema = params.get("schema") if isinstance(params, dict) else None
         return {"served_checkpoint": {"kind": manifest["kind"],
                                       "parents": len(manifest.get("parents") or []),
+                                      "schema": schema,
                                       "config": checkpoint_config(peer_dir, cp)}}
     except (OSError, ValueError, KeyError, TypeError) as error:
         return {"served_checkpoint": {"error": f"{type(error).__name__} reading checkpoint "

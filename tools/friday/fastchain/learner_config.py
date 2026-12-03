@@ -181,6 +181,7 @@ def build(base: dict[str, Any], knobs: dict[str, Any], run: dict[str, Any]) -> d
     CP's config keeps (lineage)."""
     config = copy.deepcopy(base)
     config.pop("peer", None)  # never carry the gate's archive subtree
+    config.pop("eval_only", None)
     config.update({
         "run": run["run_name"], "deadline_at": None, "operating_budget": None,
         "operating_budget_parent": None, "resume_checkpoint": run["resume_checkpoint"],
@@ -254,6 +255,8 @@ def build(base: dict[str, Any], knobs: dict[str, Any], run: dict[str, Any]) -> d
         config["performance"]["score_head_fp32"] = True
     if run.get("window"):
         config.update(run["window"])
+    if knobs.get("eval_only"):
+        config["eval_only"] = True
     if knobs.get("eval_only") and run["resume_checkpoint"]:
         # A CP of any run served in a fresh run (LearnerConfig.serve_checkpoint): its
         # weights and heads, no restore, no fitted heads; value_config_input is its heads'.
