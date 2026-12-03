@@ -1382,6 +1382,17 @@ class _SgdWorker:
             torch.cuda.set_rng_state_all(list(self.cuda_rng))
         self.loss = LossConfig(**init["loss"])
         self.performance = PerformanceConfig(**init["performance"])
+        self.ema_model: Any = None
+        if self.loss.ema_kl_coef:
+            with torch.random.fork_rng(devices=[]):
+                ema_model = MStd(spec["vocabulary"], MStdExecution(**spec["execution"]),
+                                 model_size=spec["model_size"])
+                ema_model.enable_rl4_heads(
+                    0, value_config=VALUE_CONFIG_HEAD in spec["architecture"].get(
+                        "auxiliary_heads", ()))
+            ema_model.load_state_dict(values["ema"], strict=True)
+            self.ema_model = ema_model.to(self.device).eval().requires_grad_(False)
+            self.ema = self.ema_model.state_dict()
         self.compile_facts = (self.prepare_compile(init.get("compile"))
                               if self.performance.prepared_compile else None)
         self.target_kl, self.ema_decay = init["target_kl"], init["ema_decay"]
@@ -1390,6 +1401,7 @@ class _SgdWorker:
         # Observation cells (absent from an older controller's init = none).
         self.observe_arms = frozenset(init.get("observe_arms", ()))
         self.lr_warmup_steps = init.get("lr_warmup_steps", 0)
+        self.warmup_start_updates = init.get("warmup_start_updates", 0)
         self.base_rates = (init["lr"], init["head_lr"])  # the configured, not the CP's
         self.diagnostics_every = init["diagnostics_every"]
         self.root = Path(init["root"])
@@ -1572,7 +1584,8 @@ class _SgdWorker:
                 collect_policy_rows=False,
                 # compile warm-up never steps (target_kl -1) and dumps carry no arms
                 explore_rows=([False] * len(minibatch.tensors["targets"])
-                              if self.loss.explore_ratio_floor else None))
+                              if self.loss.explore_ratio_floor else None),
+                ema_model=self.ema_model)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         if result["stepped"] or weights_digest(self.model.state_dict()) != before:
@@ -1940,7 +1953,8 @@ class _SgdWorker:
                           torch.cuda.Event(enable_timing=True))
                 events[0].record()
             warmup_learning_rates(self.optimizer, self.base_rates, self.updates,
-                                  self.lr_warmup_steps)
+                                  self.lr_warmup_steps,
+                                  start_updates=self.warmup_start_updates)
             result = prepared_update(
                 self.model, self.optimizer, batch, config=self.loss,
                 performance=self.performance, target_kl=self.target_kl,
@@ -1952,7 +1966,8 @@ class _SgdWorker:
                 explore_rows=(minibatch_explore_rows(batch, arms if arms and any(arms)
                                                      else None, policy) if floor else None),
                 value_cells=value_cells,
-                learn_rows=learn)
+                learn_rows=learn,
+                ema_model=self.ema_model)
             optimizer_seconds = time.perf_counter() - step_began
             if self.parallel is not None:
                 result = self.gather_step(result, diagnostics)
@@ -1975,7 +1990,8 @@ class _SgdWorker:
             if result["stepped"]:
                 self.state["stage"] = "ema"
                 ema_began = time.perf_counter()
-                if self.rank == 0:  # EMA and every answer live on rank 0 only
+                if self.rank == 0 or self.loss.ema_kl_coef:
+                    # Rank 0 owns CP EMA; when ema_kl_coef > 0 every rank tracks EMA in sync.
                     self.update_ema()
                 self.updates += 1
                 ema_seconds = time.perf_counter() - ema_began
@@ -2078,19 +2094,26 @@ class _SgdWorker:
         self.mark("gc_other")
 
     def gather_step(self, result: dict[str, Any], diagnostics: bool) -> dict[str, Any]:
-        """Rank 0 gets every rank's per-row policy facts (in group order) and timing."""
+        """Rank 0 gets every rank's per-row policy facts (in group order), additive
+        extra telemetry sums, and timing."""
         assert self.parallel is not None
         began = time.perf_counter()
         rows = result.pop("_policy_rows", [])
+        extra_keys = ("entropy_nats", "entropy_normalized",
+                      "clip_low_fraction", "clip_high_fraction")
+        extra = {key: result[key] for key in extra_keys if key in result}
         local = {**result["data_parallel"], "seconds": result["seconds"],
                  "host_timing": result["host_timing"]}
-        parts = self.parallel.gather((rows, local))
+        parts = self.parallel.gather((rows, local, extra))
         if parts is None:
             return result
-        result["_policy_rows"] = [row for part_rows, _ in parts for row in part_rows]
+        result["_policy_rows"] = [row for part_rows, _, _ in parts for row in part_rows]
+        for key in extra_keys:
+            if any(key in part_extra for _, _, part_extra in parts):
+                result[key] = sum(part_extra.get(key, 0.0) for _, _, part_extra in parts)
         result["data_parallel"] = {
             "world": self.parallel.world, "mode": "split_rows",
-            "ranks": [facts for _, facts in parts],
+            "ranks": [facts for _, facts, _ in parts],
             "gather_seconds": time.perf_counter() - began,
             # Per-head trunk diagnostics are computed from rank 0's groups only.
             **({"diagnostics_scope": "rank0_groups"} if diagnostics else {})}

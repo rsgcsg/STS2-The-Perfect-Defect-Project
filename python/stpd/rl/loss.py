@@ -24,6 +24,9 @@ from .loss_config import (
     ARM_POLICY_UPDATES as ARM_POLICY_UPDATES,
 )
 from .loss_config import (
+    ENTROPY_NORMALIZATIONS as ENTROPY_NORMALIZATIONS,
+)
+from .loss_config import (
     HP_ADVANTAGE_SCOPES as HP_ADVANTAGE_SCOPES,
 )
 from .loss_config import (
@@ -279,15 +282,16 @@ def _barrier_readout(rows: list[torch.Tensor], like: torch.Tensor) -> torch.Tens
 
 
 def warmup_learning_rates(optimizer: torch.optim.Optimizer, base: tuple[float, ...],
-                          updates: int, steps: int) -> None:
+                          updates: int, steps: int, *, start_updates: int = 0) -> None:
     """`segments.lr_warmup_steps` (RL5-METHODS K): before optimizer step `updates + 1`
     every group's lr is its configured lr (`base`, in group order) times
-    min(1, (updates + 1) / steps), i.e. linear from base/steps to base. `updates` is
-    the restored successful-step count, so a resume continues the ramp and a resume
-    after it stays at base. steps 0 (default) leaves the optimizer untouched."""
+    min(1, (max(0, updates - start_updates) + 1) / steps), i.e. linear from base/steps to
+    base. `start_updates` (0 by default) is the update count where a continuation with
+    fresh Adam state (`resume_from_ema`) anchored its warm-up. steps 0 leaves untouched."""
     if not steps:
         return
-    scale = min(1.0, (updates + 1) / steps)
+    elapsed = max(0, updates - start_updates)
+    scale = min(1.0, (elapsed + 1) / steps)
     for group, rate in zip(optimizer.param_groups, base, strict=True):
         group["lr"] = rate * scale
 
@@ -313,6 +317,8 @@ def batched_segment_loss(
     terminal_rows: int,
     hp_rows: int,
     policy_coef: float = 1.0,
+    clip_high: float = 0.0,
+    entropy_normalization: str = "nats",
     row_diagnostics: list[torch.Tensor] | None = None,
     control_kl: list[torch.Tensor] | None = None,
     explore_ratio_floor: float = 0.0,
@@ -320,6 +326,11 @@ def batched_segment_loss(
     score_rows: list[torch.Tensor] | None = None,
     noncombat_log_barrier_coef: float = 0.0,
     barrier_rows: list[torch.Tensor] | None = None,
+    ema_kl_coef: float = 0.0,
+    ema_logp: torch.Tensor | None = None,
+    extra_totals: list[torch.Tensor] | None = None,
+    catalog_rows: list[torch.Tensor] | None = None,
+    combat_catalog_rows: list[torch.Tensor] | None = None,
     observed_rows: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...], torch.Tensor]:
     """One tensor calculation for the entire optimizer batch, without row/group loops.
@@ -347,13 +358,19 @@ def batched_segment_loss(
     of observation rows; their acting-KL terms are then dropped before the weight, so a
     greedy row's one-hot q (0 * inf) cannot turn the total into NaN.
     """
-    logp = scores.float().log_softmax(-1)
-    probability = logp.exp()
-    safe_logp = logp.masked_fill(~t["catalog_valid"], 0)
+    valid = t["catalog_valid"]
+    # Guard all-invalid rows (e.g., padded/aux rows with no legal action) before log_softmax
+    # so -inf across an entire row cannot produce NaN in probability or entropy sums.
+    has_valid = valid.any(-1, keepdim=True)
+    safe_scores = torch.where(has_valid, scores.float().masked_fill(~valid, -torch.inf),
+                              torch.zeros_like(scores, dtype=torch.float32))
+    logp = safe_scores.log_softmax(-1)
+    probability = logp.exp().masked_fill(~valid, 0)
+    safe_logp = logp.masked_fill(~valid, 0)
     if "arm_sampling" in t:
-        cell_logp = arm_log_probabilities(scores, t["arm_sampling"], t["catalog_valid"])
-        cell_probability = cell_logp.exp()
-        safe_cell = cell_logp.masked_fill(~t["catalog_valid"], 0)
+        cell_logp = arm_log_probabilities(scores, t["arm_sampling"], valid)
+        cell_probability = cell_logp.exp().masked_fill(~valid, 0)
+        safe_cell = cell_logp.masked_fill(~valid, 0)
     else:
         cell_logp, cell_probability, safe_cell = logp, probability, safe_logp
     action = t["actions"][:, None]
@@ -362,7 +379,9 @@ def batched_segment_loss(
     ratio = log_ratio.exp()
     advantage = t["advantages"]
     policy_mask = t["policy_mask"] / max(multi, 1)
-    surrogate = torch.minimum(ratio * advantage, ratio.clamp(1 - clip, 1 + clip) * advantage)
+    upper_clip = clip if clip_high == 0 else clip_high
+    surrogate = torch.minimum(ratio * advantage,
+                              ratio.clamp(1 - clip, 1 + upper_clip) * advantage)
     floored = None
     if explore_ratio_floor:
         # `loss.explore_ratio_floor` c: an exploration-arm row (`t["explore_mask"]`) with
@@ -372,12 +391,22 @@ def batched_segment_loss(
         surrogate = torch.where(floored, surrogate.detach() + explore_ratio_floor
                                 * advantage * (chosen - chosen.detach()), surrogate)
     policy = -(surrogate * policy_mask).sum()
-    entropy = (-(probability * safe_logp).sum(-1) * policy_mask).sum()
+    row_h = -(probability * safe_logp).sum(-1)
+    catalog_k = valid.sum(-1).clamp_min(2).float()
+    entropy_nats = (row_h * policy_mask).sum()
+    entropy_norm = ((row_h / catalog_k.log()) * policy_mask).sum()
+    entropy = entropy_norm if entropy_normalization == "ln_k" else entropy_nats
     kl = ((ratio - 1 - log_ratio) * policy_mask).sum()
     if control_kl is not None:
         control_kl.append(((ratio.detach() - 1 - log_ratio.detach())
                            * t["control_weight"]).sum())
-    clipped = (((ratio.detach() - 1).abs() > clip).float() * policy_mask).sum()
+    detached_ratio = ratio.detach()
+    clipped_low = detached_ratio < (1 - clip)
+    clipped_high = detached_ratio > (1 + upper_clip)
+    outside = clipped_low | clipped_high
+    clipped = (outside.float() * policy_mask).sum()
+    clip_low_frac = (clipped_low.float() * policy_mask).sum()
+    clip_high_frac = (clipped_high.float() * policy_mask).sum()
     reverse_rows = (cell_probability * safe_cell
                     - torch.special.xlogy(cell_probability, t["old_probabilities"])).sum(-1)
     if observed_rows:
@@ -387,12 +416,11 @@ def batched_segment_loss(
         with torch.no_grad():
             old = t["old_probabilities"]
             forward = (torch.special.xlogy(old, old) - old * safe_cell.detach()).sum(-1)
-            detached = ratio.detach()
-            objective_clipped = (detached * advantage
-                > detached.clamp(1 - clip, 1 + clip) * advantage)
+            objective_clipped = (detached_ratio * advantage
+                > detached_ratio.clamp(1 - clip, 1 + upper_clip) * advantage)
             columns: tuple[torch.Tensor, ...] = (
-                forward, detached, (detached - 1).abs().gt(clip).float(),
-                objective_clipped.float(), detached.gt(1).float(), t["policy_mask"])
+                forward, detached_ratio, outside.float(),
+                objective_clipped.float(), detached_ratio.gt(1).float(), t["policy_mask"])
             if floored is not None:  # c > 0 only: the advantage and the floored flag
                 columns += (advantage, floored.float())
             row_diagnostics.append(torch.stack(columns, dim=1))
@@ -412,7 +440,6 @@ def batched_segment_loss(
     if logit_mean_penalty_coef or score_rows is not None:
         # Raw (pre-temperature) catalog scores in FP32; the row mean is the common offset
         # every softmax ignores (#632).
-        valid = t["catalog_valid"]
         raw = scores.float().masked_fill(~valid, 0)
         row_mean = raw.sum(-1) / valid.sum(-1).clamp_min(1)
         if logit_mean_penalty_coef:
@@ -427,8 +454,20 @@ def batched_segment_loss(
                 score_rows.append(torch.stack((
                     row_mean.detach(), raw.detach().abs().amax(-1), spread), 1).masked_fill(
                         ~policy_row[:, None], math.nan))
+    if catalog_rows is not None or combat_catalog_rows is not None:
+        with torch.no_grad():
+            policy_row = t["policy_mask"] > 0
+            k_real = valid.sum(-1).float()
+            prob_det = probability.detach()
+            top_p = prob_det.masked_fill(~valid, -math.inf).amax(-1)
+            min_p = prob_det.masked_fill(~valid, math.inf).amin(-1)
+            packed = torch.stack((k_real, min_p, (top_p > 0.99).float()), 1)
+            if catalog_rows is not None:
+                catalog_rows.append(packed.masked_fill(~policy_row[:, None], math.nan))
+            if combat_catalog_rows is not None and "noncombat" in t:
+                combat_row = policy_row & (t["noncombat"] == 0)
+                combat_catalog_rows.append(packed.masked_fill(~combat_row[:, None], math.nan))
     if noncombat_log_barrier_coef:
-        valid = t["catalog_valid"]
         weight = policy_mask * t["noncombat"]  # the policy term's row weight, noncombat only
         barrier_logp = barrier_log_probabilities(scores, logp, probability, valid)
         mean_logp = barrier_logp.sum(-1) / valid.sum(-1).clamp_min(1)
@@ -441,6 +480,17 @@ def batched_segment_loss(
                 barrier_rows.append(torch.stack((
                     -noncombat_log_barrier_coef * mean_logp.detach() * weight.detach(),
                     smallest), 1).masked_fill(~row[:, None], math.nan))
+    ema_kl = policy.new_zeros(())
+    if ema_kl_coef:
+        if ema_logp is None:
+            raise ValueError("ema_logp_required_for_ema_kl_coef")
+        # Forward KL(pi_EMA || pi_theta) with pi_EMA detached (mass-covering viscous brake).
+        # Mask entries where ema_prob == 0 so 0 * (-inf) cannot produce NaN.
+        ema_prob = ema_logp.detach().exp().masked_fill(~valid, 0)
+        active_ema = valid & (ema_prob > 0)
+        ema_diff = torch.where(active_ema, ema_logp.detach() - logp, torch.zeros_like(logp))
+        ema_kl = ((ema_prob * ema_diff).sum(-1) * policy_mask).sum()
+        policy_component = policy_component + ema_kl_coef * ema_kl
     components = (
         policy_component,
         value_coef * td,
@@ -448,10 +498,16 @@ def batched_segment_loss(
         hp_coef * hp_loss,
     )
     totals = torch.stack((td, policy, entropy, kl, clipped, reverse, terminal, hp_loss))
+    if extra_totals is not None:
+        extra_totals.append(torch.stack((
+            entropy_nats.detach(), entropy_norm.detach(),
+            clip_low_frac.detach(), clip_high_frac.detach(), ema_kl.detach(),
+        )))
     dynamic_valid = (
-        torch.isfinite(scores.masked_fill(~t["catalog_valid"], 0)).all()
+        torch.isfinite(scores.masked_fill(~valid, 0)).all()
         & torch.isfinite(logits.masked_fill(~t["outcome_valid"], 0)).all()
         & torch.isfinite(hp).all()
+        & (torch.isfinite(ema_kl) if ema_kl_coef else torch.ones((), device=scores.device, dtype=torch.bool))
     )
     return (
         components[0] + components[1] + components[2] + components[3],
@@ -472,6 +528,25 @@ SCORE_READOUT = ("score_row_mean_p50", "score_row_mean_p90",
                  "score_max_abs_p50", "score_max_abs_p90",
                  "score_range_p50", "score_range_p90",
                  "score_read_norm_p50", "score_read_norm_p90")
+CATALOG_READOUT = ("policy_catalog_p50", "policy_catalog_p90",
+                   "policy_min_probability_p10", "policy_top_p_gt_99")
+COMBAT_CATALOG_READOUT = ("combat_catalog_p50", "combat_catalog_p90",
+                          "combat_min_probability_p10", "combat_top_p_gt_99")
+_TOTALS_COUNT = 8
+_EXTRA_TOTALS_COUNT = 5
+
+
+def _catalog_readout(rows: list[torch.Tensor], like: torch.Tensor) -> torch.Tensor:
+    """p50/p90 of catalog K, p10 of smallest legal prob, share of top p > 0.99 (NaN if empty)."""
+    if not rows:
+        return like.new_full((4,), math.nan, dtype=torch.float32)
+    values = torch.cat(rows).float()
+    if (~torch.isnan(values[:, 0])).sum() == 0:
+        return like.new_full((4,), math.nan, dtype=torch.float32)
+    k_q = values[:, 0].nanquantile(values.new_tensor((0.5, 0.9)))
+    min_p10 = values[:, 1].nanquantile(values.new_tensor((0.1,)))
+    top99 = values[:, 2].nanmean()[None]
+    return torch.cat((k_q, min_p10, top99)).to(like.dtype)
 
 
 def _score_quantiles(score_rows: list[torch.Tensor], read_rows: list[torch.Tensor],
@@ -502,6 +577,7 @@ def prepared_update(
     explore_rows: list[bool] | None = None,
     value_cells: ValueCells | None = None,
     learn_rows: list[bool] | None = None,
+    ema_model: MStd | None = None,
 ) -> dict[str, Any]:
     """One optimizer minibatch, with physical groups as a memory parameter.
 
@@ -564,6 +640,8 @@ def prepared_update(
         # The same for the noncombat barrier's per-row combat flag (`with_noncombat`).
         if bool(config.noncombat_log_barrier_coef) != ("noncombat" in t):
             raise ValueError("noncombat_rows_must_match_noncombat_log_barrier_coef")
+        if bool(config.ema_kl_coef) != (ema_model is not None):
+            raise ValueError("ema_model_must_match_ema_kl_coef")
         multi = minibatch.policy_rows
         if learn_rows is not None:
             if len(learn_rows) != len(t["targets"]):
@@ -585,7 +663,7 @@ def prepared_update(
             if len(explore_rows) != len(t["targets"]):
                 raise ValueError("explore_rows_must_cover_the_minibatch")
             t = {**t, "explore_mask": torch.tensor(explore_rows, dtype=torch.bool).to(device)}
-        totals = t["targets"].new_zeros(8)
+        totals = t["targets"].new_zeros(_TOTALS_COUNT)
         # Value/HP head sums (learning_diagnostics); never part of the loss or decision.
         value_sums = t["targets"].new_zeros(learning_diagnostics.SIZE)
         # Per cell (`value_cells`, diagnostics steps): the same sums split by cell, then
@@ -612,6 +690,9 @@ def prepared_update(
         dynamic_valid = torch.ones((), device=device, dtype=torch.bool)
         score_rows: list[torch.Tensor] = []  # readout: row score mean, max |score| (#632)
         barrier_rows: list[torch.Tensor] = []  # readout: noncombat barrier rows (beta > 0)
+        extra_totals = t["targets"].new_zeros(_EXTRA_TOTALS_COUNT)
+        catalog_rows: list[torch.Tensor] = []  # readout: policy catalog K, min_p, top_p>0.99
+        combat_catalog_rows: list[torch.Tensor] = []  # readout: combat split when noncombat flag present
         read_rows: list[torch.Tensor] = []  # diagnostics steps: per row mean |action + read|
         head_inputs: list[torch.Tensor] | None = None
         if diagnostics:
@@ -658,6 +739,26 @@ def prepared_update(
                 # (`with_value_config`); heads without the input never see it.
                 value_input = ({"value_config": t["value_config"][offset:offset + len(group.rows)]}
                                if "value_config" in t else {})
+                # Forward KL-to-EMA: run eager no_grad EMA forward BEFORE theta's autograd
+                # graph so EMA activations are freed prior to theta forward (no VRAM overlap).
+                ema_logp_group: torch.Tensor | None = None
+                if ema_model is not None:
+                    with torch.no_grad():
+                        ema_scores, _, _ = (
+                            ema_model.forward_prepared_rl4(
+                                group, compile_rows=False,
+                                kernels=performance.prepared_kernels, **value_input)
+                            if rows_forward else ema_model.forward_prepared_rl4(group, **value_input))
+                        ema_scores = F.pad(
+                            ema_scores, (0, t["old_probabilities"].shape[1] - ema_scores.shape[1]),
+                            value=-torch.inf if group.policy else 0)
+                        g_valid = t["catalog_valid"][offset:offset + len(group.rows)]
+                        g_has = g_valid.any(-1, keepdim=True)
+                        ema_safe = torch.where(
+                            g_has, ema_scores.float().masked_fill(~g_valid, -torch.inf),
+                            torch.zeros_like(ema_scores, dtype=torch.float32))
+                        ema_logp_group = ema_safe.log_softmax(-1)
+                        del ema_scores, ema_safe
                 scores, logits, hp = (
                     model.forward_prepared_rl4(group, compile_rows=compile_rows,
                                                kernels=performance.prepared_kernels,
@@ -671,9 +772,13 @@ def prepared_update(
                                  for key, value in t.items() if not key.endswith("_indices")}
                 offset += rows
                 phase = time.perf_counter()
+                group_extra: list[torch.Tensor] = []
                 loss, partial, components, valid = batched_segment_loss(
                     scores, logits, hp, group_tensors, clip=config.clip,
-                    entropy_coef=config.entropy_coef, value_coef=config.value_coef,
+                    clip_high=config.clip_high,
+                    entropy_coef=config.entropy_coef,
+                    entropy_normalization=config.entropy_normalization,
+                    value_coef=config.value_coef,
                     policy_coef=config.policy_coef,
                     terminal_coef=config.terminal_coef, hp_coef=config.hp_coef,
                     multi=multi, td_rows=minibatch.td_rows,
@@ -683,8 +788,16 @@ def prepared_update(
                     logit_mean_penalty_coef=config.logit_mean_penalty_coef,
                     score_rows=score_rows,
                     noncombat_log_barrier_coef=config.noncombat_log_barrier_coef,
-                    barrier_rows=barrier_rows, observed_rows=learn_rows is not None)
+                    barrier_rows=barrier_rows,
+                    ema_kl_coef=config.ema_kl_coef,
+                    ema_logp=ema_logp_group,
+                    extra_totals=group_extra,
+                    catalog_rows=catalog_rows,
+                    combat_catalog_rows=combat_catalog_rows,
+                    observed_rows=learn_rows is not None)
                 totals = totals + partial.detach()
+                extra_totals = extra_totals + group_extra[0]
+                del ema_logp_group, group_extra
                 dynamic_valid = dynamic_valid & valid
                 if head_inputs:
                     read_norms = torch.cat(head_inputs)
@@ -736,31 +849,50 @@ def prepared_update(
                 # totals, so clip, KL stop and Adam make one identical decision.
                 # The value sums ride in the same all-reduce as the totals.
                 cells = torch.cat((cell_sums, cross_sums))
-                joined, dynamic_valid = gradient_sync(
-                    model, torch.cat((totals, value_sums, cells) if scope is None
-                                     else (totals, value_sums, cells, scope)), dynamic_valid)
-                totals, value_sums = joined[:8], joined[8:8 + learning_diagnostics.SIZE]
-                end = 8 + learning_diagnostics.SIZE + cells.numel()
-                cell_sums = joined[8 + learning_diagnostics.SIZE:end - cross_sums.numel()]
-                cross_sums = joined[end - cross_sums.numel():end]
+                parts_to_sync = [totals, value_sums, cells]
+                if config.ema_kl_coef:
+                    parts_to_sync.append(extra_totals[4:5])
                 if scope is not None:
-                    scope = joined[end:]
+                    parts_to_sync.append(scope)
+                joined, dynamic_valid = gradient_sync(
+                    model, torch.cat(parts_to_sync), dynamic_valid)
+                totals, value_sums = (joined[:_TOTALS_COUNT],
+                                      joined[_TOTALS_COUNT:_TOTALS_COUNT + learning_diagnostics.SIZE])
+                end = _TOTALS_COUNT + learning_diagnostics.SIZE + cells.numel()
+                cell_sums = joined[_TOTALS_COUNT + learning_diagnostics.SIZE:end - cross_sums.numel()]
+                cross_sums = joined[end - cross_sums.numel():end]
+                cursor = end
+                if config.ema_kl_coef:
+                    extra_totals = torch.cat((extra_totals[:4], joined[cursor:cursor + 1]))
+                    cursor += 1
+                if scope is not None:
+                    scope = joined[cursor:]
                 phases["gradient_sync"] = time.perf_counter() - phase
                 phase = time.perf_counter()
             diagnostic_values = diagnostic.result(totals) if diagnostic is not None else None
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
             valid = (dynamic_valid & torch.isfinite(norm)
-                     & torch.isfinite(totals[[0, 1, 2, 3, 4, 6, 7]]).all())
+                     & torch.isfinite(totals[[0, 1, 2, 3, 4, 6, 7]]).all()
+                     & (torch.isfinite(extra_totals[4]) if config.ema_kl_coef
+                        else torch.ones((), device=device, dtype=torch.bool)))
             decision = torch.cat((totals.detach().float(), norm.detach().float()[None],
                                   valid.float()[None]))
             if diagnostic_values is not None:
                 decision = torch.cat((decision, diagnostic_values))
+            extra_at = decision.numel()
+            decision = torch.cat((decision, extra_totals.detach().float()))
             # Readout (#632): p50/p90 of this rank's policy rows' score mean and max |score|
             # (NaN without one); in the one pre-step transfer, before the parts read from
             # the end.
             score_at = decision.numel()
             decision = torch.cat((decision, _score_quantiles(score_rows, read_rows,
                                                              decision)))
+            catalog_at = decision.numel()
+            decision = torch.cat((decision, _catalog_readout(catalog_rows, decision)))
+            combat_catalog_at = decision.numel()
+            has_combat_catalog = "noncombat" in t
+            if has_combat_catalog:
+                decision = torch.cat((decision, _catalog_readout(combat_catalog_rows, decision)))
             barrier_at = decision.numel()
             if config.noncombat_log_barrier_coef:  # readout, rank-local like the scores
                 decision = torch.cat((decision, _barrier_readout(barrier_rows, decision)))
@@ -777,7 +909,7 @@ def prepared_update(
             row_values, measured = measured[decision_size:], measured[:decision_size]
             phases["norm_and_decision"] += time.perf_counter() - phase
             phase = time.perf_counter()
-            if not measured[9]:
+            if not measured[_TOTALS_COUNT + 1]:
                 optimizer.zero_grad(set_to_none=True)
                 raise ValueError("non_finite_prepared_outputs_loss_or_gradient")
             basis = None
@@ -796,6 +928,7 @@ def prepared_update(
             else:
                 optimizer.step()
             phases["optimizer"] += time.perf_counter() - phase
+        extra_measured = measured[extra_at:extra_at + _EXTRA_TOTALS_COUNT]
         result = {
             "stepped": not stopped,
             "kl_stopped": stopped,
@@ -813,12 +946,17 @@ def prepared_update(
                         "terminal_loss",
                         "hp_loss",
                     ),
-                    measured[:8],
+                    measured[:_TOTALS_COUNT],
                     strict=True,
                 )
             ),
+            "entropy_nats": extra_measured[0],
+            "entropy_normalized": extra_measured[1],
+            "clip_low_fraction": extra_measured[2],
+            "clip_high_fraction": extra_measured[3],
+            **({"ema_kl": extra_measured[4]} if config.ema_kl_coef else {}),
             "acting_kl_infinite": not math.isfinite(measured[5]),
-            "gradient_norm": measured[8],
+            "gradient_norm": measured[_TOTALS_COUNT],
             "terminal_rows": minibatch.terminal_rows,
             "hp_rows": minibatch.hp_rows,
             "value_statistics": learning_diagnostics.statistics_fields(
@@ -833,6 +971,13 @@ def prepared_update(
         result.update(learning_diagnostics.headline(result["value_statistics"]))
         result.update({name: value if math.isfinite(value) else None for name, value in zip(
             SCORE_READOUT, measured[score_at:score_at + len(SCORE_READOUT)], strict=True)})
+        result.update({name: value if math.isfinite(value) else None for name, value in zip(
+            CATALOG_READOUT, measured[catalog_at:catalog_at + len(CATALOG_READOUT)], strict=True)})
+        if has_combat_catalog:
+            result.update({name: value if math.isfinite(value) else None for name, value in zip(
+                COMBAT_CATALOG_READOUT,
+                measured[combat_catalog_at:combat_catalog_at + len(COMBAT_CATALOG_READOUT)],
+                strict=True)})
         if config.noncombat_log_barrier_coef:
             barrier = measured[barrier_at:barrier_at + len(BARRIER_READOUT)]
             result.update({name: value if math.isfinite(value) else None
@@ -888,8 +1033,10 @@ def prepared_update(
                     for i in range(0, len(row_values), width)), strict=True) if value[5] > 0
             ]
         if diagnostic_values is not None:
-            norms = dict(zip(("policy", "td", "terminal", "hp"), measured[10:14], strict=True))
-            aux_norm, dot = measured[14:16]
+            diag_at = _TOTALS_COUNT + 2
+            norms = dict(zip(("policy", "td", "terminal", "hp"),
+                             measured[diag_at:diag_at + 4], strict=True))
+            aux_norm, dot = measured[diag_at + 4:diag_at + 6]
             policy_norm = norms["policy"]
             result["trunk_gradients"] = {
                 "weighted_head_norms": norms,
@@ -1048,6 +1195,12 @@ def rl_update(model: MStd, reference: MStd, optimizer: torch.optim.Optimizer,
         raise BoundaryError("rl_loss", "logit_mean_penalty_needs_prepared_update")
     if config.noncombat_log_barrier_coef:  # the same: prepared_update only
         raise BoundaryError("rl_loss", "noncombat_log_barrier_needs_prepared_update")
+    if config.entropy_normalization != "nats":
+        raise BoundaryError("rl_loss", "entropy_normalization_needs_prepared_update")
+    if config.clip_high:
+        raise BoundaryError("rl_loss", "clip_high_needs_prepared_update")
+    if config.ema_kl_coef:
+        raise BoundaryError("rl_loss", "ema_kl_coef_needs_prepared_update")
     if config.mode == "ppo":
         if performance is not None:
             from .performance import prepare_models

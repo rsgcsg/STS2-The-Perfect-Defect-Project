@@ -575,6 +575,7 @@ def _resume_config(value: dict[str, Any]) -> dict[str, Any]:
         "resume_checkpoint",
         "resume_source",
         "resume_recipe_changes",
+        "resume_from_ema",
         "serve_checkpoint",
         "eval_only",
         "eval_use_ema",
@@ -621,6 +622,12 @@ def _resume_config(value: dict[str, Any]) -> dict[str, Any]:
     # The noncombat barrier and the observation cells (user 2026-11-24): the same reason.
     if value["loss"].get("noncombat_log_barrier_coef", 0.0) == 0:
         value["loss"].pop("noncombat_log_barrier_coef", None)
+    if value["loss"].get("entropy_normalization", "nats") == "nats":
+        value["loss"].pop("entropy_normalization", None)
+    if value["loss"].get("clip_high", 0.0) == 0:
+        value["loss"].pop("clip_high", None)
+    if value["loss"].get("ema_kl_coef", 0.0) == 0:
+        value["loss"].pop("ema_kl_coef", None)
     if not value["segments"].get("observe_arms"):
         value["segments"].pop("observe_arms", None)
     if value.get("performance") is not None:
@@ -729,6 +736,13 @@ class SegmentLearner:
             raise BoundaryError("rl_learner", "explicit_segment_config_without_legacy_objectives")
         if type(config.eval_only) is not bool or type(config.eval_use_ema) is not bool:
             raise ValueError("eval_only_and_eval_use_ema_must_be_bool")
+        if type(config.resume_from_ema) is not bool:
+            raise ValueError("resume_from_ema_must_be_bool")
+        if config.resume_from_ema and (
+            config.is_eval_only or not config.resume_checkpoint
+            or config.resume_recipe_changes is None
+        ):
+            raise ValueError("resume_from_ema_requires_declared_resume_checkpoint")
         if config.eval_use_ema and not config.serve_checkpoint:
             raise ValueError("eval_use_ema_requires_serve_checkpoint")
         if config.is_eval_only and config.resume_checkpoint:
@@ -1039,6 +1053,9 @@ class SegmentLearner:
                 raise ValueError("self_contained_resume_source_config_or_generation_changed")
             self.recipe_changes = recipe_changes.check(
                 declaration, _resume_config(restored.config), _resume_config(asdict(config)))
+        ema_start = bool(restored is not None and config.resume_from_ema and declared)
+        self.resumed_from_ema = ema_start
+        self.warmup_start_updates = 0
         if restored is not None:
             # Caller has stopped the old learner/preparers. This only revokes
             # the old generation's new hot slots, never original CAS/assets.
@@ -1054,7 +1071,12 @@ class SegmentLearner:
             for generation in sorted(discarded_generations):
                 self.exchange.discard_hot_generation(generation)
             self.model = construct_model(restored.construction)
-            self.model.load_state_dict(restored.weights, strict=True)
+            if ema_start:
+                if not restored.ema:
+                    raise ValueError("resume_from_ema_checkpoint_has_no_ema")
+                self.model.load_state_dict(restored.ema, strict=True)
+            else:
+                self.model.load_state_dict(restored.weights, strict=True)
         else:
             self.model = self._start_model()
         # `segments.value_config_input`: a CP without it is upgraded only by a declared
@@ -1093,24 +1115,36 @@ class SegmentLearner:
         if restored is not None:
             if self._optimizer_names() != restored.optimizer_parameter_names:
                 raise ValueError("checkpoint_optimizer_parameter_order_changed")
-            self.optimizer.load_state_dict(restored.optimizer)
-            if added_value_config:
-                # Last in the head group, as a fresh run with the input orders them; Adam
-                # state starts when they first step. EMA starts at their zero value.
-                parameters = dict(self.model.named_parameters())
-                self.optimizer.param_groups[1]["params"].extend(
-                    parameters[name] for name in added_value_config)
-            # load_state_dict restores each group's lr from the CP. A declared change sets
-            # the configured rates (the Adam moments and step counts stay the CP's); the
-            # lr warm-up, if any, still counts the restored update count.
-            self.restored_lr = [group["lr"] for group in self.optimizer.param_groups]
-            if self.recipe_changes is not None:
-                for group, rate in zip(self.optimizer.param_groups,
-                                       (config.lr, settings.head_lr), strict=True):
-                    group["lr"] = rate
-            self.ema = {name: value.to(self.device) for name, value in restored.ema.items()}
-            for name in added_value_config:
-                self.ema[name] = self.model.state_dict()[name].detach().clone()
+            if ema_start:
+                # Fresh Adam state at the new rates; EMA and weights both start at restored.ema.
+                if added_value_config:
+                    parameters = dict(self.model.named_parameters())
+                    self.optimizer.param_groups[1]["params"].extend(
+                        parameters[name] for name in added_value_config)
+                self.restored_lr = [group["lr"] for group in self.optimizer.param_groups]
+                self.ema = {name: value.detach().clone()
+                            for name, value in self.model.state_dict().items()}
+                self.warmup_start_updates = restored.counters.updates
+            else:
+                self.optimizer.load_state_dict(restored.optimizer)
+                if added_value_config:
+                    # Last in the head group, as a fresh run with the input orders them; Adam
+                    # state starts when they first step. EMA starts at their zero value.
+                    parameters = dict(self.model.named_parameters())
+                    self.optimizer.param_groups[1]["params"].extend(
+                        parameters[name] for name in added_value_config)
+                # load_state_dict restores each group's lr from the CP. A declared change sets
+                # the configured rates (the Adam moments and step counts stay the CP's); the
+                # lr warm-up, if any, still counts from warmup_start_updates.
+                self.restored_lr = [group["lr"] for group in self.optimizer.param_groups]
+                if self.recipe_changes is not None:
+                    for group, rate in zip(self.optimizer.param_groups,
+                                           (config.lr, settings.head_lr), strict=True):
+                        group["lr"] = rate
+                self.ema = {name: value.to(self.device) for name, value in restored.ema.items()}
+                for name in added_value_config:
+                    self.ema[name] = self.model.state_dict()[name].detach().clone()
+                self.warmup_start_updates = restored.counters.warmup_start_updates
             counters = restored.counters
             for name, value in (
                 ("updates", counters.updates),
@@ -1125,6 +1159,12 @@ class SegmentLearner:
             self.conversion = restored.conversion
             self.cuda_rng = restored.rng.cuda_rng
             self.rng.setstate(restored.rng.learner_random)
+        self.ema_model: MStd | None = None
+        if config.loss.ema_kl_coef and self.sgd_options is None:
+            self.ema_model = construct_model(self.construction_template)
+            self.ema_model.load_state_dict(self.ema, strict=True)
+            self.ema_model.to(self.device).eval().requires_grad_(False)
+            self.ema = self.ema_model.state_dict()
         self.committed_selection_rng = self.rng.getstate()
         self.input_preparer: BatchPreparer | BinaryBatchPreparer
         preparation_options: dict[str, Any] = dict(
@@ -1369,11 +1409,13 @@ class SegmentLearner:
                 "mu_version": restored.counters.mu_version,
                 "updates": restored.counters.updates, "producer": restored.producer,
                 "recipe_changes": self.recipe_changes,
+                **({"resumed_from_ema": True, "warmup_start_updates": self.warmup_start_updates}
+                   if self.resumed_from_ema else {}),
                 # restored: the CP's group lr; base: this config's (lr, head_lr); applied:
                 # the lr of the next optimizer step (base x the lr warm-up scale, if any).
                 "optimizer_lr": {"restored": self.restored_lr,
                                  "base": [config.lr, settings.head_lr],
-                                 "applied": [rate * (min(1.0, (self.updates + 1)
+                                 "applied": [rate * (min(1.0, (max(0, self.updates - self.warmup_start_updates) + 1)
                                              / settings.lr_warmup_steps)
                                              if settings.lr_warmup_steps else 1.0)
                                              for rate in (config.lr, settings.head_lr)]}}
@@ -1647,6 +1689,8 @@ class SegmentLearner:
                if settings.observe_arms else {}),
             **({"lr_warmup_steps": settings.lr_warmup_steps}
                if settings.lr_warmup_steps else {}),
+            **({"warmup_start_updates": self.warmup_start_updates}
+               if self.warmup_start_updates else {}),
             "ema_decay": settings.ema_decay, "diagnostics_every": settings.diagnostics_every,
             "pinned_bytes": pinned_bytes, "offline_dump": self._offline_dump_init(),
             **({"data_parallel": dict(options.data_parallel)}
@@ -3871,7 +3915,8 @@ class SegmentLearner:
             minibatch = replace(minibatch, terminal_rows=terminal_rows, hp_rows=hp_rows,
                                 tensors={**minibatch.tensors, **minibatch.epoch_auxiliary[epoch]})
         warmup_learning_rates(self.optimizer, (self.config.lr, self.settings.head_lr),
-                              self.updates, self.settings.lr_warmup_steps)
+                              self.updates, self.settings.lr_warmup_steps,
+                              start_updates=self.warmup_start_updates)
         configs = (batch_value_configs(batch.metadata, batch.request)
                    if self.model.rl4_heads.has_value_config else None)
         if configs is not None:  # segments.value_config_input
@@ -3902,6 +3947,7 @@ class SegmentLearner:
                           if self.config.loss.explore_ratio_floor else None),
             value_cells=self._dataset_cells(batch, configs),
             learn_rows=minibatch_learn_rows(minibatch, learning) if observing else None,
+            ema_model=self.ema_model,
         )
         if index == 0 and active["epoch"] == 0:  # once per dataset, before its normalization
             result["advantage_raw"] = advantage_fields(self.device_batch.normalization)
@@ -4305,7 +4351,7 @@ class SegmentLearner:
             del configuration["resume_recipe_changes"]
         if configuration["serve_checkpoint"] is None:  # the same: training CPs unchanged
             del configuration["serve_checkpoint"]
-        for key in ("eval_only", "eval_use_ema"):
+        for key in ("eval_only", "eval_use_ema", "resume_from_ema"):
             if not configuration[key]:
                 del configuration[key]
         if configuration["operating_budget"] is not None:
@@ -4323,6 +4369,7 @@ class SegmentLearner:
             self.first_use_multi,
             self.version,
             self.published_updates,
+            self.warmup_start_updates,
         )
         python_rng = random.getstate()
         selection_rng = (self.committed_selection_rng if self.wal is not None

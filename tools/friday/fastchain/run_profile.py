@@ -220,7 +220,8 @@ SAVE_STARTS_KEYS = frozenset({"share", "random_saves", "act_weights", "died_late
 SAVE_STARTS_OPTIONAL_CHECKS: dict[str, Callable[[Any], str | None]] = {
     "act_floor": _num(0, 1 / 3), "act_target": _choice("fixed", "greedy_cell"),
     "act_target_min_games": _int(1, 10**6), "act_target_read_seconds": _num(1, 3600),
-    "greedy_saves": _bool, "greedy_save_share": _num(0, 1), "greedy_import_seconds": _num(1, 3600)}
+    "greedy_saves": _bool, "greedy_save_share": _num(0, 1), "greedy_import_seconds": _num(1, 3600),
+    "problem_act_mode": _choice("target", "natural"), "greedy_problem_share": _num(0, 1)}
 SAVE_STARTS_OPTIONAL = frozenset(SAVE_STARTS_OPTIONAL_CHECKS)
 
 
@@ -323,15 +324,16 @@ def cross_problems(values: dict[str, Any]) -> list[str]:
         out.append("sgd_gc_refreeze_objects other than 200000 needs sgd_gc_freeze")
     saves = values["save_starts"]
     if saves.get("act_target", "fixed") != "fixed" or saves.get("greedy_saves") \
-            or saves.get("greedy_save_share"):
+            or saves.get("greedy_save_share") or saves.get("greedy_problem_share"):
         if not saves["share"] or not any(spec.get("new_runs_only") is True
                                          for spec in values["exploration_ladder"].values()):
             out.append("save_starts act_target greedy_cell / greedy_saves / greedy_save_share "
                        "need save_starts.share > 0 and an exploration arm with new_runs_only "
                        "(the greedy cell, tickets.mjs)")
-        if saves.get("greedy_save_share") and not saves.get("greedy_saves"):
-            out.append("save_starts.greedy_save_share > 0 needs greedy_saves = true (no greedy "
-                       "save would exist to draw)")
+        if (saves.get("greedy_save_share") or saves.get("greedy_problem_share")) \
+                and not saves.get("greedy_saves"):
+            out.append("save_starts.greedy_save_share / greedy_problem_share > 0 needs "
+                       "greedy_saves = true (no greedy save would exist to draw)")
     if values["kl_stop_scope"] == "control":
         control = values["exploration_ladder"].get("control")
         if not control or not control["share"]:
@@ -371,6 +373,11 @@ def cross_problems(values: dict[str, Any]) -> list[str]:
         out.append("exploration_ladder: every arm has learn_policy = false (no policy rows)")
     if values.get("eval_use_ema") and not values["eval_only"]:
         out.append("eval_use_ema needs eval_only = true")
+    if values.get("resume_from_ema"):
+        if values["eval_only"]:
+            out.append("resume_from_ema cannot be combined with eval_only = true")
+        elif not values["declared_changes"]:
+            out.append("resume_from_ema needs declared_changes naming the starting CP")
     low = values["sampling_temperature_min"]
     for arm, spec in sorted(values["exploration_ladder"].items()):
         greedy = [name for name in ("combat", "noncombat")
@@ -551,6 +558,8 @@ KNOBS: dict[str, Callable[[Any], str | None]] = {
     "score_head_fp32": _bool,
     # RL5-METHODS C: declared recipe changes at a continuation from a CP (learner_config)
     "declared_changes": _declared_changes,
+    # WSD cooling warm-start from the declared CP's EMA weights (fresh Adam + anchored warmup)
+    "resume_from_ema": _bool,
     "service_window_ms": _num(0),
     "service_compile": _bool,
     "service_prepare_workers": _int(1, 64),

@@ -42,7 +42,9 @@ ALLOWED_DRIFT = {
 
 # = stpd.rl.recipe_changes.DECLARABLE (pinned by a test): the only recipe keys a
 # continuation may change; the learner owns the rule and the reason per key.
-DECLARABLE = ("lr", "segments.head_lr", "loss.entropy_coef", "loss.hp_coef",
+DECLARABLE = ("lr", "segments.head_lr", "loss.entropy_coef",
+              "loss.entropy_normalization", "loss.clip_high",
+              "loss.hp_coef",
               "loss.hp_advantage_coef", "loss.hp_advantage_scope", "loss.explore_ratio_floor",
               "segments.target_kl",
               "segments.kl_stop_scope", "segments.value_target", "segments.combat_end_kappa",
@@ -50,6 +52,7 @@ DECLARABLE = ("lr", "segments.head_lr", "loss.entropy_coef", "loss.hp_coef",
               "segments.dataset_rows", "segments.gae_lambda",
               "segments.value_config_input", "loss.arm_policy_update",
               "loss.logit_mean_penalty_coef", "loss.noncombat_log_barrier_coef",
+              "loss.ema_kl_coef",
               "segments.observe_arms")
 # A key missing from a learner config (a CP's or this run's) means this value: the learner's
 # own defaults (SegmentConfig, LossConfig; _resume_config adds the loss pair to older CPs).
@@ -58,7 +61,10 @@ CONFIG_DEFAULTS = {"segments.value_target": "segment", "segments.kl_stop_scope":
                    "loss.hp_advantage_coef": 0.0, "loss.hp_advantage_scope": "combat_ticket",
                    "loss.explore_ratio_floor": 0.0, "segments.value_config_input": False,
                    "loss.arm_policy_update": "normal", "loss.logit_mean_penalty_coef": 0.0,
-                   "loss.noncombat_log_barrier_coef": 0.0, "segments.observe_arms": []}
+                   "loss.noncombat_log_barrier_coef": 0.0,
+                   "loss.ema_kl_coef": 0.0,
+                   "loss.entropy_normalization": "nats", "loss.clip_high": 0.0,
+                   "segments.observe_arms": []}
 MISSING = "<missing>"
 
 
@@ -204,6 +210,7 @@ def build(base: dict[str, Any], knobs: dict[str, Any], run: dict[str, Any]) -> d
     config.pop("resume_source", None)  # only the launcher's explicit CP binding can set it
     config.pop("eval_only", None)
     config.pop("eval_use_ema", None)
+    config.pop("resume_from_ema", None)
     config.update({
         "run": run["run_name"], "deadline_at": None, "operating_budget": None,
         "operating_budget_parent": None, "resume_checkpoint": run["resume_checkpoint"],
@@ -299,6 +306,8 @@ def build(base: dict[str, Any], knobs: dict[str, Any], run: dict[str, Any]) -> d
         config["segments"]["warmup_artifact_id"] = None
         config["segments"]["value_config_input"] = (run["served_config"].get(
             "segments") or {}).get("value_config_input", False)
+    if knobs.get("resume_from_ema") and not knobs.get("eval_only"):
+        config["resume_from_ema"] = True
     # RL5-METHODS C: written only when declared (an older learner refuses the key).
     return apply_declared(config, knobs.get("declared_changes") or {})
 

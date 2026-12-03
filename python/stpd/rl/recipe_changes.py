@@ -29,6 +29,8 @@ DECLARABLE: dict[str, str] = {
           "the group's lr is set to the new value after the optimizer state is loaded",
     "segments.head_lr": "optimizer group 1 (RL4 heads) step size; same as lr",
     "loss.entropy_coef": "loss weight only; no state",
+    "loss.entropy_normalization": "per-row entropy scaling (nats or H/ln(K)); loss only, no state",
+    "loss.clip_high": "upper PPO clip bound (0 = symmetric clip); loss only, no state",
     "loss.hp_coef": "HP-head loss weight only; no state",
     "loss.hp_advantage_coef": "c_hp, applied when fresh segments are read; the old "
                               "generation's rows are discarded",
@@ -55,6 +57,8 @@ DECLARABLE: dict[str, str] = {
     "loss.noncombat_log_barrier_coef": "weight of the noncombat log barrier; loss only, no "
                                        "state (the rows' combat flag is read from fresh "
                                        "segments)",
+    "loss.ema_kl_coef": "weight of forward KL(pi_EMA || pi_theta) cooling brake; loss only, "
+                        "no optimizer state",
     "segments.observe_arms": "which arms' rows skip the policy part of the loss; loss and "
                              "KL-stop membership only, no state",
 }
@@ -70,6 +74,9 @@ RECIPE_DEFAULTS: dict[str, Any] = {
     "loss.arm_policy_update": "normal",
     "loss.logit_mean_penalty_coef": 0.0,
     "loss.noncombat_log_barrier_coef": 0.0,
+    "loss.ema_kl_coef": 0.0,
+    "loss.entropy_normalization": "nats",
+    "loss.clip_high": 0.0,
     "segments.observe_arms": [],
 }
 _MISSING = object()

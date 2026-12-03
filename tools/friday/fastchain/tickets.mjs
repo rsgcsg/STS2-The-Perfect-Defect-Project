@@ -40,7 +40,7 @@ export const SAVE_STARTS_KEYS = ["share", "random_saves", "act_weights", "died_l
 // `act_target_min_games` (30), `act_target_read_seconds` (60), `greedy_saves` (false), `greedy_save_share` (0),
 // `greedy_import_seconds` (60). See "Greedy cell" below.
 export const SAVE_STARTS_OPTIONAL = ["act_floor", "act_target", "act_target_min_games", "act_target_read_seconds", "greedy_saves",
-  "greedy_save_share", "greedy_import_seconds"];
+  "greedy_save_share", "greedy_import_seconds", "problem_act_mode", "greedy_problem_share"];
 const choice = (value, field, options) => (options.includes(value) ? value : fail(field));
 const bool = (value, field) => (typeof value === "boolean" ? value : fail(field));
 
@@ -80,7 +80,14 @@ export function parseSaveStarts(value) {
     // chose, among greedy saves with this probability (0 = off: greedy saves are never imported or drawn).
     greedy_saves: bool(value.greedy_saves ?? false, "greedy_saves"),
     greedy_save_share: num(value.greedy_save_share ?? 0, "greedy_save_share", 0, 1),
-    greedy_import_seconds: num(value.greedy_import_seconds ?? 60, "greedy_import_seconds", 1, 3600)
+    greedy_import_seconds: num(value.greedy_import_seconds ?? 60, "greedy_import_seconds", 1, 3600),
+    // B2 problem-save draw controls (optional; defaults keep prior behaviour byte-identical):
+    // "target" = #pickAct floor-deficit draw; "natural" = proportional to eligible problem-save
+    // counts per act (with act_floor protection), preventing Act-1 floor-deficit starvation of
+    // late-game/final-boss problem saves.
+    problem_act_mode: choice(value.problem_act_mode ?? "target", "problem_act_mode", ["target", "natural"]),
+    // Optional greedy share specifically inside died_later_weight problem draws (null = reuse greedy_save_share).
+    greedy_problem_share: value.greedy_problem_share === undefined ? null : num(value.greedy_problem_share, "greedy_problem_share", 0, 1)
   };
 }
 
@@ -132,7 +139,7 @@ export class SaveTickets {
     this.role = choice(driver.role ?? "pool", "driver.role", SAVE_ROLES);
     const c = this.config;
     this.targetOn = this.role === "pool" && c.act_target === "greedy_cell";
-    this.importOn = this.role === "pool" && c.greedy_save_share > 0;
+    this.importOn = this.role === "pool" && (c.greedy_save_share > 0 || (c.greedy_problem_share ?? 0) > 0);
     if (this.role === "greedy" || this.targetOn || this.importOn) {
       if (typeof driver.greedy_dir !== "string" || !driver.greedy_dir.startsWith("/")) fail("greedy_dir");
       this.statsDir = join(driver.greedy_dir, "stats");
@@ -184,6 +191,7 @@ export class SaveTickets {
     if (this.targetOn) Object.assign(this.counts, { act_target_reads: 0, act_target_read_failed: {} });
     if (this.importOn) Object.assign(this.counts, { greedy_imported: 0, greedy_import_failed: {}, greedy_draws: 0,
       greedy_fallback: 0, ordinary_fallback: 0 });
+    if (c.died_later_weight > 0) Object.assign(this.counts, { problem_draws_by_act: [0, 0, 0] });
     if (this.role === "greedy") Object.assign(this.counts, { greedy_games: 0, greedy_stats_write_failed: 0,
       greedy_exported: 0, greedy_export_bytes: 0, greedy_export_failed: {} });
   }
@@ -256,7 +264,7 @@ export class SaveTickets {
   #eligible(count) {
     if (this.candidate === null) return [];
     const scenario = this.#scenario(), out = [];
-    const greedy = this.config.greedy_save_share > 0;
+    const greedy = this.config.greedy_save_share > 0 || (this.config.greedy_problem_share ?? 0) > 0;
     for (const entry of this.saves.values())
       if (entry.scenario === scenario && !this.paused.has(entry.family) && this.config.uses_per_save - entry.used >= count
           && (greedy || entry.source !== "greedy")) out.push(entry);
@@ -288,21 +296,42 @@ export class SaveTickets {
     return acts[draw(use.map(value => floor + (1 - acts.length * floor) * value / sum), this.random)];
   }
 
-  /** The save of a draw: act (#pickAct), then a floor uniformly among that act's floors, then a save of that floor. */
-  #pick(entries) {
+  /** Natural problem-act draw: proportional to eligible problem-save counts per act, with act_floor protection. */
+  #pickProblemAct(byAct) {
+    const acts = [...byAct.keys()].sort((a, b) => a - b);
+    if (acts.length === 0) return null;
+    const weights = acts.map(act => {
+      let total = 0;
+      for (const saves of byAct.get(act).values()) total += saves.length;
+      return total;
+    });
+    const floor = this.config.act_floor;
+    if (floor === 0) return acts[draw(weights, this.random)];
+    const sum = weights.reduce((total, value) => total + value, 0);
+    return acts[draw(weights.map(value => floor + (1 - acts.length * floor) * value / sum), this.random)];
+  }
+
+  /** The save of a draw: act (#pickAct or #pickProblemAct), then a floor uniformly among that act's floors, then a save of that floor. */
+  #pick(entries, isProblem = false) {
+    const greedyShare = (isProblem && this.config.greedy_problem_share !== null)
+      ? this.config.greedy_problem_share
+      : this.config.greedy_save_share;
+    const pool = greedyShare > 0 ? entries : entries.filter(entry => entry.source !== "greedy");
     const byAct = new Map();
-    for (const entry of entries) {
+    for (const entry of pool) {
       if (!byAct.has(entry.act)) byAct.set(entry.act, new Map());
       const floors = byAct.get(entry.act);
       if (!floors.has(entry.floor)) floors.set(entry.floor, []);
       floors.get(entry.floor).push(entry);
     }
-    const act = this.#pickAct([...byAct.keys()].sort((a, b) => a - b));
+    const act = (isProblem && this.config.problem_act_mode === "natural")
+      ? this.#pickProblemAct(byAct)
+      : this.#pickAct([...byAct.keys()].sort((a, b) => a - b));
     if (act === null) return null;
     let floors = [...byAct.get(act).values()];
-    if (this.config.greedy_save_share > 0) {
+    if (greedyShare > 0) {
       // B4: which kind of save inside the chosen act; none of that kind there = the other kind, counted.
-      const greedy = this.random() < this.config.greedy_save_share;
+      const greedy = this.random() < greedyShare;
       const kept = floors.map(saves => saves.filter(entry => (entry.source === "greedy") === greedy)).filter(saves => saves.length > 0);
       if (kept.length > 0) { floors = kept; if (greedy) this.counts.greedy_draws += 1; }
       else {
@@ -317,13 +346,14 @@ export class SaveTickets {
   /** Claims `count` uses of one drawn save (exclusive claim files; another driver's claim moves on to the next use). */
   #claim(group, count) {
     let entries = this.#eligible(count);
+    let isProblem = false;
     if (this.config.died_later_weight > 0 && this.random() < this.config.died_later_weight) {
       const problems = entries.filter(entry => entry.problem);
-      if (problems.length > 0) { entries = problems; this.counts.died_later_draws += 1; }
+      if (problems.length > 0) { entries = problems; isProblem = true; this.counts.died_later_draws += 1; }
       else this.#count(this.counts.new_run_without_ticket, "no_problem_save_drawn_any");
     }
     while (entries.length > 0) {
-      const entry = this.#pick(entries);
+      const entry = this.#pick(entries, isProblem);
       if (entry === null) return null;
       const tickets = [];
       for (let use = 0; use < this.config.uses_per_save && tickets.length < count; use += 1) {
@@ -341,7 +371,12 @@ export class SaveTickets {
         this.counts.tickets_claimed += 1;
         tickets.push({ ticket, use });
       }
-      if (tickets.length > 0) return { entry, tickets };
+      if (tickets.length > 0) {
+        if (isProblem && Array.isArray(this.counts.problem_draws_by_act) && entry.act >= 1 && entry.act <= 3) {
+          this.counts.problem_draws_by_act[entry.act - 1] += 1;
+        }
+        return { entry, tickets };
+      }
       entries = entries.filter(item => item !== entry);
     }
     return null;

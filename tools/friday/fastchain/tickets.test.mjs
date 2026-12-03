@@ -433,3 +433,46 @@ test("B4: within the drawn act, greedy saves with greedy_save_share; none of the
   pooled(off, "own", [{ act: 2, floor: 20, dir: shared }]);
   for (let n = 0; n < 5; n += 1) { r = n / 5; const plan = off.plan(`w${n}`); assert.equal(plan.entry.act, 2); assert.equal(plan.entry.source, undefined); }
 });
+
+test("B2: problem_act_mode natural draws by eligible problem-save counts (not Act-1 floor deficit) and greedy_problem_share isolates problem draws", () => {
+  const cell = pool();
+  const greedyPool = pool();
+  const greedy = make(greedyPool, { greedy_saves: true }, { id: "g1", role: "greedy", greedy_dir: cell });
+  // 10 greedy Act 3 problem saves vs 1 ordinary Act 1 problem save.
+  for (let i = 0; i < 10; i += 1) {
+    greedyRun(greedy, `g3-${i}`, [realSaved(`g3-${i}`, greedyPool, { floor: 47, act: 3, text: `g3-${i}` })], 48);
+  }
+  const dir = pool();
+  const knob = {
+    share: 1, act_weights: [0.4, 0.3, 0.3], act_floor: 0.1,
+    died_later_weight: 1.0, uses_per_save: 8,
+    greedy_saves: true, greedy_save_share: 0, greedy_problem_share: 0.7,
+    problem_act_mode: "natural",
+  };
+  const tickets = make(dir, knob, { greedy_dir: cell, node_index: 0, node_count: 1 }, { random: lcg(42) });
+  pooled(tickets, "ord1", [{ act: 1, floor: 10, dir }], died(1, 12));
+  // Heavy Act 1 deficit: under "target" mode #pickAct would push ~90% of draws to Act 1.
+  // Under "natural" mode, Act 3 (10 problem saves) must dominate Act 1 (1 problem save).
+  tickets.covered = [0, 500, 500];
+  let act3 = 0, act1 = 0, greedyAct3 = 0;
+  for (let n = 0; n < 30; n += 1) {
+    const plan = tickets.plan(`p-${n}`);
+    if (plan.entry?.act === 3) { act3 += 1; if (plan.entry.source === "greedy") greedyAct3 += 1; }
+    if (plan.entry?.act === 1) act1 += 1;
+  }
+  assert.ok(act3 >= 18, `expected Act 3 to dominate under natural problem_act_mode, got act3=${act3} act1=${act1}`);
+  assert.equal(greedyAct3, act3); // all Act 3 problem saves are greedy
+  assert.deepEqual(tickets.counters().problem_draws_by_act, [act1, 0, act3]);
+
+  // Verify greedy_save_share = 0 with greedy_problem_share > 0 never leaks greedy saves into non-problem draws.
+  const dir2 = pool();
+  const tickets2 = make(dir2, { ...knob, died_later_weight: 0 }, { greedy_dir: cell, node_index: 0, node_count: 1 }, { random: lcg(7) });
+  pooled(tickets2, "ord2", [{ act: 1, floor: 10, dir: dir2 }], died(1, 12));
+  for (let n = 0; n < 5; n += 1) {
+    const plan = tickets2.plan(`np-${n}`);
+    assert.equal(plan.entry.source, undefined);
+  }
+  for (const bad of [{ problem_act_mode: "bad" }, { greedy_problem_share: 1.5 }, { greedy_problem_share: -0.1 }]) {
+    assert.throws(() => parseSaveStarts({ ...KNOB, ...bad }), /save_starts_config/u);
+  }
+});

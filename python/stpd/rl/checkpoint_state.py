@@ -43,6 +43,7 @@ class LearningCounters:
     first_use_multi: int
     mu_version: int
     published_updates: int
+    warmup_start_updates: int = 0
 
 
 @dataclass(frozen=True)
@@ -240,6 +241,8 @@ def encode_state(checkpoint: SelfContainedCheckpoint) -> bytes:
         value = getattr(checkpoint, field.name)
         if is_dataclass(value) and not isinstance(value, type):
             value = {part.name: getattr(value, part.name) for part in fields(value)}
+            if field.name == "counters" and value.get("warmup_start_updates", 0) == 0:
+                value.pop("warmup_start_updates", None)
         state[field.name] = value
     return encode_checkpoint(state)
 
