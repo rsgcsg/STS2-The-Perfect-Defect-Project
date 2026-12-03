@@ -49,6 +49,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+from collections.abc import Sequence
 from typing import Any, NoReturn
 
 import numpy as np
@@ -103,6 +104,27 @@ def _plan(reductions: dict[str, list[list[int]]]) -> list[str]:
     return names
 
 
+def encode_row_arrays(arrays: dict[str, np.ndarray], buckets: dict[str, list[list[int]]],
+                      choices: Sequence[str], entity_count: int, text_width: int) -> bytes:
+    """Serialize validated NumPy arrays to canonical `stpd/rows-v2-row-1` bytes."""
+    body, table = [], []
+    for name in _plan(buckets):
+        array = arrays[name].reshape(-1)
+        code = "f4" if name in FLOAT_ARRAYS else _int_code(array)
+        raw = array.astype(_DTYPES[code], copy=False).tobytes()
+        table.append([name, code, int(array.size)])
+        body.append(raw + b"\0" * _pad(len(raw)))
+    header = json.dumps({"arrays": table, "choices": list(choices),
+                         "entity_count": entity_count, "format": FORMAT,
+                         "reductions": buckets, "text_width": text_width},
+                        sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    row = b"".join([MAGIC, struct.pack("<I", len(header)), header,
+                    b"\0" * _pad(12 + len(header)), *body])
+    if len(row) > MAX_ROW_BYTES:
+        _reject("row_size_limit")
+    return row
+
+
 def encode_row(frame: TensorFrame) -> bytes:
     """Serialize one CPU TensorFrame; the exact inverse of `decode_row`."""
     tensors = frame.tensors
@@ -143,22 +165,7 @@ def encode_row(frame: TensorFrame) -> bytes:
         if reduction.inverse.dtype != torch.long or reduction.inverse.ndim != 1:
             _reject("frame_reduction_structure")
         arrays[f"{name}.inverse"] = reduction.inverse.numpy()
-    body, table = [], []
-    for name in _plan(buckets):
-        array = arrays[name].reshape(-1)
-        code = "f4" if name in FLOAT_ARRAYS else _int_code(array)
-        raw = array.astype(_DTYPES[code], copy=False).tobytes()
-        table.append([name, code, int(array.size)])
-        body.append(raw + b"\0" * _pad(len(raw)))
-    header = json.dumps({"arrays": table, "choices": list(frame.choices),
-                         "entity_count": frame.entity_count, "format": FORMAT,
-                         "reductions": buckets, "text_width": int(ids.shape[1])},
-                        sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
-    row = b"".join([MAGIC, struct.pack("<I", len(header)), header,
-                    b"\0" * _pad(12 + len(header)), *body])
-    if len(row) > MAX_ROW_BYTES:
-        _reject("row_size_limit")
-    return row
+    return encode_row_arrays(arrays, buckets, frame.choices, frame.entity_count, int(ids.shape[1]))
 
 
 def _header(raw: bytes) -> tuple[dict[str, Any], int]:

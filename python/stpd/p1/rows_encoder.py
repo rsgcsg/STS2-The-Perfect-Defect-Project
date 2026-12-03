@@ -59,7 +59,7 @@ from .input import is_v2_encoding, public_field_path, signed_log, validate_input
 from .input_identity import identity_paths
 from .input_order import unordered_domains
 from .rows_encoder_wire import FORMAT as ROW_FORMAT
-from .rows_encoder_wire import encode_row
+from .rows_encoder_wire import REDUCTION_ORDER, encode_row, encode_row_arrays
 from .tensor_input import Reduction, TensorFrame
 
 IMPLEMENTATION = "stpd/p1-rows-encoder-cached-1"
@@ -258,18 +258,54 @@ class _Cache:
         self.size = 0
 
 
-def _reduction(counts: np.ndarray, values: np.ndarray) -> Reduction:
-    """tensor_input.reduction over CSR rows: owner i holds the next counts[i] values.
+def _reduction_np(counts: np.ndarray,
+                  values: np.ndarray) -> tuple[list[tuple[int, int, np.ndarray]], np.ndarray]:
+    """tensor_input.reduction over CSR rows in pure NumPy.
 
     Buckets follow the first appearance of each width; owners keep row order
     within a bucket and each bucket concatenates its owners' values in order.
     """
     owners_total = len(counts)
     if owners_total == 0:
-        return Reduction((), torch.zeros(0, dtype=torch.long))
+        return [], np.zeros(0, dtype=_I64)
+    c0 = int(counts[0])
+    if bool((counts == c0).all()):
+        need = c0 * owners_total
+        if c0 and len(values) < need:
+            raise IndexError(f"csr values length {len(values)} < {need}")
+        arr = values[:need] if c0 else np.empty(0, dtype=_I64)
+        return [(c0, owners_total, arr)], np.arange(owners_total, dtype=_I64)
+    max_w = int(counts.max())
+    if max_w <= 256:
+        owners_by_w = np.bincount(counts, minlength=max_w + 1)
+        present = np.flatnonzero(owners_by_w)
+        if len(present) == 2:
+            w0 = c0
+            w1 = int(present[1]) if int(present[0]) == w0 else int(present[0])
+            m0 = counts == w0
+            pairs = [(w0, np.flatnonzero(m0)), (w1, np.flatnonzero(~m0))]
+        else:
+            pairs = [(w, np.flatnonzero(counts == w)) for w in present.tolist()]
+            pairs.sort(key=lambda pair: int(pair[1][0]))
+        starts = np.cumsum(counts) - counts
+        buckets: list[tuple[int, int, np.ndarray]] = []
+        groups: list[np.ndarray] = []
+        for width, idx in pairs:
+            groups.append(idx)
+            if width == 0:
+                arr = np.empty(0, dtype=_I64)
+            elif width == 1:
+                arr = values[starts[idx]]
+            else:
+                arr = values[starts[idx, None] + np.arange(width, dtype=_I64)].reshape(-1)
+            buckets.append((width, len(idx), arr))
+        order = np.concatenate(groups)
+        inverse = np.empty(owners_total, dtype=_I64)
+        inverse[order] = np.arange(owners_total, dtype=_I64)
+        return buckets, inverse
     widths, first = np.unique(counts, return_index=True)
     widths = widths[np.argsort(first, kind="stable")]
-    rank = np.zeros(int(widths.max()) + 1, dtype=_I64)
+    rank = np.zeros(max_w + 1, dtype=_I64)
     rank[widths] = np.arange(len(widths), dtype=_I64)
     owner_rank = rank[counts]
     order = np.argsort(owner_rank, kind="stable")
@@ -281,10 +317,26 @@ def _reduction(counts: np.ndarray, values: np.ndarray) -> Reduction:
     ends = np.cumsum(widths * owners)
     buckets = []
     for width, rows, end in zip(widths.tolist(), owners.tolist(), ends.tolist(), strict=True):
-        buckets.append((width, rows, torch.from_numpy(flat[end - width * rows:end].copy())))
+        buckets.append((width, rows, flat[end - width * rows:end].copy()))
     inverse = np.empty(owners_total, dtype=_I64)
     inverse[order] = np.arange(owners_total, dtype=_I64)
-    return Reduction(tuple(buckets), torch.from_numpy(inverse))
+    return buckets, inverse
+
+
+def _reduction(counts: np.ndarray, values: np.ndarray) -> Reduction:
+    buckets_np, inverse = _reduction_np(counts, values)
+    return Reduction(
+        tuple((width, rows, torch.from_numpy(np.ascontiguousarray(arr, dtype=_I64)))
+              for width, rows, arr in buckets_np),
+        torch.from_numpy(inverse),
+    )
+
+
+def _sort_col0_order(col: np.ndarray) -> np.ndarray | None:
+    """Stable sort order for column 0, or None when already non-decreasing."""
+    if col.size <= 1 or bool((col[:-1] <= col[1:]).all()):
+        return None
+    return np.argsort(col, kind="stable")
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,6 +373,7 @@ class RowsEncoder:
         self._text_ids: dict[str, int] = {}
         self._texts: list[str] = []
         self._tokens: list[tuple[np.ndarray, np.ndarray] | None] = []
+        self._key_json: dict[str, bytes] = {}
         self._verify_every = verify_every
         self._count = 0
         self.identity = {**self._reference.identity,
@@ -347,10 +400,15 @@ class RowsEncoder:
                for choice in observation["catalog"]):
             raise BoundaryError("p1_frame_compiler", "invalid_public_catalog")
         encoder = _Encoder(self, observation)
-        frame = encoder.run()
-        self._check(observation, frame)
+        raw_parts = encoder.run_core()
+        self._count += 1
+        verify = bool(self._verify_every and self._count % self._verify_every == 0)
         bindings = encoder.hashes()
-        row = encode_row(frame)
+        row = encoder.encode_core(raw_parts)
+        if verify:
+            expected = self._reference.compile(observation)
+            if encode_row(expected) != row:
+                raise BoundaryError("p1_rows_encoder", "rows_encoder_reference_mismatch")
         run = observation.get("run")
         floor = ((run or {}).get("content") or {}).get("floor") if isinstance(run, dict) else None
         combat = observation.get("combat")
@@ -367,6 +425,13 @@ class RowsEncoder:
         frame = _Encoder(self, observation).run()
         self._check(observation, frame)
         return frame
+
+    def _check_row(self, observation: dict[str, Any], row: bytes) -> None:
+        self._count += 1
+        if self._verify_every and self._count % self._verify_every == 0:
+            expected = self._reference.compile(observation)
+            if encode_row(expected) != row:
+                raise BoundaryError("p1_rows_encoder", "rows_encoder_reference_mismatch")
 
     def _check(self, observation: dict[str, Any], frame: TensorFrame) -> None:
         self._count += 1
@@ -412,7 +477,7 @@ class _Encoder:
         self._reads: list[tuple[Any, bool]] | None = None
 
     # -- project() ---------------------------------------------------------
-    def run(self) -> TensorFrame:
+    def _project_root(self) -> _Unit:
         observation, spec = self.observation, self.owner._projection
         if (observation.get("profile"), observation.get("revision")) != (
                 spec["profile"], spec["revision"]):
@@ -440,7 +505,51 @@ class _Encoder:
         self.relation = relation
         root = _Builder()
         self._visit(root, observation, "$", 0, None, "$")
-        return self._assemble(root.finish())
+        return root.finish()
+
+    def run(self) -> TensorFrame:
+        return self._assemble(self._project_root())
+
+    def run_core(self) -> tuple[
+        list[tuple[np.ndarray, np.ndarray]], np.ndarray, int,
+        dict[str, np.ndarray],
+        dict[str, tuple[list[tuple[int, int, np.ndarray]], np.ndarray]],
+        tuple[str, ...], int
+    ]:
+        return self._assemble_core(self._project_root())
+
+    def encode_core(self, raw_parts: tuple[
+        list[tuple[np.ndarray, np.ndarray]], np.ndarray, int,
+        dict[str, np.ndarray],
+        dict[str, tuple[list[tuple[int, int, np.ndarray]], np.ndarray]],
+        tuple[str, ...], int
+    ]) -> bytes:
+        token_arrays, lengths, width, node_arrays, reductions, choices, count = raw_parts
+        if len(lengths):
+            text_tokens = np.concatenate([ids for ids, _ in token_arrays])
+            stream = np.concatenate([nums for _, nums in token_arrays])
+            nonzero = np.flatnonzero(stream.view(np.uint32))
+            text_number_values = stream[nonzero]
+        else:
+            text_tokens = np.empty(0, dtype=_I64)
+            nonzero = np.empty(0, dtype=_I64)
+            text_number_values = np.empty(0, dtype=np.float32)
+        arrays: dict[str, np.ndarray] = {
+            "text_tokens": text_tokens,
+            "text_lengths": lengths,
+            "text_number_index": nonzero,
+            "text_number_values": text_number_values,
+            **node_arrays,
+        }
+        buckets: dict[str, list[list[int]]] = {}
+        for name in REDUCTION_ORDER:
+            red_buckets, inverse = reductions[name]
+            buckets[name] = []
+            for i, (w, owners, indices) in enumerate(red_buckets):
+                buckets[name].append([int(w), int(owners)])
+                arrays[f"{name}.{i}"] = indices
+            arrays[f"{name}.inverse"] = inverse
+        return encode_row_arrays(arrays, buckets, choices, count, width)
 
     def _scope(self, source_path: str) -> tuple[Any, ...]:
         """Everything identity_paths(observation)(p) reads for p under source_path.
@@ -584,7 +693,12 @@ class _Encoder:
             b.texts.append((row, fields.get("value", 0), text_id(str(value))))
 
     # -- project() tail, order_frame, compile_frame -------------------------
-    def _assemble(self, root: _Unit) -> TensorFrame:
+    def _assemble_core(self, root: _Unit) -> tuple[
+        list[tuple[np.ndarray, np.ndarray]], np.ndarray, int,
+        dict[str, np.ndarray],
+        dict[str, tuple[list[tuple[int, int, np.ndarray]], np.ndarray]],
+        tuple[str, ...], int
+    ]:
         owner, observation = self.owner, self.observation
         kinds = list(root.kinds)
         kind_idx = list(root.kind_idx)
@@ -620,15 +734,17 @@ class _Encoder:
         targets = [views.get(choice.get("target"), []) for choice in choices]
         # Refs per entity: tree children, then view extensions, then pending views.
         refs = np.concatenate([root.tree, _rows(edges, 2)]) if edges else root.tree
-        ref_order = np.argsort(refs[:, 0], kind="stable")
-        ref_dst = refs[ref_order, 1]
+        ref_order = _sort_col0_order(refs[:, 0])
+        ref_dst = refs[:, 1] if ref_order is None else refs[ref_order, 1]
         ref_counts = np.bincount(refs[:, 0], minlength=count).astype(_I64)
         ref_offsets = np.concatenate([[0], np.cumsum(ref_counts)])
         self._order_positions(kinds, positions, ref_dst, ref_offsets)
 
         # compile_frame: sorted distinct texts, identities/numbers/text by row.
         texts = np.concatenate([root.texts, _rows(extra_texts, 3)]) if extra_texts else root.texts
-        texts = texts[np.argsort(texts[:, 0], kind="stable")]
+        text_order = _sort_col0_order(texts[:, 0])
+        if text_order is not None:
+            texts = texts[text_order]
         interned = np.unique(texts[:, 2])
         strings = owner._texts
         by_text = sorted(range(len(interned)), key=lambda i: strings[interned[i]])
@@ -638,58 +754,80 @@ class _Encoder:
         token_arrays = [owner.tokens(int(interned[i])) for i in by_text]
         lengths = np.array([len(ids) for ids, _ in token_arrays], dtype=_I64)
         width = int(lengths.max()) if len(lengths) else 0
-        text_ids = np.zeros((len(lengths), width), dtype=_I64)
-        text_numbers = np.zeros((len(lengths), width, 1), dtype=np.float32)
-        if len(lengths):
-            real = np.arange(width)[None, :] < lengths[:, None]
-            text_ids[real] = np.concatenate([ids for ids, _ in token_arrays])
-            text_numbers[..., 0][real] = np.concatenate([nums for _, nums in token_arrays])
-        ids = root.ids[np.argsort(root.ids[:, 0], kind="stable")]
-        num_order = np.argsort(root.nums[:, 0], kind="stable")
-        nums = root.nums[num_order]
+        id_order = _sort_col0_order(root.ids[:, 0])
+        ids = root.ids if id_order is None else root.ids[id_order]
+        num_order = _sort_col0_order(root.nums[:, 0])
+        if num_order is None:
+            nums = root.nums
+            num_vals_ordered = root.num_vals
+        else:
+            nums = root.nums[num_order]
+            num_vals_ordered = root.num_vals[num_order]
         missing = nums[:, 2].astype(bool)
         present = ~missing
         present_count = int(present.sum())
         number_index = np.where(present, np.cumsum(present) - 1,
                                 present_count + np.cumsum(missing) - 1).astype(_I64)
 
-        def column(values: np.ndarray) -> torch.Tensor:
-            return torch.from_numpy(np.ascontiguousarray(values, dtype=_I64))
-
-        tensors = {
-            "text_ids": torch.from_numpy(text_ids),
-            "text_numbers": torch.from_numpy(text_numbers),
-            "text_lengths": torch.from_numpy(lengths),
-            "identities": column(ids[:, 1]),
-            "identity_fields": column(ids[:, 2]),
-            "kinds": column(np.array(kind_idx, dtype=_I64)),
-            "positions": column(np.array(positions, dtype=_I64)),
-            "number_fields": column(nums[present, 1]),
-            "missing_fields": column(nums[missing, 1]),
-            "text_fields": column(texts[:, 1]),
-            "text_indices": column(text_index),
-            "actions": column(np.array([owner._encoding.index("actions", c["kind"])
-                                        for c in choices], dtype=_I64).reshape(-1)),
-            "numbers": torch.from_numpy(np.ascontiguousarray(
-                root.num_vals[num_order][present], dtype=np.float32)),
+        node_arrays: dict[str, np.ndarray] = {
+            "identities": np.ascontiguousarray(ids[:, 1], dtype=_I64),
+            "identity_fields": np.ascontiguousarray(ids[:, 2], dtype=_I64),
+            "kinds": np.array(kind_idx, dtype=_I64),
+            "positions": np.array(positions, dtype=_I64),
+            "number_fields": np.ascontiguousarray(nums[present, 1], dtype=_I64),
+            "missing_fields": np.ascontiguousarray(nums[missing, 1], dtype=_I64),
+            "text_fields": np.ascontiguousarray(texts[:, 1], dtype=_I64),
+            "text_indices": np.ascontiguousarray(text_index, dtype=_I64),
+            "actions": np.array([owner._encoding.index("actions", c["kind"])
+                                 for c in choices], dtype=_I64).reshape(-1),
+            "numbers": np.ascontiguousarray(num_vals_ordered[present], dtype=np.float32),
         }
 
         def per_row(rows: np.ndarray) -> np.ndarray:
             return np.bincount(rows, minlength=count).astype(_I64)
 
-        def roles(rows: list[list[int]]) -> Reduction:
-            return _reduction(np.array([len(r) for r in rows], dtype=_I64),
-                              np.array([v for r in rows for v in r], dtype=_I64))
+        def roles(rows: list[list[int]]) -> tuple[list[tuple[int, int, np.ndarray]], np.ndarray]:
+            return _reduction_np(np.array([len(r) for r in rows], dtype=_I64),
+                                 np.array([v for r in rows for v in r], dtype=_I64))
 
         reductions = {
-            "ids": _reduction(per_row(ids[:, 0]), np.arange(len(ids), dtype=_I64)),
-            "numbers": _reduction(per_row(nums[:, 0]), number_index),
-            "text": _reduction(per_row(texts[:, 0]), np.arange(len(texts), dtype=_I64)),
-            "refs": _reduction(ref_counts, ref_dst),
+            "ids": _reduction_np(per_row(ids[:, 0]), np.arange(len(ids), dtype=_I64)),
+            "numbers": _reduction_np(per_row(nums[:, 0]), number_index),
+            "text": _reduction_np(per_row(texts[:, 0]), np.arange(len(texts), dtype=_I64)),
+            "refs": _reduction_np(ref_counts, ref_dst),
             "source": roles(sources),
             "target": roles(targets),
         }
-        return TensorFrame(tensors, reductions, tuple(c["choice_id"] for c in choices), count)
+        return (token_arrays, lengths, width, node_arrays, reductions,
+                tuple(c["choice_id"] for c in choices), count)
+
+    def _assemble_row(self, root: _Unit) -> bytes:
+        return self.encode_core(self._assemble_core(root))
+
+    def _assemble(self, root: _Unit) -> TensorFrame:
+        token_arrays, lengths, width, node_arrays, reductions_np, choices, count = (
+            self._assemble_core(root))
+        text_ids = np.zeros((len(lengths), width), dtype=_I64)
+        text_numbers = np.zeros((len(lengths), width, 1), dtype=np.float32)
+        if len(lengths):
+            real = np.arange(width)[None, :] < lengths[:, None]
+            text_ids[real] = np.concatenate([ids for ids, _ in token_arrays])
+            text_numbers[..., 0][real] = np.concatenate([nums for _, nums in token_arrays])
+        tensors = {
+            "text_ids": torch.from_numpy(text_ids),
+            "text_numbers": torch.from_numpy(text_numbers),
+            "text_lengths": torch.from_numpy(lengths),
+            **{name: torch.from_numpy(arr) for name, arr in node_arrays.items()},
+        }
+        reductions = {
+            name: Reduction(
+                tuple((w, rows, torch.from_numpy(np.ascontiguousarray(arr, dtype=_I64)))
+                      for w, rows, arr in red_buckets),
+                torch.from_numpy(inverse),
+            )
+            for name, (red_buckets, inverse) in reductions_np.items()
+        }
+        return TensorFrame(tensors, reductions, choices, count)
 
     def _order_positions(self, kinds: list[str], positions: list[int], ref_dst: np.ndarray,
                          ref_offsets: np.ndarray) -> None:
@@ -736,6 +874,8 @@ class _Encoder:
             raise BoundaryError("p1_frame_compiler", "invalid_public_catalog")
         parts = []
         catalog = b""
+        key_json = self.owner._key_json
+        cache_keys = self.owner._cache.limit > 0
         try:
             for key in sorted(observation):
                 value = observation[key]
@@ -743,7 +883,12 @@ class _Encoder:
                 encoded = json_bytes(value) if unit is None else self._json(unit, value)
                 if key == "catalog":
                     catalog = encoded
-                parts.append(json_bytes(key) + b":" + encoded)
+                prefix = key_json.get(key)
+                if prefix is None:
+                    prefix = json_bytes(key) + b":"
+                    if cache_keys and len(prefix) <= 128 and len(key_json) < 256:
+                        key_json[key] = prefix
+                parts.append(prefix + encoded)
         except (TypeError, ValueError) as error:
             raise BoundaryError("p1_frame_compiler", "invalid_public_json") from error
         whole = b"{" + b",".join(parts) + b"}"  # json_bytes: sorted keys, compact

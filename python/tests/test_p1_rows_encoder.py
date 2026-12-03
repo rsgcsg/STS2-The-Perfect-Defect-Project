@@ -242,3 +242,17 @@ def test_catalog_binding_errors_match_frame_compiler_encode():
             encoder.encode(json.dumps(observation).encode())
     with pytest.raises(BoundaryError, match="public_observation_and_catalog_required"):
         encoder.encode(b"[1]")
+
+
+def test_surrogate_unicode_and_zero_cache_budget_regressions():
+    vocabulary = public_vocabulary(V2_INPUT_SPEC)
+    encoder = RowsEncoder(vocabulary, cache_bytes=0, verify_every=2)
+    bad = copy.deepcopy(public_state())
+    bad["catalog"][0]["choice_id"] = "\ud800"
+    with pytest.raises(BoundaryError, match="invalid_public_json"):
+        encoder.encode_parsed(bad)
+    assert encoder._count == 1
+    big = copy.deepcopy(public_state())
+    big["x" * 2048] = 0
+    encoder.encode_parsed(big)
+    assert encoder._key_json == {} and encoder.cache_stats["bytes"] == 0
