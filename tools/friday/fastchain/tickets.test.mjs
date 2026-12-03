@@ -438,40 +438,62 @@ test("B2: problem_act_mode natural draws by eligible problem-save counts (not Ac
   const cell = pool();
   const greedyPool = pool();
   const greedy = make(greedyPool, { greedy_saves: true }, { id: "g1", role: "greedy", greedy_dir: cell });
-  // 10 greedy Act 3 problem saves vs 1 ordinary Act 1 problem save.
+  // 10 greedy Act 3 problem saves vs 1 ordinary Act 1 problem save (plenty of uses so Act 1 never exhausts).
   for (let i = 0; i < 10; i += 1) {
     greedyRun(greedy, `g3-${i}`, [realSaved(`g3-${i}`, greedyPool, { floor: 47, act: 3, text: `g3-${i}` })], 48);
   }
-  const dir = pool();
-  const knob = {
+  const baseKnob = {
     share: 1, act_weights: [0.4, 0.3, 0.3], act_floor: 0.1,
-    died_later_weight: 1.0, uses_per_save: 8,
+    died_later_weight: 1.0, uses_per_save: 50,
     greedy_saves: true, greedy_save_share: 0, greedy_problem_share: 0.7,
-    problem_act_mode: "natural",
   };
-  const tickets = make(dir, knob, { greedy_dir: cell, node_index: 0, node_count: 1 }, { random: lcg(42) });
-  pooled(tickets, "ord1", [{ act: 1, floor: 10, dir }], died(1, 12));
-  // Heavy Act 1 deficit: under "target" mode #pickAct would push ~90% of draws to Act 1.
-  // Under "natural" mode, Act 3 (10 problem saves) must dominate Act 1 (1 problem save).
-  tickets.covered = [0, 500, 500];
-  let act3 = 0, act1 = 0, greedyAct3 = 0;
-  for (let n = 0; n < 30; n += 1) {
-    const plan = tickets.plan(`p-${n}`);
-    if (plan.entry?.act === 3) { act3 += 1; if (plan.entry.source === "greedy") greedyAct3 += 1; }
-    if (plan.entry?.act === 1) act1 += 1;
-  }
-  assert.ok(act3 >= 18, `expected Act 3 to dominate under natural problem_act_mode, got act3=${act3} act1=${act1}`);
-  assert.equal(greedyAct3, act3); // all Act 3 problem saves are greedy
-  assert.deepEqual(tickets.counters().problem_draws_by_act, [act1, 0, act3]);
+  const runMode = mode => {
+    const dir = pool();
+    const t = make(dir, { ...baseKnob, problem_act_mode: mode }, { greedy_dir: cell, node_index: 0, node_count: 1 }, { random: lcg(42) });
+    pooled(t, "ord1", [{ act: 1, floor: 10, dir }], died(1, 12));
+    // Heavy Act 1 deficit: target mode pushes ~90% of draws to Act 1; natural mode follows save counts (10 vs 1).
+    t.covered = [0, 500, 500];
+    let act1 = 0, act3 = 0, greedyAct3 = 0;
+    for (let n = 0; n < 40; n += 1) {
+      const plan = t.plan(`p-${n}`);
+      if (plan.entry?.act === 1) act1 += 1;
+      if (plan.entry?.act === 3) { act3 += 1; if (plan.entry.source === "greedy") greedyAct3 += 1; }
+    }
+    return { act1, act3, greedyAct3, counters: t.counters() };
+  };
+  const target = runMode("target");
+  const natural = runMode("natural");
+  assert.ok(target.act1 >= 30, `expected target mode to starve Act 3 under Act-1 deficit, got act1=${target.act1} act3=${target.act3}`);
+  assert.ok(natural.act3 >= 25, `expected natural mode to follow problem-save counts, got act3=${natural.act3} act1=${natural.act1}`);
+  assert.ok(natural.act3 - target.act3 >= 15, `expected large Act-3 shift from target (${target.act3}) to natural (${natural.act3})`);
+  assert.equal(natural.greedyAct3, natural.act3);
+  assert.deepEqual(natural.counters.problem_draws_by_act, { 1: natural.act1, 2: 0, 3: natural.act3 });
 
   // Verify greedy_save_share = 0 with greedy_problem_share > 0 never leaks greedy saves into non-problem draws.
   const dir2 = pool();
-  const tickets2 = make(dir2, { ...knob, died_later_weight: 0 }, { greedy_dir: cell, node_index: 0, node_count: 1 }, { random: lcg(7) });
+  const tickets2 = make(dir2, { ...baseKnob, problem_act_mode: "natural", died_later_weight: 0 }, { greedy_dir: cell, node_index: 0, node_count: 1 }, { random: lcg(7) });
   pooled(tickets2, "ord2", [{ act: 1, floor: 10, dir: dir2 }], died(1, 12));
   for (let n = 0; n < 5; n += 1) {
     const plan = tickets2.plan(`np-${n}`);
     assert.equal(plan.entry.source, undefined);
   }
+
+  // Verify greedy_save_share > 0 with greedy_problem_share = 0 falls back to ordinary non-problem saves
+  // (never mis-falls back to a fresh game) when the only problem saves are greedy.
+  const dir3 = pool();
+  const tickets3 = make(dir3, {
+    ...baseKnob, act_weights: [1, 0, 0], act_floor: 0,
+    problem_act_mode: "natural", died_later_weight: 1.0,
+    greedy_save_share: 0.5, greedy_problem_share: 0,
+  }, { greedy_dir: cell, node_index: 0, node_count: 1 }, { random: () => 0.9 });
+  pooled(tickets3, "ord-nonprob", [{ act: 1, floor: 10, dir: dir3 }], died(2, 25));
+  const beforeNoProb = tickets3.counters().new_run_without_ticket.no_problem_save_drawn_any || 0;
+  const fallback = tickets3.plan("fb-0");
+  assert.ok(fallback.entry, "expected fallback to draw ordinary non-problem save, not fresh run");
+  assert.equal(fallback.entry.source, undefined);
+  assert.equal(tickets3.counters().died_later_draws, 0);
+  assert.equal(tickets3.counters().new_run_without_ticket.no_problem_save_drawn_any, beforeNoProb + 1);
+
   for (const bad of [{ problem_act_mode: "bad" }, { greedy_problem_share: 1.5 }, { greedy_problem_share: -0.1 }]) {
     assert.throws(() => parseSaveStarts({ ...KNOB, ...bad }), /save_starts_config/u);
   }

@@ -224,7 +224,8 @@ def prepare_models(model: MStd, reference: MStd,
 
 
 @contextmanager
-def prepared_precision(model: MStd, config: PerformanceConfig) -> Iterator[None]:
+def prepared_precision(model: MStd, config: PerformanceConfig, *,
+                       extra_models: tuple[MStd, ...] = ()) -> Iterator[None]:
     """Prepared metadata is already staged; only numerical execution is selected."""
     device = model.ids.weight.device
     if config.precision == "bf16" and (
@@ -233,7 +234,8 @@ def prepared_precision(model: MStd, config: PerformanceConfig) -> Iterator[None]
     if config.tf32 and device.type != "cuda":
         raise BoundaryError("rl_performance", "tf32_requires_cuda")
     old_tf32 = torch.backends.cuda.matmul.allow_tf32 if device.type == "cuda" else None
-    old_score_head = model.score_head_fp32
+    models = (model, *extra_models)
+    old_score_heads = [m.score_head_fp32 for m in models]
     try:
         if old_tf32 is not None:
             # `score_head_fp32` means strict FP32, as the inference service (TF32 off), so
@@ -241,12 +243,14 @@ def prepared_precision(model: MStd, config: PerformanceConfig) -> Iterator[None]
             # BF16 autocast every other matmul is BF16 and does not read this flag; under
             # precision "fp32" this also makes the rest of the forward strict FP32.
             torch.backends.cuda.matmul.allow_tf32 = config.tf32 and not config.score_head_fp32
-        model.score_head_fp32 = config.score_head_fp32
+        for m in models:
+            m.score_head_fp32 = config.score_head_fp32
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
                             enabled=config.precision == "bf16"):
             yield
     finally:
-        model.score_head_fp32 = old_score_head
+        for m, old_flag in zip(models, old_score_heads, strict=True):
+            m.score_head_fp32 = old_flag
         if old_tf32 is not None:
             torch.backends.cuda.matmul.allow_tf32 = old_tf32
 

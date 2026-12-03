@@ -375,7 +375,10 @@ def batched_segment_loss(
         cell_logp, cell_probability, safe_cell = logp, probability, safe_logp
     action = t["actions"][:, None]
     chosen = cell_logp.gather(1, action)[:, 0]
-    log_ratio = chosen - t["old_probabilities"].gather(1, action)[:, 0].log()
+    row_has_valid = has_valid.squeeze(-1)
+    old_chosen = torch.where(row_has_valid, t["old_probabilities"].gather(1, action)[:, 0],
+                             torch.ones_like(chosen))
+    log_ratio = torch.where(row_has_valid, chosen - old_chosen.log(), torch.zeros_like(chosen))
     ratio = log_ratio.exp()
     advantage = t["advantages"]
     policy_mask = t["policy_mask"] / max(multi, 1)
@@ -716,7 +719,8 @@ def prepared_update(
                 raise ValueError("data_parallel_shard_requires_gradient_sync")
             local_groups = shard_groups([len(g.rows) for g in minibatch.groups], *shard)
         executed: list[Any] = []
-        with lock, prepared_precision(model, performance):
+        with lock, prepared_precision(model, performance,
+                                      extra_models=(ema_model,) if ema_model is not None else ()):
             if rows_forward:
                 from stpd.p1.rows_forward import varlen_supported
 

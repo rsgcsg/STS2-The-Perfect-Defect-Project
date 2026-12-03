@@ -77,6 +77,7 @@ RECIPE_DEFAULTS: dict[str, Any] = {
     "loss.ema_kl_coef": 0.0,
     "loss.entropy_normalization": "nats",
     "loss.clip_high": 0.0,
+    "segments.lr_warmup_steps": 0,
     "segments.observe_arms": [],
 }
 _MISSING = object()
@@ -119,7 +120,8 @@ def _same(a: Any, b: Any) -> bool:
     return a == b and (type(a) is bool) == (type(b) is bool)
 
 
-def validate(declaration: Any) -> dict[str, dict[str, Any]]:
+def validate(declaration: Any, *,
+             extra_allowed: frozenset[str] = frozenset()) -> dict[str, dict[str, Any]]:
     """The declaration's shape and allow-list; returns its changes."""
     if (not isinstance(declaration, dict)
             or set(declaration) != {"checkpoint_artifact_id", "changes"}
@@ -128,8 +130,9 @@ def validate(declaration: Any) -> dict[str, dict[str, Any]]:
             or not isinstance(declaration["changes"], dict) or not declaration["changes"]):
         raise ValueError("declared_recipe_changes_malformed: need checkpoint_artifact_id and "
                          "a non-empty changes table")
+    allowed = set(DECLARABLE) | set(extra_allowed)
     for key, change in declaration["changes"].items():
-        if key not in DECLARABLE:
+        if key not in allowed:
             raise ValueError(f"declared_recipe_change_not_allowed: {key} (allowed: "
                              f"{', '.join(DECLARABLE)})")
         if not isinstance(change, dict) or set(change) != {"old", "new"}:
@@ -137,13 +140,14 @@ def validate(declaration: Any) -> dict[str, dict[str, Any]]:
     return declaration["changes"]
 
 
-def check(declaration: Any, old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+def check(declaration: Any, old: dict[str, Any], new: dict[str, Any], *,
+          extra_allowed: frozenset[str] = frozenset()) -> dict[str, Any]:
     """Accept `new` (this config's resume recipe) over `old` (the CP's) only as declared.
 
     Each declared key: its old value is the CP's, its new value this config's, and the two
     differ. Every other recipe key must be equal. Returns {key: {"old", "new"}}; anything
     else raises ValueError naming the key."""
-    changes = validate(declaration)
+    changes = validate(declaration, extra_allowed=extra_allowed)
     for key, change in changes.items():
         have_old, have_new = lookup(old, key), lookup(new, key)
         if have_old is _MISSING or have_new is _MISSING:

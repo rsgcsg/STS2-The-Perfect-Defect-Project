@@ -176,13 +176,22 @@ def replay(value: dict[str, Any], minibatch: Any, *, device: str = "cpu",
          {"params": list(model.rl4_heads.parameters()), "lr": groups[1]["lr"]}])
     optimizer.load_state_dict(value["optimizer"])
     staged = stage_batch(minibatch, torch.device(device))[0] if device != "cpu" else minibatch
+    loss_cfg = LossConfig(**value["loss"])
+    ema_model = None
+    if loss_cfg.ema_kl_coef:
+        if "ema" not in value:
+            raise BoundaryError("rl_offline_step", "offline_step_missing_ema_for_ema_kl_coef")
+        ema_model = construct_model(ModelConstruction(**construction))
+        ema_model.load_state_dict(value["ema"], strict=True)
+        ema_model = ema_model.to(device).eval().requires_grad_(False)
     result = prepared_update(
-        model, optimizer, staged, config=LossConfig(**value["loss"]),
+        model, optimizer, staged, config=loss_cfg,
         performance=PerformanceConfig(**value["performance"]),
         target_kl=value.get("target_kl", 0.03) if target_kl is None else target_kl,
         diagnostics=value["diagnostics"], collect_policy_rows=False,
         # Observation cells: the dumped attempt's learning rows (absent: every policy row).
-        learn_rows=value.get("learn_rows"))
+        learn_rows=value.get("learn_rows"),
+        ema_model=ema_model)
     return model, optimizer, result
 
 

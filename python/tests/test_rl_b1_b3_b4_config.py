@@ -406,3 +406,172 @@ def test_sgd_process_two_ranks_b1_b3_b4_matches_one_rank(tmp_path, monkeypatch):
         assert right["clip_low_fraction"] + right["clip_high_fraction"] == pytest.approx(
             right["clip_fraction"], abs=1e-6)
     close_tree(cp1.ema, cp2.ema)
+
+
+def test_prepared_precision_syncs_score_head_fp32_to_ema_model():
+    """P0 regression: prepared_precision must set and restore score_head_fp32 on ema_model
+    so BF16 + score_head_fp32 never creates artificial KL between identical weights."""
+    from stpd.rl.performance import prepared_precision
+    from test_rl41_w1 import public_vocabulary
+
+    model = MStd(public_vocabulary(), MStdExecution()).eval()
+    ema_model = MStd(public_vocabulary(), MStdExecution()).eval()
+    ema_model.load_state_dict(model.state_dict(), strict=True)
+    # Give the score head a large bias offset (~1000) where BF16 quantization shifts softmax.
+    with torch.no_grad():
+        model.head[-1].bias.fill_(1024.0)
+        ema_model.head[-1].bias.fill_(1024.0)
+    assert not model.score_head_fp32 and not ema_model.score_head_fp32
+    perf = PerformanceConfig(score_head_fp32=True)
+    x = torch.randn(2, 3, model.head[0].in_features)
+    with prepared_precision(model, perf, extra_models=(ema_model,)):
+        assert model.score_head_fp32 is True
+        assert ema_model.score_head_fp32 is True
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16), torch.no_grad():
+            s_theta = model.score_actions(x).float()
+            s_ema = ema_model.score_actions(x).float()
+        assert torch.equal(s_theta, s_ema)
+    assert not model.score_head_fp32 and not ema_model.score_head_fp32
+
+
+def test_ema_warmstart_allows_lr_warmup_declaration_and_default_cp_omits_new_loss_keys(
+    tmp_path, monkeypatch
+):
+    """P1 #1 & P1 #4: EMA warm-start can declare segments.lr_warmup_steps from a 0-warmup CP;
+    default-recipe CPs omit default B1/B3/B4 loss keys for backward compatibility."""
+    from test_rl_declared_recipe_change import continuation, declaration, read_cp, trained_cp
+    from stpd.rl.segment_learner import SegmentLearner
+
+    config, io, cp_id, cp = trained_cp(tmp_path, monkeypatch, warmup=0)
+    # Default-recipe CP omits the 3 new loss keys.
+    for key in ("entropy_normalization", "clip_high", "ema_kl_coef"):
+        assert key not in cp.config["loss"]
+
+    decl = declaration(
+        cp_id,
+        lr=(config.lr, 1e-4),
+        segments__lr_warmup_steps=(0, 200),
+        loss__ema_kl_coef=(0.0, 0.02),
+    )
+    cooling_cfg = continuation(
+        config, cp_id, generation="g-ema-wu-0", declared=decl,
+        resume_from_ema=True, lr=1e-4,
+        **{"segments.lr_warmup_steps": 200, "loss.ema_kl_coef": 0.02},
+    )
+    owner = SegmentLearner(cooling_cfg, tmp_path / "wu0", io)
+    try:
+        assert owner.resumed_from_ema is True
+        assert owner.warmup_start_updates == 1
+        assert "initialized" in owner.restored_checkpoint["optimizer_lr"]
+        assert owner.restored_checkpoint["optimizer_lr"]["applied"][0] == pytest.approx(1e-4 / 200)
+        (owner.work / "STOP").touch()
+        owner.run()
+        rec2, cp2 = read_cp(owner)
+    finally:
+        owner.close()
+
+    # Auto-resume from cp2 validates the same declaration and keeps lr_warmup_steps=200 locked.
+    auto_cfg = replace(
+        cooling_cfg,
+        resume_checkpoint=rec2["checkpoint_artifact_id"],
+        segments=replace(cooling_cfg.segments, training_generation="g-ema-wu-1"),
+    )
+    owner2 = SegmentLearner(auto_cfg, tmp_path / "wu1", io)
+    try:
+        assert owner2.resumed_from_ema is False
+        assert owner2.warmup_start_updates == 1
+        assert "restored" in owner2.restored_checkpoint["optimizer_lr"]
+    finally:
+        owner2.close()
+
+
+def test_legacy_toml_without_resume_from_ema_loads_cleanly_and_own_arm_all_invalid_row_is_finite(
+    tmp_path
+):
+    """P1 #4 (legacy TOML) & P2 #1 (all-invalid row with arm_sampling)."""
+    import run_profile as rp
+
+    raw_toml = (_FASTCHAIN_DIR / "rl5-fastchain.toml").read_text()
+    # Strip the resume_from_ema block to simulate a parent-commit TOML.
+    stripped = "\n".join(
+        line for line in raw_toml.splitlines()
+        if not line.strip().startswith("resume_from_ema =")
+    )
+    legacy = tmp_path / "legacy.toml"
+    legacy.write_text(stripped)
+    loaded = rp.load_profile(legacy)
+    assert loaded["resume_from_ema"]["value"] is False
+
+    # All-invalid row with arm_sampling (arm_policy_update="own") must stay finite.
+    scores = torch.tensor([[1.0, 2.0, 0.0], [0.5, -0.5, 0.0]], requires_grad=True)
+    logits = torch.zeros(2, 4, requires_grad=True)
+    hp = torch.zeros(2, requires_grad=True)
+    tensors = {
+        "catalog_valid": torch.tensor([[True, True, False], [False, False, False]]),
+        "actions": torch.tensor([0, 0]),
+        "old_probabilities": torch.tensor([[0.5, 0.5, 0.0], [0.0, 0.0, 0.0]]),
+        "advantages": torch.tensor([1.0, 0.0]),
+        "policy_mask": torch.tensor([1.0, 0.0]),
+        "arm_sampling": torch.tensor([[1.5, 0.05], [1.5, 0.05]]),
+        "outcome_valid": torch.ones(2, 4, dtype=torch.bool),
+        "targets": torch.full((2, 4), 0.25),
+        "td_mask": torch.ones(2),
+        "terminal_mask": torch.zeros(2),
+        "hp_targets": torch.zeros(2),
+        "hp_mask": torch.zeros(2),
+    }
+    loss, partial, _, valid = batched_segment_loss(
+        scores, logits, hp, tensors,
+        clip=0.2, entropy_coef=0.0, value_coef=0.2,
+        terminal_coef=0.0, hp_coef=0.0,
+        multi=1, td_rows=2, terminal_rows=0, hp_rows=0,
+    )
+    assert bool(valid) and torch.isfinite(loss) and torch.isfinite(partial).all()
+
+
+def test_offline_step_replay_supports_ema_kl_coef(tmp_path):
+    """P1 #3: offline_step.replay() reloads dumped EMA weights when ema_kl_coef > 0."""
+    from stpd.p1.export import input_spec, runtime_projection
+    from stpd.rl import offline_step
+    from test_rl41_w1 import public_vocabulary, ready, segment
+
+    exec_cfg = MStdExecution(implementation="experimental-packed-v1")
+    model = MStd(public_vocabulary(), exec_cfg).eval()
+    model.enable_rl4_heads(0)
+    ema_model = MStd(public_vocabulary(), exec_cfg).eval()
+    ema_model.enable_rl4_heads(0)
+    ema_model.load_state_dict(model.state_dict(), strict=True)
+    with torch.no_grad():
+        for p in model.head.parameters():
+            p.add_(0.05)
+    opt = torch.optim.AdamW(
+        [{"params": [p for n, p in model.named_parameters() if not n.startswith("rl4_heads.")], "lr": 1e-4},
+         {"params": list(model.rl4_heads.parameters()), "lr": 1e-4}]
+    )
+    mb = ready(model, [segment(model, rows=2, forced=False)]).minibatches[0]
+    value = {
+        "construction": {
+            "vocabulary": model.vocabulary,
+            "architecture": model.architecture,
+            "input_spec": input_spec(model.vocabulary, runtime_projection(model.vocabulary)),
+            "compiler_identity": {},
+            "adapter": {},
+            "numerical": {
+                "model_size": model.model_size,
+                "execution": {"implementation": "experimental-packed-v1",
+                              "microbatch_size": 16,
+                              "scene_attention_area": 67108864,
+                              "text_attention_area": 67108864},
+            },
+            "text_digest": "",
+        },
+        "weights": {k: v.detach().clone() for k, v in model.state_dict().items()},
+        "ema": {k: v.detach().clone() for k, v in ema_model.state_dict().items()},
+        "optimizer": copy.deepcopy(opt.state_dict()),
+        "loss": {"mode": "ppo", "value_coef": 0.2, "entropy_coef": 0.0, "ema_kl_coef": 0.05},
+        "performance": {"deduplicate_text": True},
+        "target_kl": 1.0,
+        "diagnostics": False,
+    }
+    _, _, res = offline_step.replay(value, mb, device="cpu")
+    assert res["stepped"] and res["ema_kl"] > 0.0

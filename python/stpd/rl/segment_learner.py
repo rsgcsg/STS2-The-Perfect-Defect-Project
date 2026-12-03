@@ -1019,8 +1019,9 @@ class SegmentLearner:
         # RL5-METHODS C: a declared recipe change applies only to a restore of exactly the
         # CP it names; any other restore (the new run's own automatic resume) stays exact.
         declaration = config.resume_recipe_changes
+        ema_extra = frozenset({"segments.lr_warmup_steps"}) if config.resume_from_ema else frozenset()
         if declaration is not None:
-            recipe_changes.validate(declaration)
+            recipe_changes.validate(declaration, extra_allowed=ema_extra)
             if not config.resume_checkpoint:
                 raise ValueError("declared_recipe_changes_require_resume_checkpoint")
         declared = (declaration is not None
@@ -1052,7 +1053,8 @@ class SegmentLearner:
             ):
                 raise ValueError("self_contained_resume_source_config_or_generation_changed")
             self.recipe_changes = recipe_changes.check(
-                declaration, _resume_config(restored.config), _resume_config(asdict(config)))
+                declaration, _resume_config(restored.config), _resume_config(asdict(config)),
+                extra_allowed=ema_extra)
         ema_start = bool(restored is not None and config.resume_from_ema and declared)
         self.resumed_from_ema = ema_start
         self.warmup_start_updates = 0
@@ -1411,9 +1413,9 @@ class SegmentLearner:
                 "recipe_changes": self.recipe_changes,
                 **({"resumed_from_ema": True, "warmup_start_updates": self.warmup_start_updates}
                    if self.resumed_from_ema else {}),
-                # restored: the CP's group lr; base: this config's (lr, head_lr); applied:
-                # the lr of the next optimizer step (base x the lr warm-up scale, if any).
-                "optimizer_lr": {"restored": self.restored_lr,
+                # restored: the CP's group lr (initialized on EMA warm-start with fresh Adam);
+                # base: this config's (lr, head_lr); applied: next optimizer step's lr.
+                "optimizer_lr": {("initialized" if self.resumed_from_ema else "restored"): self.restored_lr,
                                  "base": [config.lr, settings.head_lr],
                                  "applied": [rate * (min(1.0, (max(0, self.updates - self.warmup_start_updates) + 1)
                                              / settings.lr_warmup_steps)
@@ -4354,6 +4356,14 @@ class SegmentLearner:
         for key in ("eval_only", "eval_use_ema", "resume_from_ema"):
             if not configuration[key]:
                 del configuration[key]
+        # Omit B1/B3/B4 loss fields at their defaults so default-recipe CPs remain
+        # backward-compatible with older learner versions.
+        if configuration["loss"].get("entropy_normalization") == "nats":
+            del configuration["loss"]["entropy_normalization"]
+        if configuration["loss"].get("clip_high") == 0:
+            del configuration["loss"]["clip_high"]
+        if configuration["loss"].get("ema_kl_coef") == 0:
+            del configuration["loss"]["ema_kl_coef"]
         if configuration["operating_budget"] is not None:
             active = (time.monotonic() - self.active_training_began
                       if self.active_training_began is not None else self.active_training_seconds)

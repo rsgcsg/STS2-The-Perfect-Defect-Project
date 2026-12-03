@@ -64,6 +64,7 @@ CONFIG_DEFAULTS = {"segments.value_target": "segment", "segments.kl_stop_scope":
                    "loss.noncombat_log_barrier_coef": 0.0,
                    "loss.ema_kl_coef": 0.0,
                    "loss.entropy_normalization": "nats", "loss.clip_high": 0.0,
+                   "segments.lr_warmup_steps": 0,
                    "segments.observe_arms": []}
 MISSING = "<missing>"
 
@@ -80,6 +81,16 @@ def declared_knob_problems(knobs: dict[str, Any]) -> list[str]:
             if new != value or type(new) is bool:
                 problems.append(f"declared_changes {key} new {new!r} needs the "
                                 f"{knob} knob at the same value (have {value!r})")
+    if "segments.lr_warmup_steps" in changes:
+        if not knobs.get("resume_from_ema"):
+            problems.append("declared_changes segments.lr_warmup_steps is only allowed "
+                            "with resume_from_ema = true")
+        else:
+            new = changes["segments.lr_warmup_steps"]["new"]
+            value = knobs.get("lr_warmup_steps", 0)
+            if new != value or type(new) is bool:
+                problems.append(f"declared_changes segments.lr_warmup_steps new {new!r} "
+                                f"needs the lr_warmup_steps knob at the same value (have {value!r})")
     return problems
 
 

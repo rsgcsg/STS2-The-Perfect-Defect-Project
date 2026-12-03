@@ -2141,6 +2141,7 @@ class _SgdWorker:
                 "construction": self.offline_dump["construction"],
                 "sgd_execution": self.offline_dump["execution"],
                 "weights": cpu_copy(self.model.state_dict()),
+                **({"ema": cpu_copy(self.ema)} if self.loss.ema_kl_coef else {}),
                 "optimizer": cpu_copy(self.optimizer.state_dict()),
                 "minibatch": offline_step.cpu_tree(batch),
                 "loss": dataclasses.asdict(self.loss),

@@ -279,7 +279,7 @@ def _declared_changes(value: Any) -> str | None:
         return ("{} or { checkpoint = CP id, changes = { key = { old = .., new = .. } } } "
                 "with at least one change")
     for key, change in value["changes"].items():
-        if key not in DECLARABLE:
+        if key not in DECLARABLE and key != "segments.lr_warmup_steps":
             return f"changes key {key!r} not declarable (allowed: {', '.join(DECLARABLE)})"
         lists = key == "segments.observe_arms"  # the one list-valued declarable key
         if (not isinstance(change, dict) or set(change) != {"old", "new"}
@@ -812,6 +812,11 @@ def _raw_knobs(path: Path) -> dict[str, Any]:
     return merged
 
 
+OPTIONAL_KNOB_DEFAULTS: dict[str, Any] = {
+    "resume_from_ema": False,
+}
+
+
 def load_profile(path: Path, overrides: list[str] | None = None) -> dict[str, Any]:
     """Validated profile: {name: {value, default, why, measured[, overridden_from]}}."""
     knobs = _raw_knobs(Path(path))
@@ -819,7 +824,13 @@ def load_profile(path: Path, overrides: list[str] | None = None) -> dict[str, An
     for name in sorted(set(knobs) - set(KNOBS)):
         problems.append(f"{name}: unknown knob")
     for name in sorted(set(KNOBS) - set(knobs)):
-        problems.append(f"{name}: missing")
+        if name in OPTIONAL_KNOB_DEFAULTS:
+            default = OPTIONAL_KNOB_DEFAULTS[name]
+            knobs[name] = {"value": default, "default": default,
+                           "why": "optional knob default (absent in legacy profile)",
+                           "measured": "default"}
+        else:
+            problems.append(f"{name}: missing")
     result: dict[str, Any] = {}
     for name, knob in knobs.items():
         if name not in KNOBS:

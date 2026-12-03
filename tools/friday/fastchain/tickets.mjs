@@ -191,7 +191,7 @@ export class SaveTickets {
     if (this.targetOn) Object.assign(this.counts, { act_target_reads: 0, act_target_read_failed: {} });
     if (this.importOn) Object.assign(this.counts, { greedy_imported: 0, greedy_import_failed: {}, greedy_draws: 0,
       greedy_fallback: 0, ordinary_fallback: 0 });
-    if (c.died_later_weight > 0) Object.assign(this.counts, { problem_draws_by_act: [0, 0, 0] });
+    if (c.died_later_weight > 0) Object.assign(this.counts, { problem_draws_by_act: { 1: 0, 2: 0, 3: 0 } });
     if (this.role === "greedy") Object.assign(this.counts, { greedy_games: 0, greedy_stats_write_failed: 0,
       greedy_exported: 0, greedy_export_bytes: 0, greedy_export_failed: {} });
   }
@@ -311,12 +311,20 @@ export class SaveTickets {
     return acts[draw(weights.map(value => floor + (1 - acts.length * floor) * value / sum), this.random)];
   }
 
-  /** The save of a draw: act (#pickAct or #pickProblemAct), then a floor uniformly among that act's floors, then a save of that floor. */
-  #pick(entries, isProblem = false) {
-    const greedyShare = (isProblem && this.config.greedy_problem_share !== null)
+  #greedyShare(isProblem) {
+    return (isProblem && this.config.greedy_problem_share !== null)
       ? this.config.greedy_problem_share
       : this.config.greedy_save_share;
-    const pool = greedyShare > 0 ? entries : entries.filter(entry => entry.source !== "greedy");
+  }
+
+  #filterBySource(entries, greedyShare) {
+    return greedyShare > 0 ? entries : entries.filter(entry => entry.source !== "greedy");
+  }
+
+  /** The save of a draw: act (#pickAct or #pickProblemAct), then a floor uniformly among that act's floors, then a save of that floor. */
+  #pick(entries, isProblem = false) {
+    const greedyShare = this.#greedyShare(isProblem);
+    const pool = this.#filterBySource(entries, greedyShare);
     const byAct = new Map();
     for (const entry of pool) {
       if (!byAct.has(entry.act)) byAct.set(entry.act, new Map());
@@ -348,7 +356,10 @@ export class SaveTickets {
     let entries = this.#eligible(count);
     let isProblem = false;
     if (this.config.died_later_weight > 0 && this.random() < this.config.died_later_weight) {
-      const problems = entries.filter(entry => entry.problem);
+      const problems = this.#filterBySource(
+        entries.filter(entry => entry.problem),
+        this.#greedyShare(true),
+      );
       if (problems.length > 0) { entries = problems; isProblem = true; this.counts.died_later_draws += 1; }
       else this.#count(this.counts.new_run_without_ticket, "no_problem_save_drawn_any");
     }
@@ -372,8 +383,8 @@ export class SaveTickets {
         tickets.push({ ticket, use });
       }
       if (tickets.length > 0) {
-        if (isProblem && Array.isArray(this.counts.problem_draws_by_act) && entry.act >= 1 && entry.act <= 3) {
-          this.counts.problem_draws_by_act[entry.act - 1] += 1;
+        if (isProblem && this.counts.problem_draws_by_act && entry.act >= 1 && entry.act <= 3) {
+          this.counts.problem_draws_by_act[entry.act] += 1;
         }
         return { entry, tickets };
       }
