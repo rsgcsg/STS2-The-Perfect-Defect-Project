@@ -58,6 +58,7 @@ OPTION_KEYS = frozenset((
     "sgd_data_parallel", "sgd_compile", "sgd_stage_thread", "sgd_prestart",
     "sgd_stage_stream_reuse", "sgd_stage_lean_tree", "sgd_verify_split",
     "sgd_step_probe", "sgd_gc_freeze", "sgd_gc_refreeze_objects",
+    "sgd_async_snapshot",
 ))
 # `sgd_gc_freeze`: freeze again at a dataset boundary once this many unfrozen
 # objects sit in the oldest generation (graphs compiled lazily, caches); default
@@ -137,13 +138,19 @@ class SgdOptions:
     # (graphs compiled later), so that collection stays small.
     gc_freeze: bool = False
     gc_refreeze_objects: int = GC_REFREEZE_OBJECTS
+    # Rank 0 writes each dataset's mu weights file and sends `snapshot` on a
+    # single background thread after synchronously copying theta to CPU, so the
+    # stepping thread (and 2-rank DDP gradient_sync) enters the next prestarted
+    # dataset without waiting for disk/safetensors IO; False keeps inline write.
+    async_snapshot: bool = False
 
     def stage_init(self) -> dict[str, Any]:
         """The SGD child's staging options (part of its init message)."""
         return {"stream_reuse": self.stage_stream_reuse, "lean_tree": self.stage_lean_tree,
                 "verify_split": self.verify_split,
                 "step_probe": self.step_probe, "gc_freeze": self.gc_freeze,
-                "gc_refreeze_objects": self.gc_refreeze_objects}
+                "gc_refreeze_objects": self.gc_refreeze_objects,
+                "async_snapshot": self.async_snapshot}
 
 
 # `prepared_compile` defaults (V3 T6 probes 1458888/1458938): the levered block plus
@@ -233,7 +240,7 @@ def sgd_options(dataplane: dict[str, Any] | None) -> SgdOptions | None:
         raise ValueError("invalid_sgd_prestart")
     flags = {}
     for key in ("sgd_stage_stream_reuse", "sgd_stage_lean_tree", "sgd_verify_split",
-                "sgd_step_probe", "sgd_gc_freeze"):
+                "sgd_step_probe", "sgd_gc_freeze", "sgd_async_snapshot"):
         flags[key] = dataplane.get(key, False)
         if type(flags[key]) is not bool:
             raise ValueError("invalid_" + key)
@@ -262,6 +269,7 @@ def sgd_options(dataplane: dict[str, Any] | None) -> SgdOptions | None:
         step_probe=flags["sgd_step_probe"],
         gc_freeze=flags["sgd_gc_freeze"],
         gc_refreeze_objects=refreeze,
+        async_snapshot=flags["sgd_async_snapshot"],
     )
 
 
@@ -397,6 +405,9 @@ def memory_budget(*, options: SgdOptions, device: str, model_bytes: int,
         items.append(("sgd", "offline_dump", 8 * model_bytes + prepared_bytes // 2, "anonymous",
                       "derived: state 8x model bytes + CPU and encoded copy of one minibatch "
                       "(<= 1/4 of one dataset; prepared_bytes bounds two datasets)"))
+    if options.async_snapshot:
+        items.append(("sgd", "async_snapshot", 2 * model_bytes, "anonymous",
+                      "derived: at most one in-flight CPU snapshot 1x + encoded file 1x model bytes"))
     limit, limit_source = ((options.memory_limit_bytes, "profile_memory_limit_bytes")
                            if options.memory_limit_bytes is not None else _cgroup_limit())
     rows, counted = [], 0
@@ -441,14 +452,17 @@ class _StageConfig:
     step_probe: bool = False
     gc_freeze: bool = False
     gc_refreeze_objects: int = GC_REFREEZE_OBJECTS
+    async_snapshot: bool = False
 
     @classmethod
     def from_init(cls, value: Any) -> _StageConfig:
         if value is None:
             return cls()
-        if not isinstance(value, dict) or set(value) != {
-                "stream_reuse", "lean_tree", "verify_split", "step_probe", "gc_freeze",
-                "gc_refreeze_objects"}:
+        allowed = {
+            "stream_reuse", "lean_tree", "verify_split", "step_probe", "gc_freeze",
+            "gc_refreeze_objects", "async_snapshot",
+        }
+        if not isinstance(value, dict) or not (set(value) <= allowed and allowed - {"async_snapshot"} <= set(value)):
             raise _ChildViolation("sgd_stage_options_changed")
         return cls(**value)
 
@@ -570,6 +584,10 @@ class SgdProcess:
         self.planned: OrderedDict[int, dict[str, Any]] = OrderedDict()
         self.started: int | None = None
         self.staged: dict[int, dict[str, Any]] = {}
+        # `sgd_async_snapshot`: background snapshot writes may interleave with
+        # the next prestarted dataset's steps on the ordered pipe.
+        self.snapshots: deque[dict[str, Any]] = deque()
+        self.steps: deque[dict[str, Any]] = deque()
         self.send_lock = threading.RLock()
         self.step_walls: deque[float] = deque(maxlen=200)
         self.last_update: int | None = None
@@ -722,24 +740,44 @@ class SgdProcess:
                                         if k not in {"protocol", "run", "training_generation"}})
             return dict(message)
 
+    def _finish_expected(self, kind: str, message: dict[str, Any],
+                         binding: dict[str, Any]) -> dict[str, Any]:
+        for key, value in binding.items():
+            if message.get(key) != value:
+                raise self.violation("sgd_message_binding_changed", expected=kind,
+                                     field=key, value=message.get(key), required=value)
+        if kind == "step":
+            self.step_walls.append(message["timing"]["step_wall_seconds"])
+            self.last_update = message["update"]
+        return message
+
     def expect(self, kind: str, *, timeout: float, **binding: Any) -> dict[str, Any]:
+        if self.options.async_snapshot:
+            if kind == "step" and self.steps:
+                return self._finish_expected(kind, self.steps.popleft(), binding)
+            if kind == "snapshot" and self.snapshots:
+                return self._finish_expected(kind, self.snapshots.popleft(), binding)
+            if kind == "state" and self.steps:
+                raise self.violation("sgd_unexpected_message", expected=kind, received="step")
+            if kind == "state" and self.snapshots:
+                raise self.violation("sgd_unexpected_message", expected=kind, received="snapshot")
         deadline = time.monotonic() + timeout
         while True:
             message = self._get(deadline, kind, timeout)
             if message["kind"] == "staged" and kind != "staged":
                 self._staged(message)
                 continue
+            if self.options.async_snapshot:
+                if message["kind"] == "snapshot" and kind in ("step", "staged"):
+                    self.snapshots.append(message)
+                    continue
+                if message["kind"] == "step" and kind == "snapshot":
+                    self.steps.append(message)
+                    continue
             if message["kind"] != kind:
                 raise self.violation("sgd_unexpected_message", expected=kind,
                                      received=message["kind"])
-            for key, value in binding.items():
-                if message.get(key) != value:
-                    raise self.violation("sgd_message_binding_changed", expected=kind,
-                                         field=key, value=message.get(key), required=value)
-            if kind == "step":
-                self.step_walls.append(message["timing"]["step_wall_seconds"])
-                self.last_update = message["update"]
-            return message
+            return self._finish_expected(kind, message, binding)
 
     def _staged(self, message: dict[str, Any]) -> None:
         dataset = message["dataset"]
@@ -754,6 +792,9 @@ class SgdProcess:
             deadline = time.monotonic() + self.options.stall_seconds
             while dataset not in self.staged:
                 message = self._get(deadline, "staged", self.options.stall_seconds)
+                if self.options.async_snapshot and message["kind"] == "snapshot":
+                    self.snapshots.append(message)
+                    continue
                 if message["kind"] != "staged":
                     raise self.violation("sgd_unexpected_message", expected="staged",
                                          received=message["kind"])
@@ -800,11 +841,27 @@ class SgdProcess:
             killed = True
             self.kill()
         self.outbox.put(None)
+        if self.reader is not None and not self.process.is_alive():
+            # Let the reader drain any final `failed` receipt written before exit.
+            self.reader.join(2)
         with suppress(OSError):
             self.connection.close()
         for thread in (self.sender, self.reader):
             if thread is not None:
                 thread.join(5)
+        if self.failure is None:
+            child = None
+            while True:
+                try:
+                    message = self.inbox.get_nowait()
+                except queue.Empty:
+                    break
+                if message is not None and message.get("kind") == "failed":
+                    child = {k: v for k, v in message.items()
+                             if k not in {"protocol", "run", "training_generation"}}
+            if child is not None:
+                self.failure = SgdProcessFailed(
+                    "sgd_process_failed", self._facts(waited_for="shutdown", child=child))
         atexit.unregister(self.kill)
         self.exit = self._facts(shutdown_killed=killed,
                                 failure=self.failure.facts if self.failure else None)
@@ -877,22 +934,25 @@ def _child_main(connection: Any, parent: int) -> None:
     worker = None
     parallel = None
     try:
-        message = connection.recv()
-        if isinstance(message, dict) and isinstance(message.get("root"), str):
-            _register_stacks(Path(message["root"]), "rank0", clean=True)
-        parallel_init = message.get("data_parallel") if isinstance(message, dict) else None
-        if parallel_init is not None:
-            parallel = _DataParallel.leader(message, send, state, followers)
-        _child_validate(message, state)
-        inbox.put(message)
-        threading.Thread(target=receive, name="rl-sgd-receiver", daemon=True).start()
-        message = _child_next(inbox, state, block=True)
-        if message["kind"] != "init":
-            raise _ChildViolation("sgd_init_required_first")
-        worker = _SgdWorker(message, send, state, parallel=parallel)
-        worker.loop(lambda block: _child_next(inbox, state, block=block))
-    except _Shutdown:
-        pass
+        try:
+            message = connection.recv()
+            if isinstance(message, dict) and isinstance(message.get("root"), str):
+                _register_stacks(Path(message["root"]), "rank0", clean=True)
+            parallel_init = message.get("data_parallel") if isinstance(message, dict) else None
+            if parallel_init is not None:
+                parallel = _DataParallel.leader(message, send, state, followers)
+            _child_validate(message, state)
+            inbox.put(message)
+            threading.Thread(target=receive, name="rl-sgd-receiver", daemon=True).start()
+            message = _child_next(inbox, state, block=True)
+            if message["kind"] != "init":
+                raise _ChildViolation("sgd_init_required_first")
+            worker = _SgdWorker(message, send, state, parallel=parallel)
+            worker.loop(lambda block: _child_next(inbox, state, block=block))
+        except _Shutdown:
+            pass
+        if worker is not None:
+            worker.close()
     except BaseException as error:
         from spireagent.local_diagnostics import exception_facts
 
@@ -913,8 +973,6 @@ def _child_main(connection: Any, parent: int) -> None:
         for follower in followers:
             follower.kill()
         os._exit(1)
-    if worker is not None:
-        worker.close()
     state["closing"] = True
     if parallel is not None:
         parallel.close(followers)
@@ -1357,6 +1415,13 @@ class _SgdWorker:
                 initializer=(lambda: torch.cuda.set_device(index))
                 if index is not None else None)
         self.staging_config = _StageConfig.from_init(init.get("stage_options"))
+        self.snapshot_executor: Any = None
+        self.pending_snapshot: Any = None
+        if self.staging_config.async_snapshot and self.rank == 0:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self.snapshot_executor = ThreadPoolExecutor(
+                1, thread_name_prefix="rl-sgd-snapshot")
         self.copy_stream: Any = None  # `stream_reuse`: created on first use
         # `gc_freeze`: facts of the last boundary collection, reported with the
         # next step (the next dataset's first).
@@ -1548,6 +1613,7 @@ class _SgdWorker:
             # Stage-thread results deliver themselves; a staging failure also
             # wakes the inbox, so idling never waits on a staging to finish.
             self.drain_staging(block=False)
+            self._drain_snapshot(block=False)
             self.state["stage"] = "idle"
             # A start the controller authorized during the previous dataset
             # (`sgd_prestart`) runs now, back to back, in message order.
@@ -1772,6 +1838,8 @@ class _SgdWorker:
 
         torch = self.torch
         dataset = start["dataset"]
+        self.mark("idle")
+        waited = time.perf_counter() - self.idle_since
         with self.staged_lock:
             if not self.staged or next(iter(self.staged)) != dataset:
                 raise _ChildViolation("sgd_start_without_staged_plan")
@@ -1802,8 +1870,7 @@ class _SgdWorker:
                  if self.loss.arm_policy_update == "own" else None)
         # value heads per exploration cell (diagnostics only): None without arms
         value_cells = row_cells(device_batch.metadata, device_batch.request, configs)
-        self.mark("idle")
-        waited = time.perf_counter() - self.idle_since
+        self.mark("dataset_prep")
         boundary: float | None = None
         sections: dict[str, dict[str, float]] | None = None
         if self.boundary_marks:  # the sections sum to `boundary_seconds`
@@ -1816,6 +1883,8 @@ class _SgdWorker:
                     sections[key][name] = sections[key].get(name, 0.0) + seconds
         cuda = self.device.type == "cuda"
         probe = _StepProbe(torch, cuda) if self.staging_config.step_probe else None
+        mb_extras: dict[int, dict[str, Any]] = {}
+        extras: dict[str, Any] | None = None
         while True:
             inbox_began = time.perf_counter()
             while (message := next_message(False)) is not None:
@@ -1829,18 +1898,29 @@ class _SgdWorker:
                     raise _ChildViolation("sgd_message_during_dataset_" + str(message["kind"]))
                 self.stage(message)
             self.drain_staging(block=False)
+            self._drain_snapshot(block=False)
             inbox = time.perf_counter() - inbox_began
             batch = device_batch.minibatches[minibatch]
             if batch.epoch_auxiliary:
                 terminal_rows, hp_rows = batch.epoch_auxiliary_counts[epoch]
                 batch = replace(batch, terminal_rows=terminal_rows, hp_rows=hp_rows,
                                 tensors={**batch.tensors, **batch.epoch_auxiliary[epoch]})
-            if configs is not None:  # before the dump, so an offline replay reads them too
-                batch = with_value_config(batch, configs, self.device)
-            if cells is not None:  # the same: the dump and its replay carry the cells
-                batch = with_arm_sampling(batch, cells, self.device)
-            if noncombat is not None:  # the same for the barrier's decision class
-                batch = with_noncombat(batch, noncombat, self.device)
+            if configs is not None or cells is not None or noncombat is not None:
+                extras = mb_extras.get(minibatch)
+                if extras is None:
+                    if configs is not None:  # before the dump, so an offline replay reads them too
+                        batch = with_value_config(batch, configs, self.device)
+                    if cells is not None:  # the same: the dump and its replay carry the cells
+                        batch = with_arm_sampling(batch, cells, self.device)
+                    if noncombat is not None:  # the same for the barrier's decision class
+                        batch = with_noncombat(batch, noncombat, self.device)
+                    mb_extras[minibatch] = {k: batch.tensors[k] for k, cond in (
+                        ("value_config", configs is not None),
+                        ("arm_sampling", cells is not None),
+                        ("noncombat", noncombat is not None),
+                    ) if cond}
+                else:
+                    batch = replace(batch, tensors={**batch.tensors, **extras})
             diagnostics = self.updates % self.diagnostics_every == 0
             learn = minibatch_learn_rows(batch, policy) if self.observe_arms else None
             dumped = None
@@ -1938,7 +2018,7 @@ class _SgdWorker:
                 break
         if probe is not None:
             probe.close()
-        del device_batch, batch
+        del extras, mb_extras, device_batch, batch
         self.datasets += 1
         self.mark("last_step")  # its probe, report and send; the dataset teardown
         if self.parallel is not None:
@@ -1983,6 +2063,12 @@ class _SgdWorker:
         objects = len(gc.get_objects(2))  # survivors only: garbage is never frozen
         refreeze = self.gc_frozen == 0 or objects >= self.staging_config.gc_refreeze_objects
         if refreeze:
+            if getattr(self, "pending_snapshot", None) is not None:
+                # Drain any in-flight async snapshot before gc.freeze() and re-collect
+                # so its safetensors reference cycle is reclaimed instead of frozen.
+                self._drain_snapshot(block=True)
+                collected += gc.collect()
+                objects = len(gc.get_objects(2))
             gc.freeze()
             self.gc_frozen += 1
         self.mark("gc_freeze")
@@ -2079,14 +2165,45 @@ class _SgdWorker:
                 if not value.is_floating_point():
                     self.ema[name].copy_(value)
 
+    def _drain_snapshot(self, *, block: bool = True) -> None:
+        """Reap the background snapshot writer (block=True waits for completion)."""
+        future = self.pending_snapshot
+        if future is None or (not block and not future.done()):
+            return
+        self.pending_snapshot = None
+        future.result()
+
+    def _write_and_send_snapshot(self, updates: int, datasets: int,
+                                 weights: dict[str, Any], capture_seconds: float) -> None:
+        try:
+            began = time.perf_counter()
+            file = write_tree(self.root / f"mu-{updates:09d}.tree",
+                              {"schema": WEIGHTS_SCHEMA, "updates": updates, "weights": weights})
+            self.send("snapshot", updates=updates, datasets=datasets, file=file,
+                      capture_seconds=capture_seconds,
+                      write_seconds=time.perf_counter() - began)
+        except BaseException as error:
+            if self.wake is not None:
+                self.wake(_Raise(error, "snapshot_write"))
+            raise
+
     def snapshot(self) -> None:
         from .checkpoint_state import snapshot_weights
 
         self.state["stage"] = "snapshot"
+        if self.snapshot_executor is not None:
+            self._drain_snapshot(block=True)
+            self.mark("snapshot_drain")
         began = time.perf_counter()
         weights = snapshot_weights(self.model.state_dict())
         captured = time.perf_counter()
         self.mark("snapshot_capture")
+        if self.snapshot_executor is not None:
+            self.pending_snapshot = self.snapshot_executor.submit(
+                self._write_and_send_snapshot, self.updates, self.datasets,
+                weights, captured - began)
+            self.mark("snapshot_submit")
+            return
         file = write_tree(self.root / f"mu-{self.updates:09d}.tree",
                           {"schema": WEIGHTS_SCHEMA, "updates": self.updates, "weights": weights})
         self.mark("snapshot_write")
@@ -2099,6 +2216,7 @@ class _SgdWorker:
 
         torch = self.torch
         self.state["stage"] = "state"
+        self._drain_snapshot(block=True)
         if request["updates"] != self.updates or request["datasets"] != self.datasets:
             raise _ChildViolation("sgd_checkpoint_counters_changed")
         began = time.perf_counter()
@@ -2120,6 +2238,15 @@ class _SgdWorker:
     def close(self) -> None:
         self.state["stage"] = "shutdown"
         self.state.pop("worker", None)  # later plans stay in the inbox, unread
+        snapshot_error: BaseException | None = None
+        if self.snapshot_executor is not None:
+            try:
+                self._drain_snapshot(block=True)
+            except BaseException as error:
+                self.state["stage"] = "snapshot_write"
+                snapshot_error = error
+            finally:
+                self.snapshot_executor.shutdown(wait=True, cancel_futures=False)
         if self.stage_executor is not None:
             self.stage_executor.shutdown(wait=True, cancel_futures=True)
             self.staging.clear()
@@ -2127,3 +2254,5 @@ class _SgdWorker:
         self.pinned.close()
         if self.device.type == "cuda":
             self.torch.cuda.synchronize(self.device)
+        if snapshot_error is not None:
+            raise snapshot_error

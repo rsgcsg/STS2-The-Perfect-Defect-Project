@@ -264,6 +264,15 @@ def learner() -> None:
     dataplane.update(learner_config.sgd_gc_dataplane(K))  # #525, RL5-METHODS F
     if K["sgd_step_probe"]:  # #525: gc seconds/collections per step (diagnostics)
         dataplane["sgd_step_probe"] = True
+    if K["sgd_async_snapshot"]:  # rank 0 writes mu snapshot file on background thread
+        from stpd.rl.sgd_process import sgd_options as _sgd_options
+
+        if not getattr(_sgd_options({"sgd_process": True, "sgd_async_snapshot": True}),
+                       "async_snapshot", False):
+            raise SystemExit(
+                "sgd_async_snapshot=true requires a build whose sgd_process supports it"
+            )
+        dataplane["sgd_async_snapshot"] = True
     if K["shards_adopt_unsharded_checkpoint"]:  # #523 a437612d, first sharded start only
         dataplane["shards_adopt_unsharded_checkpoint"] = True
     if ranks > 1:
@@ -312,7 +321,8 @@ def learner() -> None:
                "sgd_stage_stream_reuse", "sgd_stage_lean_tree", "sgd_verify_split",
                "sgd_verify_threads", "sgd_switch_interval_seconds",
                "shards_adopt_unsharded_checkpoint", "sgd_compile", "sgd_gc_freeze",
-               "sgd_gc_refreeze_objects", "sgd_step_probe", "release_trained_segments",
+               "sgd_gc_refreeze_objects", "sgd_step_probe", "sgd_async_snapshot",
+               "release_trained_segments",
                "local_keep_models", "local_keep_checkpoints")},
            "diagnostics_every": K["diagnostics_every"],
            "remote_prepare": dataplane.get("remote_prepare"),

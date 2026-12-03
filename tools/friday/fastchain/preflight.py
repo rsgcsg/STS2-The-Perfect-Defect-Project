@@ -276,6 +276,8 @@ def required_features(plan: dict[str, Any],
         need["gc_refreeze"] = "sgd_gc_refreeze_objects (RL5-METHODS F)"
     if k["sgd_step_probe"]:
         need["step_probe"] = "sgd_step_probe (#525)"
+    if k["sgd_async_snapshot"]:
+        need["async_snapshot"] = "sgd_async_snapshot (background rank-0 mu snapshot writer)"
     if k["levers"] and k["compile_warmup"]:
         need["compile_warmup"] = "sgd_compile.warmup (WP8)"
     if k["release_trained_segments"]:

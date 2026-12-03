@@ -47,12 +47,14 @@ def test_stage_options_are_explicit_and_default_to_the_earlier_path():
     options = sgd_options(base)
     assert options.stage_init() == {"stream_reuse": False, "lean_tree": False,
                                     "verify_split": False, "step_probe": False,
-                                    "gc_freeze": False, "gc_refreeze_objects": 200_000}
+                                    "gc_freeze": False, "gc_refreeze_objects": 200_000,
+                                    "async_snapshot": False}
     assert _StageConfig.from_init(options.stage_init()) == _StageConfig()
     chosen = sgd_options({**base, **FAST})
     assert chosen.stage_init() == {"stream_reuse": True, "lean_tree": True,
                                    "verify_split": True, "step_probe": True,
-                                   "gc_freeze": True, "gc_refreeze_objects": 200_000}
+                                   "gc_freeze": True, "gc_refreeze_objects": 200_000,
+                                   "async_snapshot": False}
     # `sgd_gc_refreeze_objects`: the re-freeze threshold, default the earlier constant.
     assert GC_REFREEZE_OBJECTS == 200_000
     lower = sgd_options({**base, **FAST, "sgd_gc_refreeze_objects": 25_000})
@@ -342,7 +344,7 @@ def test_two_ranks_with_every_stage_option_match_the_earlier_path(tmp_path, monk
         timing = event["sgd_timing"]
         assert list(timing["boundary_sections"]) == [
             "last_step", "replica_check", "snapshot_capture", "snapshot_write",
-            "snapshot_send", "gc_collect", "gc_freeze", "gc_other", "idle"]
+            "snapshot_send", "gc_collect", "gc_freeze", "gc_other", "idle", "dataset_prep"]
         assert sum(timing["boundary_sections"].values()) == pytest.approx(
             timing["boundary_seconds"], abs=1e-9)
 
@@ -360,7 +362,8 @@ def test_dataset_boundary_sections_sum_to_the_boundary(tmp_path, monkeypatch):
     for timing in firsts:
         wall, cpu = timing["boundary_sections"], timing["boundary_sections_cpu"]
         assert list(wall) == list(cpu) == [
-            "last_step", "snapshot_capture", "snapshot_write", "snapshot_send", "idle"]
+            "last_step", "snapshot_capture", "snapshot_write", "snapshot_send",
+            "idle", "dataset_prep"]
         assert min(wall.values()) >= 0 and min(cpu.values()) >= 0
         assert sum(wall.values()) == pytest.approx(timing["boundary_seconds"], abs=1e-9)
     assert not any("boundary_sections" in e["sgd_timing"] for e in events
@@ -493,3 +496,171 @@ def test_a_stall_records_every_SGD_process_thread_stacks(tmp_path, monkeypatch):
             with contextlib.suppress(OSError):
                 os.kill(follower, signal.SIGKILL)
         owner.close()
+
+
+def test_async_snapshot_single_rank_and_checkpoint_equal_sync(tmp_path, monkeypatch):
+    """`sgd_async_snapshot`: bitwise equal to synchronous snapshots under prestart,
+    gc_freeze and a mid-run checkpoint; boundary sections show snapshot_submit."""
+    from stpd.rl.sgd_process import memory_budget, sgd_options
+    from test_rl_sgd_prestart import assert_same, run
+
+    opts = sgd_options({"sgd_process": True, "sgd_async_snapshot": True})
+    assert opts is not None and opts.async_snapshot is True
+    assert _StageConfig.from_init(opts.stage_init()).async_snapshot is True
+    with pytest.raises(ValueError, match="invalid_sgd_async_snapshot"):
+        sgd_options({"sgd_process": True, "sgd_async_snapshot": "yes"})
+    budget = memory_budget(
+        options=opts, device="cpu", model_bytes=20_000_000,
+        source_bytes=1, prepare_source_bytes=1, prepared_bytes=1, pinned_bytes=1,
+        wal_bytes=1, workers=1,
+        paths={"sources": tmp_path, "arenas": tmp_path, "wal": tmp_path},
+    )
+    assert any(item["item"] == "async_snapshot" and item["bytes"] == 40_000_000
+               for item in budget["items"])
+
+    _deterministic_prestart(monkeypatch)
+    sync_res = run(tmp_path / "sync", monkeypatch, prestart=True, dataplane=FAST,
+                   checkpoint_at=2)
+    async_res = run(tmp_path / "async", monkeypatch, prestart=True,
+                    dataplane={**FAST, "sgd_async_snapshot": True}, checkpoint_at=2)
+    assert async_res["prestarted"] >= 1
+    assert sync_res["captured"] == async_res["captured"]
+    assert_same(sync_res, async_res)
+    firsts = [e["sgd_timing"] for e in async_res["events"]
+              if e["sgd_timing"]["boundary_seconds"] is not None]
+    assert firsts
+    for timing in firsts:
+        sections = timing["boundary_sections"]
+        assert "snapshot_submit" in sections and "snapshot_write" not in sections
+        assert "dataset_prep" in sections and "idle" in sections
+        assert sum(sections.values()) == pytest.approx(timing["boundary_seconds"], abs=1e-9)
+    assert async_res["owner"].sgd.exit["exitcode"] == 0
+
+
+def test_async_snapshot_two_ranks_gloo_with_prestart_match_sync(tmp_path, monkeypatch):
+    from test_rl_sgd_prestart import assert_same, run
+
+    _deterministic_prestart(monkeypatch)
+    sync_res = run(tmp_path / "sync", monkeypatch, prestart=True,
+                   dataplane={**PARALLEL, **FAST})
+    async_res = run(tmp_path / "async", monkeypatch, prestart=True,
+                    dataplane={**PARALLEL, **FAST, "sgd_async_snapshot": True})
+    assert async_res["prestarted"] >= 1
+    assert_same(sync_res, async_res, exact=False)
+    assert async_res["owner"].sgd.exit["exitcode"] == 0
+
+
+def test_async_snapshot_interleaved_step_and_snapshot_ordering(tmp_path):
+    """Under sgd_async_snapshot, a prestarted dataset's step arriving ahead of the
+    previous dataset's snapshot is buffered without violating ordering; checkpoint
+    state still refuses stray buffered messages."""
+    from collections import deque
+    from stpd.rl.sgd_process import SgdOptions, SgdProcess, SgdProcessFailed
+
+    sgd = object.__new__(SgdProcess)
+    sgd.options = SgdOptions(async_snapshot=True)
+    sgd.snapshots = deque()
+    sgd.steps = deque()
+    sgd.step_walls = deque(maxlen=200)
+    sgd.last_update = None
+    sgd.failure = None
+    sgd.planned = {}
+    sgd.staged = {}
+    sgd.process = type("P", (), {"is_alive": lambda self: False, "join": lambda self, *a: None,
+                                 "pid": None, "exitcode": 0})()
+    sgd.received = 0
+    sgd.sent = 0
+    sgd.last_kind = None
+    sgd.run = "r1"
+    sgd.generation = "g1"
+    incoming = deque([
+        {"kind": "step", "dataset": 2, "update": 5, "timing": {"step_wall_seconds": 0.05}},
+        {"kind": "snapshot", "updates": 4, "datasets": 1, "file": {"path": "mu.tree"}},
+    ])
+    sgd._get = lambda deadline, kind, timeout: incoming.popleft()
+    snap = sgd.expect("snapshot", timeout=5.0, updates=4, datasets=1)
+    assert snap["updates"] == 4
+    step = sgd.expect("step", timeout=5.0, dataset=2)
+    assert step["update"] == 5 and sgd.last_update == 5
+
+    # Checkpoint state must refuse stray buffered steps.
+    sgd.steps.append({"kind": "step", "dataset": 3, "update": 6,
+                      "timing": {"step_wall_seconds": 0.05}})
+    with pytest.raises(SgdProcessFailed) as caught:
+        sgd.expect("state", timeout=5.0)
+    assert caught.value.facts["code"] == "sgd_unexpected_message"
+
+
+def test_async_snapshot_writer_failure_surfaces_loudly(tmp_path):
+    """A failing background write_tree wakes the stepping thread and raises on drain."""
+    from concurrent.futures import ThreadPoolExecutor
+    from stpd.rl import sgd_process as sp
+
+    woken = []
+    worker = object.__new__(sp._SgdWorker)
+    worker.root = tmp_path / "does-not-exist-dir" / "nested"
+    worker.wake = woken.append
+    worker.send = lambda *a, **k: None
+    worker.snapshot_executor = ThreadPoolExecutor(1, thread_name_prefix="test-snap")
+    worker.pending_snapshot = None
+    try:
+        worker.pending_snapshot = worker.snapshot_executor.submit(
+            worker._write_and_send_snapshot, 1, 1, {}, 0.001)
+        with pytest.raises(OSError):
+            worker._drain_snapshot(block=True)
+        assert len(woken) == 1 and isinstance(woken[0], sp._Raise)
+        assert woken[0].stage == "snapshot_write"
+    finally:
+        worker.snapshot_executor.shutdown(wait=True)
+
+
+def test_async_snapshot_refreeze_drains_and_close_cleans_up_on_writer_error(tmp_path):
+    """Codex review regressions: (1) a post-first gc refreeze drains any in-flight
+    snapshot before gc.freeze() so its tensors/cycles are never frozen; (2) close()
+    still cleans up stage_executor and pinned buffers before re-raising a writer error."""
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from stpd.rl import sgd_process as sp
+
+    drained = []
+    worker = object.__new__(sp._SgdWorker)
+    worker.state = {}
+    worker.gc_frozen = 1
+    worker.gc_report = None
+    worker.mark = lambda _: None
+    worker.staging_config = _StageConfig(gc_freeze=True, gc_refreeze_objects=1,
+                                         async_snapshot=True)
+    worker.pending_snapshot = object()
+
+    def fake_drain(*, block: bool = True) -> None:
+        drained.append(block)
+        worker.pending_snapshot = None
+
+    worker._drain_snapshot = fake_drain
+    try:
+        gc.unfreeze()
+        sp._SgdWorker.collect_boundary(worker)
+        assert drained == [True] and worker.gc_frozen == 2
+    finally:
+        gc.unfreeze()
+
+    cleaned = []
+    closer = object.__new__(sp._SgdWorker)
+    closer.state = {"stage": "idle", "worker": object()}
+    closer.root = tmp_path / "missing-dir" / "sub"
+    closer.wake = None
+    closer.send = lambda *a, **k: None
+    closer.snapshot_executor = ThreadPoolExecutor(1, thread_name_prefix="test-close-snap")
+    closer.pending_snapshot = closer.snapshot_executor.submit(
+        closer._write_and_send_snapshot, 1, 1, {}, 0.001)
+    closer.stage_executor = SimpleNamespace(
+        shutdown=lambda **kw: cleaned.append(("stage", kw)))
+    closer.staging = {1: "x"}
+    closer.staged = {1: "y"}
+    closer.pinned = SimpleNamespace(close=lambda: cleaned.append(("pinned",)))
+    closer.device = SimpleNamespace(type="cpu")
+    with pytest.raises(OSError):
+        sp._SgdWorker.close(closer)
+    assert ("pinned",) in cleaned and any(item[0] == "stage" for item in cleaned)
+    assert not closer.staging and not closer.staged
+    assert closer.state["stage"] == "snapshot_write"

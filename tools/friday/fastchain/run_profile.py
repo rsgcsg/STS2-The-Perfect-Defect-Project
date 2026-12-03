@@ -514,6 +514,7 @@ KNOBS: dict[str, Callable[[Any], str | None]] = {
     "sgd_gc_freeze": _bool,
     "sgd_gc_refreeze_objects": _int(1),
     "sgd_step_probe": _bool,
+    "sgd_async_snapshot": _bool,
     # remote prepare
     "remote_prepare": _bool,
     "remote_prepare_connections": _int(1, 1024),

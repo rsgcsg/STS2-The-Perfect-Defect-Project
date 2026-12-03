@@ -562,6 +562,7 @@ FEATURES = {
     "gc_freeze": ("python/stpd/rl/sgd_process.py", '"sgd_gc_freeze"'),  # #525 b40d31db
     "gc_refreeze": ("python/stpd/rl/sgd_process.py", '"sgd_gc_refreeze_objects"'),  # F
     "step_probe": ("python/stpd/rl/sgd_process.py", '"sgd_step_probe"'),  # #525
+    "async_snapshot": ("python/stpd/rl/sgd_process.py", '"sgd_async_snapshot"'),
     "compile_warmup": ("python/stpd/rl/sgd_process.py", '"warmup"'),  # WP8 sgd_compile
     "retention": ("python/stpd/rl/fast_release.py", "release_trained_segments"),  # #529
     "local_retention": ("python/stpd/rl/segment_learner.py", '"local_keep_models"'),  # #558
