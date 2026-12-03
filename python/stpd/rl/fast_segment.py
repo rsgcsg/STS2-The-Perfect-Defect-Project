@@ -538,12 +538,24 @@ def encode_segment_columns(header: dict[str, Any], rows: list[bytes], *,
         expected = {flag: applied_of(logical["sampling"], flag) for flag in (False, True)}
     except (KeyError, TypeError) as error:
         raise SegmentFormatError("segment_column_applied") from error
+    _scalar_types = (str, int, float, bool, type(None))
+    flat_expected = {flag: all(type(v) in _scalar_types for v in exp.values())
+                     for flag, exp in expected.items()}
     for row in owned_rows:
-        applied = row["applied"]
-        if type(row["in_combat"]) is not bool or not _same_json(applied,
-                                                                expected[row["in_combat"]]):
+        in_combat = row["in_combat"]
+        if type(in_combat) is not bool:
             _reject("segment_column_applied")
-        row["applied"] = dict(expected[row["in_combat"]])
+        applied = row["applied"]
+        exp = expected[in_combat]
+        if flat_expected[in_combat]:
+            ok = (type(applied) is dict and applied.keys() == exp.keys()
+                  and all(type(applied[k]) is type(v) and applied[k] == v
+                          for k, v in exp.items()))
+        else:
+            ok = _same_json(applied, exp)
+        if not ok:
+            _reject("segment_column_applied")
+        row["applied"] = dict(exp)
         # Checked numbers in [0, 1] (no bools); stored as f8, so the logical header
         # holds the floats the decoder gives back (an int q 1 becomes 1.0).
         row["behavior_q"] = list(map(float, row["behavior_q"]))

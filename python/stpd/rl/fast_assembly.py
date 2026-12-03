@@ -154,6 +154,11 @@ from .reward import episode_reward
 
 OUTCOME_FIELDS = ("status", "reason", "receipt_sha256", "public_facts", "forced_steps",
                   "combat_end", "terminal")
+_PENDING_SCALAR_KEYS = (
+    "request_id", "game_instance_id", "step_index", "consumption_id",
+    "catalog_len", "catalog_sha256", "observation_sha256",
+    "in_combat", "floor", "encounter",
+)
 SINGLE_CHOICE = ("score", "omit")
 TerminalLabeler = Callable[[Mapping[str, Any]], "Mapping[str, Any] | None"]
 MuArchive = Callable[["MuHandoff"], None]
@@ -738,8 +743,13 @@ class FastSegmentAssembler:
         archive (`mu_archive_full`) ends the game's audit from here on: it keeps
         what it archived, plays on as a training game, counted
         (`audit_archive_full`) and logged once; it never fails the game."""
+        if type(row_bytes) is bytes:
+            raw_bytes: Any = row_bytes
+            row_digest: str | None = sha256(row_bytes)
+        else:
+            raw_bytes, row_digest = row_bytes, None
         while True:
-            plan_or_mu = self._begin_row(row, row_bytes)
+            plan_or_mu = self._begin_row(row, raw_bytes, row_digest)
             if isinstance(plan_or_mu, RowPlan):
                 return plan_or_mu
             try:
@@ -768,7 +778,8 @@ class FastSegmentAssembler:
                       flush=True)
                 raise AssemblyError(f"audit_mu_archive_failed:{code}") from error
 
-    def _begin_row(self, row: Mapping[str, Any], row_bytes: bytes) -> RowPlan | MuHandoff:
+    def _begin_row(self, row: Mapping[str, Any], raw_bytes: Any,
+                   row_digest: str | None) -> RowPlan | MuHandoff:
         with self.lock:
             game = self.games.get(str(row.get("game_instance_id")))
             if game is None:
@@ -781,8 +792,9 @@ class FastSegmentAssembler:
             if type(step) is not int or step <= game.last_step:
                 raise AssemblyError("row_step_order")
             payload = row.get("payload") or {}
-            if (sha256(row_bytes) != payload.get("row_sha256")
-                    or len(row_bytes) != payload.get("length")):
+            digest = row_digest if row_digest is not None else sha256(raw_bytes)
+            if (digest != payload.get("row_sha256")
+                    or len(raw_bytes) != payload.get("length")):
                 raise AssemblyError("row_payload_binding")
             if type(row.get("request_id")) is not int or type(row.get("floor")) is not int:
                 raise AssemblyError("invalid_row")
@@ -828,8 +840,14 @@ class FastSegmentAssembler:
             plan = RowPlan(game.game_instance_id, row["request_id"], step, current.segment_id,
                            len(current.rows), current.mu, tail)
             game.inflight = plan
-            game.pending = ({key: _owned(value) for key, value in row.items()},
-                            bytes(row_bytes))
+            pending_row: dict[str, Any] = {"payload": {"row_sha256": digest}}
+            for key in _PENDING_SCALAR_KEYS:
+                if key in row:
+                    value = row[key]
+                    pending_row[key] = value if type(value) in _ATOMIC else _owned(value)
+            if public_hp is not None:
+                pending_row["public_hp"] = {"hp": public_hp["hp"], "max_hp": public_hp["max_hp"]}
+            game.pending = (pending_row, bytes(raw_bytes))
         return plan
 
     def finish_row(self, plan: RowPlan, scored: Mapping[str, Any],
@@ -878,7 +896,8 @@ class FastSegmentAssembler:
         meta.update(payload={"row_sha256": row["payload"]["row_sha256"]},
                     selected_index=scored["selected_index"],
                     behavior_q=list(scored["behavior_q"]), selected_q=scored["selected_q"],
-                    applied={key: _owned(value) for key, value in scored["applied"].items()},
+                    applied={key: value if type(value) in _ATOMIC else _owned(value)
+                             for key, value in scored["applied"].items()},
                     outcome_probabilities=values, outcome=None)
         segment.rows.append(meta)
         game.by_request.setdefault(meta["request_id"], []).append((segment, meta))
@@ -991,8 +1010,12 @@ class FastSegmentAssembler:
             self.counters["outcomes_without_row"] += 1
         else:
             segment, row = target
-            row["outcome"] = {key: _owned(message[key]) for key in OUTCOME_FIELDS
-                              if key in message}
+            outcome: dict[str, Any] = {}
+            for key in OUTCOME_FIELDS:
+                if key in message:
+                    value = message[key]
+                    outcome[key] = value if type(value) in _ATOMIC else _owned(value)
+            row["outcome"] = outcome
             self.counters["forced_steps"] += forced
             facts = message.get("public_facts")
             if isinstance(facts, Mapping):

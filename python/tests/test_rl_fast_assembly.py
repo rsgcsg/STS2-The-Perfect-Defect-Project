@@ -1176,3 +1176,25 @@ def test_columnar_segment_rejects_tampering():
 def test_segment_format_switch_values_are_checked(options: dict):
     with pytest.raises(AssemblyError, match="invalid_segment_format"):
         Harness(**options)
+
+
+def test_begin_row_non_bytes_preserves_error_precedence_and_nested_applied_type_check():
+    import copy
+    from stpd.rl.fast_segment import encode_segment_columns, sha256
+
+    harness = Harness(segment_format=FORMAT_2)
+    harness.assembler.offer_mu(mu(1))
+    with pytest.raises(AssemblyError, match="episode_not_open"):
+        harness.assembler.begin_row({"game_instance_id": "missing", "step_index": 0}, None)  # type: ignore[arg-type]
+    # Direct encode_segment_columns rejects nested JSON type drift ([1] vs [True]).
+    harness.open("g1")
+    harness.step("g1")
+    harness.close("g1", "stop")
+    header = copy.deepcopy(harness.sealed[0].header)
+    cls = "combat" if header["rows"][0]["in_combat"] else "noncombat"
+    header["sampling"]["classes"][cls]["temperature"] = [1]
+    header["rows"][0]["applied"]["temperature"] = [True]
+    raw_rows = [b"x"]
+    header["rows"][0]["payload"] = {"row_sha256": sha256(raw_rows[0])}
+    with pytest.raises(SegmentFormatError, match="segment_column_applied"):
+        encode_segment_columns(header, raw_rows)
