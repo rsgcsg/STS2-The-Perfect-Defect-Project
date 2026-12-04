@@ -575,3 +575,84 @@ def test_offline_step_replay_supports_ema_kl_coef(tmp_path):
     }
     _, _, res = offline_step.replay(value, mb, device="cpu")
     assert res["stepped"] and res["ema_kl"] > 0.0
+
+
+def test_ema_forward_skips_value_only_groups_and_passes_compiled_ema_kernels(monkeypatch):
+    """B4 speedup: ema_model skips value-only groups (group.policy == False), passes
+    compile_rows=performance.prepared_compile, and strips backward-only 'embed' kernel."""
+    from stpd.rl.batch_preparation import assemble, prepare_group
+    from stpd.rl.prepared_batch import AuxiliaryFrame, AuxiliarySelection
+    from test_rl41_w1 import public_vocabulary, request, segment, source
+
+    exec_cfg = MStdExecution(implementation="experimental-packed-v1")
+    model = MStd(public_vocabulary(), exec_cfg).eval()
+    model.enable_rl4_heads(0)
+    ema_model = MStd(public_vocabulary(), exec_cfg).eval()
+    ema_model.enable_rl4_heads(0)
+    ema_model.load_state_dict(model.state_dict(), strict=True)
+    with torch.no_grad():
+        for p in model.head.parameters():
+            p.add_(0.05)
+
+    # Build a minibatch with 1 policy=True group (2 rows) and 1 policy=False value-only group (1 row).
+    seg = segment(model, rows=2, forced=False)
+    src = source(model, seg)
+    aux_ref = {**src.row_refs[0], "segment_id": "other-seg"}
+    req = replace(
+        request([seg], auxiliary=(AuxiliarySelection(aux_ref, "hp", 0.5, 0, 1),)),
+        auxiliary_minibatches=(0,),
+    )
+    aux = (AuxiliaryFrame(aux_ref, src.frames[0], 3),)
+    batch = assemble(
+        req,
+        (src,),
+        microbatch_size=2,
+        deduplicate_text=True,
+        auxiliary_frames=aux,
+        prepared_layout="rows-v2",
+    )
+    mb0 = batch.minibatches[0]
+    val_group = prepare_group(
+        [src.frames[0]], (2,), False, torch.tensor([3]),
+        deduplicate_text=True, layout="rows-v2",
+    )
+    mb = replace(mb0, groups=(mb0.groups[0], val_group))
+    policy_groups = [g for g in mb.groups if g.policy]
+    value_only_groups = [g for g in mb.groups if not g.policy]
+    assert len(policy_groups) == 1 and len(value_only_groups) == 1
+
+    ema_calls: list[tuple[bool, bool, str]] = []
+    orig_ema_fwd = ema_model.forward_prepared_rl4
+
+    def spy_ema_fwd(group, *, compile_rows=False, kernels="", **kwargs):
+        ema_calls.append((bool(group.policy), bool(compile_rows), str(kernels)))
+        # Run eager on CPU to verify values without slow CPU dynamo compile.
+        return orig_ema_fwd(group, compile_rows=False, kernels="", **kwargs)
+
+    orig_model_fwd = model.forward_prepared_rl4
+
+    def spy_model_fwd(group, *, compile_rows=False, kernels="", **kwargs):
+        return orig_model_fwd(group, compile_rows=False, kernels="", **kwargs)
+
+    monkeypatch.setattr(ema_model, "forward_prepared_rl4", spy_ema_fwd)
+    monkeypatch.setattr(model, "forward_prepared_rl4", spy_model_fwd)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    perf = PerformanceConfig(
+        prepared_forward="rows-v2",
+        prepared_compile=True,
+        prepared_kernels="cross+embed+heads+nodes+residual",
+        deduplicate_text=True,
+    )
+    res = prepared_update(
+        model, opt, mb,
+        config=LossConfig(mode="ppo", value_coef=0.2, entropy_coef=0.0, ema_kl_coef=0.02),
+        performance=perf,
+        target_kl=1.0,
+        ema_model=ema_model,
+    )
+    assert res["stepped"] and res["ema_kl"] > 0.0
+    assert len(ema_calls) == len(policy_groups)
+    assert all(is_pol is True for is_pol, _, _ in ema_calls)
+    assert all(compiled is True for _, compiled, _ in ema_calls)
+    assert all(k == "cross+heads+nodes+residual" for _, _, k in ema_calls)

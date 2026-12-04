@@ -710,6 +710,11 @@ def prepared_update(
         # Per-head diagnostics take retain_graph gradients, which a compiled backward
         # (donated buffers) refuses; those occasional steps run the same block eager.
         compile_rows = performance.prepared_compile and diagnostic is None
+        # EMA forward runs under no_grad (never takes backward), so it can stay compiled
+        # even on diagnostic steps and omits the backward-only "embed" kernel lever.
+        ema_kernels = "+".join(
+            lever for lever in performance.prepared_kernels.split("+")
+            if lever and lever != "embed")
         rows_path: str | None = None
         local_groups: tuple[int, ...] | None = None
         if shard is not None:
@@ -743,19 +748,20 @@ def prepared_update(
                 # (`with_value_config`); heads without the input never see it.
                 value_input = ({"value_config": t["value_config"][offset:offset + len(group.rows)]}
                                if "value_config" in t else {})
-                # Forward KL-to-EMA: run eager no_grad EMA forward BEFORE theta's autograd
-                # graph so EMA activations are freed prior to theta forward (no VRAM overlap).
+                # Forward KL-to-EMA: run no_grad EMA forward on policy groups only,
+                # BEFORE theta's autograd graph so EMA activations are freed prior to
+                # theta forward (no VRAM overlap). Value-only groups have policy_mask == 0.
                 ema_logp_group: torch.Tensor | None = None
-                if ema_model is not None:
+                if ema_model is not None and group.policy:
                     with torch.no_grad():
                         ema_scores, _, _ = (
                             ema_model.forward_prepared_rl4(
-                                group, compile_rows=False,
-                                kernels=performance.prepared_kernels, **value_input)
+                                group, compile_rows=performance.prepared_compile,
+                                kernels=ema_kernels, **value_input)
                             if rows_forward else ema_model.forward_prepared_rl4(group, **value_input))
                         ema_scores = F.pad(
                             ema_scores, (0, t["old_probabilities"].shape[1] - ema_scores.shape[1]),
-                            value=-torch.inf if group.policy else 0)
+                            value=-torch.inf)
                         g_valid = t["catalog_valid"][offset:offset + len(group.rows)]
                         g_has = g_valid.any(-1, keepdim=True)
                         ema_safe = torch.where(
@@ -793,7 +799,7 @@ def prepared_update(
                     score_rows=score_rows,
                     noncombat_log_barrier_coef=config.noncombat_log_barrier_coef,
                     barrier_rows=barrier_rows,
-                    ema_kl_coef=config.ema_kl_coef,
+                    ema_kl_coef=config.ema_kl_coef if group.policy else 0.0,
                     ema_logp=ema_logp_group,
                     extra_totals=group_extra,
                     catalog_rows=catalog_rows,
