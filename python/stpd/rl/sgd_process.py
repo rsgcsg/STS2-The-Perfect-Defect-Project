@@ -1882,7 +1882,7 @@ class _SgdWorker:
                                           self.observe_arms)
         refuse_greedy_learning_rows(device_batch.metadata, policy)
         noncombat = (batch_noncombat_rows(device_batch.metadata, device_batch.request)
-                     if self.loss.noncombat_log_barrier_coef else None)
+                     if self.loss.noncombat_log_barrier_coef or self.loss.ema_kl_coef else None)
         # segments.value_config_input: each row's (PPO and auxiliary) sampling config
         configs = (batch_value_configs(device_batch.metadata, device_batch.request)
                    if self.model.rl4_heads.has_value_config else None)

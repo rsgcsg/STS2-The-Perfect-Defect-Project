@@ -712,8 +712,11 @@ def prepared_update(
         # minibatch carrying cells under "normal" would silently change the rule. Both fail.
         if (config.arm_policy_update == "own") != ("arm_sampling" in t):
             raise ValueError("arm_sampling_must_match_arm_policy_update")
-        # The same for the noncombat barrier's per-row combat flag (`with_noncombat`).
-        if bool(config.noncombat_log_barrier_coef) != ("noncombat" in t):
+        # The barrier requires decision classes. EMA cooling can also supply
+        # them for combat telemetry with the barrier coefficient at zero.
+        has_noncombat = "noncombat" in t
+        if (config.noncombat_log_barrier_coef and not has_noncombat
+                or has_noncombat and not (config.noncombat_log_barrier_coef or config.ema_kl_coef)):
             raise ValueError("noncombat_rows_must_match_noncombat_log_barrier_coef")
         if bool(config.ema_kl_coef) != (ema_model is not None):
             raise ValueError("ema_model_must_match_ema_kl_coef")
