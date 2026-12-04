@@ -1881,8 +1881,12 @@ class _SgdWorker:
             policy = learning_policy_mask(arms if arms and any(arms) else None, policy,
                                           self.observe_arms)
         refuse_greedy_learning_rows(device_batch.metadata, policy)
+        # The barrier requires decision classes. For optional EMA telemetry,
+        # older inputs without those classes can still train unchanged.
+        track_combat = self.loss.ema_kl_coef and all(
+            type(row.get("in_combat")) is bool for row in device_batch.metadata)
         noncombat = (batch_noncombat_rows(device_batch.metadata, device_batch.request)
-                     if self.loss.noncombat_log_barrier_coef or self.loss.ema_kl_coef else None)
+                     if self.loss.noncombat_log_barrier_coef or track_combat else None)
         # segments.value_config_input: each row's (PPO and auxiliary) sampling config
         configs = (batch_value_configs(device_batch.metadata, device_batch.request)
                    if self.model.rl4_heads.has_value_config else None)
