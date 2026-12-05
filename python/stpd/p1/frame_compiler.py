@@ -266,5 +266,8 @@ class FrameCompiler:
 
     @staticmethod
     def _indices(value: Tensor, bound: int) -> None:
-        if bool(((value < 0) | (value >= bound)).any()):
+        if not value.numel():
+            return
+        low, high = torch.aminmax(value)
+        if int(low) < 0 or int(high) >= bound:
             _reject("invalid_frame_index")
