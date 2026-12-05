@@ -1402,6 +1402,13 @@ class _SgdWorker:
         self.observe_arms = frozenset(init.get("observe_arms", ()))
         self.lr_warmup_steps = init.get("lr_warmup_steps", 0)
         self.warmup_start_updates = init.get("warmup_start_updates", 0)
+        decay = init.get("lr_decay") or {}
+        self.lr_decay_mode = decay.get("mode", "none")
+        self.lr_decay_start_fraction = float(decay.get("start_fraction", 0.6))
+        self.lr_decay_min_ratio = float(decay.get("min_ratio", 0.1))
+        self.lr_decay_steps = int(decay.get("steps", 0))
+        self.lr_decay_seconds = float(decay.get("seconds", 0.0))
+        self.lr_decay_head = bool(decay.get("head", False))
         self.base_rates = (init["lr"], init["head_lr"])  # the configured, not the CP's
         self.diagnostics_every = init["diagnostics_every"]
         self.root = Path(init["root"])
@@ -1835,6 +1842,7 @@ class _SgdWorker:
             value_target_fields,
         )
         from .loss import (
+            apply_learning_rates,
             batch_arm_sampling,
             batch_noncombat_rows,
             learning_policy_mask,
@@ -1843,7 +1851,6 @@ class _SgdWorker:
             minibatch_learn_rows,
             prepared_update,
             refuse_greedy_learning_rows,
-            warmup_learning_rates,
             with_arm_sampling,
             with_noncombat,
             with_value_config,
@@ -1851,6 +1858,7 @@ class _SgdWorker:
 
         torch = self.torch
         dataset = start["dataset"]
+        elapsed_seconds = float(start.get("elapsed_seconds", 0.0))
         self.mark("idle")
         waited = time.perf_counter() - self.idle_since
         with self.staged_lock:
@@ -1952,9 +1960,17 @@ class _SgdWorker:
                 events = (torch.cuda.Event(enable_timing=True),
                           torch.cuda.Event(enable_timing=True))
                 events[0].record()
-            warmup_learning_rates(self.optimizer, self.base_rates, self.updates,
-                                  self.lr_warmup_steps,
-                                  start_updates=self.warmup_start_updates)
+            apply_learning_rates(
+                self.optimizer, self.base_rates, self.updates, self.lr_warmup_steps,
+                start_updates=self.warmup_start_updates,
+                decay_mode=self.lr_decay_mode,
+                decay_start_fraction=self.lr_decay_start_fraction,
+                decay_min_ratio=self.lr_decay_min_ratio,
+                decay_steps=self.lr_decay_steps,
+                decay_seconds=self.lr_decay_seconds,
+                elapsed_seconds=elapsed_seconds,
+                decay_head=self.lr_decay_head,
+            )
             result = prepared_update(
                 self.model, self.optimizer, batch, config=self.loss,
                 performance=self.performance, target_kl=self.target_kl,

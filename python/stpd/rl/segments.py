@@ -70,6 +70,18 @@ class SegmentConfig:
     # Linear lr warm-up over this many optimizer steps, both groups (lr and head_lr)
     # in proportion; 0 = none (the behaviour before K).
     lr_warmup_steps: int = 0
+    # Cooling v2.1 actor tail linear LR decay: "none" (off, omitted from CP/recipe),
+    # "time" (driven by elapsed active training seconds / lr_decay_seconds or
+    # operating_budget["total_seconds"]), or "steps" (driven by relative updates /
+    # lr_decay_steps). Holds base rate until `lr_decay_start_fraction`, then decays
+    # linearly to `lr_decay_min_ratio`. By default only group 0 (actor lr) decays;
+    # group 1 (critic head_lr) stays decoupled unless `lr_decay_head=True`.
+    lr_decay_mode: str = "none"
+    lr_decay_start_fraction: float = 0.6
+    lr_decay_min_ratio: float = 0.1
+    lr_decay_seconds: float = 0.0
+    lr_decay_steps: int = 0
+    lr_decay_head: bool = False
     # Value-config input (owner 2026-11-19): the outcome and HP heads also read the row's
     # sampling config (`heads.value_config_vector`; control = zeros), zero-initialised so
     # an older model's outputs are unchanged. False = the heads before it. Resume-locked;
@@ -126,6 +138,19 @@ class SegmentConfig:
                 or self.capacity_victim not in ("oldest", "hash")
                 or self.kl_stop_scope not in ("all", "control")
                 or type(self.lr_warmup_steps) is not int or self.lr_warmup_steps < 0
+                or self.lr_decay_mode not in ("none", "time", "steps")
+                or type(self.lr_decay_start_fraction) not in (int, float)
+                or not math.isfinite(self.lr_decay_start_fraction)
+                or not 0.0 <= self.lr_decay_start_fraction < 1.0
+                or type(self.lr_decay_min_ratio) not in (int, float)
+                or not math.isfinite(self.lr_decay_min_ratio)
+                or not 0.0 <= self.lr_decay_min_ratio <= 1.0
+                or type(self.lr_decay_seconds) not in (int, float)
+                or not math.isfinite(self.lr_decay_seconds)
+                or self.lr_decay_seconds < 0.0
+                or type(self.lr_decay_steps) is not int or self.lr_decay_steps < 0
+                or (self.lr_decay_mode == "steps" and self.lr_decay_steps < 1)
+                or type(self.lr_decay_head) is not bool
                 or type(self.value_config_input) is not bool
                 or not isinstance(self.observe_arms, list)
                 or any(type(arm) is not str or not _ARM_ID.match(arm)

@@ -281,6 +281,83 @@ def _barrier_readout(rows: list[torch.Tensor], like: torch.Tensor) -> torch.Tens
                      ).to(like.dtype)
 
 
+def scheduled_learning_rates(
+    base: tuple[float, ...],
+    updates: int,
+    warmup_steps: int,
+    *,
+    start_updates: int = 0,
+    decay_mode: str = "none",
+    decay_start_fraction: float = 0.6,
+    decay_min_ratio: float = 0.1,
+    decay_steps: int = 0,
+    decay_seconds: float = 0.0,
+    elapsed_seconds: float = 0.0,
+    decay_head: bool = False,
+) -> tuple[float, ...]:
+    """Compute per-group learning rates for step `updates + 1`.
+
+    Warm-up (`warmup_steps` > 0) scales every param group linearly from `base / steps`
+    to `base`, anchored at `start_updates`. Optional tail linear decay (`decay_mode`
+    in {"time", "steps"}) holds 1.0 through `decay_start_fraction` of the horizon and
+    decays linearly to `decay_min_ratio` at progress 1.0. By default (`decay_head=False`)
+    only group 0 (actor `lr`) decays while group 1+ (critic `head_lr`) stays decoupled.
+    """
+    elapsed_steps = max(0, updates - start_updates)
+    warmup_scale = (min(1.0, (elapsed_steps + 1) / warmup_steps)
+                    if warmup_steps > 0 else 1.0)
+    decay_scale = 1.0
+    if decay_mode == "steps":
+        if decay_steps <= 0:
+            raise ValueError("lr_decay_steps_must_be_positive")
+        progress = min(1.0, max(0.0, elapsed_steps / decay_steps))
+    elif decay_mode == "time":
+        if decay_seconds <= 0:
+            raise ValueError("lr_decay_seconds_must_be_positive")
+        progress = min(1.0, max(0.0, elapsed_seconds / decay_seconds))
+    elif decay_mode == "none":
+        progress = 0.0
+    else:
+        raise ValueError(f"invalid_lr_decay_mode: {decay_mode!r}")
+    if decay_mode != "none" and progress > decay_start_fraction:
+        tail = (progress - decay_start_fraction) / (1.0 - decay_start_fraction)
+        decay_scale = 1.0 - min(1.0, max(0.0, tail)) * (1.0 - decay_min_ratio)
+    return tuple(
+        rate * warmup_scale * (decay_scale if (idx == 0 or decay_head) else 1.0)
+        for idx, rate in enumerate(base)
+    )
+
+
+def apply_learning_rates(
+    optimizer: torch.optim.Optimizer,
+    base: tuple[float, ...],
+    updates: int,
+    warmup_steps: int,
+    *,
+    start_updates: int = 0,
+    decay_mode: str = "none",
+    decay_start_fraction: float = 0.6,
+    decay_min_ratio: float = 0.1,
+    decay_steps: int = 0,
+    decay_seconds: float = 0.0,
+    elapsed_seconds: float = 0.0,
+    decay_head: bool = False,
+) -> tuple[float, ...]:
+    """Apply `scheduled_learning_rates` to `optimizer.param_groups` and return the rates."""
+    if not warmup_steps and decay_mode == "none":
+        return tuple(group["lr"] for group in optimizer.param_groups)
+    rates = scheduled_learning_rates(
+        base, updates, warmup_steps, start_updates=start_updates,
+        decay_mode=decay_mode, decay_start_fraction=decay_start_fraction,
+        decay_min_ratio=decay_min_ratio, decay_steps=decay_steps,
+        decay_seconds=decay_seconds, elapsed_seconds=elapsed_seconds,
+        decay_head=decay_head,
+    )
+    for group, rate in zip(optimizer.param_groups, rates, strict=True):
+        group["lr"] = rate
+    return rates
+
+
 def warmup_learning_rates(optimizer: torch.optim.Optimizer, base: tuple[float, ...],
                           updates: int, steps: int, *, start_updates: int = 0) -> None:
     """`segments.lr_warmup_steps` (RL5-METHODS K): before optimizer step `updates + 1`
@@ -288,12 +365,7 @@ def warmup_learning_rates(optimizer: torch.optim.Optimizer, base: tuple[float, .
     min(1, (max(0, updates - start_updates) + 1) / steps), i.e. linear from base/steps to
     base. `start_updates` (0 by default) is the update count where a continuation with
     fresh Adam state (`resume_from_ema`) anchored its warm-up. steps 0 leaves untouched."""
-    if not steps:
-        return
-    elapsed = max(0, updates - start_updates)
-    scale = min(1.0, (elapsed + 1) / steps)
-    for group, rate in zip(optimizer.param_groups, base, strict=True):
-        group["lr"] = rate * scale
+    apply_learning_rates(optimizer, base, updates, steps, start_updates=start_updates)
 
 
 def segment_update(*_args: Any, **_kwargs: Any) -> dict[str, Any]:

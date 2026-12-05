@@ -61,6 +61,13 @@ DECLARABLE: dict[str, str] = {
                         "no optimizer state",
     "segments.observe_arms": "which arms' rows skip the policy part of the loss; loss and "
                              "KL-stop membership only, no state",
+    "segments.lr_decay_mode": "actor tail linear LR decay mode (none, time, steps); schedule only",
+    "segments.lr_decay_start_fraction": "plateau fraction before actor tail linear LR decay begins",
+    "segments.lr_decay_min_ratio": "final actor LR ratio at progress 1.0 of tail linear decay",
+    "segments.lr_decay_seconds": "explicit active-training-seconds horizon for time-mode LR decay "
+                                 "(0 = inherit operating_budget.total_seconds)",
+    "segments.lr_decay_steps": "relative-update horizon for steps-mode LR decay",
+    "segments.lr_decay_head": "whether critic head_lr also decays with actor lr (default False)",
 }
 # Recipe keys `_resume_config` leaves out at their default (so older CPs keep their
 # digest): a missing key means this value.
@@ -78,6 +85,12 @@ RECIPE_DEFAULTS: dict[str, Any] = {
     "loss.entropy_normalization": "nats",
     "loss.clip_high": 0.0,
     "segments.lr_warmup_steps": 0,
+    "segments.lr_decay_mode": "none",
+    "segments.lr_decay_start_fraction": 0.6,
+    "segments.lr_decay_min_ratio": 0.1,
+    "segments.lr_decay_seconds": 0.0,
+    "segments.lr_decay_steps": 0,
+    "segments.lr_decay_head": False,
     "segments.observe_arms": [],
 }
 _MISSING = object()

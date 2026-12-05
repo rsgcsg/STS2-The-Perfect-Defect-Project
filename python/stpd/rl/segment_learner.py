@@ -130,6 +130,7 @@ from .learning_diagnostics import (
 from .local_retention import LocalRetention
 from .local_retention import trim as local_retention_trim
 from .loss import (
+    apply_learning_rates,
     batch_arm_sampling,
     batch_noncombat_rows,
     learning_policy_mask,
@@ -138,6 +139,7 @@ from .loss import (
     minibatch_learn_rows,
     prepared_update,
     refuse_greedy_learning_rows,
+    scheduled_learning_rates,
     warmup_learning_rates,
     with_arm_sampling,
     with_noncombat,
@@ -602,6 +604,16 @@ def _resume_config(value: dict[str, Any]) -> dict[str, Any]:
         value["segments"].pop("kl_stop_scope", None)
     if value["segments"].get("lr_warmup_steps", 0) == 0:
         value["segments"].pop("lr_warmup_steps", None)
+    for _k, _default in (
+        ("lr_decay_mode", "none"),
+        ("lr_decay_start_fraction", 0.6),
+        ("lr_decay_min_ratio", 0.1),
+        ("lr_decay_seconds", 0.0),
+        ("lr_decay_steps", 0),
+        ("lr_decay_head", False),
+    ):
+        if value["segments"].get(_k, _default) == _default:
+            value["segments"].pop(_k, None)
     # Combat-end settlement: the same (1 = off).
     if value["segments"].get("combat_end_kappa", 1.0) == 1:
         value["segments"].pop("combat_end_kappa", None)
@@ -1016,6 +1028,12 @@ class SegmentLearner:
             wall_seconds=min(config.wall_seconds,
                              max(0, budget["total_seconds"] - budget["consumed_seconds"]))
             if budget is not None else config.wall_seconds)
+        self.lr_decay_seconds = (
+            float(settings.lr_decay_seconds) if settings.lr_decay_seconds > 0
+            else float(budget["total_seconds"]) if budget is not None else 0.0
+        )
+        if settings.lr_decay_mode == "time" and self.lr_decay_seconds <= 0:
+            raise ValueError("lr_decay_time_requires_seconds_or_operating_budget")
         # RL5-METHODS C: a declared recipe change applies only to a restore of exactly the
         # CP it names; any other restore (the new run's own automatic resume) stays exact.
         declaration = config.resume_recipe_changes
@@ -1146,7 +1164,13 @@ class SegmentLearner:
                 self.ema = {name: value.to(self.device) for name, value in restored.ema.items()}
                 for name in added_value_config:
                     self.ema[name] = self.model.state_dict()[name].detach().clone()
-                self.warmup_start_updates = restored.counters.warmup_start_updates
+                self.warmup_start_updates = (
+                    restored.counters.updates
+                    if (self.recipe_changes is not None
+                        and "segments.lr_decay_mode" in self.recipe_changes
+                        and settings.lr_decay_mode == "steps")
+                    else restored.counters.warmup_start_updates
+                )
             counters = restored.counters
             for name, value in (
                 ("updates", counters.updates),
@@ -1417,10 +1441,9 @@ class SegmentLearner:
                 # base: this config's (lr, head_lr); applied: next optimizer step's lr.
                 "optimizer_lr": {("initialized" if self.resumed_from_ema else "restored"): self.restored_lr,
                                  "base": [config.lr, settings.head_lr],
-                                 "applied": [rate * (min(1.0, (max(0, self.updates - self.warmup_start_updates) + 1)
-                                             / settings.lr_warmup_steps)
-                                             if settings.lr_warmup_steps else 1.0)
-                                             for rate in (config.lr, settings.head_lr)]}}
+                                 "applied": list(scheduled_learning_rates(
+                                     (config.lr, settings.head_lr), self.updates,
+                                     settings.lr_warmup_steps, **self._lr_schedule_kwargs()))}}
             self._event("checkpoint_restored", **{
                 ("restored_training_generation" if key == "training_generation" else key): value
                 for key, value in self.restored_checkpoint.items()})
@@ -1615,6 +1638,27 @@ class SegmentLearner:
         if self.sgd is not None and not self.newlease_stopped and not self.input_fenced:
             self._sgd_plan_ahead()
 
+    def _training_elapsed_seconds(self) -> float:
+        budget = self.config.operating_budget
+        consumed = float(budget["consumed_seconds"]) if budget is not None else 0.0
+        active = (time.monotonic() - self.active_training_began
+                  if self.active_training_began is not None else self.active_training_seconds)
+        return max(0.0, consumed + active)
+
+    def _lr_schedule_kwargs(self, *, elapsed_seconds: float | None = None) -> dict[str, Any]:
+        settings = self.settings
+        return {
+            "start_updates": self.warmup_start_updates,
+            "decay_mode": settings.lr_decay_mode,
+            "decay_start_fraction": settings.lr_decay_start_fraction,
+            "decay_min_ratio": settings.lr_decay_min_ratio,
+            "decay_steps": settings.lr_decay_steps,
+            "decay_seconds": self.lr_decay_seconds,
+            "elapsed_seconds": (self._training_elapsed_seconds()
+                                if elapsed_seconds is None else elapsed_seconds),
+            "decay_head": settings.lr_decay_head,
+        }
+
     def _start_sgd_process(self, restored: SelfContainedCheckpoint | None) -> None:
         assert self.sgd_options is not None and self.wal is not None and self.dataplane
         options, settings = self.sgd_options, self.settings
@@ -1693,6 +1737,14 @@ class SegmentLearner:
                if settings.lr_warmup_steps else {}),
             **({"warmup_start_updates": self.warmup_start_updates}
                if self.warmup_start_updates else {}),
+            **({"lr_decay": {
+                "mode": settings.lr_decay_mode,
+                "start_fraction": settings.lr_decay_start_fraction,
+                "min_ratio": settings.lr_decay_min_ratio,
+                "steps": settings.lr_decay_steps,
+                "seconds": self.lr_decay_seconds,
+                "head": settings.lr_decay_head,
+            }} if settings.lr_decay_mode != "none" else {}),
             "ema_decay": settings.ema_decay, "diagnostics_every": settings.diagnostics_every,
             "pinned_bytes": pinned_bytes, "offline_dump": self._offline_dump_init(),
             **({"data_parallel": dict(options.data_parallel)}
@@ -3846,7 +3898,8 @@ class SegmentLearner:
         if self.sgd is not None:
             # Boundary checks are done; the SGD process never starts a dataset itself.
             with self.sgd_lock:
-                self.sgd.send("start", dataset=batch.request.identity.sequence)
+                self.sgd.send("start", dataset=batch.request.identity.sequence,
+                              elapsed_seconds=self._training_elapsed_seconds())
             # The next dataset may already be prepared: stage it during this one.
             if not self.newlease_stopped and not self.input_fenced:
                 self._sgd_plan_ahead()
@@ -3916,9 +3969,9 @@ class SegmentLearner:
             terminal_rows, hp_rows = minibatch.epoch_auxiliary_counts[epoch]
             minibatch = replace(minibatch, terminal_rows=terminal_rows, hp_rows=hp_rows,
                                 tensors={**minibatch.tensors, **minibatch.epoch_auxiliary[epoch]})
-        warmup_learning_rates(self.optimizer, (self.config.lr, self.settings.head_lr),
-                              self.updates, self.settings.lr_warmup_steps,
-                              start_updates=self.warmup_start_updates)
+        apply_learning_rates(self.optimizer, (self.config.lr, self.settings.head_lr),
+                             self.updates, self.settings.lr_warmup_steps,
+                             **self._lr_schedule_kwargs())
         configs = (batch_value_configs(batch.metadata, batch.request)
                    if self.model.rl4_heads.has_value_config else None)
         if configs is not None:  # segments.value_config_input
@@ -4364,6 +4417,16 @@ class SegmentLearner:
             del configuration["loss"]["clip_high"]
         if configuration["loss"].get("ema_kl_coef") == 0:
             del configuration["loss"]["ema_kl_coef"]
+        for _k, _default in (
+            ("lr_decay_mode", "none"),
+            ("lr_decay_start_fraction", 0.6),
+            ("lr_decay_min_ratio", 0.1),
+            ("lr_decay_seconds", 0.0),
+            ("lr_decay_steps", 0),
+            ("lr_decay_head", False),
+        ):
+            if configuration["segments"].get(_k, _default) == _default:
+                configuration["segments"].pop(_k, None)
         if configuration["operating_budget"] is not None:
             active = (time.monotonic() - self.active_training_began
                       if self.active_training_began is not None else self.active_training_seconds)

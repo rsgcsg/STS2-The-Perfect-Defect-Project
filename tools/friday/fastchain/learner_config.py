@@ -53,7 +53,10 @@ DECLARABLE = ("lr", "segments.head_lr", "loss.entropy_coef",
               "segments.value_config_input", "loss.arm_policy_update",
               "loss.logit_mean_penalty_coef", "loss.noncombat_log_barrier_coef",
               "loss.ema_kl_coef",
-              "segments.observe_arms")
+              "segments.observe_arms",
+              "segments.lr_decay_mode", "segments.lr_decay_start_fraction",
+              "segments.lr_decay_min_ratio", "segments.lr_decay_seconds",
+              "segments.lr_decay_steps", "segments.lr_decay_head")
 # A key missing from a learner config (a CP's or this run's) means this value: the learner's
 # own defaults (SegmentConfig, LossConfig; _resume_config adds the loss pair to older CPs).
 CONFIG_DEFAULTS = {"segments.value_target": "segment", "segments.kl_stop_scope": "all",
@@ -65,6 +68,12 @@ CONFIG_DEFAULTS = {"segments.value_target": "segment", "segments.kl_stop_scope":
                    "loss.ema_kl_coef": 0.0,
                    "loss.entropy_normalization": "nats", "loss.clip_high": 0.0,
                    "segments.lr_warmup_steps": 0,
+                   "segments.lr_decay_mode": "none",
+                   "segments.lr_decay_start_fraction": 0.6,
+                   "segments.lr_decay_min_ratio": 0.1,
+                   "segments.lr_decay_seconds": 0.0,
+                   "segments.lr_decay_steps": 0,
+                   "segments.lr_decay_head": False,
                    "segments.observe_arms": []}
 MISSING = "<missing>"
 

@@ -656,3 +656,151 @@ def test_ema_forward_skips_value_only_groups_and_passes_compiled_ema_kernels(mon
     assert all(is_pol is True for is_pol, _, _ in ema_calls)
     assert all(compiled is True for _, compiled, _ in ema_calls)
     assert all(k == "cross+heads+nodes+residual" for _, _, k in ema_calls)
+
+
+def test_cooling_v21_scheduled_learning_rates_time_and_steps():
+    """Cooling v2.1: actor lr holds plateau through start_fraction then decays linearly to
+    min_ratio, while critic head_lr stays decoupled by default (and both warm up together)."""
+    from stpd.rl.loss import scheduled_learning_rates
+
+    base = (5e-5, 1e-4)
+    # Time-controlled across arbitrary duration (e.g., 3h = 10800s), plateau 60%, tail 40% -> 0.1x.
+    # During warmup (step 0 of 10): both groups scale by 0.1.
+    r0 = scheduled_learning_rates(
+        base, updates=0, warmup_steps=10, decay_mode="time",
+        decay_start_fraction=0.6, decay_min_ratio=0.1,
+        decay_seconds=10800.0, elapsed_seconds=0.0,
+    )
+    assert r0 == pytest.approx((5e-6, 1e-5))
+
+    # Mid-plateau (elapsed = 60% of 3h): full base rates on both actor and critic.
+    r_plat = scheduled_learning_rates(
+        base, updates=100, warmup_steps=10, decay_mode="time",
+        decay_start_fraction=0.6, decay_min_ratio=0.1,
+        decay_seconds=10800.0, elapsed_seconds=6480.0,
+    )
+    assert r_plat == pytest.approx((5e-5, 1e-4))
+
+    # Halfway through tail (elapsed = 80% of 3h -> tail=0.5 -> scale=0.55): actor decays, head stays!
+    r_mid = scheduled_learning_rates(
+        base, updates=500, warmup_steps=10, decay_mode="time",
+        decay_start_fraction=0.6, decay_min_ratio=0.1,
+        decay_seconds=10800.0, elapsed_seconds=8640.0,
+    )
+    assert r_mid == pytest.approx((5e-5 * 0.55, 1e-4))
+
+    # End of window (elapsed >= 100%): actor hits min_ratio (5e-6), critic remains 1e-4.
+    r_end = scheduled_learning_rates(
+        base, updates=900, warmup_steps=10, decay_mode="time",
+        decay_start_fraction=0.6, decay_min_ratio=0.1,
+        decay_seconds=10800.0, elapsed_seconds=12000.0,
+    )
+    assert r_end == pytest.approx((5e-6, 1e-4))
+
+    # Explicit opt-in decay_head=True decays both groups together.
+    r_both = scheduled_learning_rates(
+        base, updates=900, warmup_steps=10, decay_mode="time",
+        decay_start_fraction=0.6, decay_min_ratio=0.1,
+        decay_seconds=10800.0, elapsed_seconds=10800.0, decay_head=True,
+    )
+    assert r_both == pytest.approx((5e-6, 1e-5))
+
+    # Step-controlled mode anchored at start_updates (e.g. continuation from update 127804).
+    r_step = scheduled_learning_rates(
+        base, updates=127804 + 2080, warmup_steps=200, start_updates=127804,
+        decay_mode="steps", decay_start_fraction=0.6, decay_min_ratio=0.1,
+        decay_steps=2600,
+    )
+    # progress = 2080 / 2600 = 0.80 -> tail = 0.5 -> actor scale = 0.55, head = 1.0.
+    assert r_step == pytest.approx((5e-5 * 0.55, 1e-4))
+
+
+def test_cooling_v21_segment_config_validation_and_recipe_compat():
+    from dataclasses import asdict
+    import learner_config as lc
+    from stpd.rl.recipe_changes import DECLARABLE, RECIPE_DEFAULTS
+    from stpd.rl.segment_learner import _resume_config
+    from stpd.rl.segments import SegmentConfig
+
+    # Fastchain and learner DECLARABLE remain pinned in sync.
+    assert set(lc.DECLARABLE) == set(DECLARABLE)
+    for key in (
+        "segments.lr_decay_mode", "segments.lr_decay_start_fraction",
+        "segments.lr_decay_min_ratio", "segments.lr_decay_seconds",
+        "segments.lr_decay_steps", "segments.lr_decay_head",
+    ):
+        assert key in DECLARABLE
+        assert lc.CONFIG_DEFAULTS[key] == RECIPE_DEFAULTS[key]
+
+    # Invalid configurations fail fast.
+    with pytest.raises(ValueError, match="invalid_segment_configuration"):
+        SegmentConfig(lr_decay_mode="cosine")
+    with pytest.raises(ValueError, match="invalid_segment_configuration"):
+        SegmentConfig(lr_decay_mode="steps", lr_decay_steps=0)
+    with pytest.raises(ValueError, match="invalid_segment_configuration"):
+        SegmentConfig(lr_decay_start_fraction=1.0)
+    with pytest.raises(ValueError, match="invalid_segment_configuration"):
+        SegmentConfig(lr_decay_min_ratio=-0.1)
+
+    # Default (lr_decay_mode="none") omits all lr_decay_* keys from _resume_config.
+    base_cfg = {"segments": asdict(SegmentConfig()), "loss": asdict(LossConfig())}
+    cleaned = _resume_config(base_cfg)
+    for k in ("lr_decay_mode", "lr_decay_start_fraction", "lr_decay_min_ratio",
+              "lr_decay_seconds", "lr_decay_steps", "lr_decay_head"):
+        assert k not in cleaned["segments"]
+
+
+def test_cooling_v21_time_mode_inherits_budget_and_persists_across_resume(tmp_path, monkeypatch):
+    """Time-based cooling inherits operating_budget.total_seconds automatically, fails fast
+    without a horizon, and resumes smoothly from persisted consumed_seconds."""
+    from stpd.rl.segment_learner import SegmentLearner
+    from test_rl_declared_recipe_change import trained_cp
+
+    base_cfg, io, _, _ = trained_cp(tmp_path, monkeypatch, warmup=0)
+
+    # 1. Fail fast if mode="time" has neither lr_decay_seconds nor operating_budget.
+    bad_cfg = replace(
+        base_cfg,
+        operating_budget=None,
+        segments=replace(base_cfg.segments, lr_decay_mode="time", lr_decay_seconds=0.0),
+    )
+    with pytest.raises(ValueError, match="lr_decay_time_requires_seconds_or_operating_budget"):
+        SegmentLearner(bad_cfg, tmp_path / "bad", io)
+
+    # 2. Auto-inherit operating_budget.total_seconds (arbitrary 4h = 14400s) and resume at 80%.
+    budget = {"id": "cool-4h", "total_seconds": 14400.0, "consumed_seconds": 11520.0}
+    cool_cfg = replace(
+        base_cfg,
+        run="cool-time-run",
+        lr=5e-5,
+        operating_budget=budget,
+        segments=replace(
+            base_cfg.segments,
+            head_lr=1e-4,
+            lr_warmup_steps=0,
+            lr_decay_mode="time",
+            lr_decay_start_fraction=0.6,
+            lr_decay_min_ratio=0.1,
+            lr_decay_seconds=0.0,
+        ),
+    )
+    owner = SegmentLearner(cool_cfg, tmp_path / "cool_time", io)
+    try:
+        assert owner.lr_decay_seconds == pytest.approx(14400.0)
+        assert owner._training_elapsed_seconds() == pytest.approx(11520.0)
+        # At 11520 / 14400 = 80% -> halfway through tail -> actor = 5e-5 * 0.55, head = 1e-4.
+        rates = scheduled_learning_rates_from_owner(owner)
+        assert rates == pytest.approx((5e-5 * 0.55, 1e-4))
+    finally:
+        owner.close()
+
+
+def scheduled_learning_rates_from_owner(owner: SegmentLearner) -> tuple[float, ...]:
+    from stpd.rl.loss import scheduled_learning_rates
+
+    return scheduled_learning_rates(
+        (owner.config.lr, owner.settings.head_lr),
+        owner.updates,
+        owner.settings.lr_warmup_steps,
+        **owner._lr_schedule_kwargs(),
+    )
