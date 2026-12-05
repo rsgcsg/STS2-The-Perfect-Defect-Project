@@ -747,6 +747,10 @@ class FastSegmentAssembler:
             raw_bytes: Any = row_bytes
             row_digest: str | None = sha256(row_bytes)
         else:
+            # Keep the original error precedence for non-bytes views: the game/step
+            # checks in _begin_row run first (`episode_not_open` wins), and a released
+            # or non-contiguous memoryview is then hashed as before (ValueError /
+            # BufferError), never copied or accepted.
             raw_bytes, row_digest = row_bytes, None
         while True:
             plan_or_mu = self._begin_row(row, raw_bytes, row_digest)

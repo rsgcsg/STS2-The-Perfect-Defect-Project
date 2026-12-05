@@ -40,6 +40,7 @@ one read once. The small samplers (service-status, gpu.csv, cgroup, disk) are re
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import glob
 import hashlib
@@ -62,17 +63,28 @@ LEARNING_SCALARS = ("td_loss", "policy_loss", "entropy", "approx_kl_mu_theta",
                     # ticket K: control-arm KL (kl_stop_scope "control" only) and the lr used
                     "approx_kl_control", "lr",
                     # #632 (stpd.rl.loss.SCORE_READOUT): per attempt p50/p90 of policy rows'
-                    # raw score mean, max |score|, max - min; |action + read| on diagnostics
-                    # steps only (absent elsewhere); averaged over attempts like the rest;
-                    # under data parallel rank 0's rows only (as the loss.py comment)
+                    # raw score mean, max |score|; p50/p90/p95 of max - min; |action + read|
+                    # on diagnostics steps only (absent elsewhere); averaged over attempts
+                    # like the rest; under data parallel rank 0's rows only (as loss.py)
                     "score_row_mean_p50", "score_row_mean_p90", "score_max_abs_p50",
                     "score_max_abs_p90", "score_range_p50", "score_range_p90",
-                    "score_read_norm_p50", "score_read_norm_p90",
+                    "score_range_p95", "score_read_norm_p50", "score_read_norm_p90",
+                    # stpd.rl.loss.CATALOG_READOUT / COMBAT_CATALOG_READOUT: policy catalog
+                    # K p50/p90, smallest legal p p10 and share of rows with top p > 0.99,
+                    # all policy rows and the combat split (when the batch has the flag)
+                    "policy_catalog_p50", "policy_catalog_p90",
+                    "policy_min_probability_p10", "policy_top_p_gt_99",
+                    "combat_catalog_p50", "combat_catalog_p90",
+                    "combat_min_probability_p10", "combat_top_p_gt_99",
                     # stpd.rl.loss.BARRIER_READOUT (loss.noncombat_log_barrier_coef > 0 only):
                     # the barrier term, its rows, p50/p10 of their smallest legal probability;
                     # rank 0's rows under data parallel, like the scores
                     "noncombat_barrier", "noncombat_barrier_rows",
                     "noncombat_min_probability_p50", "noncombat_min_probability_p10",
+                    # domain-split policy catalog (only with a batch that has "noncombat"):
+                    # K p50/p90, smallest legal p p10 and share of rows with top p > 0.99
+                    "noncombat_catalog_p50", "noncombat_catalog_p90",
+                    "noncombat_min_p_p10", "noncombat_top_p_gt_99",
                     # segments.observe_arms only: policy rows per attempt that learn / observe
                     "policy_learning_rows", "policy_observed_rows")
 # stpd.rl.learning_diagnostics.exploration_fields: per "arm|actN|decision" these counts.
@@ -94,6 +106,8 @@ CALIBRATION_FIELDS = ("rows", "predicted_sum", "realised_sum")  # per bin of pre
 CELL_HEADS = ("td", "terminal", "hp")
 MU_AGE_EDGES = (5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 450, 600, 900, 1200,
                 1800, 3600)  # segment_learner.MU_AGE_EDGES: bin upper edges, seconds
+# first-use row age (segment_learner._first_use_fields): same bin rule as MU_AGE_EDGES
+ROW_AGE_EDGES = (5, 15, 30, 60, 120, 300, 600, 1200, 3600)
 NORM_BINS_PER_OCTAVE = 8  # pre-clip gradient norm histogram: 2^(1/8) wide bins (9%)
 VALUE_TARGET_MEANS = ("outcome_weight_mean", "noncombat_outcome_weight_mean",
                       "target_entropy_mean")
@@ -549,6 +563,8 @@ LEARNING_KEYS = ("t", "stepped", "kl_stopped", *LEARNING_SCALARS, "value_statist
                  "exploration", "policy_by_arm", "explore_floor_by_arm", "gradient_clipped",
                  "value_target",
                  "value_calibration", "policy_entropy", "first_use_mu_age_seconds",
+                 "first_use_age_seconds", "first_use_age_histogram",
+                 "problem_rows", "total_rows", "problem_share",
                  "value_by_cell", "value_cross_cell", "low_probability_noncombat",
                  "potion_discard", "combat_settle")
 # first-use lag lists, kept in the latest window as {lag: rows} only
@@ -562,12 +578,30 @@ def _counts(values: Iterable[Any]) -> dict[int, int]:
     return out
 
 
+def _age_histogram(values: Iterable[Any]) -> dict[str, Any]:
+    """Bounded first-use row-age histogram (seconds): same bin rule as the learner's
+    `mu_age_fields` (a value equal to an edge falls in that edge's bin)."""
+    bins = [0] * (len(ROW_AGE_EDGES) + 1)
+    n, total = 0, 0.0
+    for value in values:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            age = float(value)
+            bins[bisect.bisect_left(ROW_AGE_EDGES, age)] += 1
+            n += 1
+            total += age
+    return {"n": n, "sum": total, "bins": bins}
+
+
 def _slim(e: dict[str, Any]) -> dict[str, Any]:
-    """A progress event as the latest window keeps it: LEARNING_KEYS, lag lists counted."""
+    """A progress event as the latest window keeps it: LEARNING_KEYS, lag lists counted,
+    first-use age samples reduced to their bounded histogram."""
     out = {k: e[k] for k in LEARNING_KEYS if k in e}
     for key in LAG_KEYS:
         if isinstance(e.get(key), list):
             out[key] = _counts(e[key])
+    ages = e.get("first_use_age_samples_seconds")
+    if isinstance(ages, list):
+        out["first_use_age_histogram"] = _age_histogram(ages)
     return out
 
 
@@ -588,11 +622,17 @@ def _lag_summary(counts: dict[int, int]) -> dict[str, Any]:
 def _histogram_p95(counts: list[int] | dict[int, int], upper: Any) -> Any:
     """The upper edge (`upper(bin)`) of the bin holding the 95th percentile (nearest rank):
     the p95 is at most this; None without rows or when it is in an open last bin."""
+    return _histogram_quantile(counts, upper, 0.95)
+
+
+def _histogram_quantile(counts: list[int] | dict[int, int], upper: Any, q: float) -> Any:
+    """The upper edge (`upper(bin)`) of the bin holding quantile `q` (nearest rank),
+    or None without rows / in an open last bin."""
     items = sorted(counts.items()) if isinstance(counts, dict) else list(enumerate(counts))
     n = sum(c for _, c in items)
     if not n:
         return None
-    rank, seen = min(n - 1, int(n * 0.95)), 0
+    rank, seen = min(n - 1, int(n * q)), 0
     for index, c in items:
         seen += c
         if seen > rank:
@@ -653,6 +693,27 @@ def entropy_summary(counts: dict[str, list[float]]) -> dict[str, Any] | None:
                for name, part in by.items()}}
 
 
+def catalog_summary(values: dict[str, Any]) -> dict[str, Any] | None:
+    """Policy catalog by domain from the loss readout: all policy rows, combat and
+    noncombat (the last two when the batch carries the `noncombat` flag)."""
+    domains = {
+        "all": ("policy_catalog_p50", "policy_catalog_p90", "policy_min_probability_p10",
+                "policy_top_p_gt_99"),
+        "combat": ("combat_catalog_p50", "combat_catalog_p90", "combat_min_probability_p10",
+                   "combat_top_p_gt_99"),
+        "noncombat": ("noncombat_catalog_p50", "noncombat_catalog_p90",
+                      "noncombat_min_p_p10", "noncombat_top_p_gt_99"),
+    }
+    out: dict[str, Any] = {}
+    for domain, keys in domains.items():
+        k50, k90, min_p, top = (values.get(key) for key in keys)
+        if k50 is None and k90 is None and min_p is None and top is None:
+            continue
+        out[domain] = {"catalog_size_p50": k50, "catalog_size_p90": k90,
+                       "min_p_p10": min_p, "top_p_gt_99": top}
+    return out or None
+
+
 class _Learning:
     """PPO scalars (mean per attempt) and pooled value/HP sums of progress attempts."""
 
@@ -689,6 +750,10 @@ class _Learning:
         self.settle: list[float] | None = None
         self.lags: dict[str, dict[int, int]] = {key: {} for key in LAG_KEYS}
         self.mu_age = [0, 0, 0.0, [0] * (len(MU_AGE_EDGES) + 1)]  # n, missing, sum, bins
+        self.first_use_age = [0, 0.0, [0] * (len(ROW_AGE_EDGES) + 1)]  # n, sum, bins
+        self.first_use_reported = [0.0, 0.0, 0]  # median sum, p95 sum, events (no samples)
+        self.problem = [0, 0]  # problem rows, total rows (B2 treatment dose)
+        self.problem_share = [0.0, 0]  # fallback: mean of reported per-event shares
 
     def add(self, e: dict[str, Any]) -> None:
         self.attempts += 1
@@ -882,6 +947,38 @@ class _Learning:
             self.mu_age[2] += age["sum"]
             for i, count in enumerate(age["histogram"]):
                 self.mu_age[3][i] += count
+        # First-use row age (seconds): a bounded histogram from the event's samples, or
+        # the learner's own histogram when an older event carries only that.
+        hist = e.get("first_use_age_histogram")
+        if not isinstance(hist, dict):
+            samples = e.get("first_use_age_samples_seconds")
+            hist = _age_histogram(samples) if isinstance(samples, list) else None
+        if isinstance(hist, dict) and len(hist.get("bins") or ()) == len(ROW_AGE_EDGES) + 1:
+            self.first_use_age[0] += int(hist["n"])
+            self.first_use_age[1] += float(hist["sum"])
+            for i, count in enumerate(hist["bins"]):
+                self.first_use_age[2][i] += count
+        else:
+            reported = e.get("first_use_age_seconds")
+            if isinstance(reported, dict) and reported.get("n"):
+                median, p95 = reported.get("median"), reported.get("p95")
+                if (isinstance(median, (int, float)) and not isinstance(median, bool)
+                        and isinstance(p95, (int, float)) and not isinstance(p95, bool)):
+                    self.first_use_reported[0] += float(median)
+                    self.first_use_reported[1] += float(p95)
+                    self.first_use_reported[2] += 1
+        # B2 problem-save dose: "if present in the batch/step metadata" (the current
+        # producers do not mark problem rows yet; absent stays absent, never guessed).
+        problem_rows, total_rows = e.get("problem_rows"), e.get("total_rows")
+        if (isinstance(problem_rows, (int, float)) and not isinstance(problem_rows, bool)
+                and isinstance(total_rows, (int, float)) and not isinstance(total_rows, bool)
+                and 0 <= problem_rows <= total_rows):
+            self.problem[0] += int(problem_rows)
+            self.problem[1] += int(total_rows)
+        share = e.get("problem_share")
+        if isinstance(share, (int, float)) and not isinstance(share, bool) and math.isfinite(share):
+            self.problem_share[0] += float(share)
+            self.problem_share[1] += 1
 
     def settings_result(self) -> dict[str, Any]:
         """Gradient clip, value targets and calibration, policy entropy, row age."""
@@ -907,9 +1004,27 @@ class _Learning:
         ] if any(rows for rows, _, _ in self.calibration) else None
         out["policy_entropy"] = entropy_summary(self.entropy)
         n, missing, total, bins = self.mu_age
+        age_n, age_sum, age_bins = self.first_use_age
+        reported = self.first_use_reported
         out["row_age"] = {
             "version_lag": _lag_summary(self.lags["first_use_version_lag"]),
             "pre_update_SGD_lag": _lag_summary(self.lags["first_use_pre_update_SGD_lag"]),
+            # seconds from a row's generation to its first training use (all first-use
+            # rows of every progress attempt): median/p95 from the bounded histogram;
+            # events without raw samples report their per-attempt median/p95 means.
+            "first_use_age_seconds": {
+                "n": age_n, "mean": age_sum / age_n if age_n else None,
+                "p50_at_most": _histogram_quantile(
+                    age_bins, lambda i: ROW_AGE_EDGES[i] if i < len(ROW_AGE_EDGES) else None,
+                    0.50),
+                "p95_at_most": _histogram_p95(
+                    age_bins, lambda i: ROW_AGE_EDGES[i] if i < len(ROW_AGE_EDGES) else None),
+                "histogram_edges": ROW_AGE_EDGES, "histogram": list(age_bins)}
+            if age_n else
+            {"n": None, "steps": reported[2],
+             "median_mean": reported[0] / reported[2] if reported[2] else None,
+             "p95_mean": reported[1] / reported[2] if reported[2] else None}
+            if reported[2] else None,
             # seconds from the row's behaviour model's publication to the row's first use:
             # an upper bound on the row's own age (the row came after that publication)
             "mu_age_seconds": {
@@ -929,6 +1044,29 @@ class _Learning:
         }
         for name, (total, count) in self.scalars.items():
             out[name] = total / count if count else None
+        # Policy catalog (K, min p, top p) by domain; the flat *_catalog_size_* and
+        # combat_min_p_p10 / combat_top_p_gt_99 names are the reader-facing aliases of the
+        # loss event's legacy policy_* / combat_* names.
+        catalog = catalog_summary(out)
+        if catalog:
+            out["catalog"] = catalog
+            for domain, prefix in (("all", ""), ("combat", "combat_"),
+                                   ("noncombat", "noncombat_")):
+                for key in ("catalog_size_p50", "catalog_size_p90"):
+                    if domain in catalog:
+                        out[f"{prefix}{key}"] = catalog[domain][key]
+                if domain in catalog:
+                    out[f"{prefix}min_p_p10"] = catalog[domain]["min_p_p10"]
+                    out[f"{prefix}top_p_gt_99"] = catalog[domain]["top_p_gt_99"]
+        # B2 problem-save dose: rows from problem saves over all rows of the events that
+        # reported the split; None (absent key) when the producer does not mark them.
+        if self.problem[1]:
+            out["problem_rows"] = {"total_rows": self.problem[1],
+                                   "problem_rows": self.problem[0],
+                                   "share": self.problem[0] / self.problem[1]}
+        elif self.problem_share[1]:
+            out["problem_rows"] = {"share": self.problem_share[0] / self.problem_share[1],
+                                   "events": self.problem_share[1]}
         # "td" = vs lambda-return, "terminal" = vs final outcome, "hp" in HP points.
         out["value"] = {bucket: {head: value_summary(values, 100.0 if head == "hp" else 1.0)
                                  for head, values in heads.items()}
@@ -1325,6 +1463,8 @@ class Readout:
             self._progress(e)
         elif kind == "training_started" and self.t0 is None:
             self.t0 = self._finite_event_t(e.get("t"), kind=kind)
+        elif kind == "training_window":
+            self._training_window(e)
         elif kind == "checkpoint_published":
             self.checkpoints.append({"checkpoint_artifact_id": e.get("checkpoint_artifact_id"),
                                      "sequence": e.get("sequence"), "t": e.get("t")})
@@ -1332,6 +1472,32 @@ class Readout:
             self.handoff_lost += 1
         elif kind == "checkpoint_restored":
             self.restored = {k: v for k, v in e.items() if k not in ("t", "kind")}
+
+    def _training_window(self, e: dict[str, Any]) -> None:
+        """#632: a completed training window closes 5-minute KL-stop windows even when no
+        new `progress` attempt follows it (the producer writes one `training_window` at
+        the end of every window). Its `t` is the event time; a compact/legacy record
+        without `t` falls back to its cumulative `elapsed_seconds` (or the window's
+        `active_seconds`) after the training anchor. Never guesses before the anchor."""
+        if self.kl_stop_anchor is None:
+            return
+        horizon: float | None = None
+        raw_t = e.get("t")
+        if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool):
+            try:
+                t = float(raw_t)
+            except OverflowError:
+                t = None
+            if t is not None and math.isfinite(t):
+                horizon = t
+        if horizon is None:
+            seconds = e.get("elapsed_seconds", e.get("active_seconds"))
+            if (not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
+                    or not math.isfinite(seconds) or seconds < 0):
+                return
+            horizon = self.kl_stop_anchor + float(seconds)
+        if self.kl_stop_max_t is None or horizon > self.kl_stop_max_t:
+            self.kl_stop_max_t = horizon
 
     def _progress(self, e: dict[str, Any]) -> None:
         """Every attempt (KL-stopped included: their numbers are pre-step)."""
@@ -1891,6 +2057,7 @@ def _settings_lines(label: str, key: str, x: dict[str, Any]) -> list[str]:
     age = x.get("row_age") or {}
     version, sgd = age.get("version_lag") or {}, age.get("pre_update_SGD_lag") or {}
     seconds = age.get("mu_age_seconds") or {}
+    first_use_age = age.get("first_use_age_seconds") or {}
     parts = []
     if clip:
         parts.append(f"grad clip bound {fmt(clip['bind_rate'] and 100 * clip['bind_rate'], 1)}%"
@@ -1908,6 +2075,15 @@ def _settings_lines(label: str, key: str, x: dict[str, Any]) -> list[str]:
                      f"behaviour-model age since publication (upper bound on row age) "
                      f"{fmt(seconds.get('mean'), 0)} s (p95 <= "
                      f"{fmt(seconds.get('p95_at_most'), 0)} s)")
+    if first_use_age.get("n"):
+        parts.append(f"first-use row age {fmt(first_use_age.get('mean'), 0)} s "
+                     f"(p50 <= {fmt(first_use_age.get('p50_at_most'), 0)} s, p95 <= "
+                     f"{fmt(first_use_age.get('p95_at_most'), 0)} s)")
+    elif first_use_age.get("steps"):
+        parts.append(f"first-use row age step median mean "
+                     f"{fmt(first_use_age.get('median_mean'), 0)} s (step p95 mean "
+                     f"{fmt(first_use_age.get('p95_mean'), 0)} s over "
+                     f"{first_use_age['steps']} attempts)")
     adv = x.get("advantage_raw") or {}
     if adv.get("variance") is not None:
         parts.append(f"advantage variance {fmt(adv['variance'], 5)}")
@@ -2061,6 +2237,29 @@ def render_record(r: dict[str, Any]) -> list[str]:
             out.append(f"  HP term (c_hp A_hp) {label}: {100 * adv['hp_share']:.1f}% of "
                        f"advantage variance, std {fmt(adv['hp_std'], 4)}")
         out += _settings_lines(label, key, x)
+        if key == "run_mean":
+            if x.get("score_range_p50") is not None:
+                out.append(f"  raw score spread (#632): p50 {fmt(x.get('score_range_p50'), 4)}, "
+                           f"p90 {fmt(x.get('score_range_p90'), 4)}, p95 "
+                           f"{fmt(x.get('score_range_p95'), 4)}")
+            if x.get("catalog"):
+                def catalog_part(domain: str, d: dict[str, Any]) -> str:
+                    top = None if d["top_p_gt_99"] is None else 100 * d["top_p_gt_99"]
+                    return (f"{domain} K {fmt(d['catalog_size_p50'], 0)}/"
+                            f"{fmt(d['catalog_size_p90'], 0)}, min p "
+                            f"{fmt(d['min_p_p10'], 3)}, top {fmt(top, 1)}%")
+
+                out.append("  policy catalog by domain (K p50/p90, smallest legal p p10, "
+                           "top p>0.99): " + "; ".join(
+                               catalog_part(domain, d)
+                               for domain, d in x["catalog"].items()))
+            if x.get("problem_rows"):
+                p = x["problem_rows"]
+                out.append("  B2 problem-save dose: "
+                           + (f"{p['problem_rows']:,} / {p['total_rows']:,} rows "
+                              f"({100 * p['share']:.1f}%)"
+                              if p.get("share") is not None and "total_rows" in p
+                              else f"mean problem row share {fmt(p.get('share'), 4)}"))
         if key == "latest" and x.get("value"):
             out.append("  EV vs lambda-return by bucket: " + ", ".join(
                 f"{bucket} {ev('td', heads)}" for bucket, heads in x["value"].items()

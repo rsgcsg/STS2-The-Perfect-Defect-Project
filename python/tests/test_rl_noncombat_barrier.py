@@ -23,6 +23,9 @@ from stpd.rl import recipe_changes
 from stpd.rl.loss import (
     BARRIER_LOG_FLOOR,
     BARRIER_READOUT,
+    CATALOG_READOUT,
+    COMBAT_CATALOG_READOUT,
+    NONCOMBAT_CATALOG_READOUT,
     LossConfig,
     barrier_log_probabilities,
     batch_noncombat_rows,
@@ -63,6 +66,38 @@ def test_default_is_bit_identical_to_the_loss_before_the_knob():
         assert torch.equal(torch.autograd.grad(components[0], scores)[0],
                            torch.autograd.grad(reference, scores, retain_graph=True)[0])
         assert extra.get("barrier_rows", []) == []  # nothing collected at 0
+
+
+def test_catalog_rows_split_by_noncombat_flag_and_legacy_batches_stay_empty():
+    """The per-row catalog readout keeps a noncombat split when the batch carries the
+    flag; a legacy batch without it collects nothing for either split."""
+    scores, logits, hp, t = _barrier_data()
+    all_rows: list[torch.Tensor] = []
+    combat: list[torch.Tensor] = []
+    noncombat: list[torch.Tensor] = []
+    batched_segment_loss(scores, logits, hp, t, **OPTIONS, catalog_rows=all_rows,
+                         combat_catalog_rows=combat, noncombat_catalog_rows=noncombat)
+    [all_table], [combat_table], [noncombat_table] = all_rows, combat, noncombat
+    policy = t["policy_mask"] > 0
+    nc = t["noncombat"] == 1
+    assert torch.isnan(all_table[~policy]).all()
+    assert torch.isnan(combat_table[~(policy & ~nc)]).all()
+    assert torch.isnan(noncombat_table[~(policy & nc)]).all()
+    # partition: every policy row is exactly in one domain, with the same catalog facts
+    assert policy.sum() == (policy & nc).sum() + (policy & ~nc).sum()
+    assert torch.isfinite(all_table[policy]).all()  # finite exactly on policy rows
+    for row in torch.nonzero(policy & nc).flatten().tolist():
+        assert torch.equal(noncombat_table[row], all_table[row])
+    for row in torch.nonzero(policy & ~nc).flatten().tolist():
+        assert torch.equal(combat_table[row], all_table[row])
+
+    # A legacy batch without "noncombat": neither split is filled (the noncombat flag is
+    # what identifies the domains), and no exception is raised.
+    legacy = {key: value for key, value in t.items() if key != "noncombat"}
+    all_rows, combat, noncombat = [], [], []
+    batched_segment_loss(scores, logits, hp, legacy, **OPTIONS, catalog_rows=all_rows,
+                         combat_catalog_rows=combat, noncombat_catalog_rows=noncombat)
+    assert len(all_rows) == 1 and combat == [] and noncombat == []
 
 
 @pytest.mark.parametrize("beta", [.02, .5])
@@ -170,6 +205,15 @@ def test_one_step_reports_the_barrier_readout_and_default_reports_none(model):
     assert on["noncombat_barrier_rows"] == minibatch.policy_rows > 0
     assert on["noncombat_barrier"] > 0  # -mean log pi > 0
     assert 0 < on["noncombat_min_probability_p10"] <= on["noncombat_min_probability_p50"] <= .5
+    # the catalog readout carries the all-rows and noncombat domains (this batch's
+    # policy rows are all noncombat, so the combat split is empty -> None, not 0)
+    for name in (*CATALOG_READOUT, *NONCOMBAT_CATALOG_READOUT):
+        assert on[name] is not None, name
+    assert all(on[name] is None for name in COMBAT_CATALOG_READOUT)
+    assert 0 <= on["noncombat_top_p_gt_99"] <= 1
+    assert 0 < on["noncombat_min_p_p10"] <= 1
+    assert not set(NONCOMBAT_CATALOG_READOUT) & set(off)  # no flag, no domain
+    assert not set(NONCOMBAT_CATALOG_READOUT) & set(off)  # no flag, no domain
     # the same rows' policy loss and KL as without the barrier (it changes no other total)
     for key in ("policy_loss", "approx_kl_mu_theta", "entropy", "clip_fraction", "td_loss"):
         assert on[key] == pytest.approx(off[key], rel=1e-6, abs=1e-9), key

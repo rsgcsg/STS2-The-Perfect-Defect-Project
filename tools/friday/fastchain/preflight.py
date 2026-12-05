@@ -440,6 +440,17 @@ def check_frozen_recipe(plan: dict[str, Any], facts: dict[str, Any]) -> Result:
                      if filled else ""))
 
 
+def _cp_config_problem(cp: Any, config: Any) -> str | None:
+    """A resumed CP's config must be the learner's mapping with a segments mapping;
+    null, a list/scalar or a non-dict segments is a clean preflight refusal, never an
+    AttributeError (pure-wins review R2, MAJOR #1)."""
+    if not isinstance(config, dict):
+        return f"CP {cp} config is malformed (expected a mapping with a segments mapping)"
+    if not isinstance(config.get("segments"), dict):
+        return f"CP {cp} config is malformed (expected a mapping with a segments mapping)"
+    return None
+
+
 def check_declared_changes(plan: dict[str, Any], facts: dict[str, Any]) -> Result:
     """RL5-METHODS C (#573): a declared recipe change is checked against the CP it names
     before anything is submitted, with the learner's rules (stpd.rl.recipe_changes): each
@@ -468,6 +479,8 @@ def check_declared_changes(plan: dict[str, Any], facts: dict[str, Any]) -> Resul
     if old is None:
         return Result("declared_changes", False, f"cannot read CP {cp}'s config from the "
                       f"site peer: {facts.get('resume_checkpoint_config_error', 'not read')}")
+    if problem := _cp_config_problem(cp, old):
+        return Result("declared_changes", False, problem)
     base, frozen = facts.get("gate_learner_base"), facts.get("frozen_recipe")
     if base is None or frozen is None:
         return Result("declared_changes", False, "no gate learner-base.json or frozen config")
@@ -941,12 +954,12 @@ def check_resume(plan: dict[str, Any], facts: dict[str, Any]) -> Result:
                        f"{facts['resume_checkpoint_config_error']}")
         elif "resume_checkpoint_config" in facts and "warmup_artifact" in facts:
             cp_cfg = facts["resume_checkpoint_config"]
-            cp_segments = cp_cfg.get("segments") if isinstance(cp_cfg, dict) else None
-            if not isinstance(cp_cfg, dict) or not isinstance(cp_segments, dict):
-                bad.append(f"CP {cp} config is malformed (expected mapping with segments dict)")
+            if problem := _cp_config_problem(cp, cp_cfg):
+                bad.append(problem)
             else:
-                old_warmup = cp_segments.get("warmup_artifact_id")
-                new_warmup = (facts["warmup_artifact"] or {}).get("id")
+                old_warmup = cp_cfg["segments"].get("warmup_artifact_id")
+                warmup = facts["warmup_artifact"]
+                new_warmup = (warmup.get("id") if isinstance(warmup, dict) else None)
                 if old_warmup != new_warmup or (type(old_warmup) is bool) != (type(new_warmup) is bool):
                     bad.append(f"segments.warmup_artifact_id changes {old_warmup!r} -> {new_warmup!r} "
                                f"(learner refuses resume; align site warmup_file with CP {cp})")

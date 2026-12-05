@@ -1198,3 +1198,31 @@ def test_begin_row_non_bytes_preserves_error_precedence_and_nested_applied_type_
     header["rows"][0]["payload"] = {"row_sha256": sha256(raw_rows[0])}
     with pytest.raises(SegmentFormatError, match="segment_column_applied"):
         encode_segment_columns(header, raw_rows)
+
+
+def test_begin_row_memoryview_keeps_episode_precedence_and_buffer_error():
+    """Review R2 #5: a released memoryview on an unopened episode still reports
+    `episode_not_open` (the game is checked before the buffer), and a non-contiguous
+    memoryview still raises the original BufferError from hashing, never a silent copy."""
+    harness = Harness(segment_format=FORMAT_2)
+    harness.assembler.offer_mu(mu(1))
+    released = memoryview(bytearray(b"row-bytes"))
+    released.release()
+    with pytest.raises(AssemblyError, match="episode_not_open"):
+        harness.assembler.begin_row({"game_instance_id": "missing", "step_index": 0},
+                                    released)  # type: ignore[arg-type]
+
+    harness.open("g1")
+    row, data = harness.row("g1")
+    strided = memoryview(bytearray(data + b"xx"))[::2]
+    assert not strided.contiguous
+    with pytest.raises(BufferError):
+        harness.assembler.begin_row(row, strided)  # type: ignore[arg-type]
+
+    # On an open episode the released view keeps the original ValueError (never a copy
+    # or a silent re-read); consume a fresh row so the previous attempt changed nothing.
+    released = memoryview(bytearray(b"row-bytes"))
+    released.release()
+    row, _ = harness.row("g1")
+    with pytest.raises(ValueError, match="released memoryview"):
+        harness.assembler.begin_row(row, released)  # type: ignore[arg-type]

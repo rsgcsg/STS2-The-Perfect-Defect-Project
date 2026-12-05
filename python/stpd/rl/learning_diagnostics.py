@@ -456,6 +456,20 @@ def row_arms(metadata: Any, sources: Any) -> list[str | None]:
     return out
 
 
+def problem_row_fields(metadata: Any) -> dict[str, float | None] | None:
+    """B2 treatment dose, when the producer marks it: rows from problem saves over all
+    rows of this batch (`metadata[i]["problem"]` is True). Producers that do not carry
+    the marker (the current fast-chain path) report nothing, never a guessed zero."""
+    marked = [row for row in metadata
+              if isinstance(row, dict) and isinstance(row.get("problem"), bool)]
+    if not marked:
+        return None
+    total = len(metadata)
+    problem = sum(row["problem"] for row in marked)
+    return {"total_rows": total, "problem_rows": problem,
+            "problem_share": problem / total if total else None}
+
+
 def policy_by_arm(arms: list[str | None],
                   samples: list[dict[str, Any]]) -> dict[str, list[float]]:
     """{arm: [POLICY_ARM_FIELDS...]} over one attempt's policy rows. approx KL per row is

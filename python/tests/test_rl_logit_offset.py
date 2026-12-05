@@ -307,6 +307,7 @@ def test_one_step_reports_the_score_readout(model, diagnostics):
     assert readout["score_max_abs_p50"] <= readout["score_max_abs_p90"]
     assert readout["score_max_abs_p50"] >= readout["score_row_mean_p50"]
     assert 0 <= readout["score_range_p50"] <= readout["score_range_p90"] < 10
+    assert readout["score_range_p90"] <= readout["score_range_p95"] < 10
     if diagnostics:
         assert 0 < readout["score_read_norm_p50"] <= readout["score_read_norm_p90"]
     else:

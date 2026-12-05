@@ -441,3 +441,14 @@ def test_rare_noncombat_choices_per_arm_and_decision():
     assert fields["games"] == {"control|rest": sorted([game_key("g1"), game_key("g2")]),
                                "control|map": [game_key("g1")]}
     assert low_probability_fields([{}, {}]) is None
+
+
+def test_problem_row_fields_report_the_b2_dose_only_when_marked():
+    """B2 treatment dose is read from an optional row marker; producers that do not mark
+    problem rows report None, never a fabricated zero."""
+    assert ld.problem_row_fields([{"floor": 1}, {"floor": 2}]) is None
+    rows = [{"problem": True}, {"problem": False}, {"problem": False}, {"problem": True}]
+    assert ld.problem_row_fields(rows) == {"total_rows": 4, "problem_rows": 2,
+                                           "problem_share": 0.5}
+    # a non-bool value (e.g. a table on the source's first row) is not a row marker
+    assert ld.problem_row_fields([{"problem": {"source": "greedy"}}]) is None

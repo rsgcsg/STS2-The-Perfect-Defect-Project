@@ -123,6 +123,7 @@ from .learning_diagnostics import (
     low_probability_fields,
     policy_by_arm,
     potion_discard_fields,
+    problem_row_fields,
     row_arms,
     row_cells,
     value_target_fields,
@@ -4084,6 +4085,9 @@ class SegmentLearner:
                 policy_observed_at=policy_observed_at, policy_version=policy_version,
                 policy_updates=policy_updates, published_at=self.published_at)
             metadata = batch.metadata
+            problem = problem_row_fields(metadata)  # B2 dose; None when not marked
+            if problem is not None:
+                result.update(problem)  # read-only; the same on both learner paths
             if self.sgd is None:
                 result.update(_first_use_fields(metadata, policy_mask, newly_used,
                                                 policy_samples, **captured))

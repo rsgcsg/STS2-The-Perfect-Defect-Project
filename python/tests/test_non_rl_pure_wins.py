@@ -4,7 +4,11 @@
 2. readout.py (#632): completed 5-minute KL-stop windows with denominators, zero-update
    visibility in JSON + rendered text, boundary/exact-20%/non-consecutive/bad-timestamp checks.
 3. prep.sh (#620): executable Bash behavior tests for live child crash (RC=5), GPU-gone race
-   (RC=0, no false RC=5), and prep-refused preservation (RC=9).
+   (RC=0, no false RC=5), a report appearing during the post-child-exit GPU query (RC=0),
+   scheduler-query failure (RC=6, never "while learner active"), and prep-refused
+   preservation (RC=9).
+4. RL5 read-only telemetry: #632 score spread, catalog by domain, first-use row age and the
+   B2 problem-save dose in the run record and rendered text.
 """
 from __future__ import annotations
 
@@ -163,6 +167,36 @@ def test_preflight_warmup_alignment_across_all_resume_paths(tmp_path: Path) -> N
         })
         assert not r_malformed.ok and "malformed" in r_malformed.detail
 
+    # 5b. The launch reader itself refuses a CP whose config/segments is not a mapping,
+    # and both preflight paths report it as a clean problem (never AttributeError).
+    for label, bad_cfg in (("null", None), ("bad-segments", {"segments": "not-a-dict"})):
+        bad_id = f"cp-malformed-{label}"
+        _write_fake_cp(peer, bad_id, bad_cfg)
+        bad_plan = {**plan_plain, "resume_checkpoint": bad_id}
+        bad_cp_facts = launch.resume_checkpoint_facts(bad_plan, peer)
+        assert "resume_checkpoint_config_error" in bad_cp_facts
+        assert "malformed" in bad_cp_facts["resume_checkpoint_config_error"]
+        bad_resume = preflight.check_resume(bad_plan, {
+            **bad_cp_facts, "warmup_artifact": {"id": None, "present": False}})
+        assert not bad_resume.ok and "malformed" in bad_resume.detail
+        r_decl = preflight.check_declared_changes(
+            {**plan_decl, "resume_checkpoint": bad_id,
+             "knobs": {**plan_decl["knobs"], "declared_changes": {
+                 "checkpoint": bad_id,
+                 "changes": {"loss.noncombat_log_barrier_coef": {"old": 0.02, "new": 0.005}}}}},
+            {**facts_bad, **bad_cp_facts, "resume_checkpoint_config": bad_cfg})
+        assert not r_decl.ok and "malformed" in r_decl.detail
+    # injected (not read from a checkpoint) non-mapping configs: check_resume and
+    # check_declared_changes both refuse instead of calling .get on a scalar/list
+    for bad_cfg in ({"segments": "not-a-dict"}, ["not", "a", "mapping"]):
+        r_resume = preflight.check_resume(plan_plain, {
+            "resume_checkpoint_config": bad_cfg,
+            "warmup_artifact": {"id": None, "present": False}})
+        assert not r_resume.ok and "malformed" in r_resume.detail
+        r_decl = preflight.check_declared_changes(
+            plan_decl, {**facts_bad, "resume_checkpoint_config": bad_cfg})
+        assert not r_decl.ok and "malformed" in r_decl.detail
+
     # 6. eval_only resume keeps its independent path (resume_checkpoint_facts returns {})
     plan_eval = {**plan_plain, "knobs": {**knobs, "eval_only": True, "declared_changes": {}}}
     assert launch.resume_checkpoint_facts(plan_eval, peer) == {}
@@ -254,6 +288,23 @@ def test_readout_kl_stop_completed_windows_zero_updates_and_render(tmp_path: Pat
     rec_tw = readout.build(run_tw, window=600.0)
     assert rec_tw["learning"]["kl_stop_2x5m_alarm"] is True
 
+    # B3. A compact training_window with no `t` still closes the boundary via its
+    # active_seconds (the real producer writes t, but old/compact records may not).
+    run_tw_active = tmp_path / "run_tw_active"
+    run_tw_active.mkdir()
+    _write_minimal_plan(run_tw_active)
+    events_tw_active = [
+        {"t": 100.0, "kind": "training_started"},
+        {"t": 150.0, "kind": "progress", "stepped": False, "kl_stopped": True, "rows": 100},
+        {"t": 450.0, "kind": "progress", "stepped": False, "kl_stopped": True, "rows": 100},
+        {"kind": "training_window", "active_seconds": 610.0},
+    ]
+    (run_tw_active / "learner-events.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in events_tw_active) + "\n")
+    rec_tw_active = readout.build(run_tw_active, window=600.0)
+    assert rec_tw_active["learning"]["kl_stop_2x5m_alarm"] is True
+    assert [w["window"] for w in rec_tw_active["learning"]["kl_stop_5m_windows"]] == [0, 1]
+
     # C. 20ms boundary straddle (t=399.99 and t=400.01) MUST NOT fire alarm!
     run_straddle = tmp_path / "run_straddle"
     run_straddle.mkdir()
@@ -314,6 +365,65 @@ def test_readout_kl_stop_completed_windows_zero_updates_and_render(tmp_path: Pat
             readout.Readout(run_bad, window=600.0, rolling=(10,)).update()
 
 
+def test_readout_surfaces_rl5_catalog_score_age_and_problem_telemetry(tmp_path: Path) -> None:
+    run = tmp_path / "run_telemetry"
+    run.mkdir()
+    _write_minimal_plan(run)
+    events = [{
+        "t": 10.0, "kind": "progress", "stepped": True, "rows": 100,
+        "terminal_rows": 10, "hp_rows": 10,
+        # #632 raw score spread: median/p95
+        "score_range_p50": 0.5, "score_range_p90": 1.5, "score_range_p95": 2.5,
+        # catalog by domain (all / combat / noncombat)
+        "policy_catalog_p50": 4, "policy_catalog_p90": 8,
+        "policy_min_probability_p10": 0.01, "policy_top_p_gt_99": 0.25,
+        "combat_catalog_p50": 5, "combat_catalog_p90": 9,
+        "combat_min_probability_p10": 0.02, "combat_top_p_gt_99": 0.5,
+        "noncombat_catalog_p50": 3, "noncombat_catalog_p90": 7,
+        "noncombat_min_p_p10": 0.03, "noncombat_top_p_gt_99": 0.1,
+        # staleness: first-use row age samples (seconds)
+        "first_use_age_samples_seconds": [1.0, 20.0, 700.0],
+        # B2 problem-save dose, when the producer marks it
+        "problem_rows": 2, "total_rows": 10,
+    }]
+    (run / "learner-events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n")
+    rec = readout.build(run, window=600.0)
+    rm = rec["learning"]["run_mean"]
+    assert rm["score_range_p50"] == 0.5 and rm["score_range_p95"] == 2.5
+    assert rm["catalog"]["all"] == {"catalog_size_p50": 4, "catalog_size_p90": 8,
+                                    "min_p_p10": 0.01, "top_p_gt_99": 0.25}
+    assert rm["catalog"]["combat"]["catalog_size_p50"] == 5
+    assert rm["catalog"]["noncombat"] == {"catalog_size_p50": 3, "catalog_size_p90": 7,
+                                          "min_p_p10": 0.03, "top_p_gt_99": 0.1}
+    assert rm["catalog_size_p50"] == 4 and rm["combat_min_p_p10"] == 0.02
+    assert rm["noncombat_min_p_p10"] == 0.03 and rm["noncombat_top_p_gt_99"] == 0.1
+    age = rm["row_age"]["first_use_age_seconds"]
+    assert age["n"] == 3 and age["mean"] == pytest.approx(721 / 3)
+    assert age["p50_at_most"] == 30 and age["p95_at_most"] == 1200
+    assert rm["problem_rows"] == {"total_rows": 10, "problem_rows": 2, "share": 0.2}
+    rendered = readout.render(rec)
+    assert "raw score spread (#632)" in rendered
+    assert "policy catalog by domain" in rendered
+    assert "first-use row age" in rendered
+    assert "B2 problem-save dose: 2 / 10 rows (20.0%)" in rendered
+
+    # A legacy batch without the noncombat split or the new markers keeps its old shape:
+    # no noncombat catalog domain and no problem dose (never a guessed zero).
+    legacy = tmp_path / "run_legacy"
+    legacy.mkdir()
+    _write_minimal_plan(legacy)
+    (legacy / "learner-events.jsonl").write_text(json.dumps({
+        "t": 10.0, "kind": "progress", "stepped": True, "rows": 100,
+        "terminal_rows": 10, "hp_rows": 10,
+        "policy_catalog_p50": 4, "policy_catalog_p90": 8,
+        "policy_min_probability_p10": 0.01, "policy_top_p_gt_99": 0.25,
+    }) + "\n")
+    legacy_rm = readout.build(legacy, window=600.0)["learning"]["run_mean"]
+    assert "noncombat" not in legacy_rm["catalog"]
+    assert "problem_rows" not in legacy_rm
+    assert legacy_rm["row_age"]["first_use_age_seconds"] is None
+
+
 def _run_prep_sh_scenario(
     tmp_path: Path, *, srun_body: str, gpu_state_script: str
 ) -> tuple[int, str, Path]:
@@ -340,7 +450,9 @@ def _run_prep_sh_scenario(
     _mk("scontrol", "echo host0")
     _mk("sleep", "/bin/sleep 0.05")
     _mk("date", 'if [ "${1:-}" = "-Is" ]; then echo "2026-12-03T00:00:00+00:00"; else /bin/date "$@"; fi')
-    _mk("srun", srun_body)
+    # Every scenario that reaches the child leaves a marker: the test proves srun ran
+    # instead of treating a pre-start GPU-gone exit as the post-child-exit recheck.
+    _mk("srun", 'echo ran > "$FC_RUN/srun-ran"\n' + srun_body)
 
     (run_dir / "job-env.sh").write_text("\n".join([
         f"export PATH={stub_bin}:$PATH",
@@ -385,10 +497,12 @@ def test_prep_sh_behavioral_watchdog(tmp_path: Path) -> None:
         gpu_state_script="echo 'live RUNNING'",
     )
     assert rc1 == 5, out1
+    assert (run1 / "srun-ran").is_file()  # the child really started
     assert (run1 / "prep-stopped-0").is_file()
     assert "exited unexpectedly (rc=137) while learner active" in (run1 / "prep-stopped-0").read_text()
 
-    # 2. GPU is live at startup (so srun launches!), then gone when child exits -> RC=0, NO prep-stopped-0
+    # 2. GPU is live at startup (so srun launches!), then gone when child exits -> RC=0,
+    # NO prep-stopped-0. This is the post-child-exit GPU recheck (not a pre-srun exit).
     rc2, out2, run2 = _run_prep_sh_scenario(
         tmp_path / "case_gpu_gone",
         srun_body="exit 0",
@@ -398,11 +512,29 @@ def test_prep_sh_behavioral_watchdog(tmp_path: Path) -> None:
         ),
     )
     assert rc2 == 0, out2
+    assert (run2 / "srun-ran").is_file()
     assert (run2 / "gpu-checked").is_file()
     assert not (run2 / "prep-stopped-0").exists()
 
-    # 3. GPU is live at startup, then scheduler returns unknown when child exits -> RC=5 with unknown label
+    # 3. Learner report appears while the post-child-exit GPU query runs -> clean RC=0,
+    # never the RC=5 crash verdict (the recheck must catch it).
     rc3, out3, run3 = _run_prep_sh_scenario(
+        tmp_path / "case_late_report",
+        srun_body="exit 1",
+        gpu_state_script=(
+            'if [ ! -e "$FC_RUN/gpu-checked" ]; then touch "$FC_RUN/gpu-checked"; '
+            'echo "live RUNNING"; else echo "{}" > "$FC_RUN/learner-report.json"; '
+            'echo "live RUNNING"; fi'
+        ),
+    )
+    assert rc3 == 0, out3
+    assert (run3 / "srun-ran").is_file()
+    assert (run3 / "learner-report.json").is_file()
+    assert not (run3 / "prep-stopped-0").exists()
+
+    # 4. Child exits while the scheduler query fails -> RC=6 distinctly, never the RC=5
+    # "while learner active" judgement.
+    rc4, out4, run4 = _run_prep_sh_scenario(
         tmp_path / "case_gpu_unknown",
         srun_body="exit 1",
         gpu_state_script=(
@@ -410,19 +542,22 @@ def test_prep_sh_behavioral_watchdog(tmp_path: Path) -> None:
             'echo "live RUNNING"; else echo "unknown squeue_timeout"; fi'
         ),
     )
-    assert rc3 == 5, out3
-    assert "GPU job state unknown" in (run3 / "prep-stopped-0").read_text()
-    assert "while learner active" not in (run3 / "prep-stopped-0").read_text()
+    assert rc4 == 6, out4
+    stopped = (run4 / "prep-stopped-0").read_text()
+    assert "scheduler state unknown" in stopped
+    assert "learner liveness unconfirmed" in stopped
+    assert "while learner active" not in stopped
 
-    # 4. Child writes prep-refused/0 and exits 9 -> RC=9, prep-refused preserved, NO prep-stopped-0
-    rc4, out4, run4 = _run_prep_sh_scenario(
+    # 5. Child writes prep-refused/0 and exits 9 -> RC=9, prep-refused preserved, NO prep-stopped-0
+    rc5, out5, run5 = _run_prep_sh_scenario(
         tmp_path / "case_refused",
         srun_body='mkdir -p "$FC_RUN/prep-refused"; echo low_scratch > "$FC_RUN/prep-refused/0"; exit 9',
         gpu_state_script="echo 'live RUNNING'",
     )
-    assert rc4 == 9, out4
-    assert (run4 / "prep-refused" / "0").read_text().strip() == "low_scratch"
-    assert not (run4 / "prep-stopped-0").exists()
+    assert rc5 == 9, out5
+    assert (run5 / "srun-ran").is_file()
+    assert (run5 / "prep-refused" / "0").read_text().strip() == "low_scratch"
+    assert not (run5 / "prep-stopped-0").exists()
 
 
 def test_599_episode_length_bucketed_eviction_exposure_and_readout(tmp_path: Path) -> None:

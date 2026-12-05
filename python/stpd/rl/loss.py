@@ -403,6 +403,7 @@ def batched_segment_loss(
     extra_totals: list[torch.Tensor] | None = None,
     catalog_rows: list[torch.Tensor] | None = None,
     combat_catalog_rows: list[torch.Tensor] | None = None,
+    noncombat_catalog_rows: list[torch.Tensor] | None = None,
     observed_rows: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...], torch.Tensor]:
     """One tensor calculation for the entire optimizer batch, without row/group loops.
@@ -529,7 +530,8 @@ def batched_segment_loss(
                 score_rows.append(torch.stack((
                     row_mean.detach(), raw.detach().abs().amax(-1), spread), 1).masked_fill(
                         ~policy_row[:, None], math.nan))
-    if catalog_rows is not None or combat_catalog_rows is not None:
+    if (catalog_rows is not None or combat_catalog_rows is not None
+            or noncombat_catalog_rows is not None):
         with torch.no_grad():
             policy_row = t["policy_mask"] > 0
             k_real = valid.sum(-1).float()
@@ -539,9 +541,15 @@ def batched_segment_loss(
             packed = torch.stack((k_real, min_p, (top_p > 0.99).float()), 1)
             if catalog_rows is not None:
                 catalog_rows.append(packed.masked_fill(~policy_row[:, None], math.nan))
-            if combat_catalog_rows is not None and "noncombat" in t:
-                combat_row = policy_row & (t["noncombat"] == 0)
-                combat_catalog_rows.append(packed.masked_fill(~combat_row[:, None], math.nan))
+            if "noncombat" in t:
+                if combat_catalog_rows is not None:
+                    combat_row = policy_row & (t["noncombat"] == 0)
+                    combat_catalog_rows.append(
+                        packed.masked_fill(~combat_row[:, None], math.nan))
+                if noncombat_catalog_rows is not None:
+                    noncombat_row = policy_row & (t["noncombat"] == 1)
+                    noncombat_catalog_rows.append(
+                        packed.masked_fill(~noncombat_row[:, None], math.nan))
     if noncombat_log_barrier_coef:
         weight = policy_mask * t["noncombat"]  # the policy term's row weight, noncombat only
         barrier_logp = barrier_log_probabilities(scores, logp, probability, valid)
@@ -594,19 +602,21 @@ def batched_segment_loss(
 
 # Per optimizer attempt (#632): this rank's multi-choice policy rows, raw catalog scores
 # (before any temperature): p50/p90 of each row's mean (the common offset the softmax
-# ignores), of its max |score| and of its max - min (catalog entries only); then, on
-# diagnostics steps only (eager forward, None otherwise), p50/p90 of each row's mean over
-# its catalog of |action + cross-attention read|, the part of the score head's input
-# that carries the read (the rest is the row's scene mean). Under data parallel the
+# ignores), of its max |score| and p50/p90/p95 of its max - min (catalog entries only);
+# then, on diagnostics steps only (eager forward, None otherwise), p50/p90 of each row's
+# mean over its catalog of |action + cross-attention read|, the part of the score head's
+# input that carries the read (the rest is the row's scene mean). Under data parallel the
 # record carries rank 0's rows.
 SCORE_READOUT = ("score_row_mean_p50", "score_row_mean_p90",
                  "score_max_abs_p50", "score_max_abs_p90",
-                 "score_range_p50", "score_range_p90",
+                 "score_range_p50", "score_range_p90", "score_range_p95",
                  "score_read_norm_p50", "score_read_norm_p90")
 CATALOG_READOUT = ("policy_catalog_p50", "policy_catalog_p90",
                    "policy_min_probability_p10", "policy_top_p_gt_99")
 COMBAT_CATALOG_READOUT = ("combat_catalog_p50", "combat_catalog_p90",
                           "combat_min_probability_p10", "combat_top_p_gt_99")
+NONCOMBAT_CATALOG_READOUT = ("noncombat_catalog_p50", "noncombat_catalog_p90",
+                             "noncombat_min_p_p10", "noncombat_top_p_gt_99")
 _TOTALS_COUNT = 8
 _EXTRA_TOTALS_COUNT = 5
 
@@ -632,7 +642,10 @@ def _score_quantiles(score_rows: list[torch.Tensor], read_rows: list[torch.Tenso
     columns.append(torch.cat(read_rows).float() if read_rows
                    else like.new_full((1,), math.nan, dtype=torch.float32))
     levels = columns[0].new_tensor((0.5, 0.9))
-    return torch.cat([column.nanquantile(levels) for column in columns]).to(like.dtype)
+    spread_levels = columns[0].new_tensor((0.5, 0.9, 0.95))
+    return torch.cat([*(column.nanquantile(levels) for column in columns[:2]),
+                      columns[2].nanquantile(spread_levels),
+                      columns[3].nanquantile(levels)]).to(like.dtype)
 
 
 def prepared_update(
@@ -771,6 +784,7 @@ def prepared_update(
         extra_totals = t["targets"].new_zeros(_EXTRA_TOTALS_COUNT)
         catalog_rows: list[torch.Tensor] = []  # readout: policy catalog K, min_p, top_p>0.99
         combat_catalog_rows: list[torch.Tensor] = []  # readout: combat split when noncombat flag present
+        noncombat_catalog_rows: list[torch.Tensor] = []  # readout: noncombat split (same batch)
         read_rows: list[torch.Tensor] = []  # diagnostics steps: per row mean |action + read|
         head_inputs: list[torch.Tensor] | None = None
         if diagnostics:
@@ -879,6 +893,7 @@ def prepared_update(
                     extra_totals=group_extra,
                     catalog_rows=catalog_rows,
                     combat_catalog_rows=combat_catalog_rows,
+                    noncombat_catalog_rows=noncombat_catalog_rows,
                     observed_rows=learn_rows is not None)
                 totals = totals + partial.detach()
                 extra_totals = extra_totals + group_extra[0]
@@ -976,8 +991,11 @@ def prepared_update(
             decision = torch.cat((decision, _catalog_readout(catalog_rows, decision)))
             combat_catalog_at = decision.numel()
             has_combat_catalog = "noncombat" in t
+            noncombat_catalog_at = combat_catalog_at
             if has_combat_catalog:
                 decision = torch.cat((decision, _catalog_readout(combat_catalog_rows, decision)))
+                noncombat_catalog_at = decision.numel()
+                decision = torch.cat((decision, _catalog_readout(noncombat_catalog_rows, decision)))
             barrier_at = decision.numel()
             if config.noncombat_log_barrier_coef:  # readout, rank-local like the scores
                 decision = torch.cat((decision, _barrier_readout(barrier_rows, decision)))
@@ -1063,6 +1081,10 @@ def prepared_update(
                 COMBAT_CATALOG_READOUT,
                 measured[combat_catalog_at:combat_catalog_at + len(COMBAT_CATALOG_READOUT)],
                 strict=True)})
+            noncombat_measured = measured[
+                noncombat_catalog_at:noncombat_catalog_at + len(NONCOMBAT_CATALOG_READOUT)]
+            result.update({name: value if math.isfinite(value) else None for name, value in zip(
+                NONCOMBAT_CATALOG_READOUT, noncombat_measured, strict=True)})
         if config.noncombat_log_barrier_coef:
             barrier = measured[barrier_at:barrier_at + len(BARRIER_READOUT)]
             result.update({name: value if math.isfinite(value) else None

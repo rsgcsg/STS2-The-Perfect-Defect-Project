@@ -54,6 +54,9 @@ echo "prep group $FC_PREP_GROUP host index $((n-1)) start=$(date -Is)"
 # rewrites load.txt every 5 s while it lives. The hosts stop only when squeue cannot answer
 # AND that heartbeat is older than 600 s. Every stop writes prep-stopped-<group> with the
 # reason (#540 review); the launcher, still waiting, sees the element end and cancels.
+# A child exit is only the RC=5 learner-crash verdict when the report is still absent
+# after a short grace and squeue says live; a failed scheduler query is RC=6 (liveness
+# unconfirmed), never "while learner active".
 SERVE_START=$(date +%s); RC=0
 learner_done() { [ -e $RUN/learner-report.json ] || { [ -e $RUN/STOP ] && [ ! -e $RUN/learner.ready ]; }; }
 launcher_beat() { local m; m=$(date -r $RUN/launcher-alive +%s 2>/dev/null) && echo "$(( $(date +%s) - m )) s old" || echo missing; }
@@ -85,11 +88,20 @@ while ! learner_done; do
         RC=$PRC; [ "$RC" -eq 0 ] && RC=9
         break 2
       fi
+      # The scheduler query can take seconds; the learner may publish its report while it
+      # runs (or just after). Before calling the child exit a crash, re-read the report
+      # once after a short grace: a clean report is the learner's own end, not RC=5.
+      sleep "${FC_PREP_REPORT_GRACE_SECONDS:-2}"
+      learner_done && break 2
       if [ "$V" != live ]; then
-        echo "prep host index ${PID_IDX[$i]} exited unexpectedly (rc=$PRC; GPU job state $V: $D) $(date -Is)" | tee $RUN/prep-stopped-$FC_PREP_GROUP
-      else
-        echo "prep host index ${PID_IDX[$i]} exited unexpectedly (rc=$PRC) while learner active $(date -Is)" | tee $RUN/prep-stopped-$FC_PREP_GROUP
+        # A failed scheduler query is not evidence that the learner is still active.
+        # Report it distinctly (RC=6), never as "while learner active" (RC=5).
+        echo "prep host index ${PID_IDX[$i]} exited unexpectedly (rc=$PRC); scheduler state" \
+          "$V: $D (learner liveness unconfirmed) $(date -Is)" | tee $RUN/prep-stopped-$FC_PREP_GROUP
+        RC=6; break 2
       fi
+      echo "prep host index ${PID_IDX[$i]} exited unexpectedly (rc=$PRC) while learner active" \
+        "$(date -Is)" | tee $RUN/prep-stopped-$FC_PREP_GROUP
       RC=5; break 2
     fi
   done

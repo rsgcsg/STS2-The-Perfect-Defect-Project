@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 
+import numpy as np
 import pytest
 from test_p1_frame_compiler import assert_frame_equal
 from test_p1_input_r18 import claws, trial
@@ -256,3 +257,25 @@ def test_surrogate_unicode_and_zero_cache_budget_regressions():
     big["x" * 2048] = 0
     encoder.encode_parsed(big)
     assert encoder._key_json == {} and encoder.cache_stats["bytes"] == 0
+
+
+def test_equal_width_csr_short_values_raise_index_error_and_long_values_truncate():
+    """Review R2 new finding: the equal-width fast branch must not return a bucket that
+    claims c0 * owners rows from fewer values; a longer stream keeps exactly its prefix."""
+    counts = np.array([2, 2], dtype=np.int64)
+    with pytest.raises(IndexError, match=r"csr values length 3 < 4"):
+        rows_encoder._reduction_np(counts, np.array([10, 20, 30], dtype=np.int64))
+
+    values = np.arange(520, dtype=np.int64)
+    buckets, inverse = rows_encoder._reduction_np(np.array([257, 257], dtype=np.int64), values)
+    assert len(buckets) == 1
+    width, owners, flat = buckets[0]
+    assert (width, owners) == (257, 2)
+    assert np.array_equal(flat, values[:514])
+    assert np.array_equal(inverse, np.array([0, 1], dtype=np.int64))
+
+    # Zero-width rows still produce an empty bucket and no read from `values`.
+    buckets, inverse = rows_encoder._reduction_np(np.array([0, 0], dtype=np.int64),
+                                                  np.empty(0, dtype=np.int64))
+    assert buckets[0][:2] == (0, 2) and buckets[0][2].size == 0
+    assert np.array_equal(inverse, np.array([0, 1], dtype=np.int64))

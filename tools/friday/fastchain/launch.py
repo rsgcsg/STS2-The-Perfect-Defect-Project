@@ -432,13 +432,20 @@ def resume_checkpoint_facts(plan: dict[str, Any], peer_dir: Path) -> dict[str, A
     """Read the resumed CP's config for every training resume (preflight compares
     segments.warmup_artifact_id and any active declared_changes against it, plus
     producer/run binding for --resume-source). eval_only uses served_checkpoint_facts.
-    A failed read names the CP and the error type, never the store path."""
+    A failed read, or a config that is not a mapping with a segments mapping, names the
+    CP and the error, never the store path."""
     cp = plan.get("resume_checkpoint")
     if not cp or plan["knobs"].get("eval_only"):
         return {}
     try:
         fields = dict(checkpoint_tree(peer_dir, cp)["value"])
-        facts = {"resume_checkpoint_config": tree_value(fields["config"])}
+        config = tree_value(fields["config"])
+        if not isinstance(config, dict) or not isinstance(config.get("segments"), dict):
+            # A CP whose config is null/not a mapping (or whose segments is not one) is
+            # refused by preflight with this fact, never by an AttributeError later.
+            return {"resume_checkpoint_config_error": f"CP {cp} config is malformed "
+                    "(expected a mapping with a segments mapping)"}
+        facts = {"resume_checkpoint_config": config}
         if plan.get("resume_source"):
             manifest = json.loads((peer_dir / "manifests" / f"{cp}.json").read_bytes())
             facts["resume_checkpoint_binding"] = {
