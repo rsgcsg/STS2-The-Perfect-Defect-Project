@@ -84,6 +84,12 @@ def _handoffs(model, tmp_path, name, **options):
         out = []
         for _ in range(2):
             handoff = preparer.submit(req, items).result(timeout=120)
+            if preparer.remote is not None:
+                assert handoff.timings["binary_remote_source_payload_bytes"] >= 0
+                wire_bytes = handoff.timings["binary_remote_prepared_wire_bytes"]
+                assert wire_bytes > 0
+                if options["remote_prepare"].get("codec", "none") == "none":
+                    assert wire_bytes == handoff.used_bytes
             out.append((handoff.sha256, handoff.used_bytes, _digest(handoff),
                         handoff.metadata, handoff.label_updates))
             preparer.release_handoff(handoff)

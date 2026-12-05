@@ -1024,3 +1024,50 @@ def test_prefetch_many_wait_bound_restarts_after_each_reserving_round(model, tmp
         preparer.source_jobs[refs[3]].result(timeout=30)
     finally:
         preparer.shutdown()
+
+def test_rows_v2_handoff_trims_only_forward_unused_tensors(model, tmp_path):
+    import mmap
+    import pickle
+
+    from stpd.rl.loss import LossConfig, prepared_update
+    from stpd.rl.performance import PerformanceConfig
+    from stpd.rl.sgd_process import mapped_arrays
+
+    provider = BytesProvider()
+    value = segment(model)
+    expected = bp.assemble(request([value]), (source(model, value),),
+                           prepared_layout="rows-v2")
+    preparer = prepare(model, tmp_path / "pinned", provider, handoff=True,
+                       prepared_layout="rows-v2")
+    try:
+        enc = encoder(model, tmp_path / "spool")
+        member, _ = admit(enc, preparer, provider, value, "episode")
+        req = dc.replace(expected.request, members=(member,))
+        handoff = preparer.submit(req, ()).result(timeout=60)
+        assert handoff.used_bytes < expected.payload_bytes
+        with open(handoff.path, "rb") as stream, mmap.mmap(
+                stream.fileno(), 0, access=mmap.ACCESS_READ) as mapping:
+            arrays = mapped_arrays(mapping, [(x.offset, x.count, x.dtype) for x in handoff.arrays])
+            actual = bp.unpack_transport((pickle.loads(handoff.tree),
+                                          tuple(array.copy() for array in arrays)))
+            del arrays
+        preparer.release_handoff(handoff)
+    finally:
+        preparer.shutdown(wait=True, cancel_futures=True)
+    before = expected.minibatches[0]
+    after = actual.minibatches[0]
+    assert all(bp.is_forward_inputs(group) for group in after.groups)
+    assert _same(tuple(bp.forward_inputs(group, index_dtype=torch.int64) for group in before.groups),
+                 after.groups)
+    assert _same(dc.replace(before, groups=()), dc.replace(after, groups=()))
+
+    def update(batch):
+        candidate = copy.deepcopy(model).eval()
+        optimizer = torch.optim.AdamW(candidate.parameters(), lr=1e-4)
+        receipt = prepared_update(candidate, optimizer, batch, config=LossConfig(),
+                                  performance=PerformanceConfig(prepared_forward="rows-v2"),
+                                  target_kl=100.0, diagnostics=False)
+        assert receipt["stepped"]
+        return candidate.state_dict(), optimizer.state_dict()
+
+    assert _same(update(before), update(after))

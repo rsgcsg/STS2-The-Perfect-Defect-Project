@@ -912,8 +912,8 @@ def forward_inputs(group: PreparedGroup, *, index_dtype: torch.dtype = torch.int
 
     Drops the padded-v1 view (scene gather/mask, padded role indices, text
     occurrence inverse, bucketed joint reductions): the rows-v2 forward never
-    reads them, so outputs are the same values (CPU fp32 bitwise). Not a training
-    loss input: the learner keeps whole groups (`stage_batch`).
+    reads them, so outputs and gradients are bitwise equal on CPU FP32.
+    The training loss gets its targets and masks from the minibatch.
     """
     if index_dtype not in (torch.int32, torch.int64):
         raise ValueError("forward_index_dtype_must_be_int32_or_int64")
@@ -1529,6 +1529,7 @@ def assemble(
     prepared_bucket_rows: int = ROW_BUCKET_ROWS,
     observe_arms: tuple[str, ...] = (),
     advantage_norm: str = "joint",
+    forward_only_groups: bool = False,
 ) -> PreparedBatch:
     """`observe_arms` (`segments.observe_arms`, empty = off): the advantage normalisation
     reads only the learning policy rows (`loss.learning_policy_mask`); an observation row's
@@ -1758,9 +1759,13 @@ def assemble(
                 epoch_auxiliary.append(masks)
                 epoch_counts.append((int(masks["terminal_mask"].sum()),
                                      int(masks["hp_mask"].sum())))
+        # The file-backed rows-v2 worker stages only forward inputs. Trim before
+        # packing the contiguous slabs so unused storage never crosses the wire.
+        packed_groups = (tuple(forward_inputs(group, index_dtype=torch.int64) for group in groups)
+                         if forward_only_groups else tuple(groups))
         minibatches.append(
             PreparedMinibatch(
-                tuple(groups),
+                packed_groups,
                 len(policy_indices),
                 len(mb_data["td_indices"]),
                 len(mb_data["terminal_indices"]),

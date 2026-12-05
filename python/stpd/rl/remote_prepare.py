@@ -727,6 +727,8 @@ class RemoteAssembly:
             summary["timings"] = {**summary["timings"],
                                   "binary_remote_host_seconds": reply["host_seconds"],
                                   "binary_remote_sources_sent": float(len(need)),
+                                  "binary_remote_source_payload_bytes": sent,
+                                  "binary_remote_prepared_wire_bytes": wire,
                                   "binary_remote_assembly_cpu_seconds": float(reply["cpu"]),
                                   "binary_remote_decode_seconds": float(reply["decode_seconds"]),
                                   "binary_remote_wait_seconds": began - queued,
