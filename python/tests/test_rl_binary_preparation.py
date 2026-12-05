@@ -1038,7 +1038,7 @@ def test_rows_v2_handoff_trims_only_forward_unused_tensors(model, tmp_path):
     expected = bp.assemble(request([value]), (source(model, value),),
                            prepared_layout="rows-v2")
     preparer = prepare(model, tmp_path / "pinned", provider, handoff=True,
-                       prepared_layout="rows-v2")
+                       prepared_layout="rows-v2", forward_only_groups=True)
     try:
         enc = encoder(model, tmp_path / "spool")
         member, _ = admit(enc, preparer, provider, value, "episode")

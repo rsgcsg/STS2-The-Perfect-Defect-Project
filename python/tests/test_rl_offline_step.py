@@ -82,6 +82,7 @@ def test_dumped_attempt_replays_offline_to_the_next_online_state(tmp_path, monke
         assert receipt["layout"] == layout and value["performance"]["prepared_forward"] == layout
         assert all((group.layout is not None) is (layout == "rows-v2")
                    for group in minibatch.groups)
+        assert all("scene_gather" in group.tensors for group in minibatch.groups)
         assert receipt["ppo_rows"] == minibatch.td_rows > 0
         assert receipt["dataset_rows"] > 0 and receipt["dataset_payload_bytes"] > 0
         assert receipt["minibatch_bytes_per_ppo_row"] > 0

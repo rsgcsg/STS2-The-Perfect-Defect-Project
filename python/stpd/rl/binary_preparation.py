@@ -501,11 +501,7 @@ def _assemble(
             bp.validate_training_source(header["witness"], excluded)
             aux_frames.append(auxiliary_frame(source, ref))
         decoded = time.perf_counter()
-        batch = bp.assemble(
-            request, tuple(sources), auxiliary_frames=tuple(aux_frames),
-            forward_only_groups=handoff and options.get("prepared_layout") == "rows-v2",
-            **options,
-        )
+        batch = bp.assemble(request, tuple(sources), auxiliary_frames=tuple(aux_frames), **options)
         return _write_batch(
             dc.replace(
                 batch,
@@ -839,6 +835,7 @@ class BinaryBatchPreparer:
             "scene_attention_area",
             "text_attention_area",
             "prepared_layout",
+            "forward_only_groups",
             "group_shards",
             "prepared_bucket_rows",
             "observe_arms",

@@ -1321,6 +1321,11 @@ class SegmentLearner:
                 raise BoundaryError("rl_learner", "dataplane_shards_require_fast_chain")
             if self.release_segments and not fast_chain:
                 raise BoundaryError("rl_learner", "release_trained_segments_requires_fast_chain")
+            # Offline dumps also feed compile warm-up at other bucket sizes.
+            # Preserve the complete group in that capture mode.
+            if (self.sgd_options is not None and self.sgd_options.offline_dump is None
+                    and preparation_options.get("prepared_layout") == "rows-v2"):
+                preparation_options["forward_only_groups"] = True
             self.preparation_options = preparation_options
             if self.shard_count:
                 # The shards own every preparation; this process keeps one small
