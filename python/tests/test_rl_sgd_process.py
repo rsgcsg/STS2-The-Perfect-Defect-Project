@@ -752,6 +752,134 @@ def test_controller_end_closed_makes_child_exit_without_writing(tmp_path, monkey
         owner.close()
 
 
+def _snapshot_failure_child(connection, parent):
+    """Spawn entry that leaves one real snapshot future in flight at shutdown."""
+    import threading
+
+    from stpd.rl import sgd_process as child
+
+    writing = threading.Event()
+    write_tree = child.write_tree
+    drain = child._SgdWorker._drain_snapshot
+    close = child._SgdWorker.close
+
+    def write(path, value):
+        if path.name.startswith("mu-"):
+            assert writing.wait(10), "shutdown did not drain snapshot"
+            raise OSError("injected shutdown snapshot write failure")
+        return write_tree(path, value)
+
+    def drain_snapshot(self, *, block=True):
+        if self.state["stage"] == "shutdown":
+            writing.set()
+        return drain(self, block=block)
+
+    def close_with_snapshot(self):
+        self.snapshot()
+        close(self)
+
+    child.write_tree = write
+    child._SgdWorker._drain_snapshot = drain_snapshot
+    child._SgdWorker.close = close_with_snapshot
+    child._child_main(connection, parent)
+
+
+def test_async_snapshot_write_failure_during_shutdown_reaches_learner(tmp_path, monkeypatch):
+    from stpd.rl import sgd_process
+
+    monkeypatch.setattr(sgd_process, "_child_main", _snapshot_failure_child)
+    owner, _, _ = terminal_owner(tmp_path, monkeypatch, episodes=0,
+                                 dataplane={"sgd_async_snapshot": True})
+    with pytest.raises(SgdProcessFailed, match="sgd_process_failed") as caught:
+        owner.run(initialize_only=True)
+    facts = caught.value.facts
+    assert facts["last_message"] == "failed" and facts["waited_for"] == "shutdown"
+    assert facts["child"]["stage"] == "snapshot_write"
+    assert facts["child"]["error_type"] == "OSError"
+    assert facts["exitcode"] == 1 and not owner.sgd.exit["shutdown_killed"]
+    assert owner.sgd.close()["failure"] == facts
+    summary = json.loads((owner.work / "learner-summary.json").read_bytes())
+    assert summary["sgd_process"]["failure"] == facts
+    final = json.loads((owner.work / "control-wal-final.json").read_bytes())
+    assert final["events"][-1]["request"]["kind"] == "failed"
+    assert final["events"][-1]["request"]["sgd_failure"] == facts
+
+
+def _track_extras_child(connection, parent):
+    import gc
+    import weakref
+
+    from stpd.rl import loss
+    from stpd.rl import sgd_process as child
+
+    refs, uses = [], []
+    enrich = loss.with_noncombat
+    update = loss.prepared_update
+    run_dataset = child._SgdWorker.run_dataset
+    snapshot = child._SgdWorker.snapshot
+    freeze = gc.freeze
+    close = child._SgdWorker.close
+    frozen = []
+
+    def with_noncombat(batch, rows, device):
+        batch = enrich(batch, rows, device)
+        refs.append(weakref.ref(batch.tensors["noncombat"]))
+        return batch
+
+    def prepared_update(model, optimizer, minibatch, **kwargs):
+        # The weakref records construction once. A second real optimizer call
+        # on the same minibatch demonstrates that the cached tensor was reused.
+        assert minibatch.tensors["noncombat"] is refs[0]()
+        uses.append(len(refs))
+        return update(model, optimizer, minibatch, **kwargs)
+
+    def run_with_barrier(self, *args, **kwargs):
+        self.loss = dc.replace(self.loss, noncombat_log_barrier_coef=0.001)
+        return run_dataset(self, *args, **kwargs)
+
+    def checked_snapshot(self):
+        assert uses == [1, 1]
+        assert refs[0]() is None, "the last cached tensor survived to snapshot"
+        snapshot(self)
+
+    def checked_freeze():
+        assert refs[0]() is None, "the last cached tensor survived to gc.freeze"
+        frozen.append(True)
+        freeze()
+
+    def checked_close(self):
+        assert frozen == [True]
+        close(self)
+
+    # Give the fixture a decision-class vector directly. The test exercises
+    # real enrichment, cache, optimizer, snapshot and GC, independent of encoding.
+    loss.batch_noncombat_rows = lambda metadata, request: [False] * (
+        len(metadata) + len(request.auxiliary))
+    loss.with_noncombat = with_noncombat
+    loss.prepared_update = prepared_update
+    child._SgdWorker.run_dataset = run_with_barrier
+    child._SgdWorker.snapshot = checked_snapshot
+    child._SgdWorker.close = checked_close
+    gc.freeze = checked_freeze
+    child._child_main(connection, parent)
+
+
+def test_cached_minibatch_extras_release_before_snapshot_and_freeze(tmp_path, monkeypatch):
+    from stpd.rl import sgd_process
+
+    monkeypatch.setattr(sgd_process, "_child_main", _track_extras_child)
+    owner, _, _ = terminal_owner(
+        tmp_path, monkeypatch, episodes=2,
+        segments={"minibatches": 1, "epochs": 2, "target_kl": 0.9},
+        dataplane={"sgd_async_snapshot": True, "sgd_gc_freeze": True})
+    try:
+        events = train(owner, 1)
+        assert len(events) == 2
+    finally:
+        owner.close()
+    assert owner.sgd.exit["exitcode"] == 0 and owner.sgd.exit["failure"] is None
+
+
 def test_child_start_failure_refuses_learner_before_listener(tmp_path, monkeypatch):
     import stpd.rl.segment_learner as module
 

@@ -4623,6 +4623,8 @@ class SegmentLearner:
                 try:
                     if self.sgd is not None:
                         self.sgd.close()  # shutdown, join; a timeout kills and is recorded
+                        if self.sgd_failure is None and self.sgd.failure is not None:
+                            self.sgd_failure = self.sgd.failure.facts
                 finally:
                     try:
                         self.preparation_dispatch.shutdown(wait=True, cancel_futures=False)
@@ -4886,6 +4888,9 @@ class SegmentLearner:
             raise BoundaryError("rl_learner", "unresolved_worlds_after_drain")
         if self.actor_allocation_pending:
             raise BoundaryError("rl_learner", "unresolved_actor_allocations_after_drain")
-        if self.sgd is not None and (self.sgd.exit or {}).get("exitcode") != 0:
-            raise BoundaryError("rl_learner", "sgd_process_shutdown_failed")
+        if self.sgd is not None:
+            if self.sgd.failure is not None:
+                raise self.sgd.failure
+            if (self.sgd.exit or {}).get("exitcode") != 0:
+                raise BoundaryError("rl_learner", "sgd_process_shutdown_failed")
         return summary

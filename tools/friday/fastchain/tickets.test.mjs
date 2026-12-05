@@ -1,7 +1,8 @@
 // node --test tools/friday/fastchain/tickets.test.mjs (run by python/tests/test_friday_save_tickets.py)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -366,7 +367,12 @@ test("B3: greedy saves are exported (local file removed); each node imports only
   assert.ok(plan.save_points.floors.length > 0);
   assert.ok(events.every(event => !existsSync(event.save.path)));
   assert.equal(greedy.counters().greedy_exported, 12);
-  assert.equal(readdirSync(join(cell, "saves")).filter(name => !name.endsWith(".save") && !name.endsWith(".json")).length, 0);
+  const exports = readdirSync(join(cell, "saves"));
+  assert.equal(exports.length, 12);
+  for (const name of exports) {
+    const id = name.slice(-64);
+    assert.deepEqual(readdirSync(join(cell, "saves", name)).sort(), [`${id}.json`, `${id}.save`]);
+  }
   let clock = 0; const now = () => clock;
   const node0 = pool(), node1 = pool();
   const a = make(node0, knob, { id: "a", greedy_dir: cell, node_index: 0, node_count: 2 }, { now });
@@ -394,6 +400,112 @@ test("B3: greedy saves are exported (local file removed); each node imports only
   assert.deepEqual(a.counters().greedy_import_failed, { "import:sha256_mismatch": 1 });
   assert.deepEqual(b.counters().greedy_import_failed, {});
   assert.equal(mine(node0).length, want(0).length);
+});
+
+const exportCap = (t, limit) => {
+  const previous = process.env.SPIRE_GREEDY_EXPORT_KEEP;
+  process.env.SPIRE_GREEDY_EXPORT_KEEP = String(limit);
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPIRE_GREEDY_EXPORT_KEEP;
+    else process.env.SPIRE_GREEDY_EXPORT_KEEP = previous;
+  });
+};
+
+test("greedy export cap keeps the newest complete pairs across drivers and recovers interrupted pruning", (t) => {
+  exportCap(t, 2);
+  const cell = pool(), dir = join(cell, "saves");
+  let clock = Date.now() + 1_000;
+  const now = () => ++clock;
+  const writer = id => {
+    const local = pool();
+    const tickets = make(local, { greedy_saves: true }, { id, role: "greedy", greedy_dir: cell }, { now });
+    return (game, options) => {
+      const event = realSaved(game, local, options);
+      greedyRun(tickets, game, [event]);
+      return event.save.sha256;
+    };
+  };
+  const first = writer("one");
+  const old = first("old"), middle = first("middle");
+  const nameOf = id => readdirSync(dir).find(name => name.endsWith(id));
+  // Simulate a process dying after moving the oldest pair out of view.
+  const oldName = nameOf(old);
+  renameSync(join(dir, oldName), join(dir, `.retired-${oldName}`));
+  const legacy = "0".repeat(64);
+  writeFileSync(join(dir, `${legacy}.json`), "{}");
+  writeFileSync(join(dir, `${legacy}.save`), "legacy");
+  const pending = `.${oldName.replace(/export-\d+/u, "export-1")}.pending`;
+  mkdirSync(join(dir, pending));
+  const second = writer("two"), newest = second("newest");
+  assert.deepEqual(readdirSync(dir).sort(), [nameOf(middle), nameOf(newest)].sort());
+  const local = pool();
+  const importer = make(local, { greedy_save_share: 0.25 }, { greedy_dir: cell, node_index: 0, node_count: 1 });
+  importer.plan("read");
+  assert.deepEqual(ledger(local).filter(row => row.kind === "save").map(row => row.id).sort(), [middle, newest].sort());
+});
+
+test("pruning between the metadata and save reads skips that generation without sealing its id", (t) => {
+  exportCap(t, 1);
+  const cell = pool(), local = pool(), source = pool();
+  let clock = 10_000;
+  const now = () => clock;
+  const writer = make(source, { greedy_saves: true }, { role: "greedy", greedy_dir: cell }, { now });
+  const importer = make(local, { greedy_save_share: 0.25 },
+    { greedy_dir: cell, node_index: 0, node_count: 1 }, { now });
+  const text = "shared contents";
+  const old = realSaved("old", source, { text });
+  greedyRun(writer, "old", [old]);
+  const read = fs.readFileSync, id = old.save.sha256;
+  let interleaved = false;
+  const hook = t.mock.method(fs, "readFileSync", (path, ...args) => {
+    const value = read(path, ...args);
+    if (!interleaved && String(path).endsWith(`/${id}.json`)) {
+      interleaved = true;
+      clock += 1;
+      greedyRun(writer, "new", [realSaved("new", source)]);
+    }
+    return value;
+  });
+  syncBuiltinESMExports();
+  try { importer.plan("overlap"); }
+  finally { hook.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(interleaved, true);
+  assert.equal(existsSync(join(local, "imports", id)), false);
+  assert.deepEqual(importer.counters().greedy_import_failed, {});
+  clock += 120_000;
+  greedyRun(writer, "again", [realSaved("again", source, { text })]);
+  importer.plan("next");
+  assert.ok(existsSync(join(local, "imports", id)));
+  assert.equal(importer.counters().greedy_imported, 1);
+  assert.deepEqual(ledger(local).filter(row => row.kind === "save").map(row => row.id), [id]);
+});
+
+test("an overlapping export and prune cannot expose or remove an in-flight pair", (t) => {
+  exportCap(t, 1);
+  const cell = pool(), first = pool(), second = pool(), local = pool();
+  const makeWriter = (dir, id, clock) => make(dir, { greedy_saves: true },
+    { id, role: "greedy", greedy_dir: cell }, { now: () => clock });
+  const a = makeWriter(first, "a", 20_000), b = makeWriter(second, "b", 10_000);
+  greedyRun(b, "old", [realSaved("old", second)]);
+  const publishing = realSaved("inflight", first);
+  const copy = fs.copyFileSync;
+  const hook = t.mock.method(fs, "copyFileSync", (source, target) => {
+    copy(source, target);
+    if (source !== publishing.save.path) return;
+    greedyRun(b, "other", [realSaved("other", second)]);
+    const importer = make(local, { greedy_save_share: 0.25 },
+      { greedy_dir: cell, node_index: 0, node_count: 1 });
+    importer.plan("while-writing");
+    assert.equal(importer.counters().greedy_imported, 1);
+    assert.equal(existsSync(join(local, "imports", publishing.save.sha256)), false);
+  });
+  syncBuiltinESMExports();
+  try { greedyRun(a, "inflight", [publishing]); }
+  finally { hook.mock.restore(); syncBuiltinESMExports(); }
+  const entries = readdirSync(join(cell, "saves"));
+  assert.equal(entries.length, 1);
+  assert.ok(entries[0].endsWith(publishing.save.sha256));
+  assert.equal(a.counters().greedy_exported, 1);
 });
 
 test("B4: within the drawn act, greedy saves with greedy_save_share; none of the wanted kind there = the other kind, counted", () => {

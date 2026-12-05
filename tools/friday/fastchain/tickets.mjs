@@ -17,8 +17,8 @@
 // from a save make no saves (the fast env refuses save points on them). A save loads only into a driver of
 // the same level, character, Host candidate and initial progress (sha256), and the load itself checks the
 // file sha256. Saves are management-plane only: nothing from a save reaches model input.
-import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync,
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync,
   statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, join } from "node:path";
@@ -117,13 +117,18 @@ function draw(weights, random) {
 // Greedy cell (recipe A B1/B3/B4). The greedy arm's drivers (role "greedy": new runs only, never a save start)
 // write, per driver, `<greedy_dir>/stats/<driver>.json` = { floors: [act 1, 2, 3], games } over their closed
 // terminal new runs (temp file + rename), and, with greedy_saves, copy each pooled-worthy save to
-// `<greedy_dir>/saves/<sha256>.save` with its ledger line as `<sha256>.json` (each written to a temp name and
-// renamed; the .json last, so a .json means a complete export). The run directory is shared by every node; the
+// a unique directory under `<greedy_dir>/saves` with its .save and .json files. One directory rename
+// publishes the pair. The newest SPIRE_GREEDY_EXPORT_KEEP pairs (default 4096) stay. The run directory is shared by every node; the
 // node pools are not. A pool driver imports, at most every greedy_import_seconds, the exports this node owns
 // (sha256 prefix mod the run's env node count = this node's index: one node per save, so a save's uses stay
 // uses_per_save) into its own pool, claimed node-wide by an exclusive `imports/<sha256>` file (one import, ever;
-// a failed import stays sealed, counted and logged). Every read or import failure is counted and logged.
+// a failed import stays sealed, counted and logged). An export retired while being read is skipped before
+// claiming the node marker. Existing flat pairs are readable and prunable after old exporters have stopped.
 const SAVE_ROLES = ["pool", "greedy"];
+const EXPORT_NAME = /^export-(\d+)-[0-9a-f-]{36}-([0-9a-f]{64})$/u;
+const LEGACY_EXPORT = /^([0-9a-f]{64})\.json$/u;
+const RETIRED_LEGACY = /^\.retired-([0-9a-f]{64})\.json$/u;
+const ABANDONED_EXPORT_MS = 24 * 60 * 60 * 1000;
 const sumOf = (values) => values[0] + values[1] + values[2];
 
 export class SaveTickets {
@@ -146,6 +151,10 @@ export class SaveTickets {
       this.exportDir = join(driver.greedy_dir, "saves");
       mkdirSync(this.statsDir, { recursive: true, mode: 0o700 });
       mkdirSync(this.exportDir, { recursive: true, mode: 0o700 });
+    }
+    if (this.role === "greedy" && c.greedy_saves) {
+      this.exportKeep = int(Number(process.env.SPIRE_GREEDY_EXPORT_KEEP ?? 4096),
+        "SPIRE_GREEDY_EXPORT_KEEP", 1, Number.MAX_SAFE_INTEGER);
     }
     if (this.importOn) {
       // The node's share of the exports: never guessed (env.sh passes NODEIDX and FC_ENV_NODES).
@@ -463,6 +472,7 @@ export class SaveTickets {
     const problem = died.length > 0 ? died[died.length - 1] : null;
     if (this.role === "greedy") {
       for (const line of game.saves) this.#export({ ...line, problem: line === problem, source_game_ref: gameRef, source_end: end, source: "greedy" });
+      if (this.exportKeep !== undefined && game.saves.length > 0) this.#trimExports();
       return;
     }
     this.refresh();
@@ -583,12 +593,14 @@ export class SaveTickets {
   /** Greedy role, B3: one save of an admitted, evidence-intact game to the run's export directory; the local
    * file goes either way (the greedy driver keeps no pool). */
   #export(record) {
-    const base = join(this.exportDir, record.id), temp = `.${this.driver.id}.tmp`;
+    const name = `export-${this.now()}-${randomUUID()}-${record.id}`;
+    const pending = join(this.exportDir, `.${name}.pending`);
     try {
-      copyFileSync(record.path, `${base}.save${temp}`);
-      renameSync(`${base}.save${temp}`, `${base}.save`);
-      writeFileSync(`${base}.json${temp}`, JSON.stringify({ kind: "save", ...record, path: null }), { mode: 0o600 });
-      renameSync(`${base}.json${temp}`, `${base}.json`);
+      mkdirSync(pending, { mode: 0o700 });
+      const base = join(pending, record.id);
+      copyFileSync(record.path, `${base}.save`);
+      writeFileSync(`${base}.json`, JSON.stringify({ kind: "save", ...record, path: null }), { mode: 0o600 });
+      renameSync(pending, join(this.exportDir, name));
       this.counts.greedy_exported += 1; this.counts.greedy_export_bytes += record.bytes;
       this.log({ event: "save_exported", save: record.id.slice(0, 16), act: record.act, floor: record.floor, bytes: record.bytes,
         problem: record.problem, source_floor: record.source_end.floor, source_terminal: record.source_end.terminal });
@@ -596,10 +608,63 @@ export class SaveTickets {
       const why = String(error?.code ?? "error");
       this.#count(this.counts.greedy_export_failed, why);
       this.log({ event: "greedy_export_failed", save: record.id.slice(0, 16), error: why });
+      try { rmSync(pending, { recursive: true, force: true }); }
+      catch (cleanup) { this.#exportPruneFailed(cleanup); }
     } finally { unlinkQuiet(record.path); }
   }
 
-  /** B4: imports this node's new exports into the pool (exclusive marker first: once per save, node-wide). */
+  #exportPruneFailed(error) {
+    this.log({ event: "greedy_export_prune_failed", error: String(error?.code ?? error?.message ?? error) });
+  }
+
+  #trimExports() {
+    const complete = [];
+    const retire = (name, action) => {
+      try { action(join(this.exportDir, name)); }
+      catch (error) { if (error?.code !== "ENOENT") this.#exportPruneFailed(error); }
+    };
+    const retireDirectory = (path, name) => {
+      const retired = join(this.exportDir, `.retired-${name}`);
+      renameSync(path, retired);
+      rmSync(retired, { recursive: true, force: true });
+    };
+    let names;
+    try { names = readdirSync(this.exportDir); }
+    catch (error) { this.#exportPruneFailed(error); return; }
+    for (const name of names) {
+      const entry = EXPORT_NAME.exec(name), legacy = LEGACY_EXPORT.exec(name);
+      const retired = RETIRED_LEGACY.exec(name);
+      if (entry) complete.push({ name, time: Number(entry[1]) });
+      else if (legacy) retire(name, path => complete.push({ name, time: statSync(path).mtimeMs, legacy: legacy[1] }));
+      else if (retired) retire(name, path => {
+        unlinkQuiet(join(this.exportDir, `${retired[1]}.save`));
+        unlinkSync(path);
+      });
+      else if (name.startsWith(".retired-") && EXPORT_NAME.test(name.slice(9))) {
+        retire(name, path => rmSync(path, { recursive: true, force: true }));
+      } else if (name.startsWith(".") && name.endsWith(".pending")) {
+        const pending = EXPORT_NAME.exec(name.slice(1, -8));
+        if (pending && this.now() - Number(pending[1]) > ABANDONED_EXPORT_MS) {
+          // The exporter's publication and our quarantine compete for the
+          // same source path. Only whoever wins the rename can proceed.
+          retire(name, path => retireDirectory(path, name.slice(1, -8)));
+        }
+      }
+    }
+    if (complete.length <= this.exportKeep) return;
+    complete.sort((a, b) => b.time - a.time || b.name.localeCompare(a.name));
+    for (const { name, legacy } of complete.slice(this.exportKeep)) {
+      retire(name, path => {
+        if (!legacy) return retireDirectory(path, name);
+        const retired = join(this.exportDir, `.retired-${name}`);
+        renameSync(path, retired);
+        unlinkQuiet(join(this.exportDir, `${legacy}.save`));
+        unlinkQuiet(retired);
+      });
+    }
+  }
+
+  /** B4: imports this node's new exports into the pool (exclusive marker before committing locally). */
   #import() {
     const now = this.now();
     if (this.importedAt !== null && now - this.importedAt < this.config.greedy_import_seconds * 1000) return;
@@ -607,18 +672,33 @@ export class SaveTickets {
     let names;
     try { names = readdirSync(this.exportDir); }
     catch (error) { return this.#importFailed("export_dir", null, error); }
+    const scanned = new Set(names);
+    for (const name of this.seenExports) if (!scanned.has(name)) this.seenExports.delete(name);
     for (const name of names) {
-      if (!name.endsWith(".json") || this.seenExports.has(name)) continue;
+      if (this.seenExports.has(name)) continue;
+      const entry = EXPORT_NAME.exec(name);
+      const id = entry?.[2] ?? LEGACY_EXPORT.exec(name)?.[1];
+      if (!id) continue;
       this.seenExports.add(name);
-      const id = name.slice(0, -5);
-      if (!SHA.test(id) || Number.parseInt(id.slice(0, 8), 16) % this.nodeShare.count !== this.nodeShare.index || this.saves.has(id)) continue;
-      try { closeSync(openSync(join(this.importDir, id), "wx", 0o600)); }
+      if (Number.parseInt(id.slice(0, 8), 16) % this.nodeShare.count !== this.nodeShare.index || this.saves.has(id)) continue;
+      const marker = join(this.importDir, id);
+      if (existsSync(marker)) continue;
+      const exportPath = join(this.exportDir, name);
+      const base = join(entry ? exportPath : this.exportDir, id);
+      let line, bytes, readError;
+      try {
+        line = JSON.parse(readFileSync(`${base}.json`, "utf8"));
+        if (line?.kind !== "save" || line.id !== id || line.source !== "greedy" || typeof line.save?.path !== "string") throw new Error("bad_export_line");
+        bytes = readFileSync(`${base}.save`);
+        if (bytes.length !== line.bytes || createHash("sha256").update(bytes).digest("hex") !== id) throw new Error("sha256_mismatch");
+      } catch (error) {
+        if (error?.code === "ENOENT" && !existsSync(exportPath)) continue;
+        readError = error;
+      }
+      try { closeSync(openSync(marker, "wx", 0o600)); }
       catch (error) { if (error?.code === "EEXIST") continue; this.#importFailed("marker", id, error); continue; }
       try {
-        const line = JSON.parse(readFileSync(join(this.exportDir, name), "utf8"));
-        if (line?.kind !== "save" || line.id !== id || line.source !== "greedy" || typeof line.save?.path !== "string") throw new Error("bad_export_line");
-        const bytes = readFileSync(join(this.exportDir, `${id}.save`));
-        if (bytes.length !== line.bytes || createHash("sha256").update(bytes).digest("hex") !== id) throw new Error("sha256_mismatch");
+        if (readError) throw readError;
         const path = join(this.saveDir, basename(line.save.path)), temp = `${path}.import-tmp`;
         writeFileSync(temp, bytes, { mode: 0o600 });
         renameSync(temp, path);

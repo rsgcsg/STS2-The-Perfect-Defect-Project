@@ -726,19 +726,22 @@ class SgdProcess:
             if message is None:
                 self.process.join(5)
                 raise self._fail("sgd_process_exited", waited_for=kind)
-            self.received += 1
-            if (message.get("protocol") != PROTOCOL or message.get("run") != self.run
-                    or message.get("training_generation") != self.generation
-                    or message.get("sequence") != self.received):
-                raise self.violation("sgd_message_identity_or_sequence_changed",
-                                     waited_for=kind, received_sequence=message.get("sequence"))
-            self.last_kind = message["kind"]
-            if message["kind"] == "failed":
-                self.process.join(10)
-                raise self._fail("sgd_process_failed", waited_for=kind,
-                                 child={k: v for k, v in message.items()
-                                        if k not in {"protocol", "run", "training_generation"}})
+            self._receive(message, kind)
             return dict(message)
+
+    def _receive(self, message: dict[str, Any], kind: str) -> None:
+        self.received += 1
+        if (message.get("protocol") != PROTOCOL or message.get("run") != self.run
+                or message.get("training_generation") != self.generation
+                or message.get("sequence") != self.received):
+            raise self.violation("sgd_message_identity_or_sequence_changed",
+                                 waited_for=kind, received_sequence=message.get("sequence"))
+        self.last_kind = message["kind"]
+        if self.last_kind == "failed":
+            self.process.join(10)
+            raise self._fail("sgd_process_failed", waited_for=kind,
+                             child={k: v for k, v in message.items()
+                                    if k not in {"protocol", "run", "training_generation"}})
 
     def _finish_expected(self, kind: str, message: dict[str, Any],
                          binding: dict[str, Any]) -> dict[str, Any]:
@@ -831,11 +834,15 @@ class SgdProcess:
             return self.exit or {}
         self._closed = True
         killed = False
-        if self.process.pid is not None and self.process.is_alive() and self.failure is None:
-            self.sent += 1
-            self.outbox.put({"protocol": PROTOCOL, "kind": "shutdown", "sequence": self.sent,
-                             "run": self.run, "training_generation": self.generation,
-                             "sent_at": time.time()})
+        with self.send_lock:
+            shutdown = (self.process.pid is not None and self.process.is_alive()
+                        and self.failure is None)
+            if shutdown:
+                self.sent += 1
+                self.outbox.put({"protocol": PROTOCOL, "kind": "shutdown", "sequence": self.sent,
+                                 "run": self.run, "training_generation": self.generation,
+                                 "sent_at": time.time()})
+        if shutdown:
             self.process.join(self.options.shutdown_seconds)
         if self.process.pid is not None and self.process.is_alive():
             killed = True
@@ -850,18 +857,17 @@ class SgdProcess:
             if thread is not None:
                 thread.join(5)
         if self.failure is None:
-            child = None
             while True:
                 try:
                     message = self.inbox.get_nowait()
                 except queue.Empty:
                     break
-                if message is not None and message.get("kind") == "failed":
-                    child = {k: v for k, v in message.items()
-                             if k not in {"protocol", "run", "training_generation"}}
-            if child is not None:
-                self.failure = SgdProcessFailed(
-                    "sgd_process_failed", self._facts(waited_for="shutdown", child=child))
+                if message is None:
+                    break
+                try:
+                    self._receive(message, "shutdown")
+                except SgdProcessFailed:
+                    break  # retained in self.failure, including the ordered child receipt
         atexit.unregister(self.kill)
         self.exit = self._facts(shutdown_killed=killed,
                                 failure=self.failure.facts if self.failure else None)
@@ -1909,7 +1915,6 @@ class _SgdWorker:
         cuda = self.device.type == "cuda"
         probe = _StepProbe(torch, cuda) if self.staging_config.step_probe else None
         mb_extras: dict[int, dict[str, Any]] = {}
-        extras: dict[str, Any] | None = None
         while True:
             inbox_began = time.perf_counter()
             while (message := next_message(False)) is not None:
@@ -1946,6 +1951,7 @@ class _SgdWorker:
                     ) if cond}
                 else:
                     batch = replace(batch, tensors={**batch.tensors, **extras})
+                del extras
             diagnostics = self.updates % self.diagnostics_every == 0
             learn = minibatch_learn_rows(batch, policy) if self.observe_arms else None
             dumped = None
@@ -2054,7 +2060,7 @@ class _SgdWorker:
                 break
         if probe is not None:
             probe.close()
-        del extras, mb_extras, device_batch, batch
+        del mb_extras, device_batch, batch
         self.datasets += 1
         self.mark("last_step")  # its probe, report and send; the dataset teardown
         if self.parallel is not None:
