@@ -9,6 +9,8 @@ the per-text fallback.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 from test_p1_input_r18 import claws, trial
@@ -226,3 +228,24 @@ def test_joint_reduction_rejects_bucket_counts_that_do_not_cover_the_inverse():
                          frame.entity_count)
     with pytest.raises(ValueError, match="joint_reduction_inverse_length"):
         batch_preparation._joint_nodes([broken])
+
+@pytest.mark.parametrize(("corrupt", "message"), [
+    ("mask", "row_layout_requires_left_packed_scene_rows"),
+    ("gather", "row_layout_requires_contiguous_scene_rows"),
+])
+def test_vectorized_scene_validation_rejects_malformed_live_rows(corrupt, message):
+    frames = fixture_frames()[0]
+    group = batch_preparation.prepare_group(frames, (0,), True, torch.zeros(1, dtype=torch.long),
+                                            deduplicate_text=True)
+    tensors = dict(group.tensors)
+    if corrupt == "mask":
+        mask = tensors["scene_mask"].clone()
+        assert mask.shape[1] > 1 and not mask[0, 1]
+        mask[0, 0] = True
+        tensors["scene_mask"] = mask
+    else:
+        gather = tensors["scene_gather"].clone()
+        gather[0, 1] = gather[0, 0]
+        tensors["scene_gather"] = gather
+    with pytest.raises(ValueError, match=message):
+        batch_preparation.row_layout(replace(group, tensors=tensors))

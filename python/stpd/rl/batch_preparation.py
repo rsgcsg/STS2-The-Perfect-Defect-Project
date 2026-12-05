@@ -375,16 +375,14 @@ def row_layout(group: PreparedGroup, *, bucket_rows: int = ROW_BUCKET_ROWS,
     # Scene: each real row's slots are its own contiguous node range (prepare_group).
     gather, mask = t["scene_gather"], t["scene_mask"]
     width = int(gather.shape[1])
-    slots = (~mask[:rows]).sum(1)
+    real = ~mask[:rows]
+    slots = real.sum(1)
     starts = gather[:rows, 0]
-    if bool(((~mask[:rows]).long().cumsum(1) != torch.arange(1, width + 1).clamp(
-            max=slots[:, None])).any()):
+    columns = torch.arange(width)
+    if not torch.equal(real, columns < slots[:, None]):
         raise ValueError("row_layout_requires_left_packed_scene_rows")
-    for row in range(rows):
-        count = int(slots[row])
-        if not torch.equal(gather[row, :count], torch.arange(int(starts[row]),
-                                                              int(starts[row]) + count)):
-            raise ValueError("row_layout_requires_contiguous_scene_rows")
+    if bool((real & gather[:rows].ne(starts[:, None] + columns)).any()):
+        raise ValueError("row_layout_requires_contiguous_scene_rows")
     if t["scene_lengths"][:rows, 0].ne(slots.float()).any():
         raise ValueError("row_layout_scene_lengths_changed")
     scene = _scene_layout(slots, starts, width, bucket_rows, width_multiple)
@@ -559,12 +557,13 @@ def _joint_reduction(key: str, sources: list[TensorFrame], offsets: list[dict[st
     parts = [part for width_parts in groups.values() for part in width_parts]
     raw = torch.cat([part[0] for part in parts])
     sizes = torch.tensor([part[0].numel() for part in parts], dtype=torch.long)
-    columns = torch.tensor([part[2:] for part in parts], dtype=raw.dtype)
-    columns = columns.reshape(len(parts), 3).repeat_interleave(sizes, dim=0)
     if key == "numbers":
+        columns = torch.tensor([part[2:] for part in parts], dtype=raw.dtype)
+        columns = columns.reshape(len(parts), 3).repeat_interleave(sizes, dim=0)
         joined = torch.where(raw < columns[:, 0], raw + columns[:, 1], raw + columns[:, 2])
     else:
-        joined = raw + columns[:, 1]
+        offsets = torch.tensor([part[3] for part in parts], dtype=raw.dtype)
+        joined = raw + offsets.repeat_interleave(sizes)
     pieces = joined.split([sum(part[0].numel() for part in width_parts)
                            for width_parts in groups.values()])
     # Own storage per bucket (clone), as torch.cat gave each bucket before.
