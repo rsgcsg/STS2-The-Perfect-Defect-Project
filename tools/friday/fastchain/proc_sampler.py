@@ -22,14 +22,16 @@ def category(pid, cache):
         comm = open(f"/proc/{pid}/comm").read().strip()
     except OSError:
         return None
-    if pid == me or "proc-sampler" in cmd:
+    if pid == me or "proc-sampler" in cmd or "proc_sampler.py" in cmd:
         cat = "sampler"
-    elif "chain-driver.mjs" in cmd:
+    elif "env_driver.mjs" in cmd or "chain-driver.mjs" in cmd:
         cat = "driver"
     elif "fast-env/process.js" in cmd:
         cat = "kernel"
-    elif "chain-agg.py" in cmd:
+    elif "env_aggregator.py" in cmd or "chain-agg.py" in cmd:
         cat = "aggregator"
+    elif "env_admission.py" in cmd:
+        cat = "admission"
     elif "python" in comm or "python" in cmd.split(" ")[0]:
         cat = "encoder"  # spawned EncoderPool workers (the only other Python on this node)
     elif "dotnet" in comm or "dotnet" in cmd or "Sts2" in cmd or "managed" in cmd.lower():

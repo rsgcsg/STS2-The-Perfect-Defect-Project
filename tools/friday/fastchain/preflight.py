@@ -455,20 +455,22 @@ def check_declared_changes(plan: dict[str, Any], facts: dict[str, Any]) -> Resul
     """RL5-METHODS C (#573): a declared recipe change is checked against the CP it names
     before anything is submitted, with the learner's rules (stpd.rl.recipe_changes): each
     declared key's old value is the CP's, its new value this run's, the two differ, and no
-    other declarable key differs. Keys outside DECLARABLE are compared by the learner at
-    start (as without a declaration). Nothing declared: nothing read, nothing refused."""
+    other declarable key differs. An exact training resume compares the same declarable
+    keys without exceptions. Keys outside DECLARABLE are compared by the learner at start."""
     declared = plan["knobs"].get("declared_changes") or {}
     cp, chain = plan.get("resume_checkpoint"), plan.get("chain")
-    if not declared:
+    if not declared and (not cp or plan["knobs"]["eval_only"]
+                         or "resume_checkpoint_config" not in facts):
+        # check_resume handles missing or unreadable checkpoint facts.
         return Result("declared_changes", True, "none: the recipe must equal the CP's"
                       if cp else "none")
     if problems := learner_config.declared_knob_problems(plan["knobs"]):
         return Result("declared_changes", False, "; ".join(problems))
-    named = declared["checkpoint"]
-    if not cp:
+    named = declared.get("checkpoint")
+    if declared and not cp:
         return Result("declared_changes", False, f"declared changes from CP {named} need "
                       "--resume-checkpoint (a fresh start has no recipe to change)")
-    if cp != named:
+    if declared and cp != named:
         if chain is not None and chain.get("generation", 0) > 0:
             return Result("declared_changes", True, f"declared for CP {named}, this "
                           f"generation resumes {cp}: inactive, the recipe is locked to the "
@@ -497,8 +499,9 @@ def check_declared_changes(plan: dict[str, Any], facts: dict[str, Any]) -> Resul
     def same(a: Any, b: Any) -> bool:  # as the learner (recipe_changes._same): 0.0 != False
         return a == b and (type(a) is bool) == (type(b) is bool)
 
+    changes = declared.get("changes", {})
     bad, shown = [], []
-    if "warmup_artifact" in facts:
+    if declared and "warmup_artifact" in facts:
         old_warmup = (old.get("segments") or {}).get("warmup_artifact_id")
         new_warmup = (new.get("segments") or {}).get("warmup_artifact_id")
         if not same(old_warmup, new_warmup):
@@ -507,7 +510,7 @@ def check_declared_changes(plan: dict[str, Any], facts: dict[str, Any]) -> Resul
     for key in learner_config.DECLARABLE:
         have_old = learner_config.config_value(old, key)
         have_new = learner_config.config_value(new, key)
-        change = declared["changes"].get(key)
+        change = changes.get(key)
         if change is None:
             if not same(have_old, have_new):
                 bad.append(f"{key} changes {have_old!r} -> {have_new!r} undeclared")
@@ -521,7 +524,11 @@ def check_declared_changes(plan: dict[str, Any], facts: dict[str, Any]) -> Resul
             bad.append(f"{key}: {have_old!r} in both the CP and this run")
         if key == "segments.value_config_input" and have_new is not True:
             bad.append(f"{key}: only off -> on is allowed")
-    return Result("declared_changes", not bad, "; ".join(bad) if bad else
+    if bad:
+        return Result("declared_changes", False, "; ".join(bad))
+    if not declared:
+        return Result("declared_changes", True, f"declarable recipe keys match CP {cp}")
+    return Result("declared_changes", True,
                   f"from CP {cp}: " + ", ".join(shown) + " (model and optimizer state kept; "
                   "the learner checks the full recipe again at start)")
 

@@ -4183,6 +4183,9 @@ def cp_config(**changes):
 
 @pytest.mark.parametrize('declared,resume,generation,old,ok,detail', [
     ({}, 'cp-src', None, None, True, 'none: the recipe must equal'),
+    ({}, 'cp-src', None, cp_config(), True, 'declarable recipe keys match'),
+    ({}, 'cp-src', None, cp_config(**{'loss.entropy_normalization': 'ln_k'}), False,
+     "loss.entropy_normalization changes 'ln_k' -> 'nats' undeclared"),
     (LR_DOWN, 'cp-src', None, cp_config(), True, "lr 0.000113 -> 5e-05, "
      "segments.value_target 'segment' -> 'game'"),
     (LR_DOWN, None, None, cp_config(), False, 'need --resume-checkpoint'),
