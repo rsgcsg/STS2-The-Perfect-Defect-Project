@@ -1,0 +1,1139 @@
+"""Immutable columnar wire pages and the fast wire -> ``Rl6GpuBatch`` bridge.
+
+The Track 1 wire codec (:mod:`stpd.p1.v3.wire`) is the single source of truth
+for a public decision row.  This module adds the two things the Track 2 learner
+needs without duplicating that contract:
+
+* :class:`ColumnarWirePage` -- a *packed*, immutable page of ``N`` self-delimited
+  ``stpd/p1-v3-wire-1`` rows.  Inference and training mmap the exact same bytes,
+  and :meth:`ColumnarWirePage.row` returns a zero-copy read-only memoryview, so
+  a prepared row never crosses a 10GbE raw-packet round trip again.  Pages carry
+  a CRC-32 over the data *and* the index, per-row SHA-256 digests and a whole
+  page SHA-256; :func:`open_page` fails closed on any of them.
+* :func:`wire_rows_to_gpu_batch` -- a vectorised NumPy conversion from decoded
+  rows (or the raw wire bytes) into Track 2's dense :class:`Rl6GpuBatch`
+  tensors.  It preserves the explicit tri-state numeric contract (``N/A`` vs
+  ``missing`` vs a present value), the ordered/unordered view semantics that
+  drive RoPE (``draw``/``deck`` get ``pos_mask=False``), variable-length action
+  operands and per-target previews, and bucket-aligned padding.  A row is never
+  truncated: beyond the last common bucket the exact length is used.
+
+Dense-batch feature layout
+--------------------------
+Track 2's batch contract is fixed-width, so this bridge defines the semantic
+projection once and both the learner and inference read it:
+
+Wire tri-state codes are ``0`` N/A, ``1`` missing and ``2`` value; Track 2's
+dense mask codes are ``0`` N/A, ``1`` present and ``2`` missing.  The bridge
+translates them explicitly (:func:`_model_mask`); a wire byte is never copied
+through as a mask.
+
+``entity_nums`` (16 features)::
+
+    0 hp            1 max_hp        2 block         3 incoming
+    4 incoming_hits 5 cost          6 damage        7 hits
+    8 enchant_amount 9 gold         10 counter      11 passive
+    12 evoke        13 charges      14 slot         15 status_stacks
+
+``global_nums`` (8 features)::
+
+    0 energy  1 stars  2 round  3 turn  4 floor  5 ascension  6 act  7 scene_family
+
+``action_nums`` (8 features)::
+
+    0 operand_count  1 preview_count  2 target_count  3 mapped
+    4 subject_kind   5 target_kind    6 preview_damage_total  7 preview_block_total
+
+Per-target previews stay complete in the immutable page; the dense projection
+carries their number and the total damage/block with the tri-state preserved
+(``MISSING`` wins over a partial total), so no preview is dropped or truncated.
+
+``entity_flags`` is a per-kind bitfield: card ``CardFlag`` bits for ``CARD`` and
+``intent_kind | intent_known << 8 | def_known << 9`` for ``ENEMY`` (other kinds
+are zero). ``entity_zone``/``entity_pos`` come from one primary view per entity,
+chosen by ``hand > usable potions > discard/exhaust > shop > select > reward >
+playable > preview > deck > draw``; only the ordered roles (hand, discard,
+exhaust, usable potions) set ``pos_mask``. ``bosses_cleared`` is the public
+``run_bosses`` witness count -- the wire's only public Boss-progress fact.
+
+Unknown definitions keep their text on the wire and are surfaced through
+``text_ids``/``text_valid``/``text_owner`` only when at least one entity has an
+unknown definition.  Text is byte-tokenised (``byte + 1``, ``0`` is padding) with
+``TEXT_SEPARATOR_ID`` between name and description; the model's text encoder is
+therefore called exactly zero times for a fully known page.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import mmap
+import os
+import struct
+import tempfile
+import zlib
+from collections.abc import Iterable, Iterator, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from stpd.p1.rl6_forward import BucketSpec
+from stpd.p1.rl6_model import Rl6GpuBatch, Rl6ModelConfig
+from stpd.rl.rl6_heads import BOSS_TOTALS, NUM_MISSING, NUM_NA, NUM_PRESENT
+
+from . import schema, wire
+from .schema import EntityKind, P1v3Row, TriState, ViewRole
+
+PAGE_MAGIC = b"P1PG"
+PAGE_VERSION = 1
+PAGE_ID_BYTES = 64
+# magic, version, header_bytes, flags, row_count, index_bytes, reserved,
+# data_bytes, total_bytes, data_crc32, index_crc32, page_sha256, page_id
+PAGE_HEADER = struct.Struct("<4sHHIIIIQQII32s64s")
+PAGE_HEADER_BYTES = PAGE_HEADER.size
+U64 = np.dtype("<u8")
+
+TEXT_SEPARATOR_ID = 257
+TEXT_FALLBACK_ID = 1
+_TINY_TEXT = b"?"
+
+ENTITY_NUMERIC_FEATURES: tuple[str, ...] = (
+    "hp", "max_hp", "block", "incoming", "incoming_hits", "cost", "damage",
+    "hits", "enchant_amount", "gold", "counter", "passive", "evoke", "charges",
+    "slot", "status_stacks",
+)
+GLOBAL_NUMERIC_FEATURES: tuple[str, ...] = (
+    "energy", "stars", "round", "turn", "floor", "ascension", "act", "scene_family",
+)
+ACTION_NUMERIC_FEATURES: tuple[str, ...] = (
+    "operand_count", "preview_count", "target_count", "mapped", "subject_kind",
+    "target_kind", "preview_damage_total", "preview_block_total",
+)
+GLOBAL_SCENE_FAMILY_INDEX = GLOBAL_NUMERIC_FEATURES.index("scene_family")
+
+_VIEW_PRIORITY = {
+    int(ViewRole.HAND): 100,
+    int(ViewRole.USABLE_POTIONS): 95,
+    int(ViewRole.DISCARD): 90,
+    int(ViewRole.EXHAUST): 90,
+    int(ViewRole.SHOP): 85,
+    int(ViewRole.SELECT): 84,
+    int(ViewRole.REWARD): 82,
+    int(ViewRole.PLAYABLE): 80,
+    int(ViewRole.PREVIEW): 70,
+    int(ViewRole.DECK): 60,
+    int(ViewRole.DRAW): 50,
+}
+_ORDERED_VIEWS = frozenset(int(role) for role in ViewRole if role.ordered)
+
+# kind -> (table, entity index column, definition column, known column)
+_DEFINITION_SOURCES: dict[int, tuple[str, str, str, str | None]] = {
+    int(EntityKind.CARD): ("cards", "entity_idx", "def_id", "def_known"),
+    int(EntityKind.ENEMY): ("enemies", "entity_idx", "def_id", "def_known"),
+    int(EntityKind.PLAYER): ("player", "entity_idx", "character_def_id",
+                             "character_known"),
+    int(EntityKind.ORB): ("orbs", "entity_idx", "def_id", "def_known"),
+    int(EntityKind.COMPANION): ("companions", "entity_idx", "def_id", "def_known"),
+    int(EntityKind.POTION): ("potions", "entity_idx", "def_id", "def_known"),
+    int(EntityKind.RELIC): ("relics", "entity_idx", "def_id", "def_known"),
+    int(EntityKind.OPTION): ("event_options", "entity_idx", "def_id", "def_known"),
+    int(EntityKind.OFFER): ("shop_offers", "entity_idx", "def_id", "def_known"),
+}
+# kind -> (table, name text column or None, description text column)
+_TEXT_SOURCES: dict[int, tuple[str, str | None, str]] = {
+    int(EntityKind.CARD): ("cards", "name_ref", "text_ref"),
+    int(EntityKind.ENEMY): ("enemies", "name_ref", "text_ref"),
+    int(EntityKind.PLAYER): ("player", "name_ref", "text_ref"),
+    int(EntityKind.ORB): ("orbs", None, "text_ref"),
+    int(EntityKind.COMPANION): ("companions", None, "text_ref"),
+    int(EntityKind.POTION): ("potions", None, "text_ref"),
+    int(EntityKind.RELIC): ("relics", None, "text_ref"),
+    int(EntityKind.OPTION): ("event_options", "name_ref", "text_ref"),
+    int(EntityKind.OFFER): ("shop_offers", None, "text_ref"),
+}
+# entity kind -> (wire table, state column, value column) for each numeric slot
+_NUMERIC_SOURCES: tuple[tuple[int, str, str, str], ...] = (
+    (0, "enemies", "hp_state", "hp"),
+    (0, "player", "hp_state", "hp"),
+    (0, "companions", "hp_state", "hp"),
+    (1, "enemies", "max_hp_state", "max_hp"),
+    (1, "player", "max_hp_state", "max_hp"),
+    (2, "enemies", "block_state", "block"),
+    (2, "companions", "block_state", "block"),
+    (3, "enemies", "incoming_state", "incoming"),
+    (4, "enemies", "incoming_hits_state", "incoming_hits"),
+    (5, "cards", "cost_state", "cost"),
+    (6, "cards", "damage_state", "damage"),
+    (7, "cards", "hits_state", "hits"),
+    (8, "cards", "enchant_amount_state", "enchant_amount"),
+    (9, "player", "gold_state", "gold"),
+    (10, "relics", "counter_state", "counter"),
+    (11, "orbs", "passive_state", "passive"),
+    (12, "orbs", "evoke_state", "evoke"),
+    (13, "potions", "charges_state", "charges"),
+    (14, "potions", "slot_state", "slot"),
+)
+
+
+class BridgeError(ValueError):
+    """Fail-closed page-store or dense-batch bridge violation."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+class PageError(wire.WireError):
+    """Corrupt page container (as opposed to a corrupt wire row)."""
+
+
+def _align(value: int) -> int:
+    return (value + 7) & ~7
+
+
+def _page_sha256(data: memoryview, index: memoryview) -> bytes:
+    hasher = hashlib.sha256()
+    hasher.update(data)
+    hasher.update(index)
+    return hasher.digest()
+
+
+def _read_page_header(raw: memoryview | bytes | mmap.mmap) -> tuple[
+        int, int, int, int, int, int, bytes, bytes]:
+    """(version, row_count, index_bytes, data_bytes, total_bytes, flags,
+    page_sha256, page_id)."""
+    if len(raw) < PAGE_HEADER_BYTES:
+        raise PageError("page_truncated", "page header is truncated")
+    (magic, version, header_bytes, flags, row_count, index_bytes, reserved, data_bytes,
+     total_bytes, _data_crc, _index_crc, page_sha, page_id) = PAGE_HEADER.unpack_from(
+        raw, 0)
+    if magic != PAGE_MAGIC:
+        raise PageError("page_magic", "not a p1v3 columnar page")
+    if version != PAGE_VERSION:
+        raise PageError("page_version", f"unsupported page version {version}")
+    if header_bytes != PAGE_HEADER_BYTES:
+        raise PageError("page_header_size", f"header {header_bytes} != {PAGE_HEADER_BYTES}")
+    if reserved != 0:
+        raise PageError("page_reserved", "reserved header field must be zero")
+    expected = _align(PAGE_HEADER_BYTES) + data_bytes + index_bytes
+    if total_bytes != expected:
+        raise PageError("page_length", f"total {total_bytes} != {expected}")
+    if index_bytes != 8 * (row_count + 1) + 32 * row_count:
+        raise PageError("page_index_size", "index length does not match the row count")
+    return version, row_count, index_bytes, data_bytes, total_bytes, flags, page_sha, \
+        page_id.rstrip(b"\x00")
+
+
+def _check_row_frame(raw: memoryview | bytes) -> int:
+    """Validate one wire row's fixed header; return its total byte length."""
+    if len(raw) < wire.HEADER_BYTES:
+        raise PageError("page_row_truncated", "wire row header is truncated")
+    magic, version, header_bytes, table_count, numeric_format, _flags, schema_hash, \
+        _encoder, _vocab, _obs, _cat, payload_bytes, total_bytes, _crc = \
+        wire.HEADER_STRUCT.unpack_from(raw, 0)
+    if magic != schema.MAGIC:
+        raise PageError("page_row_magic", "page member is not a p1v3 wire row")
+    if version != schema.FORMAT_VERSION:
+        raise PageError("page_row_version", f"unsupported wire version {version}")
+    if header_bytes != wire.HEADER_BYTES or table_count != len(schema.TABLES):
+        raise PageError("page_row_header", "wire row header layout mismatch")
+    if numeric_format != schema.NUMERIC_FORMAT_ID or schema_hash != schema.SCHEMA_HASH_U64:
+        raise PageError("page_row_schema", "wire row schema identity mismatch")
+    if total_bytes != len(raw):
+        raise PageError("page_row_length", f"row {len(raw)} != header {total_bytes}")
+    if payload_bytes != len(raw) - wire.HEADER_BYTES:
+        raise PageError("page_row_length", "wire row payload length mismatch")
+    return int(total_bytes)
+
+
+class ColumnarWirePage:
+    """An immutable packed page of ``stpd/p1-v3-wire-1`` rows.
+
+    ``row_offsets`` are byte offsets into the concatenated data section
+    (``row_offsets[i]`` .. ``row_offsets[i + 1]``), ``row_digests`` are the
+    SHA-256 of each row's exact wire bytes and ``bytes_total`` is the data
+    section size.  Slicing is zero-copy: :meth:`row` returns a read-only
+    ``memoryview`` over the same bytes inference and training read.
+    """
+
+    page_id: str
+    row_offsets: tuple[int, ...]
+    row_digests: tuple[bytes, ...]
+    bytes_total: int
+    page_sha256: bytes
+    _data: memoryview
+    _owner: mmap.mmap | None
+    _data_crc32: int
+    _index_crc32: int
+    _closed: bool
+    _frozen: bool
+
+    __slots__ = ("page_id", "row_offsets", "row_digests", "bytes_total", "page_sha256",
+                 "_data", "_owner", "_data_crc32", "_index_crc32", "_closed", "_frozen")
+
+    def __init__(self, *, page_id: str, row_offsets: Sequence[int],
+                 row_digests: Sequence[bytes], bytes_total: int, page_sha256: bytes,
+                 data: memoryview, data_crc32: int, index_crc32: int,
+                 owner: mmap.mmap | None = None) -> None:
+        if not isinstance(page_id, str) or not page_id:
+            raise BridgeError("bridge_page_id", "page_id must be a non-empty string")
+        if len(page_id.encode("utf-8")) > PAGE_ID_BYTES or "\x00" in page_id:
+            raise BridgeError("bridge_page_id",
+                              f"page_id must be non-empty UTF-8 of at most {PAGE_ID_BYTES} "
+                              "bytes and contain no NUL")
+        offsets = tuple(int(value) for value in row_offsets)
+        digests = tuple(bytes(value) for value in row_digests)
+        if not offsets or len(offsets) != len(digests) + 1:
+            raise BridgeError("bridge_page_index", "row offsets/digests disagree")
+        if offsets[0] != 0 or offsets[-1] != bytes_total:
+            raise BridgeError("bridge_page_index", "row offsets do not span the data")
+        previous = 0
+        for offset in offsets[1:]:
+            if offset <= previous:
+                raise BridgeError("bridge_page_index", "row offsets are not increasing")
+            previous = offset
+        if any(len(digest) != 32 for digest in digests):
+            raise BridgeError("bridge_page_index", "row digests must be SHA-256")
+        if len(page_sha256) != 32:
+            raise BridgeError("bridge_page_index", "page digest must be SHA-256")
+        if data.nbytes != bytes_total:
+            raise BridgeError("bridge_page_index", "data view does not match bytes_total")
+        object.__setattr__(self, "page_id", page_id)
+        object.__setattr__(self, "row_offsets", offsets)
+        object.__setattr__(self, "row_digests", digests)
+        object.__setattr__(self, "bytes_total", int(bytes_total))
+        object.__setattr__(self, "page_sha256", bytes(page_sha256))
+        object.__setattr__(self, "_data", data)
+        object.__setattr__(self, "_owner", owner)
+        object.__setattr__(self, "_data_crc32", int(data_crc32))
+        object.__setattr__(self, "_index_crc32", int(index_crc32))
+        object.__setattr__(self, "_closed", False)
+        object.__setattr__(self, "_frozen", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if getattr(self, "_frozen", False):
+            raise AttributeError("ColumnarWirePage is immutable")
+        object.__setattr__(self, name, value)
+
+    # -- identity -------------------------------------------------------
+    def __len__(self) -> int:
+        return len(self.row_offsets) - 1
+
+    @property
+    def row_count(self) -> int:
+        return len(self)
+
+    @property
+    def data(self) -> memoryview:
+        """The read-only concatenated wire data (zero-copy)."""
+        return self._data
+
+    def __repr__(self) -> str:
+        return (f"ColumnarWirePage(page_id={self.page_id!r}, rows={self.row_count}, "
+                f"bytes_total={self.bytes_total})")
+
+    def __eq__(self, other: object) -> bool:
+        return (isinstance(other, ColumnarWirePage)
+                and self.page_id == other.page_id
+                and self.row_offsets == other.row_offsets
+                and self.row_digests == other.row_digests
+                and self.bytes_total == other.bytes_total
+                and self.page_sha256 == other.page_sha256)
+
+    def __hash__(self) -> int:
+        return hash((self.page_id, self.row_offsets, self.row_digests, self.bytes_total))
+
+    # -- slicing --------------------------------------------------------
+    def _check_index(self, index: int) -> int:
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise TypeError("page row index must be an int")
+        if not 0 <= index < self.row_count:
+            raise IndexError(f"page row {index} outside 0..{self.row_count - 1}")
+        return index
+
+    def row(self, index: int) -> memoryview:
+        """Zero-copy read-only view of one packed wire row."""
+        index = self._check_index(index)
+        start, end = self.row_offsets[index], self.row_offsets[index + 1]
+        return self._data[start:end].toreadonly()
+
+    def rows(self) -> Iterator[memoryview]:
+        for index in range(self.row_count):
+            yield self.row(index)
+
+    def digest(self, index: int) -> bytes:
+        return self.row_digests[self._check_index(index)]
+
+    def decode(self, index: int, *, vocabulary: Any | None = None,
+               verify_digests: bool = True) -> P1v3Row:
+        return wire.unpack_wire_row(self.row(index), vocabulary=vocabulary,
+                                    verify_digests=verify_digests)
+
+    # -- verification ---------------------------------------------------
+    def verify(self, *, vocabulary: Any | None = None, full: bool = False) -> None:
+        """Re-check CRCs (always) and digests/semantics (`full`)."""
+        if self._closed:
+            raise PageError("page_closed", "page is closed")
+        data = self._data
+        if zlib.crc32(data) & 0xFFFFFFFF != self._data_crc32:
+            raise PageError("page_crc", "page data CRC mismatch")
+        for index in range(self.row_count):
+            view = self.row(index)
+            length = _check_row_frame(view)
+            if length != len(view):
+                raise PageError("page_row_length", "wire row length mismatch")
+            if full:
+                if hashlib.sha256(view).digest() != self.row_digests[index]:
+                    raise PageError("page_digest", f"row {index} digest mismatch")
+                wire.unpack_wire_row(view, vocabulary=vocabulary)
+        if full:
+            index_blob = self._index_blob()
+            if _page_sha256(data, index_blob) != self.page_sha256:
+                raise PageError("page_digest", "page digest mismatch")
+            if zlib.crc32(index_blob) & 0xFFFFFFFF != self._index_crc32:
+                raise PageError("page_index_crc", "page index CRC mismatch")
+
+    def _index_blob(self) -> memoryview:
+        offsets = np.asarray(self.row_offsets, dtype=U64)
+        digests = np.frombuffer(b"".join(self.row_digests), dtype=np.uint8)
+        return memoryview(offsets.tobytes() + digests.tobytes()).toreadonly()
+
+    # -- lifecycle ------------------------------------------------------
+    def close(self) -> None:
+        """Release an mmap-backed page (raise ``BufferError`` if rows are still held)."""
+        owner = self._owner
+        if owner is not None and not self._closed:
+            data = self._data
+            object.__setattr__(self, "_data", memoryview(b""))
+            object.__setattr__(self, "_closed", True)
+            data.release()
+            try:
+                owner.close()
+            except BufferError:
+                # A caller still holds a row slice: drop our reference so the
+                # mmap is released with the last view, and report the misuse.
+                object.__setattr__(self, "_owner", None)
+                raise
+        object.__setattr__(self, "_closed", True)
+
+    def __enter__(self) -> ColumnarWirePage:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    # -- construction ---------------------------------------------------
+    @classmethod
+    def build(cls, rows: Iterable[P1v3Row | bytes | bytearray | memoryview], *,
+              page_id: str | None = None, verify: bool = False) -> ColumnarWirePage:
+        """Pack row objects or exact wire bytes into one immutable page.
+
+        Header-level validation always runs; ``verify=True`` additionally
+        decodes every row through the fail-closed wire codec (semantic
+        validation and digest verification).
+        """
+        parts: list[bytes] = []
+        for item in rows:
+            if isinstance(item, P1v3Row):
+                raw = wire.pack_wire_row(item)
+            elif isinstance(item, (bytes, bytearray, memoryview)):
+                raw = bytes(item)
+            else:
+                raise BridgeError("bridge_row_type",
+                                  f"unsupported page row {type(item).__name__}")
+            _check_row_frame(memoryview(raw))
+            if verify:
+                wire.unpack_wire_row(raw)
+            parts.append(raw)
+        data = b"".join(parts)
+        offsets = np.zeros(len(parts) + 1, dtype=U64)
+        if parts:
+            offsets[1:] = np.cumsum(np.fromiter((len(part) for part in parts),
+                                                dtype=np.uint64, count=len(parts)))
+        digests = tuple(hashlib.sha256(part).digest() for part in parts)
+        index_blob = _index_bytes(offsets, digests)
+        view = memoryview(data).toreadonly()
+        page_sha = _page_sha256(view, memoryview(index_blob))
+        identifier = page_id or f"p1v3-{page_sha.hex()[:16]}"
+        return cls(page_id=identifier, row_offsets=tuple(int(value) for value in offsets),
+                   row_digests=digests, bytes_total=len(data), page_sha256=page_sha,
+                   data=view, data_crc32=zlib.crc32(data) & 0xFFFFFFFF,
+                   index_crc32=zlib.crc32(index_blob) & 0xFFFFFFFF)
+
+
+def _index_bytes(offsets: np.ndarray, digests: Sequence[bytes]) -> bytes:
+    digest_blob = b"".join(digests)
+    return offsets.astype(U64, copy=False).tobytes() + digest_blob
+
+
+def write_page(page: ColumnarWirePage, path: str | os.PathLike[str], *,
+               fsync: bool = True) -> Path:
+    """Write ``page`` atomically and return the final path.
+
+    The container is ``header | data | index`` with a CRC-32 over the data and
+    the index inside the header, so :func:`open_page` never returns partial or
+    corrupted bytes.
+    """
+    if not isinstance(page, ColumnarWirePage):
+        raise TypeError("write_page requires a ColumnarWirePage")
+    page.verify()
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    index_blob = page._index_blob()
+    header = PAGE_HEADER.pack(
+        PAGE_MAGIC, PAGE_VERSION, PAGE_HEADER_BYTES, 0, page.row_count,
+        len(index_blob), 0, page.bytes_total, PAGE_HEADER_BYTES + page.bytes_total
+        + len(index_blob), page._data_crc32, page._index_crc32, page.page_sha256,
+        page.page_id.encode("utf-8").ljust(PAGE_ID_BYTES, b"\x00"))
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.tmp-",
+                                             dir=target.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(header)
+            handle.write(page.data)
+            handle.write(index_blob)
+            if fsync:
+                handle.flush()
+                os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    return target
+
+
+def open_page(path: str | os.PathLike[str], *, vocabulary: Any | None = None,
+              full: bool = False) -> ColumnarWirePage:
+    """Open a page read-only via ``mmap`` with CRC/header/index validation."""
+    source = Path(path)
+    size = source.stat().st_size
+    if size < PAGE_HEADER_BYTES:
+        raise PageError("page_truncated", f"file is only {size} bytes")
+    with open(source, "rb") as handle:
+        mapped = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+    try:
+        if len(mapped) < PAGE_HEADER_BYTES:
+            raise PageError("page_truncated", "mmap is shorter than the header")
+        _version, row_count, index_bytes, data_bytes, total_bytes, _flags, page_sha, \
+            page_id = _read_page_header(mapped)
+        if total_bytes != len(mapped):
+            raise PageError("page_length", f"header {total_bytes} != file {len(mapped)}")
+        data_start = PAGE_HEADER_BYTES
+        data_end = data_start + data_bytes
+        index_end = data_end + index_bytes
+        data = memoryview(mapped)[data_start:data_end].toreadonly()
+        index_view = memoryview(mapped)[data_end:index_end].toreadonly()
+        header = PAGE_HEADER.unpack_from(mapped, 0)
+        data_crc, index_crc = int(header[9]), int(header[10])
+        if zlib.crc32(data) & 0xFFFFFFFF != data_crc:
+            raise PageError("page_crc", "page data CRC mismatch")
+        if zlib.crc32(index_view) & 0xFFFFFFFF != index_crc:
+            raise PageError("page_index_crc", "page index CRC mismatch")
+        offsets = np.frombuffer(index_view, dtype=U64, count=row_count + 1).copy()
+        digest_view = np.frombuffer(index_view, dtype=np.uint8,
+                                    count=32 * row_count,
+                                    offset=8 * (row_count + 1)).copy()
+        digests = tuple(bytes(digest_view[index * 32:(index + 1) * 32])
+                        for index in range(row_count))
+        if len(offsets) != row_count + 1 or int(offsets[0]) != 0 \
+                or int(offsets[-1]) != data_bytes:
+            raise PageError("page_index", "row offsets do not span the data")
+        if np.any(np.diff(offsets.astype(np.int64)) <= 0):
+            raise PageError("page_index", "row offsets are not increasing")
+        for index in range(row_count):
+            start = int(offsets[index])
+            end = int(offsets[index + 1])
+            _check_row_frame(data[start:end])
+        try:
+            identifier = page_id.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise PageError("page_id", "page id is not UTF-8") from error
+        page = ColumnarWirePage(
+            page_id=identifier, row_offsets=tuple(int(value) for value in offsets),
+            row_digests=digests, bytes_total=data_bytes, page_sha256=page_sha,
+            data=data, data_crc32=data_crc, index_crc32=index_crc,
+            owner=mapped)
+    except BaseException:
+        for view_name in ("data", "index_view"):
+            view = locals().get(view_name)
+            if view is not None:
+                with contextlib.suppress(ValueError):
+                    view.release()
+        with contextlib.suppress(BufferError):
+            mapped.close()
+        raise
+    if vocabulary is not None:
+        for index in range(page.row_count):
+            view = page.row(index)
+            header = wire.HEADER_STRUCT.unpack_from(view, 0)
+            if int(header[8]) != vocabulary.version_token:
+                with contextlib.suppress(BufferError):
+                    page.close()
+                raise PageError("page_vocabulary", "page row vocabulary version mismatch")
+    if full:
+        try:
+            page.verify(vocabulary=vocabulary, full=True)
+        except BaseException:
+            with contextlib.suppress(BufferError):
+                page.close()
+            raise
+    return page
+
+
+# ---------------------------------------------------------------------------
+# dense batch bridge
+
+
+def _check_entity_refs(name: str, values: np.ndarray, count: int) -> None:
+    if values.size and (int(values.min()) < 0 or int(values.max()) >= count):
+        raise BridgeError("bridge_entity_ref",
+                          f"{name} references an entity outside the row ({count})")
+
+
+def _byte_tokens(text: str) -> np.ndarray:
+    """Byte-level tokens; ``0`` stays reserved for padding."""
+    return np.frombuffer(text.encode("utf-8"), dtype=np.uint8).astype(np.int64) + 1
+
+
+def _text_at(row: P1v3Row, ref: Any) -> str:
+    index = int(ref)
+    if index == 0:
+        return ""
+    if not 0 <= index < row.texts.count:
+        raise BridgeError("bridge_text_ref", f"text ref {index} outside the row")
+    return row.texts.text(index)
+
+
+def _tri_state(table: Any, state_column: str) -> np.ndarray:
+    return np.asarray(getattr(table, state_column), dtype=np.int8)
+
+
+def _model_mask(state: np.ndarray) -> np.ndarray:
+    """Translate wire tri-state codes into Track 2's mask codes.
+
+    The wire (and :class:`stpd.p1.v3.schema.TriState`) is ``0`` N/A, ``1``
+    missing, ``2`` value; Track 2's dense mask is ``0`` N/A, ``1`` present,
+    ``2`` missing (``stpd.rl.rl6_heads.NUM_*``).  The two codes are not the
+    same, so the bridge can never copy the wire byte through unchanged.
+    """
+    codes = np.asarray(state, dtype=np.int8)
+    mapped = np.choose(codes, np.asarray((NUM_NA, NUM_MISSING, NUM_PRESENT),
+                                         dtype=np.int8))
+    return mapped.astype(np.int8, copy=False)
+
+
+def _assign_tri(values: np.ndarray, masks: np.ndarray,
+                entity_index: np.ndarray, feature: int, state: np.ndarray,
+                number: np.ndarray) -> None:
+    """Copy a wire tri-state column into one dense numeric slot."""
+    if entity_index.size == 0:
+        return
+    present = state == int(TriState.VALUE)
+    masks[entity_index, feature] = _model_mask(state)
+    values[entity_index, feature] = np.where(
+        present, number.astype(np.float32, copy=False), np.float32(0.0))
+
+
+def _first_operand(operand_action: np.ndarray, operand_order: np.ndarray,
+                   operand_entity: np.ndarray, condition: np.ndarray,
+                   actions: int) -> np.ndarray:
+    """Entity index of the first operand per action satisfying ``condition``."""
+    sentinel = np.iinfo(np.int64).max
+    positions = np.full(actions, sentinel, dtype=np.int64)
+    selected = np.flatnonzero(condition)
+    if selected.size:
+        np.minimum.at(positions, operand_action[selected], operand_order[selected])
+    result = np.full(actions, -1, dtype=np.int64)
+    found = positions != sentinel
+    result[found] = operand_entity[positions[found]]
+    return result
+
+
+def _preview_totals(states: np.ndarray, numbers: np.ndarray,
+                    action_index: np.ndarray, actions: int
+                    ) -> tuple[np.ndarray, np.ndarray]:
+    """Per-action (mask, total) of one preview column with tri-state aggregation."""
+    masks = np.full(actions, NUM_NA, dtype=np.int8)
+    totals = np.zeros(actions, dtype=np.float32)
+    if states.size == 0:
+        return masks, totals
+    counts = np.bincount(action_index, minlength=actions)
+    missing = np.bincount(action_index[states == int(TriState.MISSING)],
+                          minlength=actions)
+    value_rows = states == int(TriState.VALUE)
+    sums = np.bincount(action_index[value_rows],
+                       weights=numbers[value_rows].astype(np.float64),
+                       minlength=actions).astype(np.float32)
+    has = counts > 0
+    masks[has & (missing == 0)] = NUM_PRESENT
+    masks[missing > 0] = NUM_MISSING
+    totals[has & (missing == 0)] = sums[has & (missing == 0)]
+    return masks, totals
+
+
+class _RowColumns:
+    """Per-row dense columns before they are scattered into the batch."""
+
+    __slots__ = ("entities", "kind", "definition", "known", "zone", "flags", "numbers",
+                 "number_mask", "position", "position_mask", "global_numbers",
+                 "global_mask", "floor", "bosses", "ascension", "action_kind",
+                 "action_src", "action_dst", "action_numbers", "action_number_mask",
+                 "texts", "text_owners")
+
+    def __init__(self, entities: int) -> None:
+        self.entities = entities
+        self.kind = np.zeros(entities, dtype=np.int64)
+        self.definition = np.zeros(entities, dtype=np.int64)
+        self.known = np.ones(entities, dtype=np.bool_)
+        self.zone = np.zeros(entities, dtype=np.int64)
+        self.flags = np.zeros(entities, dtype=np.int64)
+        self.numbers = np.zeros((entities, len(ENTITY_NUMERIC_FEATURES)),
+                                dtype=np.float32)
+        self.number_mask = np.zeros((entities, len(ENTITY_NUMERIC_FEATURES)),
+                                    dtype=np.int8)
+        self.position = np.zeros(entities, dtype=np.int64)
+        self.position_mask = np.zeros(entities, dtype=np.bool_)
+        self.global_numbers = np.zeros(len(GLOBAL_NUMERIC_FEATURES), dtype=np.float32)
+        self.global_mask = np.zeros(len(GLOBAL_NUMERIC_FEATURES), dtype=np.int8)
+        self.floor = 0
+        self.bosses = 0
+        self.ascension = 0
+        self.action_kind = np.zeros(0, dtype=np.int64)
+        self.action_src = np.zeros(0, dtype=np.int64)
+        self.action_dst = np.zeros(0, dtype=np.int64)
+        self.action_numbers = np.zeros((0, len(ACTION_NUMERIC_FEATURES)),
+                                       dtype=np.float32)
+        self.action_number_mask = np.zeros((0, len(ACTION_NUMERIC_FEATURES)),
+                                           dtype=np.int8)
+        self.texts: list[np.ndarray] = []
+        self.text_owners: list[int] = []
+
+
+def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
+                 max_text_tokens: int) -> _RowColumns:
+    """Project one typed row into dense columns (no batch padding yet)."""
+    count = row.entities.count
+    columns = _RowColumns(count)
+    kind = np.asarray(row.entities.entity_kind, dtype=np.int64)
+    _check_entity_refs("entities.entity_kind", kind, config.num_kinds)
+    columns.kind[:] = kind
+
+    # Definitions, unknown flags and the per-kind bitfields.
+    for _kind_value, (table_name, index_column, definition_column,
+                      known_column) in _DEFINITION_SOURCES.items():
+        table = getattr(row, table_name)
+        index = np.asarray(getattr(table, index_column), dtype=np.int64)
+        if index.size == 0:
+            continue
+        _check_entity_refs(f"{table_name}.{index_column}", index, count)
+        definitions = np.asarray(getattr(table, definition_column), dtype=np.int64)
+        if definitions.size and (int(definitions.min()) < 0
+                                 or int(definitions.max()) >= config.vocab_size):
+            raise BridgeError("bridge_definition",
+                              f"{table_name}.{definition_column} exceeds vocab_size")
+        columns.definition[index] = definitions
+        if known_column is not None:
+            known = np.asarray(getattr(table, known_column), dtype=np.bool_)
+            columns.known[index] = known
+            columns.definition[index[~known]] = 0
+    cards = row.cards
+    if cards.count:
+        index = np.asarray(cards.entity_idx, dtype=np.int64)
+        _check_entity_refs("cards.entity_idx", index, count)
+        columns.flags[index] = np.asarray(cards.flags, dtype=np.int64)
+    enemies = row.enemies
+    if enemies.count:
+        index = np.asarray(enemies.entity_idx, dtype=np.int64)
+        _check_entity_refs("enemies.entity_idx", index, count)
+        intent = (np.asarray(enemies.intent_kind, dtype=np.int64)
+                  | (np.asarray(enemies.intent_known, dtype=np.int64) << 8)
+                  | (np.asarray(enemies.def_known, dtype=np.int64) << 9))
+        columns.flags[index] = intent
+    if columns.flags.size and int(columns.flags.max()) >= (1 << config.num_flag_bits):
+        raise BridgeError("bridge_flags", "entity flags exceed num_flag_bits")
+
+    # Typed numeric columns, tri-state preserved verbatim.
+    for feature, table_name, state_column, value_column in _NUMERIC_SOURCES:
+        table = getattr(row, table_name)
+        if not table.count:
+            continue
+        index = np.asarray(table.entity_idx, dtype=np.int64)
+        _check_entity_refs(f"{table_name}.entity_idx", index, count)
+        _assign_tri(columns.numbers, columns.number_mask, index, feature,
+                    _tri_state(table, state_column),
+                    np.asarray(getattr(table, value_column), dtype=np.float32))
+
+    # Combat overrides the player's current HP/block (the run-wide table is not
+    # the in-combat state) and feeds the global combat counters.
+    combat = row.combat
+    if combat.count:
+        index = np.asarray(combat.entity_idx, dtype=np.int64)
+        _check_entity_refs("combat.entity_idx", index, count)
+        for feature, state_column, value_column in (
+                (0, "hp_state", "hp"), (1, "max_hp_state", "max_hp"),
+                (2, "block_state", "block")):
+            _assign_tri(columns.numbers, columns.number_mask, index, feature,
+                        _tri_state(combat, state_column),
+                        np.asarray(getattr(combat, value_column), dtype=np.float32))
+        for feature, state_column, value_column in (
+                (0, "energy_state", "energy"), (1, "stars_state", "stars"),
+                (2, "round_state", "round"), (3, "turn_state", "turn")):
+            state = _tri_state(combat, state_column)
+            columns.global_mask[feature] = _model_mask(state)[0]
+            if int(state[0]) == int(TriState.VALUE):
+                columns.global_numbers[feature] = float(
+                    np.asarray(getattr(combat, value_column))[0])
+
+    # Status stacks are an owner aggregate; a missing component keeps MISSING.
+    statuses = row.statuses
+    if statuses.count:
+        owner = np.asarray(statuses.owner_entity_idx, dtype=np.int64)
+        _check_entity_refs("statuses.owner_entity_idx", owner, count)
+        state = _tri_state(statuses, "stacks_state")
+        stacks = np.asarray(statuses.stacks, dtype=np.float32)
+        any_status = np.bincount(owner, minlength=count) > 0
+        any_missing = np.bincount(owner[state == int(TriState.MISSING)],
+                                  minlength=count) > 0
+        value_rows = state == int(TriState.VALUE)
+        totals = np.bincount(owner[value_rows], weights=stacks[value_rows],
+                             minlength=count).astype(np.float32)
+        feature = ENTITY_NUMERIC_FEATURES.index("status_stacks")
+        columns.number_mask[any_status, feature] = NUM_PRESENT
+        columns.number_mask[any_missing, feature] = NUM_MISSING
+        complete = any_status & ~any_missing
+        columns.numbers[complete, feature] = totals[complete]
+
+    # Run progress (public): floor / ascension / boss witnesses.
+    run = row.run
+    if run.count:
+        for feature, state_column, value_column in (
+                (4, "floor_state", "floor"), (5, "ascension_state", "ascension"),
+                (6, "act_state", "act")):
+            state = _tri_state(run, state_column)
+            columns.global_mask[feature] = _model_mask(state)[0]
+            if int(state[0]) == int(TriState.VALUE):
+                columns.global_numbers[feature] = float(
+                    np.asarray(getattr(run, value_column))[0])
+        if int(run.floor_state[0]) == int(TriState.VALUE):
+            columns.floor = int(run.floor[0])
+        if int(run.ascension_state[0]) == int(TriState.VALUE):
+            columns.ascension = int(run.ascension[0])
+    if int(row.scene.count):
+        columns.global_mask[GLOBAL_SCENE_FAMILY_INDEX] = NUM_PRESENT
+        columns.global_numbers[GLOBAL_SCENE_FAMILY_INDEX] = float(row.scene.family[0])
+    columns.bosses = int(row.run_bosses.count)
+    if columns.floor < 0:
+        raise BridgeError("bridge_floor", "public floor cannot be negative")
+    if columns.ascension not in BOSS_TOTALS:
+        raise BridgeError("bridge_ascension", f"unsupported ascension {columns.ascension}")
+    if columns.bosses > BOSS_TOTALS[columns.ascension]:
+        raise BridgeError("bridge_bosses", "public boss witnesses exceed the ascension total")
+
+    # Views choose one primary zone; ordered roles give RoPE a position and
+    # unordered roles (draw/deck/preview/...) explicitly disable it.
+    views = row.views
+    if views.count:
+        entity = np.asarray(views.entity_idx, dtype=np.int64)
+        _check_entity_refs("views.entity_idx", entity, count)
+        role = np.asarray(views.role, dtype=np.int64)
+        priority = np.zeros_like(role)
+        for role_value, value in _VIEW_PRIORITY.items():
+            priority[role == role_value] = value
+        best = np.zeros(count, dtype=np.int64)
+        np.maximum.at(best, entity, priority)
+        chosen = priority == best[entity]
+        positions = np.flatnonzero(chosen)
+        if positions.size:
+            unique, first = np.unique(entity[positions], return_index=True)
+            selected = positions[first]
+            found = np.full(count, -1, dtype=np.int64)
+            found[unique] = selected
+            has = found >= 0
+            zone = np.zeros(count, dtype=np.int64)
+            zone[has] = role[found[has]]
+            columns.zone[:] = zone
+            columns.position[has] = np.asarray(views.order_index,
+                                               dtype=np.int64)[found[has]]
+            ordered = np.isin(zone[has], list(_ORDERED_VIEWS))
+            columns.position_mask[has] = ordered
+    if columns.zone.size and int(columns.zone.max()) >= config.num_zones:
+        raise BridgeError("bridge_zone", "view role exceeds num_zones")
+
+    # Unknown definitions keep text; known rows never pay for the text encoder.
+    for entity_index in np.flatnonzero(~columns.known):
+        kind_value = int(columns.kind[entity_index])
+        source = _TEXT_SOURCES.get(kind_value)
+        if source is None:
+            continue
+        table_name, name_column, text_column = source
+        table = getattr(row, table_name)
+        positions = np.flatnonzero(np.asarray(table.entity_idx, dtype=np.int64)
+                                   == entity_index)
+        if positions.size == 0:
+            continue
+        position = int(positions[0])
+        name = (_text_at(row, getattr(table, name_column)[position])
+                if name_column is not None else "")
+        description = _text_at(row, getattr(table, text_column)[position])
+        if name or description:
+            tokens = np.concatenate((
+                _byte_tokens(name), np.asarray([TEXT_SEPARATOR_ID], dtype=np.int64),
+                _byte_tokens(description)))
+        else:
+            tokens = np.frombuffer(_TINY_TEXT, dtype=np.uint8).astype(np.int64) + 1
+        if len(tokens) > max_text_tokens:
+            raise BridgeError("bridge_text_too_long",
+                              f"unknown definition text needs {len(tokens)} tokens")
+        columns.texts.append(tokens)
+        columns.text_owners.append(int(entity_index))
+
+    _extract_actions(row, config, columns)
+    return columns
+
+
+def _extract_actions(row: P1v3Row, config: Rl6ModelConfig,
+                     columns: _RowColumns) -> None:
+    actions = row.actions
+    count = actions.count
+    if count == 0:
+        raise BridgeError("bridge_no_actions", "a decision row needs a non-empty catalog")
+    operands = row.operands
+    previews = row.previews
+    if int(actions.operand_count.sum()) != operands.count:
+        raise BridgeError("bridge_operands", "operand counts do not sum to operands")
+    if int(actions.preview_count.sum()) != previews.count:
+        raise BridgeError("bridge_previews", "preview counts do not sum to previews")
+    kind = np.asarray(actions.kind_id, dtype=np.int64)
+    known = np.asarray(actions.kind_known, dtype=np.bool_)
+    if int(kind[known].max(initial=0)) >= config.num_action_kinds:
+        raise BridgeError("bridge_action_kind", "action kind exceeds num_action_kinds")
+    solid_kind = np.where(known, kind, 0).astype(np.int64)
+    operand_count = np.asarray(actions.operand_count, dtype=np.int64)
+    preview_count = np.asarray(actions.preview_count, dtype=np.int64)
+    order = np.arange(operands.count, dtype=np.int64)
+    operand_action = np.repeat(np.arange(count, dtype=np.int64), operand_count)
+    role = np.asarray(operands.role, dtype=np.int64)
+    entity = np.asarray(operands.entity_idx, dtype=np.int64)
+    _check_entity_refs("operands.entity_idx", entity, columns.entities)
+    subject = _first_operand(operand_action, order, entity,
+                             role == int(schema.OperandRole.SUBJECT), count)
+    target = _first_operand(operand_action, order, entity,
+                            role == int(schema.OperandRole.TARGET), count)
+    fallback = _first_operand(operand_action, order, entity,
+                              role != int(schema.OperandRole.TARGET), count)
+    source = np.where(subject >= 0, subject, fallback)
+    target_count = np.bincount(operand_action[role == int(schema.OperandRole.TARGET)],
+                               minlength=count).astype(np.float32)
+    columns.action_kind = solid_kind
+    columns.action_src = source
+    columns.action_dst = target
+    columns.action_numbers = np.zeros((count, len(ACTION_NUMERIC_FEATURES)),
+                                      dtype=np.float32)
+    columns.action_number_mask = np.zeros((count, len(ACTION_NUMERIC_FEATURES)),
+                                          dtype=np.int8)
+    columns.action_number_mask[:, :4] = NUM_PRESENT
+    columns.action_numbers[:, 0] = operand_count
+    columns.action_numbers[:, 1] = preview_count
+    columns.action_numbers[:, 2] = target_count
+    columns.action_numbers[:, 3] = np.asarray(actions.mapped, dtype=np.float32)
+    subject_kind = np.full(count, -1, dtype=np.int64)
+    found = source >= 0
+    subject_kind[found] = columns.kind[source[found]]
+    target_kind = np.full(count, -1, dtype=np.int64)
+    found = target >= 0
+    target_kind[found] = columns.kind[target[found]]
+    for feature, values in ((4, subject_kind), (5, target_kind)):
+        present = values >= 0
+        columns.action_number_mask[present, feature] = NUM_PRESENT
+        columns.action_numbers[present, feature] = values[present]
+    if previews.count:
+        preview_action = np.asarray(previews.action_idx, dtype=np.int64)
+        if int(preview_action.min()) < 0 or int(preview_action.max()) >= count:
+            raise BridgeError("bridge_previews", "preview action index outside the catalog")
+        for feature, state_column, value_column in (
+                (6, "damage_state", "damage"), (7, "block_state", "block")):
+            masks, totals = _preview_totals(
+                _tri_state(previews, state_column),
+                np.asarray(getattr(previews, value_column), dtype=np.float32),
+                preview_action, count)
+            columns.action_number_mask[:, feature] = masks
+            columns.action_numbers[:, feature] = totals
+        # The counts are also visible as features, including when no preview exists.
+        columns.action_number_mask[:, 1] = NUM_PRESENT
+        columns.action_numbers[:, 1] = preview_count
+
+
+def _normalise_rows(rows: object, *, vocabulary: Any | None,
+                    verify_digests: bool) -> list[P1v3Row]:
+    if isinstance(rows, ColumnarWirePage):
+        return [wire.unpack_wire_row(rows.row(index), vocabulary=vocabulary,
+                                     verify_digests=verify_digests)
+                for index in range(rows.row_count)]
+    if isinstance(rows, P1v3Row):
+        return [rows]
+    if isinstance(rows, (bytes, bytearray, memoryview)):
+        raw = bytes(rows)
+        if raw[:4] == wire.BATCH_MAGIC:
+            return wire.unpack_wire_batch(raw, vocabulary=vocabulary,
+                                          verify_digests=verify_digests)
+        return [wire.unpack_wire_row(raw, vocabulary=vocabulary,
+                                     verify_digests=verify_digests)]
+    if isinstance(rows, Iterable):
+        decoded: list[P1v3Row] = []
+        for item in rows:
+            if isinstance(item, P1v3Row):
+                decoded.append(item)
+            elif isinstance(item, (bytes, bytearray, memoryview)):
+                decoded.append(wire.unpack_wire_row(item, vocabulary=vocabulary,
+                                                    verify_digests=verify_digests))
+            else:
+                raise BridgeError("bridge_row_type",
+                                  f"unsupported row {type(item).__name__}")
+        return decoded
+    raise BridgeError("bridge_row_type", f"unsupported rows {type(rows).__name__}")
+
+
+def wire_rows_to_gpu_batch(
+        rows: object, bucket_spec: BucketSpec | None = None, device: str = "cpu", *,
+        config: Rl6ModelConfig | None = None, vocabulary: Any | None = None,
+        verify_digests: bool = True, max_text_tokens: int = 512,
+        validate: bool = False) -> Rl6GpuBatch:
+    """Convert typed/raw p1v3 rows into Track 2's dense ``Rl6GpuBatch``.
+
+    ``rows`` may be one :class:`~stpd.p1.v3.schema.P1v3Row`, one wire row, a wire
+    batch frame, a :class:`ColumnarWirePage`, or an iterable of those.  Every row
+    is padded to the smallest common scene/action bucket (``BucketSpec``) that
+    fits the whole call; a long-tail row uses its exact length, never a
+    truncated one.  The conversion is a pure function of the wire bytes.
+    """
+    model_config = config or Rl6ModelConfig()
+    if not isinstance(model_config, Rl6ModelConfig):
+        raise TypeError("config must be an Rl6ModelConfig")
+    spec = bucket_spec or BucketSpec.common()
+    if not isinstance(spec, BucketSpec):
+        raise TypeError("bucket_spec must be a BucketSpec")
+    if type(max_text_tokens) is not int or max_text_tokens <= 0:
+        raise BridgeError("bridge_text_budget", "max_text_tokens must be positive")
+    if model_config.text_vocab_size <= TEXT_SEPARATOR_ID:
+        raise BridgeError("bridge_text_vocab", "text_vocab_size cannot hold byte tokens")
+    decoded = _normalise_rows(rows, vocabulary=vocabulary,
+                              verify_digests=verify_digests)
+    if not decoded:
+        raise BridgeError("bridge_empty", "at least one row is required")
+    columns = [_extract_row(row, model_config, max_text_tokens=max_text_tokens)
+               for row in decoded]
+    batch = len(columns)
+    scene_len = max(spec.scene_bucket(max(1, column.entities)) for column in columns)
+    action_len = max(spec.action_bucket(column.action_kind.size) for column in columns)
+
+    entity_kind = np.zeros((batch, scene_len), dtype=np.int64)
+    entity_def = np.zeros((batch, scene_len), dtype=np.int64)
+    entity_zone = np.zeros((batch, scene_len), dtype=np.int64)
+    entity_flags = np.zeros((batch, scene_len), dtype=np.int64)
+    entity_nums = np.zeros((batch, scene_len, len(ENTITY_NUMERIC_FEATURES)),
+                           dtype=np.float32)
+    entity_num_mask = np.zeros(entity_nums.shape, dtype=np.int8)
+    scene_valid = np.zeros((batch, scene_len), dtype=np.bool_)
+    entity_pos = np.zeros((batch, scene_len), dtype=np.int64)
+    pos_mask = np.zeros((batch, scene_len), dtype=np.bool_)
+    global_nums = np.zeros((batch, len(GLOBAL_NUMERIC_FEATURES)), dtype=np.float32)
+    global_mask = np.zeros(global_nums.shape, dtype=np.int8)
+    action_kind = np.zeros((batch, action_len), dtype=np.int64)
+    action_src = np.full((batch, action_len), -1, dtype=np.int64)
+    action_dst = np.full((batch, action_len), -1, dtype=np.int64)
+    action_nums = np.zeros((batch, action_len, len(ACTION_NUMERIC_FEATURES)),
+                           dtype=np.float32)
+    action_num_mask = np.zeros(action_nums.shape, dtype=np.int8)
+    action_valid = np.zeros((batch, action_len), dtype=np.bool_)
+    floor = np.zeros(batch, dtype=np.int64)
+    bosses = np.zeros(batch, dtype=np.int64)
+    ascension = np.zeros(batch, dtype=np.int64)
+    text_rows: list[np.ndarray] = []
+    text_owners: list[int] = []
+
+    for row_index, column in enumerate(columns):
+        entities = column.entities
+        actions = column.action_kind.size
+        entity_kind[row_index, :entities] = column.kind
+        entity_def[row_index, :entities] = column.definition
+        entity_zone[row_index, :entities] = column.zone
+        entity_flags[row_index, :entities] = column.flags
+        entity_nums[row_index, :entities] = column.numbers
+        entity_num_mask[row_index, :entities] = column.number_mask
+        entity_pos[row_index, :entities] = column.position
+        pos_mask[row_index, :entities] = column.position_mask
+        scene_valid[row_index, :entities] = True
+        global_nums[row_index] = column.global_numbers
+        global_mask[row_index] = column.global_mask
+        action_kind[row_index, :actions] = column.action_kind
+        action_src[row_index, :actions] = column.action_src
+        action_dst[row_index, :actions] = column.action_dst
+        action_nums[row_index, :actions] = column.action_numbers
+        action_num_mask[row_index, :actions] = column.action_number_mask
+        action_valid[row_index, :actions] = True
+        floor[row_index] = column.floor
+        bosses[row_index] = column.bosses
+        ascension[row_index] = column.ascension
+        for tokens, entity_index in zip(column.texts, column.text_owners, strict=True):
+            text_rows.append(tokens)
+            text_owners.append(row_index * scene_len + entity_index)
+
+    text_ids: np.ndarray | None = None
+    text_valid: np.ndarray | None = None
+    text_owner: np.ndarray | None = None
+    if text_rows:
+        width = max(len(tokens) for tokens in text_rows)
+        text_ids = np.zeros((len(text_rows), width), dtype=np.int64)
+        text_valid = np.zeros((len(text_rows), width), dtype=np.bool_)
+        for index, tokens in enumerate(text_rows):
+            text_ids[index, :len(tokens)] = tokens
+            text_valid[index, :len(tokens)] = True
+        text_owner = np.asarray(text_owners, dtype=np.int64)
+
+    batch_value = Rl6GpuBatch(
+        entity_kind=torch.from_numpy(entity_kind),
+        entity_def=torch.from_numpy(entity_def),
+        entity_zone=torch.from_numpy(entity_zone),
+        entity_flags=torch.from_numpy(entity_flags),
+        entity_nums=torch.from_numpy(entity_nums),
+        entity_num_mask=torch.from_numpy(entity_num_mask),
+        scene_valid=torch.from_numpy(scene_valid),
+        global_nums=torch.from_numpy(global_nums),
+        global_mask=torch.from_numpy(global_mask),
+        action_kind=torch.from_numpy(action_kind),
+        action_src_idx=torch.from_numpy(action_src),
+        action_dst_idx=torch.from_numpy(action_dst),
+        action_nums=torch.from_numpy(action_nums),
+        action_num_mask=torch.from_numpy(action_num_mask),
+        action_valid=torch.from_numpy(action_valid),
+        text_ids=None if text_ids is None else torch.from_numpy(text_ids),
+        text_valid=None if text_valid is None else torch.from_numpy(text_valid),
+        text_owner=None if text_owner is None else torch.from_numpy(text_owner),
+        entity_pos=torch.from_numpy(entity_pos),
+        pos_mask=torch.from_numpy(pos_mask),
+        floor=torch.from_numpy(floor),
+        bosses_cleared=torch.from_numpy(bosses),
+        ascension=torch.from_numpy(ascension),
+    )
+    if validate:
+        batch_value.validate(model_config)
+    return batch_value if device == "cpu" else batch_value.to(device)
+
+
+__all__ = [
+    "ACTION_NUMERIC_FEATURES",
+    "BridgeError",
+    "ColumnarWirePage",
+    "ENTITY_NUMERIC_FEATURES",
+    "GLOBAL_NUMERIC_FEATURES",
+    "GLOBAL_SCENE_FAMILY_INDEX",
+    "PAGE_HEADER_BYTES",
+    "PAGE_MAGIC",
+    "PAGE_VERSION",
+    "PageError",
+    "TEXT_SEPARATOR_ID",
+    "open_page",
+    "wire_rows_to_gpu_batch",
+    "write_page",
+]

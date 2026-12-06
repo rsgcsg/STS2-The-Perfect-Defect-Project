@@ -1,0 +1,654 @@
+"""RL6 E2-style PPO step, audited short policy distillation and Cooling v2.1.
+
+The two entry points are deliberately *one optimizer step each* so a caller owns
+the loop, the data order and the microbatcher:
+
+* :func:`rl6_ppo_step` -- one MFast forward/backward over a dense
+  :class:`~stpd.p1.rl6_model.Rl6GpuBatch`, with the frozen RL6 loss shape:
+  H/lnK-normalised entropy, the noncombat log barrier, symmetric PPO clipping,
+  the 53-class A0-A10 discrete outcome CE split into TD/terminal rows and the HP
+  Huber term. It measures the policy KL *before* the optimizer step and skips
+  the update when it exceeds ``target_kl`` (PPO's early stop), then clips the
+  gradient and updates the EMA.
+* :func:`rl6_distill_step` -- short policy distillation from a *fixed teacher
+  distribution over the complete valid action catalog*, temperature scaled to
+  ``T in [2, 4]`` with a linearly decaying weight. The outcome and HP heads are
+  trained **only** from the supplied true labels, never from teacher values, so
+  a weak teacher cannot inject value bias.
+
+Cooling v2.1's :func:`stpd.rl.loss.scheduled_learning_rates` is applied to the
+actor group only. ``head_lr`` is decoupled: by default the head group keeps its
+configured rate while the actor warms up/decays. An optimizer passed here must
+carry exactly the two groups produced by ``Rl6MFast.parameter_groups``.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, fields
+from typing import Any, cast
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from stpd.p1.rl6_model import Rl6GpuBatch, Rl6MFast
+from stpd.p1.v3.batch import GLOBAL_SCENE_FAMILY_INDEX
+from stpd.p1.v3.schema import SceneFamily
+from stpd.rl.loss import (
+    apply_learning_rates,
+    barrier_log_probabilities,
+    scheduled_learning_rates,
+)
+from stpd.rl.rl6_heads import (
+    OUTCOME_CLASSES,
+    legal_outcome_mask_batch,
+)
+
+_ENTROPY_NORMALIZATIONS = ("nats", "ln_k")
+_DATASET_ROWS = (8192, 16384, 32768)
+_LR_DECAY_MODES = ("none", "steps", "time")
+_HUBER_DELTA = 0.1
+_TEACHER_EPS = 1.0e-12
+
+
+@dataclass(frozen=True)
+class Rl6TrainConfig:
+    """One RL6 training recipe (defaults are the Wave-2 E2 recipe).
+
+    ``dataset_rows`` is the training-set size the schedule is anchored to
+    (8192 / 16384 / 32768); ``microbatch_rows`` is the dense microbatch width
+    (256). ``learning_rate`` is the actor group and ``head_lr`` the decoupled
+    outcome/HP group consumed by Cooling v2.1's ``scheduled_learning_rates``.
+    ``target_kl`` is the PPO pre-step gate (0 disables it).
+    """
+
+    dataset_rows: int = 8192
+    microbatch_rows: int = 256
+    entropy_coef: float = 0.01
+    entropy_normalization: str = "ln_k"
+    noncombat_log_barrier_coef: float = 0.005
+    clip: float = 0.20
+    value_coef: float = 0.2
+    terminal_coef: float = 0.1
+    hp_coef: float = 0.1
+    target_kl: float = 0.03
+    ema_decay: float = 0.999
+    learning_rate: float = 3.0e-4
+    head_lr: float = 1.0e-3
+    max_grad_norm: float = 1.0
+    warmup_steps: int = 0
+    decay_mode: str = "none"
+    decay_start_fraction: float = 0.6
+    decay_min_ratio: float = 0.1
+    decay_steps: int = 0
+    decay_seconds: float = 0.0
+    decay_head: bool = False
+    distill_temperature: float = 3.0
+    distill_weight: float = 1.0
+    distill_min_weight: float = 0.0
+    distill_decay_steps: int = 1000
+
+    def __post_init__(self) -> None:
+        if type(self.dataset_rows) is not int or self.dataset_rows not in _DATASET_ROWS:
+            raise ValueError("rl6_dataset_rows_must_be_8192_16384_or_32768")
+        if type(self.microbatch_rows) is not int or self.microbatch_rows <= 0:
+            raise ValueError("rl6_invalid_microbatch_rows")
+        if not isinstance(self.entropy_coef, (int, float)) or float(self.entropy_coef) < 0:
+            raise ValueError("rl6_invalid_entropy_coef")
+        if self.entropy_normalization not in _ENTROPY_NORMALIZATIONS:
+            raise ValueError("rl6_invalid_entropy_normalization")
+        for name in ("noncombat_log_barrier_coef", "value_coef", "terminal_coef",
+                     "hp_coef"):
+            if float(getattr(self, name)) < 0:
+                raise ValueError(f"rl6_invalid_{name}")
+        if not 0.0 < float(self.clip) < 1.0:
+            raise ValueError("rl6_invalid_clip")
+        if float(self.target_kl) < 0:
+            raise ValueError("rl6_invalid_target_kl")
+        if not 0.0 <= float(self.ema_decay) < 1.0:
+            raise ValueError("rl6_invalid_ema_decay")
+        if float(self.learning_rate) <= 0 or float(self.head_lr) <= 0:
+            raise ValueError("rl6_invalid_learning_rate")
+        if float(self.max_grad_norm) <= 0:
+            raise ValueError("rl6_invalid_max_grad_norm")
+        if type(self.warmup_steps) is not int or self.warmup_steps < 0:
+            raise ValueError("rl6_invalid_warmup_steps")
+        if self.decay_mode not in _LR_DECAY_MODES:
+            raise ValueError("rl6_invalid_decay_mode")
+        if not 0.0 <= float(self.decay_start_fraction) < 1.0:
+            raise ValueError("rl6_invalid_decay_start_fraction")
+        if not 0.0 <= float(self.decay_min_ratio) <= 1.0:
+            raise ValueError("rl6_invalid_decay_min_ratio")
+        if type(self.decay_steps) is not int or self.decay_steps < 0:
+            raise ValueError("rl6_invalid_decay_steps")
+        if float(self.decay_seconds) < 0:
+            raise ValueError("rl6_invalid_decay_seconds")
+        if self.decay_mode == "steps" and self.decay_steps <= 0:
+            raise ValueError("rl6_decay_steps_must_be_positive")
+        if self.decay_mode == "time" and float(self.decay_seconds) <= 0:
+            raise ValueError("rl6_decay_seconds_must_be_positive")
+        if not 2.0 <= float(self.distill_temperature) <= 4.0:
+            raise ValueError("rl6_distill_temperature_must_be_2_to_4")
+        if float(self.distill_weight) < 0 or float(self.distill_min_weight) < 0:
+            raise ValueError("rl6_invalid_distill_weight")
+        if type(self.distill_decay_steps) is not int or self.distill_decay_steps < 0:
+            raise ValueError("rl6_invalid_distill_decay_steps")
+
+    @property
+    def updates_per_epoch(self) -> int:
+        return max(1, self.dataset_rows // max(1, self.microbatch_rows))
+
+    def learning_rates(self, update: int, *, elapsed_seconds: float = 0.0
+                       ) -> tuple[float, float]:
+        """Cooling v2.1 rates ``(actor_lr, head_lr)`` for optimizer step ``update + 1``."""
+        rates = scheduled_learning_rates(
+            (float(self.learning_rate), float(self.head_lr)), update,
+            self.warmup_steps, decay_mode=self.decay_mode,
+            decay_start_fraction=float(self.decay_start_fraction),
+            decay_min_ratio=float(self.decay_min_ratio),
+            decay_steps=self.decay_steps, decay_seconds=float(self.decay_seconds),
+            elapsed_seconds=float(elapsed_seconds), decay_head=self.decay_head)
+        return rates[0], rates[1]
+
+    def apply_learning_rates(self, optimizer: torch.optim.Optimizer, update: int, *,
+                             elapsed_seconds: float = 0.0) -> tuple[float, ...]:
+        """Apply :meth:`learning_rates` to the actor/head optimizer groups."""
+        return apply_learning_rates(
+            optimizer, (float(self.learning_rate), float(self.head_lr)), update,
+            self.warmup_steps, decay_mode=self.decay_mode,
+            decay_start_fraction=float(self.decay_start_fraction),
+            decay_min_ratio=float(self.decay_min_ratio),
+            decay_steps=self.decay_steps, decay_seconds=float(self.decay_seconds),
+            elapsed_seconds=float(elapsed_seconds), decay_head=self.decay_head)
+
+    def distill_weight_at(self, update: int) -> float:
+        """Linear teacher-weight decay from ``distill_weight`` to ``distill_min_weight``."""
+        if self.distill_decay_steps <= 0:
+            return float(self.distill_weight)
+        progress = min(1.0, max(0.0, update / self.distill_decay_steps))
+        start, end = float(self.distill_weight), float(self.distill_min_weight)
+        return start + (end - start) * progress
+
+
+@dataclass
+class Rl6PpoTargets:
+    """Supervision for one PPO step.
+
+    ``actions`` is the sampled action index per row, ``old_logp`` the sampling
+    policy's log-probability of it (so the first update starts at ratio 1) and
+    ``outcome_classes`` the true 53-class A0-A10 terminal labels. ``noncombat``
+    is the public decision-domain flag; when omitted it is derived from the
+    bridge's scene-family global feature.
+    """
+
+    actions: Tensor
+    old_logp: Tensor
+    advantages: Tensor
+    outcome_classes: Tensor
+    hp_targets: Tensor
+    policy_mask: Tensor | None = None
+    terminal_mask: Tensor | None = None
+    td_mask: Tensor | None = None
+    hp_mask: Tensor | None = None
+    noncombat: Tensor | None = None
+
+    def validate(self, batch: Rl6GpuBatch, config: Rl6TrainConfig) -> None:
+        del config  # the validation is contract-level, not recipe-level
+        rows = batch.batch_size
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if value is None:
+                continue
+            if not isinstance(value, Tensor):
+                raise TypeError(f"rl6_targets_{field.name}_must_be_a_tensor")
+            if value.device != batch.entity_kind.device:
+                raise ValueError(f"rl6_targets_{field.name}_device_mismatch")
+        if self.actions.shape != (rows,) or self.old_logp.shape != (rows,) \
+                or self.advantages.shape != (rows,) \
+                or self.outcome_classes.shape != (rows,) \
+                or self.hp_targets.shape != (rows,):
+            raise ValueError("rl6_targets_row_shape_mismatch")
+        if self.actions.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
+            raise ValueError("rl6_targets_actions_must_be_integer")
+        if bool((self.actions < 0).any()) or bool(
+                (self.actions >= batch.action_kind.shape[1]).any()):
+            raise ValueError("rl6_targets_action_outside_the_catalog")
+        if not bool(self.batch_action_mask(batch).all()):
+            raise ValueError("rl6_targets_action_outside_the_catalog")
+        if not bool(torch.isfinite(self.old_logp).all()):
+            raise ValueError("rl6_targets_old_logp_not_finite")
+        if not bool(torch.isfinite(self.advantages).all()):
+            raise ValueError("rl6_targets_advantages_not_finite")
+        if not bool(torch.isfinite(self.hp_targets).all()):
+            raise ValueError("rl6_targets_hp_not_finite")
+        classes = self.outcome_classes
+        if classes.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
+            raise ValueError("rl6_targets_outcome_classes_must_be_integer")
+        if bool((classes < 0).any()) or bool((classes >= OUTCOME_CLASSES).any()):
+            raise ValueError("rl6_targets_outcome_class_out_of_range")
+        for name in ("policy_mask", "terminal_mask", "td_mask", "hp_mask"):
+            mask = getattr(self, name)
+            if mask is None:
+                continue
+            if mask.shape != (rows,):
+                raise ValueError(f"rl6_targets_{name}_shape_mismatch")
+            if mask.dtype is not torch.bool:
+                raise ValueError(f"rl6_targets_{name}_must_be_bool")
+        legal = legal_outcome_mask_batch(
+            batch.ascension if batch.ascension is not None
+            else torch.zeros(rows, dtype=torch.long, device=classes.device),
+            batch.floor if batch.floor is not None
+            else torch.zeros(rows, dtype=torch.long, device=classes.device),
+            batch.bosses_cleared if batch.bosses_cleared is not None
+            else torch.zeros(rows, dtype=torch.long, device=classes.device),
+            device=classes.device)
+        selected = legal.gather(1, classes[:, None].long())[:, 0]
+        if not bool(selected.all()):
+            raise ValueError("rl6_targets_outcome_class_illegal_at_progress")
+        if self.noncombat is not None and (
+                self.noncombat.shape != (rows,) or self.noncombat.dtype is not torch.bool):
+            raise ValueError("rl6_targets_noncombat_must_be_bool")
+
+    def batch_action_mask(self, batch: Rl6GpuBatch) -> Tensor:
+        index = self.actions.long().clamp(min=0, max=batch.action_kind.shape[1] - 1)
+        return batch.action_valid.gather(1, index[:, None])[:, 0]
+
+    def policy_mask_or_default(self, batch: Rl6GpuBatch) -> Tensor:
+        if self.policy_mask is not None:
+            return self.policy_mask
+        return batch.action_valid.any(-1)
+
+    def terminal_mask_or_empty(self, batch: Rl6GpuBatch) -> Tensor:
+        return (torch.zeros(batch.batch_size, dtype=torch.bool, device=self.actions.device)
+                if self.terminal_mask is None else self.terminal_mask)
+
+    def td_mask_or_empty(self, batch: Rl6GpuBatch) -> Tensor:
+        return (torch.zeros(batch.batch_size, dtype=torch.bool, device=self.actions.device)
+                if self.td_mask is None else self.td_mask)
+
+    def hp_mask_or_default(self, batch: Rl6GpuBatch) -> Tensor:
+        return (torch.ones(batch.batch_size, dtype=torch.bool, device=self.hp_targets.device)
+                if self.hp_mask is None else self.hp_mask)
+
+    def noncombat_rows(self, batch: Rl6GpuBatch) -> Tensor:
+        """Public domain flag: explicit, else the bridge's scene-family feature."""
+        if self.noncombat is not None:
+            return self.noncombat
+        if batch.global_nums is None or batch.global_mask is None:
+            raise ValueError("rl6_ppo_targets_need_noncombat_rows")
+        family = batch.global_nums[:, GLOBAL_SCENE_FAMILY_INDEX]
+        present = batch.global_mask[:, GLOBAL_SCENE_FAMILY_INDEX]
+        if not bool((present == 1).all()):
+            raise ValueError("rl6_ppo_targets_need_noncombat_rows")
+        return family.long() != int(SceneFamily.COMBAT)
+
+
+def _check_optimizer_partition(model: Rl6MFast,
+                               optimizer: torch.optim.Optimizer) -> None:
+    groups = optimizer.param_groups
+    if len(groups) != 2:
+        raise ValueError("rl6_optimizer_needs_actor_and_head_groups")
+    expected = model.parameter_groups(0.0, 0.0)
+    for group, reference in zip(groups, expected, strict=True):
+        actual_ids = {id(parameter) for parameter in group["params"]}
+        expected_ids = {id(parameter) for parameter in cast(list[Any], reference["params"])}
+        if actual_ids != expected_ids:
+            raise ValueError("rl6_optimizer_groups_do_not_match_the_model_partition")
+    covered = [id(parameter) for group in groups for parameter in group["params"]]
+    if len(covered) != len(set(covered)) or set(covered) != {
+            id(parameter) for parameter in model.parameters()}:
+        raise ValueError("rl6_optimizer_does_not_cover_the_model_parameters")
+
+
+def _update_ema(ema: nn.Module | None, model: nn.Module, decay: float) -> None:
+    if ema is None:
+        return
+    if ema is model:
+        raise ValueError("rl6_ema_must_be_a_separate_model")
+    targets = dict(ema.named_parameters())
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            target = targets.get(name)
+            if target is None or target.shape != parameter.shape:
+                raise ValueError(f"rl6_ema_parameter_mismatch:{name}")
+            target.detach().mul_(decay).add_(parameter.detach(), alpha=1.0 - decay)
+        buffers = dict(ema.named_buffers())
+        for name, buffer in model.named_buffers():
+            buffer_target = buffers.get(name)
+            if buffer_target is not None and buffer_target.shape == buffer.shape:
+                buffer_target.detach().copy_(buffer.detach())
+
+
+def _policy_diagnostics(probability: Tensor, valid: Tensor, weights: Tensor,
+                        policy_rows: Tensor, noncombat: Tensor) -> dict[str, Tensor]:
+    """Detached domain-split telemetry (all tensors, one host transfer later)."""
+    policy = weights > 0
+    top_p = probability.detach().amax(-1)
+    high = top_p > 0.99
+    combat_rows = policy & ~noncombat
+    noncombat_rows = policy & noncombat
+    return {
+        "combat_top_p_gt_99": (high & combat_rows).sum().float()
+        / combat_rows.sum().clamp_min(1).float(),
+        "noncombat_top_p_gt_99": (high & noncombat_rows).sum().float()
+        / noncombat_rows.sum().clamp_min(1).float(),
+        "combat_rows": combat_rows.sum().float(),
+        "noncombat_rows": noncombat_rows.sum().float(),
+        "policy_rows": policy_rows.float(),
+        "top_p_mean": (top_p * policy).sum() / policy_rows.clamp_min(1),
+        "catalog_size_mean": (valid.sum(-1).float() * policy).sum()
+        / policy_rows.clamp_min(1),
+    }
+
+
+def _scalar(value: Tensor | float | int) -> float:
+    return float(value.detach()) if isinstance(value, Tensor) else float(value)
+
+
+def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
+                 ema: nn.Module | None, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
+                 config: Rl6TrainConfig, *, update: int = 0,
+                 elapsed_seconds: float = 0.0, value_config: Tensor | None = None,
+                 validate_batch: bool = False) -> dict[str, Any]:
+    """One E2-style PPO optimizer step; returns detached diagnostics.
+
+    The policy term is the symmetric clipped surrogate over the rows selected by
+    ``targets.policy_mask``; entropy is ``H/lnK`` (or raw nats), the noncombat
+    barrier uses the same floored log-probabilities as the RL5 loss, and the
+    value term is the 53-class outcome CE split into TD and terminal rows plus
+    the HP Huber term. When the measured pre-step KL exceeds ``config.target_kl``
+    the step is skipped (``stepped=False``) and the model/EMA are untouched.
+    """
+    if not isinstance(model, Rl6MFast):
+        raise TypeError("rl6_ppo_step requires an Rl6MFast model")
+    if not isinstance(config, Rl6TrainConfig):
+        raise TypeError("rl6_ppo_step requires an Rl6TrainConfig")
+    if not isinstance(targets, Rl6PpoTargets):
+        raise TypeError("rl6_ppo_step requires Rl6PpoTargets")
+    if batch.batch_size > config.microbatch_rows:
+        raise ValueError("rl6_batch_exceeds_microbatch_rows")
+    _check_optimizer_partition(model, optimizer)
+    if validate_batch:
+        batch.validate(model.config)
+    targets.validate(batch, config)
+    device = next(model.parameters()).device
+    if batch.entity_kind.device != device:
+        raise ValueError("rl6_batch_device_mismatch")
+
+    rows = batch.batch_size
+    valid = batch.action_valid
+    if not bool(valid.any(-1).all()):
+        raise ValueError("rl6_ppo_rows_without_legal_actions")
+    optimizer.zero_grad(set_to_none=True)
+    output = model(batch, value_config=value_config, validate=False)
+    scores = output.scores
+    logp = scores.float().masked_fill(~valid, -torch.inf).log_softmax(-1)
+    probability = logp.exp().masked_fill(~valid, 0.0)
+    safe_logp = logp.masked_fill(~valid, 0.0)
+    action = targets.actions.long()
+    chosen = logp.gather(1, action[:, None])[:, 0]
+    log_ratio = chosen - targets.old_logp
+    ratio = log_ratio.exp()
+    policy_mask = targets.policy_mask_or_default(batch)
+    if policy_mask.dtype is not torch.bool:
+        raise ValueError("rl6_ppo_policy_mask_must_be_bool")
+    policy_rows = policy_mask.sum().clamp_min(1)
+    weights = policy_mask.float() / policy_rows.float()
+    advantage = targets.advantages
+    surrogate = torch.minimum(
+        ratio * advantage,
+        ratio.clamp(1.0 - config.clip, 1.0 + config.clip) * advantage)
+    policy_loss = -(surrogate * weights).sum()
+    clipped_low = (ratio.detach() < 1.0 - config.clip) & policy_mask
+    clipped_high = (ratio.detach() > 1.0 + config.clip) & policy_mask
+    row_entropy = -(probability * safe_logp).sum(-1)
+    catalog_k = valid.sum(-1).clamp_min(2).float()
+    entropy_nats = (row_entropy * weights).sum()
+    entropy_normalized = ((row_entropy / catalog_k.log()) * weights).sum()
+    entropy = (entropy_normalized if config.entropy_normalization == "ln_k"
+               else entropy_nats)
+    policy_component = policy_loss - config.entropy_coef * entropy
+    noncombat = targets.noncombat_rows(batch)
+    barrier = scores.new_zeros(())
+    if config.noncombat_log_barrier_coef:
+        barrier_logp = barrier_log_probabilities(scores, logp, probability, valid)
+        mean_logp = barrier_logp.sum(-1) / valid.sum(-1).clamp_min(1)
+        barrier = -(mean_logp * weights * noncombat.float()).sum()
+        policy_component = policy_component + config.noncombat_log_barrier_coef * barrier
+    outcome_logits = output.outcome_logits
+    outcome_ce = F.cross_entropy(outcome_logits.float(), targets.outcome_classes.long(),
+                                 reduction="none")
+    terminal_mask = targets.terminal_mask_or_empty(batch)
+    td_mask = targets.td_mask_or_empty(batch)
+    hp_mask = targets.hp_mask_or_default(batch)
+    terminal_loss = (outcome_ce * terminal_mask.float()).sum() \
+        / terminal_mask.sum().clamp_min(1).float()
+    value_loss = (outcome_ce * td_mask.float()).sum() \
+        / td_mask.sum().clamp_min(1).float()
+    hp_huber = F.huber_loss(output.hp.float(), targets.hp_targets.float(),
+                            delta=_HUBER_DELTA, reduction="none")
+    hp_loss = (hp_huber * hp_mask.float()).sum() / hp_mask.sum().clamp_min(1).float()
+    loss = (policy_component + config.value_coef * value_loss
+            + config.terminal_coef * terminal_loss + config.hp_coef * hp_loss)
+    with torch.no_grad():
+        approx_kl = ((ratio - 1.0 - log_ratio) * weights).sum()
+        labeled = terminal_mask | td_mask
+        correct = (outcome_logits.argmax(-1) == targets.outcome_classes.long())
+        accuracy = ((correct & labeled).sum().float()
+                    / labeled.sum().clamp_min(1).float())
+        domain = _policy_diagnostics(probability, valid, weights, policy_rows,
+                                     noncombat)
+    approx_kl_value = _scalar(approx_kl)
+    gate = bool(config.target_kl > 0 and approx_kl_value > config.target_kl)
+    lr_actor, lr_head = (float(optimizer.param_groups[0]["lr"]),
+                         float(optimizer.param_groups[1]["lr"]))
+    diagnostics: dict[str, Any] = {
+        "loss": _scalar(loss),
+        "policy_loss": _scalar(policy_loss),
+        "value_loss": _scalar(value_loss),
+        "terminal_loss": _scalar(terminal_loss),
+        "hp_loss": _scalar(hp_loss),
+        "barrier_loss": _scalar(barrier),
+        "entropy_nats": _scalar(entropy_nats),
+        "entropy_normalized": _scalar(entropy_normalized),
+        "approx_kl": approx_kl_value,
+        "clip_low_fraction": _scalar(clipped_low.sum()) / max(_scalar(policy_rows), 1.0),
+        "clip_high_fraction": _scalar(clipped_high.sum()) / max(_scalar(policy_rows), 1.0),
+        "outcome_accuracy": _scalar(accuracy),
+        "rows": rows,
+        "target_kl": float(config.target_kl),
+        "kl_gate_triggered": gate,
+        "stepped": False,
+        "grad_norm": 0.0,
+        "lr_actor": lr_actor,
+        "lr_head": lr_head,
+        "head_lr_decoupled": math.isclose(lr_head, float(config.head_lr), rel_tol=1e-9),
+        "entropy_normalization": config.entropy_normalization,
+    }
+    for name in ("combat_top_p_gt_99", "noncombat_top_p_gt_99"):
+        diagnostics[name] = _scalar(domain[name])
+    for name in ("combat_rows", "noncombat_rows", "policy_rows", "top_p_mean",
+                 "catalog_size_mean"):
+        diagnostics[name] = _scalar(domain[name])
+    if gate:
+        optimizer.zero_grad(set_to_none=True)
+        return diagnostics
+    rates = config.apply_learning_rates(optimizer, update,
+                                        elapsed_seconds=elapsed_seconds)
+    loss.backward()
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
+    optimizer.step()
+    _update_ema(ema, model, float(config.ema_decay))
+    diagnostics.update({
+        "stepped": True,
+        "grad_norm": _scalar(grad_norm),
+        "lr_actor": float(rates[0]),
+        "lr_head": float(rates[1]),
+        "head_lr_decoupled": math.isclose(float(rates[1]), float(config.head_lr),
+                                          rel_tol=1e-9),
+    })
+    return diagnostics
+
+
+def rl6_distill_step(student: Rl6MFast, optimizer: torch.optim.Optimizer,
+                     batch: Rl6GpuBatch, teacher_probs: Tensor,
+                     outcome_targets: Tensor, hp_targets: Tensor, *,
+                     config: Rl6TrainConfig | None = None,
+                     ema: nn.Module | None = None,
+                     temperature: float | None = None,
+                     weight: float | None = None,
+                     outcome_mask: Tensor | None = None,
+                     hp_mask: Tensor | None = None,
+                     update: int = 0, elapsed_seconds: float = 0.0,
+                     validate_batch: bool = False) -> dict[str, Any]:
+    """One short policy-distillation optimizer step on the complete catalog.
+
+    The policy loss is ``weight * KL(teacher_probs^T || student_probs^T)`` with
+    the temperature applied to both distributions over every *valid* action
+    (no top-k truncation) and ``weight`` decaying linearly with ``update`` (see
+    :meth:`Rl6TrainConfig.distill_weight_at`). The outcome and HP terms are the
+    same supervised CE/Huber losses on ``outcome_targets`` / ``hp_targets``;
+    ``teacher_probs`` is never read by either value head.  The supervised terms
+    reuse :attr:`Rl6TrainConfig.value_coef` / :attr:`Rl6TrainConfig.hp_coef`.
+    """
+    if not isinstance(student, Rl6MFast):
+        raise TypeError("rl6_distill_step requires an Rl6MFast student")
+    train_config = config or Rl6TrainConfig()
+    if not isinstance(train_config, Rl6TrainConfig):
+        raise TypeError("config must be an Rl6TrainConfig")
+    if student.config.outcome_classes != OUTCOME_CLASSES:
+        raise ValueError("rl6_student_outcome_head_width_mismatch")
+    _check_optimizer_partition(student, optimizer)
+    if validate_batch:
+        batch.validate(student.config)
+    device = next(student.parameters()).device
+    if batch.entity_kind.device != device:
+        raise ValueError("rl6_batch_device_mismatch")
+    rows = batch.batch_size
+    valid = batch.action_valid
+    if not bool(valid.any(-1).all()):
+        raise ValueError("rl6_distill_rows_without_legal_actions")
+    if teacher_probs.shape != valid.shape:
+        raise ValueError("rl6_teacher_shape_mismatch")
+    teacher = teacher_probs.detach().float()
+    if not bool(torch.isfinite(teacher).all()) or bool((teacher < 0).any()):
+        raise ValueError("rl6_teacher_probs_must_be_finite_and_nonnegative")
+    if bool((teacher.masked_select(~valid) > 0).any()):
+        raise ValueError("rl6_teacher_mass_on_an_illegal_action")
+    mass = teacher.masked_fill(~valid, 0.0).sum(-1)
+    if not bool(torch.allclose(mass, torch.ones_like(mass), atol=1.0e-5)):
+        raise ValueError("rl6_teacher_probs_must_sum_to_one_over_the_catalog")
+    chosen_temperature = (float(train_config.distill_temperature)
+                          if temperature is None else float(temperature))
+    if not 2.0 <= chosen_temperature <= 4.0:
+        raise ValueError("rl6_distill_temperature_must_be_2_to_4")
+    chosen_weight = (train_config.distill_weight_at(update)
+                     if weight is None else float(weight))
+    if chosen_weight < 0 or not math.isfinite(chosen_weight):
+        raise ValueError("rl6_invalid_distill_weight")
+    if batch.batch_size > train_config.microbatch_rows:
+        raise ValueError("rl6_batch_exceeds_microbatch_rows")
+    batch_device = batch.entity_kind.device
+    for name, value in (("teacher_probs", teacher), ("outcome_targets", outcome_targets),
+                        ("hp_targets", hp_targets), ("outcome_mask", outcome_mask),
+                        ("hp_mask", hp_mask)):
+        if value is not None and value.device != batch_device:
+            raise ValueError(f"rl6_distill_{name}_device_mismatch")
+    mask = (torch.ones(rows, dtype=torch.bool, device=batch_device)
+            if outcome_mask is None else outcome_mask)
+    target_mask = (torch.ones(rows, dtype=torch.bool, device=batch_device)
+                   if hp_mask is None else hp_mask)
+    if mask.dtype is not torch.bool or target_mask.dtype is not torch.bool:
+        raise ValueError("rl6_distill_masks_must_be_bool")
+    if outcome_targets.shape != (rows,) or mask.shape != (rows,):
+        raise ValueError("rl6_distill_outcome_shape_mismatch")
+    if hp_targets.shape != (rows,) or target_mask.shape != (rows,):
+        raise ValueError("rl6_distill_hp_shape_mismatch")
+    if outcome_targets.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
+        raise ValueError("rl6_distill_outcome_targets_must_be_integer")
+    classes = outcome_targets.long()
+    if bool((classes < 0).any()) or bool((classes >= OUTCOME_CLASSES).any()):
+        raise ValueError("rl6_distill_outcome_class_out_of_range")
+    if not bool(torch.isfinite(hp_targets).all()):
+        raise ValueError("rl6_distill_hp_targets_not_finite")
+    legal = legal_outcome_mask_batch(
+        batch.ascension if batch.ascension is not None
+        else torch.zeros(rows, dtype=torch.long, device=classes.device),
+        batch.floor if batch.floor is not None
+        else torch.zeros(rows, dtype=torch.long, device=classes.device),
+        batch.bosses_cleared if batch.bosses_cleared is not None
+        else torch.zeros(rows, dtype=torch.long, device=classes.device),
+        device=classes.device)
+    selected = legal.gather(1, classes[:, None])[:, 0]
+    if not bool(selected.all()):
+        raise ValueError("rl6_distill_outcome_class_illegal_at_progress")
+
+    student_out = student(batch, validate=False)
+    scores = student_out.scores
+    scaled_student = (scores.float() / chosen_temperature).masked_fill(
+        ~valid, -torch.inf).log_softmax(-1)
+    powered = torch.where(teacher > 0, teacher.pow(1.0 / chosen_temperature),
+                          torch.zeros_like(teacher)).masked_fill(~valid, 0.0)
+    teacher_scaled = powered / powered.sum(-1, keepdim=True).clamp_min(_TEACHER_EPS)
+    cross = torch.where(teacher_scaled > 0, teacher_scaled * scaled_student,
+                        torch.zeros_like(teacher_scaled))
+    kl_rows = (torch.special.xlogy(teacher_scaled, teacher_scaled) - cross).sum(-1)
+    student_kl = kl_rows.mean()
+    distill_loss = chosen_weight * student_kl
+    outcome_ce = F.cross_entropy(student_out.outcome_logits.float(), classes,
+                                 reduction="none")
+    outcome_loss = (outcome_ce * mask.float()).sum() / mask.sum().clamp_min(1).float()
+    hp_huber = F.huber_loss(student_out.hp.float(), hp_targets.float(),
+                            delta=_HUBER_DELTA, reduction="none")
+    hp_loss = (hp_huber * target_mask.float()).sum() \
+        / target_mask.sum().clamp_min(1).float()
+    loss = (distill_loss + train_config.value_coef * outcome_loss
+            + train_config.hp_coef * hp_loss)
+    with torch.no_grad():
+        accuracy = ((student_out.outcome_logits.argmax(-1) == classes) & mask).sum().float() \
+            / mask.sum().clamp_min(1).float()
+        teacher_entropy = -(torch.special.xlogy(teacher_scaled, teacher_scaled)).sum(-1).mean()
+    optimizer.zero_grad(set_to_none=True)
+    rates = train_config.apply_learning_rates(optimizer, update,
+                                              elapsed_seconds=elapsed_seconds)
+    loss.backward()
+    grad_norm = torch.nn.utils.clip_grad_norm_(student.parameters(),
+                                               train_config.max_grad_norm)
+    optimizer.step()
+    _update_ema(ema, student, float(train_config.ema_decay))
+    score_layer = student.score_head[0]
+    if not isinstance(score_layer, nn.Linear):
+        raise TypeError("rl6_score_head_is_not_linear")
+    if score_layer.weight.grad is not None:
+        score_grad = _scalar(score_layer.weight.grad.abs().sum())
+    else:
+        score_grad = 0.0
+    return {
+        "loss": _scalar(loss),
+        "student_kl": _scalar(student_kl),
+        "distill_loss": _scalar(distill_loss),
+        "outcome_loss": _scalar(outcome_loss),
+        "hp_loss": _scalar(hp_loss),
+        "teacher_entropy": _scalar(teacher_entropy),
+        "outcome_accuracy": _scalar(accuracy),
+        "temperature": chosen_temperature,
+        "distill_weight": chosen_weight,
+        "rows": rows,
+        "outcome_rows": int(mask.sum()),
+        "hp_rows": int(target_mask.sum()),
+        "grad_norm": _scalar(grad_norm),
+        "score_head_grad": score_grad,
+        "lr_actor": float(rates[0]),
+        "lr_head": float(rates[1]),
+        "head_lr_decoupled": math.isclose(float(rates[1]), float(train_config.head_lr),
+                                          rel_tol=1e-9),
+        "stepped": True,
+    }
+
+
+__all__ = [
+    "Rl6PpoTargets",
+    "Rl6TrainConfig",
+    "rl6_distill_step",
+    "rl6_ppo_step",
+]
