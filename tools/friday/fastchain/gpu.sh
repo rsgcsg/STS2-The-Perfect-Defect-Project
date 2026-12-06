@@ -57,6 +57,79 @@ ulimit -n 65536 2>/dev/null || ulimit -n $(ulimit -Hn)
 echo "node=$(hostname -s) start=$(date -Is) job=$SLURM_JOB_ID run=$FC_RUNTAG src=$(cat $FC_SITE_SRC_DIR/REV 2>/dev/null || git -C $FC_SITE_SRC_DIR rev-parse HEAD) cpus=$(taskset -pc $$ | sed 's/.*: //')"
 echo "layout: $FC_NAME services=$FC_SERVICES -> card $FC_SERVICE_CARD; learner sees $FC_LEARNER_VISIBLE device $FC_LEARNER_DEVICE ranks $FC_RANKS"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
+# --- RL6 opt-in branch (FC_RL6=1): 3 cards, DHR1 inference + 2-rank learner --
+# The RL5 path below is byte-for-byte unchanged when the profile has no [rl6]:
+# this branch is entered only from an RL6 job-env.sh.
+if [ "${FC_RL6:-0}" = 1 ]; then
+  JG=(${CUDA_VISIBLE_DEVICES//,/ })
+  [ ${#JG[@]} -eq 3 ] || { echo "rl6 job gpus ${CUDA_VISIBLE_DEVICES} != 3"; stop_once "service failure: rl6 gpus"; exit 7; }
+  SVCG=${JG[$FC_SERVICE_CARD]}
+  LG=$(for i in ${FC_LEARNER_VISIBLE//,/ }; do echo -n "${JG[$i]},"; done); LG=${LG%,}
+  export FC_LEARNER_GPUS=$LG FC_SERVICE_GPU=$SVCG
+  echo "rl6 placement: inference card $SVCG; learner CUDA_VISIBLE_DEVICES=$LG (2 ranks)" | tee $RUN/rl6-placement.txt
+  BG=()
+  # A reaped-but-not-yet-waited child is a zombie: `kill -0` still succeeds.
+  rl6_alive() { local st; st=$(ps -o stat= -p "$1" 2>/dev/null); [ -n "$st" ] && [[ "$st" != *Z* ]]; }
+  rl6_cleanup() { rc=$?; echo $rc > "$RUN/gpu-rc"; kill "${BG[@]}" 2>/dev/null; }
+  trap rl6_cleanup EXIT
+  trap 'exit 143' TERM; trap 'exit 129' HUP; trap 'exit 130' INT
+  BR=""
+  if [ "$FC_RL6_TRANSPORT" = tcp ]; then
+    $PY -u $H/roles.py rl6-tcp-bridge --listen-tcp "$FC_RL6_TCP_BIND:$FC_RL6_TCP_PORT" --connect-unix "$FC_RL6_SOCKET" > $RUN/rl6-bridge-server.log 2>&1 &
+    BR=$!; BG+=($BR)
+  fi
+  CUDA_VISIBLE_DEVICES=$SVCG $PY -u $H/roles.py rl6-inference "$RUN" > $RUN/rl6-inference.log 2>&1 &
+  IP=$!; BG+=($IP)
+  READY=0; T0=$(date +%s); LIMIT=${FC_RL6_READY_TIMEOUT_S%.*}; [ -n "$LIMIT" ] || LIMIT=300
+  while :; do
+    rl6_alive $IP || break
+    if [ -S "$FC_RL6_SOCKET" ] && { [ "$FC_RL6_TRANSPORT" != tcp ] || grep -q '"ready"' $RUN/rl6-bridge-server.log 2>/dev/null; }; then READY=1; break; fi
+    [ $(( $(date +%s) - T0 )) -ge $LIMIT ] && break
+    sleep 1
+  done
+  if [ $READY != 1 ]; then
+    echo "rl6 inference did not bind $FC_RL6_SOCKET within ${LIMIT}s (see $RUN/rl6-inference.log) $(date -Is)"
+    stop_once "service failure: rl6 inference not ready"; exit 5
+  fi
+  echo "$(date -Is)" > "$FC_RL6_READY_FILE"
+  echo "rl6 inference ready $(date -Is): $FC_RL6_SOCKET"
+  env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
+  LP=$!; BG+=($LP)
+  # An inference death mid-window must end the learner, not let it replay a stale buffer.
+  ( while rl6_alive $LP; do
+      if ! rl6_alive $IP; then
+        echo "rl6 inference died during the learning window $(date -Is)"
+        stop_once "service failure: rl6 inference died"; kill -TERM $LP 2>/dev/null; break
+      fi
+      sleep 5
+    done ) & IWATCH=$!; BG+=($IWATCH)
+  wait $LP; LRC=$?; kill $IWATCH 2>/dev/null
+  echo "rl6 learner exit=$LRC $(date -Is)"
+  stop_once "gpu job end"
+  kill -TERM $IP 2>/dev/null
+  KILLED=0
+  for i in $(seq 1 60); do rl6_alive $IP || break; sleep 1; done
+  if rl6_alive $IP; then kill -KILL $IP 2>/dev/null; KILLED=1; fi
+  wait $IP 2>/dev/null; IRC=$?
+  [ $KILLED = 1 ] && IRC=0  # a hung shutdown after a clean window is not a training failure
+  echo "rl6 inference exit=$IRC killed=$KILLED $(date -Is)"
+  if [ -n "$BR" ]; then kill -TERM $BR 2>/dev/null; wait $BR 2>/dev/null; fi
+  rm -f "$FC_RL6_READY_FILE"
+  BRC=0
+  if [ "${FC_RL6_BENCHMARK:-0}" = 1 ] && [ $LRC = 0 ] && [ $IRC = 0 ]; then
+    echo "rl6 post-window benchmark start $(date -Is)"
+    $PY -u $H/roles.py rl6-benchmark "$RUN" || BRC=$?
+    echo "rl6 post-window benchmark rc=$BRC $(date -Is)"
+  fi
+  RC=0
+  [ $LRC = 0 ] || RC=6
+  if [ $RC = 0 ] && [ $IRC != 0 ]; then RC=5; fi
+  if [ $RC = 0 ] && [ -s $RUN/learner-report.json ] && ! $PY -c "import json,sys; sys.exit(json.load(open(sys.argv[1])).get('failure') is not None)" $RUN/learner-report.json; then RC=6; fi
+  echo "end=$(date -Is) rc=$RC learner_rc=$LRC inference_rc=$IRC benchmark_rc=$BRC"
+  rm -rf $TMPDIR
+  exit $RC
+fi
+# --- end RL6 branch ---
 # Start checks on this node (refuse = no run): bz2, lz4, python_env_sha256, local tmp.
 $PY $H/preflight.py job-gpu --run $RUN --path $TMPDIR || { stop_once "service failure: gpu preflight"; exit 9; }
 JG=(${CUDA_VISIBLE_DEVICES//,/ })

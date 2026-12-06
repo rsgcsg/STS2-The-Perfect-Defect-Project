@@ -22,6 +22,92 @@ export LD_LIBRARY_PATH=$FC_SITE_LIB_PATH:${LD_LIBRARY_PATH:-}
 export STPD_P1_LOCAL_INFERENCE_AUTH=$(cat "$FC_SITE_INFERENCE_AUTH_FILE")
 mkdir -p $DOTNET_CLI_HOME $TMPDIR
 O=$RUN/env-n$NODEIDX-$SLURM_JOB_ID; mkdir -p $O
+# --- RL6 opt-in branch (FC_RL6=1): pinned direct-host Sts2Headless workers ----
+# No Node.js, no admission sidecar, no aggregator: the C# process speaks DHR1 to
+# the GPU node itself.  The RL5 path below is untouched for a profile without
+# [rl6] (this branch is entered only from an RL6 job-env.sh).
+if [ "${FC_RL6:-0}" = 1 ]; then
+  source $H/gpu_job.sh
+  echo "rl6 direct-env array=${SLURM_ARRAY_JOB_ID:-none}_${SLURM_ARRAY_TASK_ID:-none} nodeidx=$NODEIDX start=$(date -Is) workers=$FC_RL6_ENV_WORKERS_PER_NODE transport=$FC_RL6_TRANSPORT"
+  READY_FILE=${FC_RL6_READY_FILE:-$RUN/rl6-inference-ready}
+  JOINED=0
+  for i in $(seq 1 $FC_WAIT_N); do
+    [ -e "$READY_FILE" ] && { JOINED=1; break; }
+    [ -e $RUN/STOP ] && break
+    if [ $(( i % 12 )) = 1 ]; then
+      read -r V D <<< "$(gpu_job_state "$(cat $RUN/gpu-job.txt 2>/dev/null)")"
+      [ "$V" = gone ] && { echo "GPU job gone before this RL6 node joined: $D $(date -Is)"; exit 0; }
+    fi
+    sleep 5
+  done
+  [ $JOINED = 1 ] || { echo "rl6 inference not ready after the join wait $(date -Is)"; exit 2; }
+  [ -e $RUN/STOP ] || [ -e $RUN/DRAIN ] && { echo "gpu side ended before this RL6 node joined: $(date -Is)"; exit 0; }
+  LOCAL_SOCK=$FC_RL6_SOCKET
+  BR=""
+  if [ "$FC_RL6_TRANSPORT" = tcp ]; then
+    LOCAL_SOCK=$TMPDIR/rl6-dhr1.sock
+    $PY -u $H/roles.py rl6-tcp-bridge --listen-unix "$LOCAL_SOCK" --connect-tcp "$FC_RL6_TCP_HOST:$FC_RL6_TCP_PORT" > $O/bridge.log 2>&1 &
+    BR=$!
+    for i in $(seq 1 60); do [ -S "$LOCAL_SOCK" ] && break; [ -e $RUN/STOP ] && break; sleep 1; done
+    if [ ! -S "$LOCAL_SOCK" ]; then
+      echo "rl6 local TCP-to-Unix bridge did not bind $LOCAL_SOCK (see $O/bridge.log) $(date -Is)"
+      kill $BR 2>/dev/null; exit 3
+    fi
+    echo "rl6 local bridge ready: $LOCAL_SOCK -> tcp"
+  fi
+  export FC_RL6_LOCAL_SOCKET=$LOCAL_SOCK
+  W=${FC_RL6_ENV_WORKERS_PER_NODE:-1}
+  pids=(); idx=()
+  for p in $(seq 0 $((W - 1))); do
+    $PY -u $H/roles.py rl6-direct-env "$RUN" "$NODEIDX" "$p" > $O/p$p.log 2>&1 &
+    pids+=($!); idx+=($p)
+  done
+  drain() { echo "rl6 drain $1 $(date -Is)"; kill -TERM "${pids[@]}" 2>/dev/null; }
+  trap "drain slurm_signal" USR1
+  trap 'exit 143' TERM
+  rl6_drain_watch() {
+    local i=0 gone=0 need=$(( (FC_ENV_GPU_GONE_GRACE_SECONDS + 29) / 30 )) V D
+    [ $need -ge 1 ] || need=1
+    while :; do
+      if [ -e $RUN/DRAIN ] || [ -e $RUN/STOP ]; then drain file; return 0; fi
+      i=$(( i + 1 ))
+      if [ $(( i % 15 )) = 0 ]; then
+        read -r V D <<< "$(gpu_job_state "$(cat $RUN/gpu-job.txt 2>/dev/null)")"
+        if [ "$V" = gone ]; then gone=$(( gone + 1 )); else gone=0; fi
+        if [ $gone -ge $need ]; then
+          echo "GPU job gone from the queue for $gone checks (>= $FC_ENV_GPU_GONE_GRACE_SECONDS s) without DRAIN/STOP: leaving $(date -Is) $D" > $O/gpu-gone.txt
+          drain gpu-gone; return 0
+        fi
+      fi
+      sleep 2
+    done
+  }
+  ( rl6_drain_watch ) & WATCH=$!
+  FAIL=0; FAIL_BEFORE_STOP=0
+  for k in "${!pids[@]}"; do
+    pid=${pids[$k]}; p=${idx[$k]}
+    wait $pid; rc=$?
+    while [ $rc -gt 128 ] && kill -0 $pid 2>/dev/null; do wait $pid; rc=$?; done
+    echo "$rc" > $O/p$p.rc
+    echo "rl6 worker=$p pid=$pid exit=$rc"
+    if [ $rc -ne 0 ]; then
+      FAIL=1
+      [ -e $RUN/STOP ] || [ -e $RUN/DRAIN ] || FAIL_BEFORE_STOP=1
+    fi
+  done
+  kill $WATCH 2>/dev/null
+  [ -n "$BR" ] && { kill -TERM $BR 2>/dev/null; wait $BR 2>/dev/null; }
+  STOPTXT=$(cat $RUN/STOP 2>/dev/null)
+  if [ $FAIL -ne 0 ] && [ $FAIL_BEFORE_STOP = 0 ] && [[ "$STOPTXT" == "gpu job end"* ]]; then
+    echo "rl6 end=$(date -Is) fail=$FAIL ended with the GPU side: $STOPTXT"; exit 0
+  fi
+  if [ -e $O/gpu-gone.txt ]; then
+    echo "rl6 end=$(date -Is) fail=$FAIL LEFT BECAUSE THE GPU JOB IS GONE: $(cat $O/gpu-gone.txt)"; exit 6
+  fi
+  echo "rl6 end=$(date -Is) fail=$FAIL"
+  exit $FAIL
+fi
+# --- end RL6 branch ---
 CORES=${SLURM_CPUS_PER_TASK:-$FC_ENV_NODE_CORES}
 P=$($PY -c "print(max(1, int($CORES * $FC_ENV_PROCS_FRACTION)))"); K=$FC_ENV_SLOTS
 NSVC=$FC_SERVICES; AGGS=$FC_ENV_AGGREGATORS; ENC=$FC_ENV_ENCODERS

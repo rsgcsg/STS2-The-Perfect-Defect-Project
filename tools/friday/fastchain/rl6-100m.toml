@@ -18,7 +18,17 @@
 #   1. white-paper from scratch: fresh MFast-256 / MFast-192 + the 53-class head;
 #   2. 5M-row short policy distillation: `rl6_distill_step` from teacher policy
 #      logits/actions, then a seamless handoff into the same E2-PPO loop.
-# Switch with `--set rl6.entry=distill_5m` (or the runner's --mode distill).
+# Switch with `--set rl6.entry=distill_5m` (or the runner's --mode distill);
+# distillation fails closed unless `rl6.teacher_dir` (the directory holding the
+# runner's `teacher.json` records) or `rl6.teacher_json` (the file itself) is set.
+#
+# One-command launch (every cluster value stays in the separate site profile):
+#   launch.py --profile tools/friday/fastchain/rl6-100m.toml --dry-run
+#   launch.py submit RUNTAG --profile tools/friday/fastchain/rl6-100m.toml \
+#       --site SITE.toml --cards 3 --card-type CARD [--shadow-parity|--no-shadow-parity]
+# `--set rl6.transport=tcp rl6.tcp_bind=... rl6.tcp_port=...` uses the
+# Unix-to-TCP bridge on the GPU node and a TCP-to-Unix bridge on each env node;
+# the default `unix` transport uses the shared run directory's DHR1 socket.
 schema = "spireagent/friday-fastchain-profile-1"
 base = "rl5-fastchain.toml"
 

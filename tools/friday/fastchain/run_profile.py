@@ -911,6 +911,33 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "keep_recent": _int(1),
     "publish_every": _int(1),
     "milestone_every": _int(0),
+    # RL6 launch plumbing: the one-command `1i+2t` plan.  These are paths and
+    # booleans only (never a host, node or credential); site values stay in the
+    # site profile.  `teacher_dir` is the distillation input directory the
+    # planner resolves to the runner's `--teacher-json` file.
+    "teacher_dir": _str_or_empty,
+    "teacher_json": _str_or_empty,
+    "profile_path": _str,
+    "socket_path": _str,
+    "shard_dir": _str,
+    "checkpoint_dir": _str,
+    "workers_per_node": _int(1, 1024),
+    "shadow_parity": _bool,
+    "transport": _choice("unix", "tcp"),
+    "tcp_bind": _str,
+    "tcp_host": _str,
+    "tcp_port": _int(0, 65535),
+    "numa_pinning": _bool,
+    "numa_nodes": _int(1, 64),
+    "require_commit_ack": _bool,
+    "use_bf16": _bool,
+    "use_cuda_graph": _bool,
+    "max_batch_rows": _int(1),
+    "ready_timeout_s": _num(0),
+    "health_grace_seconds": _num(0),
+    "benchmark_after_window": _bool,
+    "benchmark_device": _choice("cpu", "cuda"),
+    "benchmark_rows": _int(1),
 }
 
 
@@ -959,6 +986,21 @@ def _load_rl6_section(path: Path, overrides: list[str],
     if "model" not in current:
         current["model"] = current.get("primary_model", "mfast_256")
     current.setdefault("vocab_path", RL6_DEFAULT_VOCAB)
+    # Launch defaults are part of the validated section, so every role and every
+    # `--set rl6.*` sees the same value.  They are portable (no site value).
+    current.setdefault("workers_per_node", 16)
+    current.setdefault("shadow_parity", False)
+    current.setdefault("transport", "unix")
+    current.setdefault("numa_pinning", True)
+    current.setdefault("numa_nodes", 2)
+    current.setdefault("require_commit_ack", True)
+    current.setdefault("use_bf16", True)
+    current.setdefault("use_cuda_graph", True)
+    current.setdefault("ready_timeout_s", 300.0)
+    current.setdefault("health_grace_seconds", 180.0)
+    current.setdefault("benchmark_after_window", True)
+    current.setdefault("benchmark_device", "cuda")
+    current.setdefault("benchmark_rows", 32)
     default_section = dict(current)
     overridden_from: dict[str, Any] = {}
     for item in overrides:

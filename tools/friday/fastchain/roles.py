@@ -23,8 +23,12 @@ argv: learner|service RUN
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -35,11 +39,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import layout  # noqa: E402
 import learner_config  # noqa: E402
 
-MODE, RUN = sys.argv[1], Path(sys.argv[2])
+MODE = sys.argv[1]
+RUN = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".")
 STOP = RUN / "STOP"
-K = {name: knob["value"] for name, knob in
-     json.loads((RUN / "effective-profile.json").read_text())["knobs"].items()}
+Rl6_BRIDGE_MODES = ("rl6-tcp-bridge", "rl6_tcp_bridge")
+K: dict[str, Any] = {}
+if MODE not in Rl6_BRIDGE_MODES:
+    K = {name: knob["value"] for name, knob in
+         json.loads((RUN / "effective-profile.json").read_text())["knobs"].items()}
 SITE = os.environ  # FC_SITE_* from job-env.sh
+CANDIDATE_DLL = "src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
 
 
 def site(key: str) -> str:
@@ -506,7 +515,6 @@ def service() -> None:
     import multiprocessing.connection as mpc
 
     import torch
-
     from stpd.p1.fast_mu_follower import FastMuFollower
     from stpd.p1.frame_compiler import FrameCompiler
     from stpd.p1.inference_service import FastInferenceService, NodeMuSource, python_env_sha256
@@ -672,7 +680,437 @@ def service() -> None:
         raise SystemExit(70)  # a failed service never exits 0 (review B2)
 
 
+# ---------------------------------------------------------------------------
+# RL6 roles (opt-in: [rl6] profile + FC_RL6=1).  Nothing below runs for an RL5
+# job, and every path/knob comes from job-env.sh (never a host or credential).
+
+
+def rl6_config() -> dict[str, Any]:
+    raw = os.environ.get("FC_RL6_CONFIG")
+    if raw:
+        try:
+            value = json.loads(raw)
+        except ValueError as error:
+            raise SystemExit(f"FC_RL6_CONFIG is not JSON: {error!r}") from None
+        if not isinstance(value, dict):
+            raise SystemExit("FC_RL6_CONFIG must be a JSON object")
+        return value
+    value = K.get("rl6")
+    if not isinstance(value, dict):
+        raise SystemExit("RL6 role without an [rl6] profile section")
+    return value
+
+
+def rl6_number(name: str, default: float = 0.0) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        raise SystemExit(f"{name} is not a number") from None
+
+
+def rl6_int(name: str, default: int = 0) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        raise SystemExit(f"{name} is not an integer") from None
+
+
+def rl6_write(path: Path, value: Any) -> None:
+    try:
+        path.write_text(json.dumps(value, indent=1, default=str) + "\n")
+    except OSError as error:
+        print(f"cannot write {path}: {error!r}", file=sys.stderr, flush=True)
+
+
+def rl6_forwarded(argv: list[str], rc_path: Path,
+                  log_path: Path | None = None) -> int:
+    """Run one role child, forwarding TERM/INT; the rc file is its only exit fact.
+
+    With `log_path`, the child's merged stdout/stderr is tee'd there as well, so
+    the learner's per-rank JSON summaries stay readable after torchrun exits.
+    """
+    print(json.dumps({"rl6_argv": argv}), flush=True)
+    child = subprocess.Popen(
+        argv, stdout=subprocess.PIPE if log_path else None,
+        stderr=subprocess.STDOUT if log_path else None)
+    previous: dict[int, Any] = {}
+
+    def forward(signum: int, _frame: Any) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            child.send_signal(signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError):
+            previous[signum] = signal.signal(signum, forward)
+    try:
+        if log_path is not None and child.stdout is not None:
+            with log_path.open("wb") as log:
+                for line in child.stdout:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+                    log.write(line)
+        code = child.wait()
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    rl6_write(rc_path, code)
+    return code
+
+
+def rl6_inference() -> int:
+    """GPU 0: the DHR1 binary inference server (CommitAck live mode)."""
+    argv = [sys.executable, "-m", "stpd.p1.inference_service", "rl6-dhr1",
+            "--socket", os.environ["FC_RL6_SOCKET"],
+            "--shard-dir", os.environ["FC_RL6_SHARD_DIR"],
+            "--publish-dir", os.environ["FC_RL6_PUBLISH_DIR"],
+            "--vocabulary", os.environ["FC_RL6_VOCAB_PATH"],
+            "--model", os.environ["FC_RL6_SERVICE_MODEL"],
+            "--max-batch-rows", str(rl6_int("FC_RL6_MAX_BATCH_ROWS", 256)),
+            "--poll-interval-s", str(rl6_number("FC_RL6_POLL_INTERVAL_S", 2.0)),
+            "--device", "cuda:0",
+            "--report", str(RUN / "rl6-inference-report.json")]
+    if not rl6_int("FC_RL6_USE_CUDA_GRAPH", 1):
+        argv.append("--no-cuda-graph")
+    weights = os.environ.get("FC_RL6_WEIGHTS")
+    if weights:
+        argv += ["--weights", weights]
+    return rl6_forwarded(argv, RUN / "rl6-inference-rc")
+
+
+def _watch_rl6_publications(publish_dir: Path, stop: threading.Event) -> None:
+    """Append one `checkpoint_published` line per new policy version.
+
+    supervise.py's checkpoint retention/run record reads those lines; the DHR1
+    service hot-reloads the same atomic `latest.json`, so one file is the truth.
+    """
+    latest = publish_dir / "latest.json"
+    seen: int | None = None
+    try:
+        seen = int(json.loads(latest.read_text())["policy_version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        seen = None
+    while not stop.wait(2.0):
+        try:
+            record = json.loads(latest.read_text())
+            version = int(record["policy_version"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if seen is not None and version <= seen:
+            continue
+        seen = version
+        try:
+            with (RUN / "learner-events.jsonl").open("a") as handle:
+                handle.write(json.dumps({
+                    "t": time.time(), "kind": "checkpoint_published",
+                    "policy_version": version,
+                    "published_at": record.get("created_unix"),
+                    "total_rows": record.get("total_rows")}, default=str) + "\n")
+        except OSError:
+            return
+
+
+def _rl6_rank0_summary(path: Path) -> dict[str, Any] | None:
+    """The rank-0 JSON summary in torchrun's merged output (each rank prints one)."""
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return None
+    decoder = json.JSONDecoder()
+    found: list[dict[str, Any]] = []
+    index = 0
+    while index < len(text):
+        start = text.find("{", index)
+        if start < 0:
+            break
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except ValueError:
+            index = start + 1
+            continue
+        index = end
+        if isinstance(value, dict) and "schema" in value:
+            found.append(value)
+    rank0 = [item for item in found if item.get("rank") == 0]
+    return (rank0 or found or [None])[-1]
+
+
+def rl6_learner() -> int:
+    """GPU 1+2: torchrun --nproc_per_node=2 -m stpd.rl.rl6_runner."""
+    torchrun_path = Path(sys.executable).with_name("torchrun")
+    torchrun = str(torchrun_path) if torchrun_path.exists() else "torchrun"
+    mode = os.environ.get("FC_RL6_MODE", "ppo")
+    config = rl6_config()
+    argv = [torchrun, "--nproc_per_node=2", "--standalone", "-m", "stpd.rl.rl6_runner",
+            "--mode", mode,
+            "--model", os.environ["FC_RL6_MODEL_ARCH"],
+            "--device", "cuda",
+            "--shard-root", os.environ["FC_RL6_SHARD_DIR"],
+            "--publish-dir", os.environ["FC_RL6_PUBLISH_DIR"],
+            "--vocab-path", os.environ["FC_RL6_VOCAB_PATH"],
+            "--dataset-rows", str(rl6_int("FC_RL6_DATASET_ROWS", 16384)),
+            "--microbatch-rows", str(rl6_int("FC_RL6_MICROBATCH_ROWS", 256)),
+            "--target-kl", str(rl6_number("FC_RL6_TARGET_KL", 0.03)),
+            "--advantage-norm", str(config.get("advantage_norm", "by_combat")),
+            "--gae-lambda", str(config.get("gae_lambda", 0.99)),
+            "--combat-end-kappa", str(config.get("combat_end_kappa", 0.5)),
+            "--publish-every", str(rl6_int("FC_RL6_PUBLISH_EVERY", 1)),
+            "--milestone-every", str(rl6_int("FC_RL6_MILESTONE_EVERY", 0)),
+            "--keep-recent", str(rl6_int("FC_RL6_KEEP_RECENT", 5)),
+            "--seed", str(rl6_int("FC_RL6_SEED", 1)),
+            "--output", str(RUN / "learner-summary.json")]
+    steps = rl6_int("FC_RL6_STEPS", 0)
+    if steps:
+        argv += ["--steps", str(steps)]
+    wall = rl6_number("FC_RL6_WALL", 0)
+    if wall:
+        argv += ["--wall-seconds", str(wall)]
+    if mode == "distill":
+        teacher = os.environ.get("FC_RL6_TEACHER_JSON")
+        if not teacher:
+            print("rl6 distillation without FC_RL6_TEACHER_JSON", file=sys.stderr,
+                  flush=True)
+            return 2
+        argv += ["--teacher-json", teacher,
+                 "--rows", str(rl6_int("FC_RL6_DISTILL_ROWS", 5_000_000)),
+                 "--distill-temperature", str(rl6_number("FC_RL6_DISTILL_TEMPERATURE", 3.0)),
+                 "--distill-decay-steps", str(rl6_int("FC_RL6_DISTILL_DECAY_STEPS", 1000))]
+    checkpoint = os.environ.get("FC_RL6_CHECKPOINT") or os.environ.get("FC_RESUME_CHECKPOINT")
+    if checkpoint:
+        argv += ["--checkpoint", checkpoint]
+    stop = threading.Event()
+    watcher = threading.Thread(target=_watch_rl6_publications,
+                               args=(Path(os.environ["FC_RL6_PUBLISH_DIR"]), stop),
+                               name="rl6-publications", daemon=True)
+    watcher.start()
+    run_log = RUN / "rl6-learner-run.log"
+    try:
+        code = rl6_forwarded(argv, RUN / "rl6-learner-rc", log_path=run_log)
+    finally:
+        stop.set()
+        watcher.join(timeout=5.0)
+    if code != 0:
+        return code  # no report: gpu.sh's signal/nonzero rc is the resume fact
+    summary = _rl6_rank0_summary(run_log)
+    if summary is None:
+        summary_path = RUN / "learner-summary.json"
+        try:
+            summary = json.loads(summary_path.read_text())
+        except (OSError, ValueError) as error:
+            rl6_write(RUN / "learner-report.json", {
+                "schema": "stpd/rl6-learner-report-1",
+                "failure": f"rl6_runner_wrote_no_summary: {error!r}",
+                "summary": None})
+            return 6
+    if summary.get("failure"):
+        rl6_write(RUN / "learner-report.json", {
+            "schema": "stpd/rl6-learner-report-1",
+            "failure": summary["failure"], "summary": summary})
+        return 6
+    report = {
+        "schema": "stpd/rl6-learner-report-1", "failure": None,
+        "summary": {**summary, "window_end": time.strftime("%Y-%m-%dT%H:%M:%S")},
+        "clock": {"wall_seconds": summary.get("elapsed_seconds"),
+                  "training_seconds": summary.get("elapsed_seconds"),
+                  "chain_training_seconds": None,
+                  "chain_training_budget_seconds": None},
+        "rl6": {"model_arch": summary.get("model_arch"), "mode": mode,
+                "policy_version": summary.get("policy_version")}}
+    rl6_write(RUN / "learner-report.json", report)
+    return 0
+
+
+def rl6_direct_env(node_index: int, worker: int) -> None:
+    """One pinned `Sts2Headless` DHR1 worker: no Node.js anywhere on this path."""
+    config = rl6_config()
+    transport = str(config.get("transport", "unix"))
+    if transport == "tcp":
+        socket = os.environ.get("FC_RL6_LOCAL_SOCKET") or str(
+            Path(os.environ.get("TMPDIR", "/tmp")) / "rl6-dhr1.sock")
+    else:
+        socket = os.environ["FC_RL6_SOCKET"]
+    cpus = sorted(os.sched_getaffinity(0)) or [0]
+    cpu = cpus[worker % len(cpus)]
+    with contextlib.suppress(OSError):
+        os.sched_setaffinity(0, {cpu})
+    workers = max(1, rl6_int("FC_RL6_ENV_WORKERS_PER_NODE", 1))
+    seed = rl6_int("FC_RL6_SEED_START",
+                   rl6_int("FC_SEED_START", 0)) + node_index * workers + worker
+    ascension = (node_index * workers + worker) % 11
+    dotnet = (Path(os.environ.get("FC_SITE_NODE_RELEASE", ""))
+              / str(os.environ.get("FC_SITE_DOTNET_DIR", "")) / "dotnet")
+    dll = Path(os.environ.get("FC_SITE_ENV_CANDIDATE", "")) / CANDIDATE_DLL
+    if not dotnet.is_file() or not dll.is_file():
+        raise SystemExit(f"direct-host worker needs dotnet and Sts2Headless.dll: "
+                         f"{dotnet} {dll}")
+    env = dict(os.environ)
+    env.update({
+        "STS2_HEADLESS_DIRECT": "1",
+        "STS2_HEADLESS_SHADOW": os.environ.get("FC_RL6_SHADOW_PARITY", "0"),
+        "STS2_HEADLESS_DIRECT_SOCKET": socket,
+        "STS2_HEADLESS_DIRECT_VOCAB": os.environ["FC_RL6_VOCAB_PATH"],
+        "STS2_HEADLESS_DIRECT_SEED": str(seed),
+        "STS2_HEADLESS_DIRECT_ASCENSION": str(ascension),
+        "STS2_HEADLESS_DIRECT_CHARACTER": "Ironclad",
+        "STS2_HEADLESS_FAST_CHAIN": "1",
+        "STS2_HEADLESS_QUIET": "1",
+        "DOTNET_PROCESSOR_COUNT": "1",
+        "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+        # Stable aliases (the native implementation's own names are above).
+        "STS2_DIRECT_HOST": "1",
+        "STS2_DIRECT_SOCKET": socket,
+        "STS2_DIRECT_VOCAB": os.environ["FC_RL6_VOCAB_PATH"],
+    })
+    command = [str(dotnet), str(dll)]
+    if rl6_int("FC_RL6_NUMA_PINNING", 0) and shutil.which("numactl"):
+        numa_nodes = max(1, rl6_int("FC_RL6_NUMA_NODES", 2))
+        numa = min(numa_nodes - 1,
+                   (cpu * numa_nodes) // max(1, rl6_int("FC_RL6_ENV_WORKERS_PER_NODE", 1)))
+        command = ["numactl", f"--cpunodebind={numa}", f"--physcpubind={cpu}", *command]
+    print(json.dumps({"rl6_worker": worker, "node": node_index, "cpu": cpu,
+                      "socket": socket, "seed": seed, "ascension": ascension,
+                      "command": command}), flush=True)
+    os.execvpe(command[0], command, env)
+
+
+def rl6_benchmark() -> int:
+    """Post-window Roofline report on the still-allocated cards."""
+    # Imported by name (not a sibling-import statement): the RL5 harness copy
+    # deliberately does not carry the RL6 planner, so this stays lazy.
+    import importlib
+
+    rl6_launch = importlib.import_module("rl6_launch")
+    config = rl6_config()
+    evidence = rl6_launch.measured_system_evidence(RUN, config)
+    evidence_path = RUN / "rl6-system-evidence.json"
+    rl6_write(evidence_path, evidence)
+    profile = os.environ.get("FC_RL6_PROFILE") or ""
+    if not profile or not Path(profile).is_file():
+        candidate = (Path(os.environ.get("FC_SITE_SRC_DIR", "")) / "tools" / "friday"
+                     / "fastchain" / "rl6-100m.toml")
+        if candidate.is_file():
+            profile = str(candidate)
+    output = RUN / "rl6-benchmark"
+    output.mkdir(parents=True, exist_ok=True)
+    argv = rl6_launch.benchmark_command(
+        profile if Path(profile).is_file() else None, output, evidence_path,
+        device=os.environ.get("FC_RL6_BENCHMARK_DEVICE", "cuda"),
+        rows=rl6_int("FC_RL6_BENCHMARK_ROWS", 32), python=sys.executable)
+    if not Path(profile).is_file():
+        print(f"RL6 benchmark profile {profile!r} is not a file; using the built-in "
+              "profile defaults", file=sys.stderr, flush=True)
+    return rl6_forwarded(argv, RUN / "rl6-benchmark-rc")
+
+
+def _bridge_pump(reader: Any, writer: Any) -> Any:
+    async def pump() -> None:
+        try:
+            while True:
+                chunk = await reader.read(1 << 20)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                await writer.drain()
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
+                await writer.wait_closed()
+    return pump()
+
+
+def rl6_tcp_bridge(argv: list[str]) -> int:
+    """A bounded byte bridge for `transport = tcp` (one extra frame hop).
+
+    `--listen-tcp BIND:PORT --connect-unix PATH` on the GPU node exposes the
+    DHR1 Unix socket; `--listen-unix PATH --connect-tcp HOST:PORT` on each env
+    node gives the unmodified C# worker its local Unix socket.
+    """
+    import asyncio
+
+    options = {"--listen-unix": None, "--listen-tcp": None,
+               "--connect-unix": None, "--connect-tcp": None}
+    index = 0
+    while index < len(argv):
+        name = argv[index]
+        if name not in options or index + 1 >= len(argv):
+            raise SystemExit(f"rl6-tcp-bridge: unknown or incomplete {name!r}")
+        options[name] = argv[index + 1]
+        index += 2
+
+    def endpoint(text: str) -> tuple[str, int]:
+        host, sep, port = text.rpartition(":")
+        if not sep or not host:
+            raise SystemExit(f"rl6-tcp-bridge: expected HOST:PORT, got {text!r}")
+        return host.strip("[]"), int(port)
+
+    async def run() -> None:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(signum, stop.set)
+        if options["--listen-tcp"] and options["--connect-unix"]:
+            host, port = endpoint(options["--listen-tcp"])
+            unix_path = options["--connect-unix"]
+            assert unix_path is not None
+
+            async def bridge(reader: Any, writer: Any) -> None:
+                try:
+                    target_reader, target_writer = await asyncio.open_unix_connection(
+                        unix_path)
+                except (OSError, ConnectionError):
+                    writer.close()
+                    return
+                await asyncio.gather(_bridge_pump(reader, target_writer),
+                                     _bridge_pump(target_reader, writer),
+                                     return_exceptions=True)
+
+            server = await asyncio.start_server(bridge, host=host, port=port)
+            print(json.dumps({"ready": True, "mode": "tcp-to-unix",
+                              "listen": options["--listen-tcp"]}), flush=True)
+        elif options["--listen-unix"] and options["--connect-tcp"]:
+            path = options["--listen-unix"]
+            assert path is not None
+            host, port = endpoint(options["--connect-tcp"])
+            with contextlib.suppress(FileNotFoundError):
+                Path(path).unlink()
+
+            async def bridge(reader: Any, writer: Any) -> None:
+                try:
+                    target_reader, target_writer = await asyncio.open_connection(
+                        host, port)
+                except (OSError, ConnectionError):
+                    writer.close()
+                    return
+                await asyncio.gather(_bridge_pump(reader, target_writer),
+                                     _bridge_pump(target_reader, writer),
+                                     return_exceptions=True)
+
+            server = await asyncio.start_unix_server(bridge, path=path)
+            print(json.dumps({"ready": True, "mode": "unix-to-tcp",
+                              "listen": path}), flush=True)
+        else:
+            raise SystemExit("rl6-tcp-bridge needs one listen and one connect side")
+        async with server:
+            await stop.wait()
+
+    asyncio.run(run())
+    return 0
+
+
 if __name__ == "__main__":
+    if MODE in ("rl6-inference", "rl6_inference"):
+        sys.exit(rl6_inference())
+    if MODE in ("rl6-learner", "rl6_learner"):
+        sys.exit(rl6_learner())
+    if MODE in ("rl6-direct-env", "rl6_direct_env"):
+        if len(sys.argv) < 5:
+            raise SystemExit(f"{MODE} RUN NODE_INDEX WORKER")
+        rl6_direct_env(int(sys.argv[3]), int(sys.argv[4]))
+        sys.exit(127)  # execvpe never returns
+    if MODE in Rl6_BRIDGE_MODES:
+        sys.exit(rl6_tcp_bridge(sys.argv[2:]))
+    if MODE in ("rl6-benchmark", "rl6_benchmark"):
+        sys.exit(rl6_benchmark())
     if MODE == "learner":
         try:
             failed = learner()

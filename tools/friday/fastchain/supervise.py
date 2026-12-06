@@ -9,7 +9,8 @@
                  [--dry-run]
     supervise.py stop CHAIN --site S     (the operator's stop; see below)
 
-One chain is one operating window: `long_wall_seconds` (<= 604800 s without target, <= 691200 s with target), one learner budget id
+One chain is one operating window: `long_wall_seconds` (<= 604800 s without
+target, <= 691200 s with target), one learner budget id
 (`c-CHAIN`) and one immutable deadline, kept by the learner across restorations
 (learner_config.window). Generation 0 is `launch.py submit CHAIN --long-run`; each later
 generation `CHAIN-rN` is a NEW run directory and a NEW training generation, started from
@@ -139,6 +140,7 @@ sys.path.insert(0, str(HERE))
 import cp_retention  # noqa: E402
 import launch  # noqa: E402
 import readout  # noqa: E402
+import rl6_launch  # noqa: E402
 import run_profile  # noqa: E402
 
 SCHEMA = "spireagent/friday-fastchain-chain-1"
@@ -242,6 +244,9 @@ class Chain:
                                                               capture_output=True, text=True))
         self.site = run_profile.load_site(args.site)
         self.knobs = run_profile.values(run_profile.load_profile(args.profile, args.set))
+        # RL6 is opt-in: every branch below is a no-op for an RL5 profile.
+        self.rl6 = self.knobs.get("rl6") if isinstance(
+            self.knobs.get("rl6"), dict) else None
         self.checkpoints = checkpoints or self.peer_checkpoints
         self.spawn = spawn or (lambda cmd, log: subprocess.Popen(
             cmd, stdout=log.open("a"), stderr=subprocess.STDOUT, start_new_session=True))
@@ -300,6 +305,9 @@ class Chain:
                   "clock": self.clock_facts(),
                   "seed_overlaps": self.state.get("seed_overlaps", 0),
                   "seed_summaries_unreadable": self.state.get("seed_summaries_unreadable", 0)}
+        if self.rl6:
+            record["rl6_health"] = self.state.get("rl6_health")
+            record["rl6_benchmark"] = self.state.get("rl6_benchmark")
         if self.state["generations"] and self.record(
                 Path(self.state["generations"][-1]["run"]), "final"):
             record["run_record"] = str(self.dir / "run-record.json")
@@ -492,12 +500,36 @@ class Chain:
     def newest_checkpoint(self, produced_only: bool = False) -> str | None:
         """Newest CP (published_at) of any generation of this chain; else the chain's
         own starting CP (None = the start package; `produced_only`: None)."""
+        if self.rl6:
+            return self.newest_rl6_checkpoint(produced_only=produced_only)
         generations = {f"g-fc-{g['runtag']}" for g in self.state["generations"]}
         records = [r for r in self.checkpoints(generations)
                    if r.get("training_generation") in generations]
         if records:
             return max(records, key=lambda r: r["published_at"])["checkpoint_artifact_id"]
         return None if produced_only else self.state["start_checkpoint"]
+
+    def newest_rl6_checkpoint(self, *, produced_only: bool = False) -> str | None:
+        """Newest published RL6 checkpoint file in this chain's run directories.
+
+        RL6 publishes `published/versions/.../checkpoint.safetensors` through
+        its atomic weight publisher, not the RL5 peer exchange: resume reads the
+        newest `latest.json` the trainer actually wrote.
+        """
+        candidates: list[tuple[float, int, str]] = []
+        for generation in self.state["generations"]:
+            root = Path(generation["run"]) / "published"
+            try:
+                record = json.loads((root / "latest.json").read_text())
+                checkpoint = root / str(record["checkpoint"])
+                candidates.append((float(record.get("created_unix", 0.0)),
+                                   int(record.get("policy_version", 0)),
+                                   str(checkpoint)))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        if candidates:
+            return max(candidates)[2]
+        return None if produced_only else self.state.get("start_checkpoint")
 
     def peer_checkpoints(self, generations: set[str]) -> list[dict[str, Any]]:
         from spireagent.rl_exchange import Exchange
@@ -536,6 +568,10 @@ class Chain:
             if lost:
                 done = self.end_generation(generation, f"service stop: env side lost: {lost}")
                 return {"kind": "env_lost", "failure": f"{lost}; {done}"}
+            unhealthy = self.rl6_problem(generation)
+            if unhealthy:
+                done = self.end_generation(generation, unhealthy)
+                return {"kind": "failure", "failure": f"{unhealthy}; {done}"}
             if live is not None and gpu not in live:
                 if live:  # GPU side ended: the env/prep jobs of this generation go too
                     self.scancel(sorted(live))
@@ -679,6 +715,8 @@ class Chain:
         if self.new_checkpoint(run):
             self.retain()
             self.record(run, "checkpoint")
+        if self.rl6:
+            self.rl6_tick(run)
         for name, loop in list(self.eval_loops.items()):
             if loop.poll() is not None:
                 self.state.setdefault("eval_ended", {})[name] = loop.returncode
@@ -988,6 +1026,11 @@ class Chain:
         if self.dir.exists():
             raise SystemExit(f"{self.dir} exists: a chain is started once")
         self.dir.mkdir(parents=True, mode=0o700)
+        state_identity = identity(self.args.profile, self.args.site, self.args.set,
+                                  source_identity(self.site))
+        if self.rl6:
+            state_identity["rl6_harness"] = {
+                name: digest(HERE / name) for name in launch.RL6_HARNESS}
         self.state = {
             "schema": SCHEMA, "chain": self.args.chain, "started_at": self.clock(),
             "deadline_at": self.clock() + self.knobs["long_wall_seconds"]
@@ -996,8 +1039,7 @@ class Chain:
             "start_checkpoint": self.args.resume_checkpoint,
             **({"resume_source": self.args.resume_source}
                if getattr(self.args, "resume_source", None) else {}),
-            "identity": identity(self.args.profile, self.args.site, self.args.set,
-                                 source_identity(self.site)),
+            "identity": state_identity,
             "generations": [], "resumes_at": [], "log": []}
         self.persist()
         handlers = self.catch_signals()
@@ -1017,6 +1059,8 @@ class Chain:
                 generation["outcome"], generation["ended_at"] = result, self.clock()
                 self.note("generation_ended", number=number, outcome=result)
                 if result["kind"] == "normal":
+                    if self.rl6:
+                        self.rl6_finish(generation)
                     return self.final(True, self.normal_cause(result))
                 if result["kind"] == "eval_done":
                     return self.final(True, f"eval-only list done: {result['stop']}")
@@ -1045,6 +1089,102 @@ class Chain:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
             self.persist()
+
+    # ---------------- RL6 health / Roofline report ----------------
+    def rl6_tick(self, run: Path) -> None:
+        """Record the current RL6 health facts; never raises, never stops by itself."""
+        if not self.rl6 or not (run / "rl6-inference-ready").exists():
+            return
+        try:
+            facts = rl6_launch.health(run, self.rl6, now=self.clock())
+        except Exception as error:  # noqa: BLE001 - telemetry never stops a run
+            facts = {"schema": "spireagent/friday-fastchain-rl6-health-1",
+                     "ok": False, "fatal": [f"health probe: {error!r}"]}
+        previous = self.state.get("rl6_health")
+        self.state["rl6_health"] = facts
+        if previous is None or previous.get("ok") != facts.get("ok"):
+            self.note("rl6_health", ok=facts.get("ok"), fatal=facts.get("fatal"),
+                      policy=facts.get("policy"), shards=facts.get("shards"),
+                      workers=facts.get("workers"))
+        else:
+            self.persist()
+
+    def rl6_problem(self, generation: dict[str, Any]) -> str | None:
+        """A fatal RL6 condition that persisted for `health_grace_seconds`."""
+        if not self.rl6 or self.args.dry_run:
+            return None
+        run = Path(generation["run"])
+        if not (run / "rl6-inference-ready").exists():
+            generation.pop("rl6_unhealthy_since", None)
+            return None
+        stop = (run / "STOP").read_text().strip() if (run / "STOP").exists() else ""
+        if stop and not stop.startswith(("service failure", "learner failure")):
+            generation.pop("rl6_unhealthy_since", None)
+            return None  # the GPU side is already ending normally
+        facts = rl6_launch.health(run, self.rl6, now=self.clock())
+        self.state["rl6_health"] = facts
+        if facts.get("ok"):
+            generation.pop("rl6_unhealthy_since", None)
+            return None
+        since = generation.setdefault("rl6_unhealthy_since", self.clock())
+        grace = float(self.rl6.get("health_grace_seconds", 180.0))
+        if self.clock() - since < grace:
+            return None
+        fatal = "; ".join(facts.get("fatal") or ["unknown"])
+        self.note("rl6_unhealthy", run=str(run), fatal=fatal, since=since)
+        return f"service failure: rl6 health: {fatal}"
+
+    def rl6_finish(self, generation: dict[str, Any]) -> None:
+        """Post-window Roofline report: reuse the GPU job's measured run, else run the
+        same benchmark on the login node as an explicitly projected report."""
+        if not self.rl6:
+            return
+        run = Path(generation["run"])
+        evidence = rl6_launch.measured_system_evidence(run, self.rl6)
+        evidence_path = self.dir / "rl6-system-evidence.json"
+        try:
+            evidence_path.write_text(json.dumps(evidence, indent=1, sort_keys=True))
+        except OSError as error:
+            self.note("rl6_evidence_failed", error=repr(error))
+        report_path = run / "rl6-benchmark" / "rl6-benchmark.json"
+        projected = False
+        if not report_path.is_file():
+            if not self.rl6.get("benchmark_after_window", True):
+                self.note("rl6_benchmark_skipped", reason="benchmark_after_window=false")
+                return
+            output = self.dir / "rl6-benchmark"
+            output.mkdir(parents=True, exist_ok=True)
+            command = rl6_launch.benchmark_command(
+                Path(self.args.profile).resolve(), output, evidence_path, device="cpu",
+                rows=int(self.rl6.get("benchmark_rows", 32)))
+            projected = True
+            try:
+                completed = subprocess.run(command, capture_output=True, text=True,
+                                           timeout=1800)
+                self.note("rl6_benchmark_ran", command=command,
+                          code=completed.returncode,
+                          stdout=completed.stdout[-4000:],
+                          stderr=completed.stderr[-4000:])
+            except (OSError, subprocess.TimeoutExpired) as error:
+                self.note("rl6_benchmark_failed", error=repr(error))
+            report_path = output / "rl6-benchmark.json"
+        record: dict[str, Any] = {
+            "report": str(report_path) if report_path.is_file() else None,
+            "evidence": str(evidence_path) if evidence_path.is_file() else None,
+            "evidence_kind": evidence.get("kind"),
+            "projected_fallback": projected,
+            "device": "cpu" if projected else str(self.rl6.get("benchmark_device", "cuda"))}
+        if report_path.is_file():
+            try:
+                report = json.loads(report_path.read_text())
+                record.update({"passed": report.get("passed"),
+                               "verdict": report.get("verdict"),
+                               "target_roofline_pct": (report.get("targets") or {}).get(
+                                   "target_roofline_pct")})
+            except (OSError, ValueError):
+                pass
+        self.state["rl6_benchmark"] = record
+        self.note("rl6_benchmark", **record)
 
     def target_done(self) -> str | None:
         """#610: with a training target, a generation that died after its last CP may leave

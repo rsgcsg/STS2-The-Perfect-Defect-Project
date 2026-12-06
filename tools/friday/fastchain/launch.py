@@ -25,6 +25,14 @@ from the run profile; the effective profile, the plan and a frozen copy of the h
 --resume-checkpoint CP starts from a CP. A long run with automatic resume, the hourly
 readout and the 2 h evaluations goes through supervise.py, which calls this launcher once
 per generation (--chain-json). Not here yet: the segment-deletion knob (product side).
+
+RL6: a profile with an `[rl6]` table (rl6-100m.toml) plans the fixed 3-card
+`1i+2t` topology instead of the RL5 role scripts: `python ... inference_service
+rl6-dhr1` on card 0, `torchrun --nproc_per_node=2 -m stpd.rl.rl6_runner` on
+cards 1-2, and pinned direct-host `Sts2Headless` workers on the env array. The
+same `plan|preflight|submit` commands apply; `--dry-run` (with an optional
+`--profile`/`--site`) prints the structured plan and runs only its static checks.
+An RL5 profile keeps the exact path above (no `[rl6]` table -> no RL6 branch).
 """
 from __future__ import annotations
 
@@ -50,13 +58,20 @@ sys.path.append(str(HERE.parents[2] / "python"))  # this checkout's spireagent /
 
 import layout as layouts  # noqa: E402
 import preflight  # noqa: E402
+import rl6_launch  # noqa: E402
 import run_profile  # noqa: E402
 
+# `build_rl6_launch_plan` is the same function the RL6 planner exposes (one
+# entry point for tests and operators, no duplicated signature).
+build_rl6_launch_plan = rl6_launch.build_rl6_launch_plan
 HARNESS = ("roles.py", "preflight.py", "run_profile.py", "layout.py", "readout.py",
            "learner_config.py",
            "gpu.sh", "env.sh", "prep.sh", "gpu_job.sh", "env_driver.mjs", "env_aggregator.py",
            "env_admission.py", "proc_cpu.py", "proc_sampler.py", "native_nice.sh",
            "elu_preload.mjs", "tickets.mjs")  # every relative import is shipped (a test pins it)
+# Copied only for an RL6 plan: an RL5 run's frozen harness stays byte-for-byte
+# the same set (zero RL5 regression).
+RL6_HARNESS = ("rl6_launch.py", "rl6_benchmark.py")
 CANDIDATE_DLL = "src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
 TAG = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 HEARTBEAT_SECONDS = 10.0  # launcher-alive; gpu.sh refuses past launcher_stale_seconds
@@ -125,6 +140,15 @@ def build_plan(runtag: str, knobs: dict[str, Any], site: dict[str, Any], *, card
     wall limit). With a training target (#603) the learner gets no absolute deadline, so
     the GPU and env job times add `train_target_end_reserve_seconds` for its drain and
     final CP (the deadline's 600 s reserve did that inside the window)."""
+    if isinstance(knobs.get("rl6"), dict):
+        # RL6 is a different topology (1 inference + 2 training cards, DHR1
+        # direct-host env), not an RL5 layout variant.  Keep the RL5 path below
+        # untouched: a profile without [rl6] never enters this branch.
+        return rl6_launch.build_from_values(
+            knobs, site, runtag, card_type=card_type, cards=cards,
+            layout_spec=layout_spec, env_cores=env_cores, smoke=smoke,
+            long_run=long_run, chain=chain,
+            resume_checkpoint=resume_checkpoint)
     if card_type not in site["gpu_types"]:
         raise SystemExit(f"card type {card_type} not in the site profile")
     gpu = site["gpu_types"][card_type]
@@ -259,6 +283,8 @@ def commands(plan: dict[str, Any]) -> dict[str, list[str]]:
     prep group, an array of one-node elements, one per host (never a heterogeneous job:
     Slurm starts those only from backfill; never one multi-node job: it needs all its
     hosts free at once, hwcheck 11-19); "env", "env_c8220"."""
+    if rl6_launch.is_rl6_plan(plan):
+        return rl6_launch.commands(plan)
     run, k, site = plan["run"], plan["knobs"], plan["site"]
     harness = f"{run}/harness"
     export = f"--export=ALL,FC_RUN={run}"
@@ -338,6 +364,8 @@ def parse_resume_source(value: str) -> dict[str, str]:
 
 def job_env(plan: dict[str, Any]) -> str:
     """Shell exports for the job scripts. Paths and knobs only; secrets stay in files."""
+    if rl6_launch.is_rl6_plan(plan):
+        return rl6_launch.job_env(plan)
     p, site, k = plan["placement"], plan["site"], plan["knobs"]
     lines = ["# written by launch.py; jobs source this file. No secret values here."]
     lines += run_profile.env_lines(k)
@@ -604,8 +632,10 @@ FEATURES = {
     "observe_arms": ("python/stpd/rl/segments.py", "observe_arms"),
     "noncombat_barrier": ("python/stpd/rl/loss.py", "noncombat_log_barrier_coef"),
     "save_act_floor": ("tools/friday/fastchain/tickets.mjs", "act_floor"),  # recipe A
-    "greedy_cell_target": ("tools/friday/fastchain/tickets.mjs", "act_target_min_games"),  # recipe A
-    "greedy_cell_saves": ("tools/friday/fastchain/env.sh", "--node-count $FC_ENV_NODES"),  # recipe A
+    "greedy_cell_target": (
+        "tools/friday/fastchain/tickets.mjs", "act_target_min_games"),  # recipe A
+    "greedy_cell_saves": (
+        "tools/friday/fastchain/env.sh", "--node-count $FC_ENV_NODES"),  # recipe A
     "new_runs_only": ("tools/friday/fastchain/env_driver.mjs", "new_runs_only"),
     "ascension": ("components/host-runtime/src/managed-player-environment.mjs",  # #530
                   "managed_ascension_mismatch"),
@@ -660,7 +690,8 @@ def freeze(plan: dict[str, Any], profile: dict[str, Any], cmds: dict[str, list[s
                          "directory (RL4.1 long-run lesson)")
     (run / "harness").mkdir(parents=True, mode=0o700)
     digests = {}
-    for name in HARNESS:
+    names = (*HARNESS, *(RL6_HARNESS if plan.get("rl6") else ()))
+    for name in names:
         shutil.copy2(HERE / name, run / "harness" / name)
         digests[name] = hashlib.sha256((HERE / name).read_bytes()).hexdigest()
     effective = {"schema": run_profile.SCHEMA, "knobs": profile, "name": plan["name"],
@@ -1041,12 +1072,12 @@ def cancel_all(jobs: dict[str, Any], *, run_scancel: Any = None) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("command", choices=("plan", "preflight", "submit"))
-    parser.add_argument("runtag")
+    parser.add_argument("command", nargs="?", choices=("plan", "preflight", "submit"))
+    parser.add_argument("runtag", nargs="?")
     parser.add_argument("--profile", type=Path, default=HERE / "rl5-fastchain.toml")
-    parser.add_argument("--site", type=Path, required=True)
-    parser.add_argument("--cards", type=int, required=True)
-    parser.add_argument("--card-type", required=True)
+    parser.add_argument("--site", type=Path)
+    parser.add_argument("--cards", type=int)
+    parser.add_argument("--card-type")
     parser.add_argument("--layout")
     parser.add_argument("--env-cores", type=int)
     parser.add_argument("--set", action="append", default=[], dest="overrides")
@@ -1068,23 +1099,113 @@ def main(argv: list[str] | None = None) -> int:
                         help="eval_only: the served model is the site start package")
     parser.add_argument("--out", type=Path, help="plan: also write the full plan.json here "
                         "(e.g. for `readout.py --plan` on a run made before this launcher)")
+    parser.add_argument("--shadow-parity", action="store_true",
+                        help="RL6: Gate-0 shadow parity ON for the direct-host workers")
+    parser.add_argument("--no-shadow-parity", action="store_true",
+                        help="RL6: full-speed shadow parity OFF (the 80%% Roofline run)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="RL6: print the structured 1i+2t plan and run only the static "
+                             "checks; no sinfo/sbatch/preflight submission. For an RL5 "
+                             "profile it is `plan` with an empty sinfo snapshot.")
     args = parser.parse_args(argv)
+    if args.command is None:
+        if args.dry_run:
+            args.command = "plan"
+        else:
+            parser.error("a command is required (plan, preflight or submit)")
+    if args.runtag is None:
+        if args.dry_run:
+            args.runtag = args.profile.stem
+        else:
+            parser.error("a runtag is required")
     if not TAG.match(args.runtag):
         raise SystemExit("runtag: lowercase letters, digits and '-'")
+    if args.shadow_parity and args.no_shadow_parity:
+        parser.error("--shadow-parity and --no-shadow-parity exclude each other")
+    if args.shadow_parity:
+        args.overrides.append("rl6.shadow_parity=true")
+    if args.no_shadow_parity:
+        args.overrides.append("rl6.shadow_parity=false")
     try:
         profile = run_profile.load_profile(args.profile, args.overrides)
+        rl6 = rl6_launch.section(profile)
+        if args.site is None:
+            if rl6 is not None and args.dry_run:
+                args.site = HERE / "site.example.toml"
+            else:
+                parser.error("--site is required")
         site = run_profile.load_site(args.site)
-        knobs = run_profile.values(profile)
-        if args.resume_source and (not args.resume_checkpoint or knobs["eval_only"]
-                                   or knobs["producer_identity"] != "checkout"):
+        if rl6 is not None:
+            if args.cards is None:
+                if args.dry_run:
+                    args.cards = rl6_launch.RL6_CARDS
+                else:
+                    parser.error("--cards is required")
+            if not args.card_type:
+                if args.dry_run:
+                    args.card_type = next(iter(site["gpu_types"]))
+                else:
+                    parser.error("--card-type is required")
+            plan = rl6_launch.build_rl6_launch_plan(
+                profile, site, Path(site["work_root"]) / f"run-{args.runtag}",
+                runtag=args.runtag, card_type=args.card_type, cards=args.cards,
+                layout_spec=args.layout, env_cores=args.env_cores, smoke=args.smoke,
+                long_run=args.long_run,
+                chain=(json.loads(args.chain_json.read_text())
+                       if args.chain_json else None),
+                resume_checkpoint=args.resume_checkpoint, dry_run=args.dry_run)
+            # The benchmark must read the exact profile this launcher froze, even
+            # when the operator passed a profile outside the source checkout.
+            plan["profile_path"] = str(args.profile.resolve())
+            if args.command == "plan" or args.dry_run:
+                plan["dry_run"] = bool(args.dry_run)
+                plan["checks"] = rl6_launch.checks(plan, dry_run=True)
+                if args.out:
+                    args.out.write_text(json.dumps(plan, indent=1, ensure_ascii=False,
+                                                   default=str))
+                print(json.dumps(rl6_launch.plan_summary(plan), indent=1,
+                                 ensure_ascii=False, default=str))
+                return 0
+            plan["dry_run"] = False
+            plan["checks"] = rl6_launch.checks(plan, dry_run=False)
+            print(rl6_launch.report(plan["checks"]))
+            if not all(check["ok"] for check in plan["checks"]):
+                return 3
+            if args.command == "preflight":
+                return 0
+            run = freeze(plan, profile, plan["commands"])
+            (run / "preflight.txt").write_text(
+                rl6_launch.report(plan["checks"]) + "\n")
+            (run / "facts.json").write_text(json.dumps({
+                "rl6_contract": plan["contract"], "rl6_profile": plan["rl6"]},
+                indent=1, default=str))
+            jobs = submit(run, plan, plan["commands"])
+            print(json.dumps({"run": str(run), "name": plan["name"], "jobs": jobs},
+                             ensure_ascii=False), flush=True)
+            return 0
+        if args.cards is None:
+            if args.dry_run:
+                args.cards = 3
+            else:
+                parser.error("--cards is required")
+        if not args.card_type:
+            if args.dry_run:
+                args.card_type = next(iter(site["gpu_types"]))
+            else:
+                parser.error("--card-type is required")
+        if args.resume_source and (not args.resume_checkpoint
+                                   or run_profile.values(profile)["eval_only"]
+                                   or run_profile.values(profile)["producer_identity"]
+                                   != "checkout"):
             raise run_profile.ProfileError("--resume-source needs a training --resume-checkpoint "
                                            "and producer_identity=checkout")
         gpu = site["gpu_types"].get(args.card_type)
         if gpu is None:
             raise SystemExit(f"card type {args.card_type} not in the site profile")
         rows = (json.loads(args.probe_json.read_text()) if args.probe_json
+                else [] if args.dry_run
                 else probe(gpu["nodes"], gpu["gres"]))
-        plan = build_plan(args.runtag, knobs, site, cards=args.cards,
+        plan = build_plan(args.runtag, run_profile.values(profile), site, cards=args.cards,
                           card_type=args.card_type, layout_spec=args.layout,
                           env_cores=args.env_cores, smoke=args.smoke, probe_rows=rows,
                           fallback=args.fallback, probe_only=args.probe_only,
@@ -1092,10 +1213,12 @@ def main(argv: list[str] | None = None) -> int:
                           resume_source=args.resume_source,
                           chain=(json.loads(args.chain_json.read_text())
                                  if args.chain_json else None))
+        knobs = run_profile.values(profile)
         if knobs["eval_only"]:
             plan["eval_only"] = eval_list(args.eval_manifest, knobs, args.resume_checkpoint,
                                           args.eval_start_package)
-    except (run_profile.ProfileError, layouts.LayoutError) as error:
+    except (run_profile.ProfileError, layouts.LayoutError,
+            rl6_launch.Rl6PlanError) as error:
         print(error, file=sys.stderr)
         return 2
     cmds = commands(plan)
@@ -1107,7 +1230,7 @@ def main(argv: list[str] | None = None) -> int:
     if plan.get("eval_only"):
         summary["eval_weight_source"] = plan["eval_only"]["weight_source"]
     summary["commands"] = cmds
-    if args.command == "plan":
+    if args.command == "plan" or args.dry_run:
         if args.out:
             args.out.write_text(json.dumps(plan, indent=1, ensure_ascii=False, default=str))
         print(json.dumps(summary, indent=1, ensure_ascii=False, default=str))

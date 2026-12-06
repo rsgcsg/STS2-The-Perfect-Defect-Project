@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+"""RL6 Friday launch glue: the `1i+2t` DHR1 plan, its dry-run checks and health.
+
+The RL6 profile (`rl6-100m.toml`, `[rl6]`) is one topology: one inference card
+(`rl6-inference`, the `stpd.p1.inference_service rl6-dhr1` DHR1 server), two
+training cards (`rl6-learner`, `torchrun --nproc_per_node=2 -m
+stpd.rl.rl6_runner`) and the direct-host environment pool
+(`rl6-direct-env`, pinned `Sts2Headless` processes, no Node.js on the hot path).
+
+This module owns only the plan and its checks.  It imports nothing from
+`launch.py`/`supervise.py` so both can use it, and it never reads a host name,
+an IP, a user name, a remote path or a credential: every path comes from the
+run directory, the portable profile and the separate site profile.  The one
+canonical model/vocabulary/shard/publish contract is repeated on every role and
+compared by `checks()`, so a drifted role is refused before anything starts.
+
+Command-line capability reconciliation: the DHR1 server's real parser uses
+`--vocabulary`, `--no-cuda-graph` and no explicit CommitAck flag (the runtime
+defaults to `require_commit_ack=True`); the learner's parser has no cooling
+flag (Cooling v2.1 lives in `Rl6TrainConfig`/the frozen recipe).  The plan
+therefore carries the canonical contract and maps it to the flags each parser
+actually accepts, instead of emitting a flag the binary would refuse.
+"""
+from __future__ import annotations
+
+import contextlib
+import ipaddress
+import json
+import math
+import os
+import re
+import shlex
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+sys.path.append(str(REPO_ROOT / "python"))
+
+import layout as layouts  # noqa: E402
+import run_profile  # noqa: E402
+
+RL6_PLAN_SCHEMA = "spireagent/friday-fastchain-rl6-plan-1"
+RL6_HEALTH_SCHEMA = "spireagent/friday-fastchain-rl6-health-1"
+RL6_EVIDENCE_SCHEMA = "spireagent/friday-fastchain-rl6-evidence-1"
+RL6_ROLE_INFERENCE = "rl6-inference"
+RL6_ROLE_LEARNER = "rl6-learner"
+RL6_ROLE_ENV = "rl6-direct-env"
+RL6_ROLES = (RL6_ROLE_INFERENCE, RL6_ROLE_LEARNER, RL6_ROLE_ENV)
+RL6_LAYOUT = "1i+2t"
+RL6_CARDS = 3
+# = launch.CANDIDATE_DLL (duplicated: importing launch here would be a cycle).
+CANDIDATE_DLL = "src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
+DISTILL_ENTRIES = ("distill", "distill_5m", "distill_then_ppo")
+# Linux sockaddr_un.sun_path is 108 bytes including the trailing NUL.
+UNIX_PATH_MAX = 107
+# The service/learner parsers' accepted spellings for the one contract.  A test
+# imports both parsers and pins this table, so a flag rename cannot drift.
+INFERENCE_FLAGS = {"vocab_path": "--vocabulary", "shard_dir": "--shard-dir",
+                   "publish_dir": "--publish-dir", "model": "--model",
+                   "max_batch_rows": "--max-batch-rows", "socket": "--socket",
+                   "device": "--device", "poll_interval_s": "--poll-interval-s",
+                   "use_cuda_graph": "--no-cuda-graph",
+                   "report": "--report"}
+LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
+                 "publish_dir": "--publish-dir", "model": "--model",
+                 "dataset_rows": "--dataset-rows",
+                 "microbatch_rows": "--microbatch-rows",
+                 "target_kl": "--target-kl", "mode": "--mode",
+                 "teacher_json": "--teacher-json",
+                 "distill_temperature": "--distill-temperature",
+                 "distill_decay_steps": "--distill-decay-steps",
+                 "rows": "--rows",
+                 "advantage_norm": "--advantage-norm",
+                 "gae_lambda": "--gae-lambda",
+                 "combat_end_kappa": "--combat-end-kappa",
+                 "publish_every": "--publish-every",
+                 "milestone_every": "--milestone-every",
+                 "keep_recent": "--keep-recent", "checkpoint": "--checkpoint",
+                 "output": "--output", "steps": "--steps",
+                 "wall_seconds": "--wall-seconds", "seed": "--seed"}
+
+_IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+_USER_AT_HOST = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
+_SECRET = re.compile(r"(?i)\b(?:password|passwd|secret|api[_-]?key|token|private[_-]?key)"
+                     r"\s*[=:]\s*\S+")
+
+
+class Rl6PlanError(ValueError):
+    """An RL6 profile/site/topology the launcher refuses to plan."""
+
+
+def _knobs(profile: dict[str, Any]) -> dict[str, Any]:
+    """Accept either `run_profile.load_profile` output or `run_profile.values`."""
+    if not isinstance(profile, dict):
+        raise Rl6PlanError("profile must be a mapping")
+    section = profile.get("rl6")
+    if isinstance(section, dict) and isinstance(section.get("value"), dict):
+        return run_profile.values(profile)
+    return profile
+
+
+def section(profile: dict[str, Any]) -> dict[str, Any] | None:
+    """The validated `[rl6]` section, or None for an RL5 profile."""
+    knobs = _knobs(profile)
+    rl6 = knobs.get("rl6")
+    return rl6 if isinstance(rl6, dict) else None
+
+
+def is_rl6(profile: dict[str, Any]) -> bool:
+    return section(profile) is not None
+
+
+def model_arch(rl6: dict[str, Any]) -> str:
+    arch = str(rl6.get("model") or rl6.get("primary_model") or "mfast_256")
+    if arch not in ("mfast_256", "mfast_192"):
+        raise Rl6PlanError(f"rl6 model {arch!r}: expected mfast_256 or mfast_192")
+    return arch
+
+
+def service_model(arch: str) -> str:
+    return {"mfast_256": "MFast-256", "mfast_192": "MFast-192"}[arch]
+
+
+def learner_mode(entry: str) -> str:
+    if entry == "ppo":
+        return "ppo"
+    if entry in DISTILL_ENTRIES:
+        return "distill"
+    raise Rl6PlanError(f"rl6.entry {entry!r}: expected one of ppo, "
+                       f"{', '.join(DISTILL_ENTRIES)}")
+
+
+def _resolve(value: str | os.PathLike[str] | None, base: Path) -> Path | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    path = Path(text).expanduser()
+    return path if path.is_absolute() else (base / path)
+
+
+def _inside_run(value: str | os.PathLike[str] | None, run: Path, default: str) -> Path:
+    path = _resolve(value, run)
+    return path if path is not None else run / default
+
+
+def _as_run_path(value: str | os.PathLike[str] | None, run: Path,
+                 default: str) -> Path:
+    """`run/<default>` unless an override is absolute; never `run/run/...`."""
+    if value is not None and str(value).strip():
+        path = Path(str(value)).expanduser()
+        return path if path.is_absolute() else run / path
+    return run / default
+
+
+def _scrub_repo(value: Any) -> Any:
+    """Replace this checkout's absolute root: a derived path is not a hardcoded one."""
+    root = str(REPO_ROOT)
+    if isinstance(value, str):
+        return value.replace(root, "<repo>")
+    if isinstance(value, dict):
+        return {key: _scrub_repo(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_repo(item) for item in value]
+    return value
+
+
+def _portable_problems(value: Any, *, where: str) -> list[str]:
+    """Host/IP/user/secret patterns in a generated role/contract value."""
+    problems: list[str] = []
+    if isinstance(value, str):
+        # Site-provided absolute paths are legitimate job inputs; only a literal
+        # address, a user@host or a secret is a portability/confidentiality leak.
+        checks = (("address", _IPV4), ("user@host", _USER_AT_HOST),
+                  ("secret", _SECRET))
+        for name, pattern in checks:
+            if pattern.search(value):
+                problems.append(f"{where}: {name} in {value!r}")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            problems.extend(_portable_problems(item, where=f"{where}.{key}"))
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            problems.extend(_portable_problems(item, where=f"{where}[{index}]"))
+    return problems
+
+
+def _gpu_type(site: dict[str, Any], card_type: str) -> dict[str, Any]:
+    gpu = site.get("gpu_types", {}).get(card_type)
+    if gpu is None:
+        raise Rl6PlanError(f"card type {card_type!r} not in the site profile")
+    return gpu
+
+
+def _worker_command(*, dotnet: Path, dll: Path, cpu: int, numapin: bool,
+                    numa: int) -> list[str]:
+    """One pinned direct-host worker.  The C# process speaks DHR1 itself."""
+    command: list[str] = []
+    if numapin:
+        command += ["numactl", f"--cpunodebind={numa}", f"--physcpubind={cpu}"]
+    command += ["taskset", "-c", str(cpu), str(dotnet), str(dll)]
+    return command
+
+
+def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
+                       paths: dict[str, Any], run: Path) -> list[str]:
+    command = [python, "-m", "stpd.p1.inference_service", "rl6-dhr1",
+               INFERENCE_FLAGS["socket"], str(paths["socket"]),
+               INFERENCE_FLAGS["shard_dir"], str(paths["shard_dir"]),
+               INFERENCE_FLAGS["publish_dir"], str(paths["publish_dir"]),
+               INFERENCE_FLAGS["vocab_path"], str(paths["vocab_path"]),
+               INFERENCE_FLAGS["model"], service_model(arch),
+               INFERENCE_FLAGS["max_batch_rows"], str(int(paths["max_batch_rows"])),
+               INFERENCE_FLAGS["poll_interval_s"], _number(paths["poll_interval_s"]),
+               INFERENCE_FLAGS["device"], "cuda:0",
+               INFERENCE_FLAGS["report"], str(run / "rl6-inference-report.json")]
+    if not rl6.get("use_cuda_graph", True):
+        command.append(INFERENCE_FLAGS["use_cuda_graph"])
+    return command
+
+
+def _learner_command(*, torchrun: str, rl6: dict[str, Any], arch: str, mode: str,
+                     paths: dict[str, Any], teacher_json: Path | None,
+                     run: Path) -> list[str]:
+    command = [torchrun, "--nproc_per_node=2", "--standalone", "-m", "stpd.rl.rl6_runner",
+               LEARNER_FLAGS["mode"], mode, LEARNER_FLAGS["model"], arch,
+               "--device", "cuda",
+               LEARNER_FLAGS["shard_dir"], str(paths["shard_dir"]),
+               LEARNER_FLAGS["publish_dir"], str(paths["publish_dir"]),
+               LEARNER_FLAGS["vocab_path"], str(paths["vocab_path"]),
+               LEARNER_FLAGS["dataset_rows"], str(paths["dataset_rows"]),
+               LEARNER_FLAGS["microbatch_rows"], str(paths["microbatch_rows"]),
+               LEARNER_FLAGS["target_kl"], _number(paths["target_kl"]),
+               LEARNER_FLAGS["advantage_norm"], str(rl6.get("advantage_norm", "by_combat")),
+               LEARNER_FLAGS["gae_lambda"], _number(rl6.get("gae_lambda", 0.99)),
+               LEARNER_FLAGS["combat_end_kappa"],
+               _number(rl6.get("combat_end_kappa", 0.5)),
+               LEARNER_FLAGS["publish_every"], str(int(rl6.get("publish_every", 1))),
+               LEARNER_FLAGS["milestone_every"], str(int(rl6.get("milestone_every", 0))),
+               LEARNER_FLAGS["keep_recent"], str(int(rl6.get("keep_recent", 5))),
+               LEARNER_FLAGS["seed"], str(int(rl6.get("seed", 1))),
+               LEARNER_FLAGS["output"], str(run / "learner-summary.json")]
+    if paths.get("steps"):
+        command += [LEARNER_FLAGS["steps"], str(paths["steps"])]
+    if paths.get("wall_seconds"):
+        command += [LEARNER_FLAGS["wall_seconds"], _number(paths["wall_seconds"])]
+    if paths.get("checkpoint"):
+        command += [LEARNER_FLAGS["checkpoint"], str(paths["checkpoint"])]
+    if mode == "distill":
+        if teacher_json is None:
+            raise Rl6PlanError("rl6 distillation needs a teacher directory")
+        command += [LEARNER_FLAGS["teacher_json"], str(teacher_json),
+                    LEARNER_FLAGS["rows"],
+                    str(int(rl6.get("distill_rows", 5_000_000))),
+                    LEARNER_FLAGS["distill_temperature"],
+                    _number(rl6.get("distill_temperature", 3.0)),
+                    LEARNER_FLAGS["distill_decay_steps"],
+                    str(int(rl6.get("distill_decay_steps", 1000)))]
+    return command
+
+
+def _number(value: Any) -> str:
+    text = f"{float(value):.10g}"
+    return text
+
+
+def _steps(rl6: dict[str, Any], wall_seconds: int = 0) -> int:
+    """The generation's step budget.
+
+    An explicit `rl6.steps`/`ppo_steps` wins.  A wall-bound generation asks for
+    a step cap large enough that `--wall-seconds` ends it (the runner otherwise
+    stops after `ceil(dataset_rows / microbatch_rows)` steps, which would cut a
+    long Roofline window after one dataset pass).  With no wall, the profile's
+    last dataset stage is the honest finite budget.
+    """
+    value = rl6.get("steps") or rl6.get("ppo_steps")
+    if value:
+        return int(value)
+    if wall_seconds and wall_seconds > 0:
+        return 1_000_000_000
+    stages = rl6.get("dataset_steps") or []
+    return int(stages[-1]) if stages else 0
+
+
+def _teacher_path(rl6: dict[str, Any], base: Path) -> Path | None:
+    explicit = str(rl6.get("teacher_json") or "").strip()
+    directory = str(rl6.get("teacher_dir") or "").strip()
+    if explicit:
+        return _resolve(explicit, base)
+    if not directory:
+        return None
+    if directory.endswith(".json"):
+        return _resolve(directory, base)
+    resolved = _resolve(directory, base)
+    return resolved / "teacher.json" if resolved is not None else None
+
+
+def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
+                          run_dir: str | os.PathLike[str], *, runtag: str | None = None,
+                          card_type: str | None = None, cards: int = RL6_CARDS,
+                          layout_spec: str | None = None, env_cores: int | None = None,
+                          smoke: bool = False, long_run: bool = False,
+                          chain: dict[str, Any] | None = None,
+                          resume_checkpoint: str | None = None,
+                          dry_run: bool = True) -> dict[str, Any]:
+    """Build the portable `1i+2t` launch plan (nothing is submitted or run).
+
+    Fails closed for a missing distillation teacher, a non-live transport or a
+    contract the real parsers cannot honor.  Paths are resolved against
+    `run_dir`/the repository; no site host or credential enters the plan.
+    """
+    knobs = _knobs(profile)
+    rl6 = knobs.get("rl6")
+    if not isinstance(rl6, dict):
+        raise Rl6PlanError("profile has no [rl6] section: RL6 planning is opt-in")
+    if cards != RL6_CARDS:
+        raise Rl6PlanError(f"rl6 layout {RL6_LAYOUT} needs exactly {RL6_CARDS} cards, "
+                           f"got {cards}")
+    spec = layout_spec or RL6_LAYOUT
+    if spec != RL6_LAYOUT:
+        raise Rl6PlanError(f"rl6 layout must be {RL6_LAYOUT}, got {spec!r}")
+    if isinstance(site, dict) and isinstance(site.get("site"), dict) \
+            and "gpu_types" not in site:
+        site = site["site"]  # a raw TOML document, not `load_site`'s table
+    if not isinstance(site, dict) or "gpu_types" not in site:
+        raise Rl6PlanError("an RL6 plan needs the site profile's [site] table")
+    card_type = card_type or next(iter(site["gpu_types"]))
+    gpu = _gpu_type(site, card_type)
+    run = Path(run_dir)
+    tag = runtag or run.name.removeprefix("run-") or "rl6"
+    entry = str(rl6.get("entry", "ppo"))
+    mode = learner_mode(entry)
+    arch = model_arch(rl6)
+    if not bool(rl6.get("require_commit_ack", True)):
+        raise Rl6PlanError("rl6-dhr1 live serving requires rl6.require_commit_ack=true "
+                           "(an un-acked row must never reach a training shard)")
+    if not bool(rl6.get("use_bf16", True)):
+        raise Rl6PlanError("rl6-dhr1 has no BF16-off switch; the Roofline contract is "
+                           "BF16 trunk + strict-FP32 score head")
+    transport = str(rl6.get("transport", "unix"))
+    if transport not in ("unix", "tcp"):
+        raise Rl6PlanError(f"rl6.transport {transport!r}: expected unix or tcp")
+    tcp_bind = str(rl6.get("tcp_bind") or "").strip()
+    tcp_host = str(rl6.get("tcp_host") or "").strip()
+    tcp_port = int(rl6.get("tcp_port") or 0)
+    if transport == "tcp":
+        if not tcp_port:
+            raise Rl6PlanError("rl6.transport=tcp requires rl6.tcp_port")
+        if not tcp_bind:
+            raise Rl6PlanError("rl6.transport=tcp requires rl6.tcp_bind (the GPU-side "
+                               "listen address; a site value, never committed)")
+        if not tcp_host:
+            try:
+                wildcard = ipaddress.ip_address(tcp_bind.strip("[]")).is_unspecified
+            except ValueError:
+                wildcard = False
+            if wildcard:
+                raise Rl6PlanError("rl6.transport=tcp with a wildcard tcp_bind needs "
+                                   "rl6.tcp_host (the address env nodes dial)")
+            tcp_host = tcp_bind
+    shadow = bool(rl6.get("shadow_parity", False))
+    numa_pinning = bool(rl6.get("numa_pinning", True))
+    workers_per_node = int(rl6.get("workers_per_node", 16))
+    total_cores = int(env_cores if env_cores is not None
+                      else rl6.get("env_cores", 304))
+    env_nodes = max(1, math.ceil(total_cores / workers_per_node))
+    numa_nodes = max(1, int(rl6.get("numa_nodes", 2)))
+    placement = layouts.place(RL6_LAYOUT, RL6_CARDS, card_type,
+                              service_cores=int(knobs.get("service_cores", 16)),
+                              rank_cores=int(knobs.get("rank_cores", 16)))
+    service_card = placement.service_card
+    train_cards = list(placement.train_cards)
+    # The job runs the source checkout named by the site: resolve a portable
+    # relative vocabulary/teacher path there, never against the login checkout.
+    path_base = Path(str(site.get("src_dir") or REPO_ROOT))
+    vocab_path = _resolve(rl6.get("vocab_path") or run_profile.RL6_DEFAULT_VOCAB,
+                          path_base)
+    assert vocab_path is not None
+    paths: dict[str, Any] = {
+        "socket": _inside_run(rl6.get("socket_path"), run, "dhr1.sock"),
+        "shard_dir": _inside_run(rl6.get("shard_dir"), run, "shards"),
+        "publish_dir": _inside_run(rl6.get("publish_dir"), run, "published"),
+        "checkpoint_dir": _inside_run(rl6.get("checkpoint_dir"), run, "checkpoints"),
+        "vocab_path": vocab_path,
+        "max_batch_rows": int(rl6.get("max_batch_rows")
+                              or rl6.get("microbatch_rows", 256)),
+        "poll_interval_s": float(rl6.get("poll_seconds", 2.0)),
+        "dataset_rows": int(rl6.get("batch_rows", 16384)),
+        "microbatch_rows": int(rl6.get("microbatch_rows", 256)),
+        "target_kl": float(rl6.get("target_kl", 0.03)),
+        "steps": 0,
+        "wall_seconds": 0,
+        "checkpoint": None,
+    }
+    if resume_checkpoint:
+        paths["checkpoint"] = _resolve(resume_checkpoint, run)
+    if smoke:
+        wall = int(knobs.get("smoke_wall_seconds", 300))
+    elif long_run:
+        wall = int(knobs.get("long_wall_seconds", 20 * 3600))
+    else:
+        wall = int(knobs.get("wall_seconds", 3000))
+    if chain is not None and chain.get("deadline_at") is not None:
+        wall = max(0, min(wall, int(chain["deadline_at"] - time.time())))
+    paths["wall_seconds"] = wall
+    paths["steps"] = _steps(rl6, wall)
+    teacher_json = _teacher_path(rl6, path_base)
+    if mode == "distill" and teacher_json is None:
+        raise Rl6PlanError(
+            f"rl6.entry={entry} fails closed without rl6.teacher_dir "
+            "(the 5M-row policy-distillation warm start has no implicit teacher)")
+    python = str(site.get("python") or sys.executable)
+    torchrun_path = Path(python).with_name("torchrun")
+    torchrun = str(torchrun_path) if torchrun_path.exists() else "torchrun"
+    dotnet = Path(str(site.get("node_release", ""))) / str(site.get("dotnet_dir", "")) \
+        / "dotnet"
+    if not str(site.get("node_release") or "").strip():
+        dotnet = Path("dotnet")
+    dll = Path(str(site.get("env_candidate", ""))) / CANDIDATE_DLL
+    env_socket = str(paths["socket"])
+    if transport == "tcp":
+        env_socket = "$TMPDIR/rl6-dhr1.sock"
+    shared_contract = {
+        "layout": RL6_LAYOUT, "entry": entry, "runner_mode": mode,
+        "model_arch": arch, "service_model": service_model(arch),
+        "vocab_path": str(vocab_path), "shard_dir": str(paths["shard_dir"]),
+        "publish_dir": str(paths["publish_dir"]),
+        "require_commit_ack": True, "use_bf16": True,
+        "strict_fp32_score_head": bool(rl6.get("strict_fp32_score_head", True)),
+        "use_cuda_graph": bool(rl6.get("use_cuda_graph", True)),
+        "shadow_parity": shadow, "transport": transport,
+    }
+    inference_command = _inference_command(
+        python=python, rl6=rl6, arch=arch, paths=paths, run=run)
+    learner_command = _learner_command(
+        torchrun=torchrun, rl6=rl6, arch=arch, mode=mode, paths=paths,
+        teacher_json=teacher_json, run=run)
+    worker_commands = []
+    for worker in range(workers_per_node):
+        cpu = worker % max(1, workers_per_node)
+        numa = min(numa_nodes - 1, (cpu * numa_nodes) // max(1, workers_per_node))
+        worker_commands.append(_worker_command(
+            dotnet=dotnet, dll=dll, cpu=cpu, numapin=numa_pinning, numa=numa))
+    env: dict[str, str] = {
+        "STS2_HEADLESS_DIRECT": "1",
+        "STS2_HEADLESS_SHADOW": "1" if shadow else "0",
+        "STS2_HEADLESS_DIRECT_SOCKET": env_socket,
+        "STS2_HEADLESS_DIRECT_VOCAB": str(vocab_path),
+        "STS2_HEADLESS_FAST_CHAIN": "1",
+        "STS2_HEADLESS_QUIET": "1",
+        # The task's stable aliases: a launcher/probe may look for these names
+        # without knowing the native implementation's historical spelling.
+        "STS2_DIRECT_HOST": "1",
+        "STS2_DIRECT_SOCKET": env_socket,
+        "STS2_DIRECT_VOCAB": str(vocab_path),
+        "RL6_WORKERS_PER_NODE": str(workers_per_node),
+    }
+    roles: list[dict[str, Any]] = [
+        {"role": RL6_ROLE_INFERENCE, "cards": [service_card],
+         "visible_cards": str(service_card), "command": inference_command,
+         "env": {"CUDA_VISIBLE_DEVICES": str(service_card),
+                 "RL6_REQUIRE_COMMIT_ACK": "1", "RL6_USE_BF16": "1",
+                 "RL6_USE_CUDA_GRAPH": "1" if shared_contract["use_cuda_graph"] else "0"},
+         "readiness": {"kind": "unix_socket", "path": str(paths["socket"]),
+                       "control": f"{paths['socket']}.control",
+                       "timeout_s": float(rl6.get("ready_timeout_s", 300.0)),
+                       "ready_file": str(run / "rl6-inference-ready")},
+         "cli": dict(INFERENCE_FLAGS),
+         "capabilities": {
+             "require_commit_ack": "runtime default True in Rl6InferenceRuntime; the "
+                                   "canonical --require-commit-ack spelling is not in "
+                                   "this parser, so the launcher asserts the default "
+                                   "and exports RL6_REQUIRE_COMMIT_ACK=1",
+             "use_bf16": "the canonical --use-bf16 mode is the runtime default; the "
+                         "DHR1 parser has no BF16-off flag",
+             "use_cuda_graph": "the canonical --use-cuda-graph mode is the default; "
+                               "--no-cuda-graph disables it"},
+         "contract": dict(shared_contract)},
+        {"role": RL6_ROLE_LEARNER, "cards": train_cards,
+         "visible_cards": ",".join(map(str, train_cards)),
+         "command": learner_command,
+         "env": {"CUDA_VISIBLE_DEVICES": ",".join(map(str, train_cards)),
+                 "OMP_NUM_THREADS": "1", "LOCAL_RANK": "0"},
+         "cli": dict(LEARNER_FLAGS),
+         "capabilities": {
+             "teacher_dir": "the canonical --teacher-dir is resolved to the runner's "
+                            "--teacher-json records file"},
+         "contract": dict(shared_contract)},
+        {"role": RL6_ROLE_ENV, "nodes": env_nodes,
+         "workers_per_node": workers_per_node,
+         "pinning": {"numa_pinning": numa_pinning, "numa_nodes": numa_nodes,
+                     "cpus_per_worker": 1},
+         "command": list(worker_commands[0]),
+         "worker_commands": worker_commands,
+         "launcher_template": [python, "-u", str(run / "harness" / "roles.py"),
+                               RL6_ROLE_ENV, str(run), "<node-index>", "<worker>"],
+         "env": env,
+         "contract": dict(shared_contract)},
+    ]
+    if transport == "tcp":
+        bridge = [python, "-u", str(run / "harness" / "roles.py"), "rl6-tcp-bridge"]
+        roles[0]["bridge"] = {
+            "server": [*bridge, "--listen-tcp", f"{tcp_bind}:{tcp_port}",
+                       "--connect-unix", str(paths["socket"])],
+            "client": [*bridge, "--listen-unix", "$TMPDIR/rl6-dhr1.sock",
+                       "--connect-tcp", f"{tcp_host}:{tcp_port}"],
+            "note": "one extra proxy hop per frame; unix mode on a shared run "
+                    "directory has no bridge"}
+    plan: dict[str, Any] = {
+        "schema": RL6_PLAN_SCHEMA, "runtag": tag, "t": time.time(),
+        "run": str(run), "dry_run": bool(dry_run), "layout": RL6_LAYOUT,
+        "cards": RL6_CARDS, "card_type": card_type,
+        "name": f"{RL6_CARDS}卡 · 1推理+2训练 · {card_type}",
+        "placement": {"cards": RL6_CARDS, "service_card": service_card,
+                      "train_cards": train_cards, "ranks": 2,
+                      "learner_visible": list(placement.learner_visible),
+                      "learner_device": placement.learner_device},
+        "contract": dict(shared_contract), "roles": roles,
+        "transport": transport,
+        "tcp": ({"bind": tcp_bind, "host": tcp_host, "port": tcp_port}
+                if transport == "tcp" else None),
+        "teacher": ({"dir": str(rl6.get("teacher_dir") or ""),
+                     "json": str(teacher_json)} if teacher_json is not None else None),
+        "env_nodes": env_nodes, "env_workers_per_node": workers_per_node,
+        "env_cores": env_nodes * workers_per_node,
+        "wall_seconds": wall,
+        # The readout/run-record helpers read the same layout facts as an RL5
+        # plan; RL6 has no RL5 target table, so it carries the card count only.
+        "target": layouts.target(RL6_CARDS, knobs.get("targets_rows_h") or {},
+                                 knobs.get("ready_rows_h") or {}),
+        "producer_identity": knobs.get("producer_identity", "checkout"),
+        "checkpoints_void": knobs.get("producer_identity") == "placeholder",
+        "why": ["RL6 1i+2t plan: DHR1 inference card 0, torchrun cards 1-2, "
+                "pinned direct-host env workers"],
+        "gpu_nodes_free_now": [],
+        "requested": {"cards": RL6_CARDS, "card_type": card_type,
+                      "layout": RL6_LAYOUT, "env_cores": env_cores,
+                      "fallback": False},
+        "smoke": bool(smoke), "long_run": bool(long_run),
+        "env_nodes_max": env_nodes, "env_cores_max": env_nodes * workers_per_node,
+        "gpu_partition": gpu["partition"], "gpu_gres": gpu["gres"],
+        "gpu_constraint": gpu.get("constraint", ""),
+        "gpu_nodelist": gpu.get("nodelist"),
+        "gpu_cores": placement.gpu_cores,
+        "job_mem_g": knobs.get("job_mem_g", {}).get(str(RL6_CARDS), 240),
+        "env_partition": site.get("env_partition", ""),
+        "env_machine_types": list(knobs.get("env_machine_types") or []),
+        "env_node_mem_g": knobs.get("env_node_mem_g", 96),
+        "gpu_minutes": (wall + 240) // 60 + 1,
+        "env_minutes": (int(knobs.get("env_wait_seconds", 1800)) + wall + 600) // 60,
+        "gpu_pending_max_seconds": knobs.get("gpu_pending_max_seconds", 14400),
+        "env_wait_seconds": int(knobs.get("env_wait_seconds", 1800)),
+        "prep_hosts": 0, "prep_wait_seconds": 0, "prep_pending_max_seconds": 0,
+        "prep_lead_seconds": 0,
+        "seed_start": (chain or {}).get("seed_start", 0),
+        # One stream per direct-host worker; supervise advances the start at a resume.
+        "seed_stride": env_nodes * workers_per_node,
+        "chain": chain,
+        "resume_checkpoint": (str(paths["checkpoint"])
+                              if paths.get("checkpoint") else None),
+        "knobs": knobs, "site": dict(site),
+    }
+    recipe_keys = ("cooling", "entropy_normalization", "entropy_coef",
+                   "noncombat_log_barrier", "clip", "advantage_norm",
+                   "combat_end_kappa", "gae_lambda", "ema_kl", "learning_rate",
+                   "head_lr", "head_lr_decoupled", "target_kl", "outcome_classes",
+                   "ascensions", "soft_td", "discrete_lambda_targets",
+                   "replay_problem_weight", "gradient_accumulation",
+                   "packed_microbatches", "strict_fp32_score_head")
+    plan["recipe"] = {key: rl6[key] for key in recipe_keys if key in rl6}
+    plan["recipe"].setdefault("target_kl", 0.03)
+    plan["profile_path"] = str(
+        _resolve(rl6.get("profile_path"), path_base)
+        or (path_base / "tools" / "friday" / "fastchain" / "rl6-100m.toml"))
+    plan["paths"] = {name: str(value) if value is not None else None for name, value in {
+        "socket": paths["socket"], "shard_dir": paths["shard_dir"],
+        "publish_dir": paths["publish_dir"], "checkpoint_dir": paths["checkpoint_dir"],
+        "checkpoint": paths["checkpoint"], "vocab_path": paths["vocab_path"],
+        "learner_summary": run / "learner-summary.json",
+        "learner_report": run / "learner-report.json",
+        "inference_report": run / "rl6-inference-report.json",
+        "ready_file": run / "rl6-inference-ready",
+        "benchmark_dir": run / "rl6-benchmark"}.items()}
+    plan["rl6"] = dict(rl6)
+    plan["roles_by_name"] = {item["role"]: item for item in roles}
+    plan["commands"] = commands(plan)
+    plan["checks"] = checks(plan, dry_run=dry_run)
+    return plan
+
+
+def build_from_values(knobs: dict[str, Any], site: dict[str, Any], runtag: str, *,
+                      card_type: str | None, cards: int, layout_spec: str | None,
+                      env_cores: int | None, smoke: bool, long_run: bool,
+                      chain: dict[str, Any] | None = None,
+                      resume_checkpoint: str | None = None,
+                      dry_run: bool = True) -> dict[str, Any]:
+    """`launch.build_plan` hook: the run directory is the standard `run-<tag>`."""
+    run = Path(site["work_root"]) / f"run-{runtag}"
+    return build_rl6_launch_plan(
+        knobs, site, run, runtag=runtag, card_type=card_type, cards=cards,
+        layout_spec=layout_spec, env_cores=env_cores, smoke=smoke,
+        long_run=long_run, chain=chain, resume_checkpoint=resume_checkpoint,
+        dry_run=dry_run)
+
+
+def is_rl6_plan(plan: dict[str, Any]) -> bool:
+    return plan.get("schema") == RL6_PLAN_SCHEMA
+
+
+def _time(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}:00"
+
+
+def commands(plan: dict[str, Any]) -> dict[str, list[str]]:
+    """The two Slurm submissions: one 3-card GPU job and one env array."""
+    run = plan["run"]
+    export = f"--export=ALL,FC_RUN={run},FC_RL6=1"
+    harness = f"{run}/harness"
+    gpu = ["sbatch", "--parsable", f"--job-name=fc-gpu-{plan['runtag']}",
+           f"--partition={plan['gpu_partition']}",
+           *([f"--constraint={plan['gpu_constraint']}"] if plan["gpu_constraint"] else []),
+           *([f"--nodelist={plan['gpu_nodelist']}"] if plan.get("gpu_nodelist") else []),
+           f"--gres=gpu:{plan['gpu_gres']}:{RL6_CARDS}", "--nodes=1",
+           f"--cpus-per-task={plan['gpu_cores']}", f"--mem={plan['job_mem_g']}G",
+           f"--time={_time(plan['gpu_minutes'])}", "--no-requeue",
+           f"--output={run}/slurm-gpu-%j.out", export, f"{harness}/gpu.sh"]
+    constraint = "|".join(plan["env_machine_types"]) or ""
+    env = ["sbatch", "--parsable", f"--job-name=fc-env-{plan['runtag']}",
+           f"--partition={plan['env_partition']}",
+           f"--array=0-{plan['env_nodes'] - 1}",
+           *([f"--constraint={constraint}"] if constraint else []),
+           "--nodes=1", f"--cpus-per-task={plan['env_workers_per_node']}",
+           f"--mem={plan['env_node_mem_g']}G",
+           f"--time={_time(plan['env_minutes'])}", "--no-requeue",
+           "--signal=B:USR1@120", f"--output={run}/slurm-env-%A_%a.out",
+           f"{export},FC_NODEIDX_BASE=0", f"{harness}/env.sh"]
+    return {"gpu": gpu, "env": env}
+
+
+def job_env(plan: dict[str, Any]) -> str:
+    """`job-env.sh` for the RL6 jobs. Paths and knobs only; no secret values."""
+    knobs, site, run = plan["knobs"], plan["site"], plan["run"]
+    rl6 = plan["rl6"]
+    lines = ["# written by launch.py (RL6); jobs source this file. "
+             "No secret values here."]
+    lines += run_profile.env_lines({name: value for name, value in knobs.items()
+                                    if name != "rl6"})
+    for key, value in sorted(site.items()):
+        if key == "gpu_types":
+            continue
+        text = json.dumps(value, separators=(",", ":")) if isinstance(value, (list, dict)) \
+            else str(value)
+        lines.append(f"export FC_SITE_{key.upper()}={shlex.quote(text)}")
+    roles = {role["role"]: role for role in plan["roles"]}
+    inference = roles[RL6_ROLE_INFERENCE]
+    env_role = roles[RL6_ROLE_ENV]
+    ready = inference["readiness"]["ready_file"]
+    derived = {
+        "FC_HARNESS": f"{run}/harness", "FC_RUNTAG": plan["runtag"],
+        "FC_CARDS": RL6_CARDS, "FC_SERVICE_CARD": plan["placement"]["service_card"],
+        "FC_LEARNER_VISIBLE": ",".join(map(str, plan["placement"]["train_cards"])),
+        "FC_LEARNER_DEVICE": "cuda", "FC_RANKS": 2,
+        "FC_LEARNER_CORES": int(knobs.get("rank_cores", 16)) * 2,
+        "FC_SHARED_CARD": 0, "FC_WALL": plan["wall_seconds"],
+        "FC_SMOKE": 0, "FC_MIN_JOIN_S": 60,
+        "FC_WAIT_N": max(1, plan["env_wait_seconds"] // 5),
+        "FC_PREP_HOSTS": 0, "FC_PREP_GROUPS_JSON": "[]",
+        "FC_MEM_GUARD_BYTES": int(plan["job_mem_g"] * (1024 ** 3)),
+        "FC_MEM_HARD_BYTES": int(plan["job_mem_g"] * (1024 ** 3)),
+        "FC_GENERATION": f"g-fc-{plan['runtag']}", "FC_NAME": plan["name"],
+        "FC_ENV_NODES": plan["env_nodes"], "FC_RESUME_CHECKPOINT": "",
+        "FC_RESUME_SOURCE": "", "FC_SEED_START": plan["seed_start"],
+        "FC_EVAL_SEEDS_FILE": "",
+        "FC_DRIVER_STEADY_SECONDS": knobs.get("driver_steady_seconds", 0),
+        "FC_RL6": 1, "FC_RL6_CONFIG": json.dumps(rl6, sort_keys=True, separators=(",", ":")),
+        "FC_RL6_RUN": run, "FC_RL6_ENTRY": plan["contract"]["entry"],
+        "FC_RL6_MODE": plan["contract"]["runner_mode"],
+        "FC_RL6_MODEL_ARCH": plan["contract"]["model_arch"],
+        "FC_RL6_SERVICE_MODEL": plan["contract"]["service_model"],
+        "FC_RL6_VOCAB_PATH": plan["contract"]["vocab_path"],
+        "FC_RL6_SHARD_DIR": plan["contract"]["shard_dir"],
+        "FC_RL6_PUBLISH_DIR": plan["contract"]["publish_dir"],
+        "FC_RL6_SOCKET": inference["readiness"]["path"],
+        "FC_RL6_SOCKET_CONTROL": inference["readiness"]["control"],
+        "FC_RL6_READY_FILE": ready,
+        "FC_RL6_TRANSPORT": plan["transport"],
+        "FC_RL6_TCP_BIND": (plan["tcp"] or {}).get("bind", ""),
+        "FC_RL6_TCP_HOST": (plan["tcp"] or {}).get("host", ""),
+        "FC_RL6_TCP_PORT": (plan["tcp"] or {}).get("port", 0),
+        "FC_RL6_ENV_WORKERS_PER_NODE": plan["env_workers_per_node"],
+        "FC_RL6_ENV_NODES": plan["env_nodes"],
+        "FC_RL6_REQUIRE_COMMIT_ACK": 1,
+        "FC_RL6_USE_BF16": 1,
+        "FC_RL6_STRICT_FP32_HEAD": int(plan["contract"]["strict_fp32_score_head"]),
+        "FC_RL6_USE_CUDA_GRAPH": int(plan["contract"]["use_cuda_graph"]),
+        "FC_RL6_SHADOW_PARITY": int(plan["contract"]["shadow_parity"]),
+        "FC_RL6_MAX_BATCH_ROWS": int(rl6.get("max_batch_rows")
+                                     or rl6.get("microbatch_rows", 256)),
+        "FC_RL6_POLL_INTERVAL_S": float(rl6.get("poll_seconds", 2.0)),
+        "FC_RL6_READY_TIMEOUT_S": float(rl6.get("ready_timeout_s", 300.0)),
+        "FC_RL6_WALL": plan["wall_seconds"],
+        "FC_RL6_DATASET_ROWS": int(rl6.get("batch_rows", 16384)),
+        "FC_RL6_MICROBATCH_ROWS": int(rl6.get("microbatch_rows", 256)),
+        "FC_RL6_TARGET_KL": float(rl6.get("target_kl", 0.03)),
+        "FC_RL6_STEPS": _steps(rl6, plan["wall_seconds"]),
+        "FC_RL6_SEED": int(rl6.get("seed", 1)),
+        "FC_RL6_PUBLISH_EVERY": int(rl6.get("publish_every", 1)),
+        "FC_RL6_MILESTONE_EVERY": int(rl6.get("milestone_every", 0)),
+        "FC_RL6_KEEP_RECENT": int(rl6.get("keep_recent", 5)),
+        "FC_RL6_TEACHER_JSON": (plan.get("teacher") or {}).get("json", ""),
+        "FC_RL6_DISTILL_ROWS": int(rl6.get("distill_rows", 5_000_000)),
+        "FC_RL6_DISTILL_TEMPERATURE": float(rl6.get("distill_temperature", 3.0)),
+        "FC_RL6_DISTILL_DECAY_STEPS": int(rl6.get("distill_decay_steps", 1000)),
+        "FC_RL6_NUMA_PINNING": int(env_role["pinning"]["numa_pinning"]),
+        "FC_RL6_NUMA_NODES": int(env_role["pinning"]["numa_nodes"]),
+        "FC_RL6_BENCHMARK": int(rl6.get("benchmark_after_window", True)),
+        "FC_RL6_BENCHMARK_DEVICE": str(rl6.get("benchmark_device", "cuda")),
+        "FC_RL6_BENCHMARK_ROWS": int(rl6.get("benchmark_rows", 32)),
+        "FC_RL6_CHECKPOINT": (plan.get("paths") or {}).get("checkpoint") or "",
+        "FC_RL6_PROFILE": plan.get("profile_path") or str(
+            Path(str(site.get("src_dir") or REPO_ROOT)) / "tools" / "friday"
+            / "fastchain" / "rl6-100m.toml"),
+    }
+    lines += [f"export {key}={shlex.quote(str(value))}"
+              for key, value in derived.items()]
+    return "\n".join(lines) + "\n"
+
+
+def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any]]:
+    """Static topology/contract checks; `dry_run` downgrades missing paths to WARN.
+
+    A non-dry run (preflight/submit) refuses every missing executable, model,
+    vocabulary or teacher: a role may not start into that failure.
+    """
+    out: list[dict[str, Any]] = []
+
+    def add(name: str, ok: bool, detail: str, *, warn: bool = False) -> None:
+        out.append({"name": name, "ok": bool(ok), "detail": detail, "warn": bool(warn)})
+
+    def path_check(name: str, path: Path | None, *, kind: str = "file") -> None:
+        if path is None:
+            add(name, False, "path is not set")
+            return
+        exists = path.is_file() if kind == "file" else path.is_dir()
+        if exists:
+            add(name, True, str(path))
+        elif dry_run:
+            add(name, True, f"{path} (dry-run: not required to exist)", warn=True)
+        else:
+            add(name, False, str(path))
+
+    add("schema", plan.get("schema") == RL6_PLAN_SCHEMA,
+        str(plan.get("schema")))
+    add("layout", plan.get("layout") == RL6_LAYOUT and plan.get("cards") == RL6_CARDS,
+        f"{plan.get('layout')} on {plan.get('cards')} cards")
+    roles = {role.get("role"): role for role in plan.get("roles", [])}
+    add("roles", set(roles) == set(RL6_ROLES), ", ".join(sorted(roles)))
+    if set(roles) != set(RL6_ROLES):
+        return out
+    contract = plan["contract"]
+    for role_name in RL6_ROLES:
+        role = roles[role_name]
+        mismatch = [key for key in ("vocab_path", "shard_dir", "publish_dir",
+                                    "model_arch", "require_commit_ack")
+                    if role.get("contract", {}).get(key) != contract.get(key)]
+        add(f"{role_name}.contract", not mismatch,
+            "matches the shared contract" if not mismatch else f"differs: {mismatch}")
+    inference, learner, env_role = (roles[RL6_ROLE_INFERENCE], roles[RL6_ROLE_LEARNER],
+                                    roles[RL6_ROLE_ENV])
+    add("inference.card",
+        inference.get("cards") == [plan["placement"]["service_card"]],
+        f"cards {inference.get('cards')}")
+    add("learner.cards", learner.get("cards") == plan["placement"]["train_cards"],
+        f"cards {learner.get('cards')}")
+    learner_command = learner.get("command") or []
+    add("learner.torchrun",
+        "--nproc_per_node=2" in learner_command
+        and "-m" in learner_command and "stpd.rl.rl6_runner" in learner_command,
+        " ".join(learner_command[:6]))
+    add("learner.mode", learner_command[learner_command.index("--mode") + 1]
+        == contract["runner_mode"], contract["runner_mode"])
+    inference_command = inference.get("command") or []
+    add("inference.dhr1", "rl6-dhr1" in inference_command
+        and "stpd.p1.inference_service" in inference_command,
+        " ".join(inference_command[:5]))
+    add("inference.vocab", "--vocabulary" in inference_command
+        and contract["vocab_path"] in inference_command, contract["vocab_path"])
+    add("inference.shards", "--shard-dir" in inference_command
+        and contract["shard_dir"] in inference_command, contract["shard_dir"])
+    add("inference.publish", "--publish-dir" in inference_command
+        and contract["publish_dir"] in inference_command, contract["publish_dir"])
+    add("inference.model", "--model" in inference_command
+        and contract["service_model"] in inference_command, contract["service_model"])
+    add("learner.vocab", "--vocab-path" in learner_command
+        and contract["vocab_path"] in learner_command, contract["vocab_path"])
+    add("learner.shards", "--shard-root" in learner_command
+        and contract["shard_dir"] in learner_command, contract["shard_dir"])
+    add("learner.publish", "--publish-dir" in learner_command
+        and contract["publish_dir"] in learner_command, contract["publish_dir"])
+    add("learner.model", "--model" in learner_command
+        and contract["model_arch"] in learner_command, contract["model_arch"])
+    env_commands = [env_role.get("command")] + list(env_role.get("worker_commands") or [])
+    direct = all(any("Sts2Headless" in str(part) for part in command)
+                 for command in env_commands if command)
+    add("env.direct-host", direct and bool(env_role.get("worker_commands")),
+        f"{len(env_role.get('worker_commands') or [])} pinned workers/node")
+    zero_node = all(Path(str(command[0])).name not in ("node", "nodejs", "node.exe")
+                    for command in env_commands if command)
+    add("env.zero-node", zero_node, "no Node.js executable on the hot path")
+    socket = str(inference.get("readiness", {}).get("path", ""))
+    socket_ok = bool(socket) and len(socket.encode()) <= UNIX_PATH_MAX
+    add("inference.socket-length", socket_ok or dry_run,
+        f"{len(socket.encode())} bytes (max {UNIX_PATH_MAX})",
+        warn=dry_run and not socket_ok)
+    if contract["transport"] == "tcp":
+        tcp = plan.get("tcp") or {}
+        add("transport.tcp", bool(tcp.get("bind") and tcp.get("port") and tcp.get("host")),
+            json.dumps(tcp, sort_keys=True))
+    else:
+        add("transport.unix", plan.get("tcp") is None, "shared run-directory socket")
+    if contract["runner_mode"] == "distill":
+        teacher = plan.get("teacher") or {}
+        add("distill.teacher", bool(teacher.get("json")),
+            str(teacher.get("json") or "missing rl6.teacher_dir"))
+        path_check("distill.teacher-file", Path(teacher["json"])
+                   if teacher.get("json") else None)
+    else:
+        add("distill.teacher", "--teacher-json" not in learner_command,
+            "ppo entry: no teacher is passed")
+    add("commit-ack", contract.get("require_commit_ack") is True,
+        "require_commit_ack=true")
+    add("bf16", contract.get("use_bf16") is True, "BF16 trunk / strict-FP32 head")
+    portable = []
+    for role in plan["roles"]:
+        portable += _portable_problems(
+            _scrub_repo({key: role.get(key) for key in (
+                "role", "command", "worker_commands", "env", "contract", "readiness")}),
+            where=role.get("role", "role"))
+    unique = sorted({item for item in portable if item})
+    add("portability", not unique,
+        "no host/IP/user path/secret in the generated roles" if not unique
+        else "; ".join(unique[:5]))
+    site = plan.get("site") or {}
+    python = str(site.get("python") or "")
+    path_check("executable.python", Path(python) if python else None)
+    if isinstance(site.get("node_release"), str) and site.get("node_release"):
+        path_check("executable.dotnet",
+                   Path(site["node_release"]) / str(site.get("dotnet_dir", "")) / "dotnet")
+    if isinstance(site.get("env_candidate"), str) and site.get("env_candidate"):
+        path_check("candidate.dll", Path(site["env_candidate"]) / CANDIDATE_DLL)
+    path_check("vocab", Path(contract["vocab_path"]))
+    return out
+
+
+def report(results: list[dict[str, Any]]) -> str:
+    lines = [f"{'FAIL' if not r['ok'] else 'WARN' if r.get('warn') else 'PASS'} "
+             f"{r['name']}: {r['detail']}" for r in results]
+    failed = [r["name"] for r in results if not r["ok"]]
+    lines.append("rl6 preflight: " + (f"REFUSED ({', '.join(failed)})" if failed
+                                      else "ok"))
+    return "\n".join(lines)
+
+
+def plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
+    """The compact `launch.py plan` JSON: roles, commands and check verdicts."""
+    return {
+        "schema": plan["schema"], "run": plan["run"], "runtag": plan["runtag"],
+        "dry_run": plan["dry_run"], "name": plan["name"], "layout": plan["layout"],
+        "cards": plan["cards"], "card_type": plan["card_type"],
+        "placement": plan["placement"], "contract": plan["contract"],
+        "transport": plan["transport"], "tcp": plan.get("tcp"),
+        "teacher": plan["teacher"],
+        "recipe": plan.get("recipe"), "paths": plan.get("paths"),
+        "env_nodes": plan["env_nodes"],
+        "env_workers_per_node": plan["env_workers_per_node"],
+        "env_cores": plan["env_cores"], "wall_seconds": plan["wall_seconds"],
+        "roles": [{key: role[key] for key in role if key != "env"}
+                  | {"env": role["env"]} for role in plan["roles"]],
+        "commands": plan["commands"],
+        "checks": plan["checks"],
+        "ok": all(check["ok"] for check in plan["checks"]),
+        "valid": all(check["ok"] for check in plan["checks"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Supervise-side telemetry
+
+
+def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
+           now: float | None = None) -> dict[str, Any]:
+    """Cheap health facts from the run's own files (never from a guessed node).
+
+    Returns `ok`/`fatal`: a nonzero worker/inference exit while the GPU job is
+    still expected to run is fatal; a not-yet-advanced policy version or a
+    quiet shard directory is only reported (the first PPO window can be long).
+    """
+    run = Path(run)
+    stamp = time.time() if now is None else float(now)
+    socket = _as_run_path(rl6.get("socket_path"), run, "dhr1.sock")
+    publish = _as_run_path(rl6.get("publish_dir"), run, "published")
+    shard = _as_run_path(rl6.get("shard_dir"), run, "shards")
+    ready_file = run / "rl6-inference-ready"
+    policy_version = None
+    policy_mtime = None
+    latest = publish / "latest.json"
+    if latest.is_file():
+        try:
+            record = json.loads(latest.read_text())
+            value = record.get("policy_version")
+            policy_version = int(value) if isinstance(value, int) else None
+            policy_mtime = latest.stat().st_mtime
+        except (OSError, ValueError, TypeError):
+            policy_version = None
+    pages = sorted(shard.glob("*.p1v3page")) if shard.is_dir() else []
+    shard_bytes = 0
+    for page in pages:
+        with contextlib.suppress(OSError):
+            shard_bytes += page.stat().st_size
+    worker_rc: dict[str, int] = {}
+    for path in sorted(run.glob("env-n*/p*.rc")):
+        try:
+            worker_rc[str(path.relative_to(run))] = int(path.read_text().strip())
+        except (OSError, ValueError):
+            worker_rc[str(path.relative_to(run))] = -1
+    inference_rc_path = run / "rl6-inference-rc"
+    inference_rc = None
+    if inference_rc_path.is_file():
+        try:
+            inference_rc = int(inference_rc_path.read_text().strip())
+        except (OSError, ValueError):
+            inference_rc = -1
+    failed_workers = {name: code for name, code in worker_rc.items() if code != 0}
+    fatal: list[str] = []
+    learner_report = (run / "learner-report.json").is_file()
+    if learner_report:
+        try:
+            report = json.loads((run / "learner-report.json").read_text())
+            if report.get("failure"):
+                fatal.append(f"learner failure: {report['failure']}")
+        except (OSError, ValueError):
+            pass
+    if inference_rc not in (None, 0):
+        fatal.append(f"rl6 inference exited {inference_rc}")
+    if failed_workers:
+        fatal.append(f"{len(failed_workers)} direct-host worker(s) exited nonzero")
+    return {
+        "schema": RL6_HEALTH_SCHEMA, "t": stamp, "ok": not fatal,
+        "fatal": fatal,
+        "inference": {"ready": ready_file.is_file(), "rc": inference_rc,
+                      "socket": socket.exists(),
+                      "control": Path(f"{socket}.control").exists()},
+        "policy": {"version": policy_version, "latest_mtime": policy_mtime},
+        "shards": {"pages": len(pages), "bytes": shard_bytes},
+        "workers": {"reported": len(worker_rc), "failed": failed_workers},
+        "benchmark": (run / "rl6-benchmark" / "rl6-benchmark.json").is_file(),
+        "learner_report": learner_report,
+    }
+
+
+def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *,
+                             wall_seconds: float | None = None) -> dict[str, Any]:
+    """Measured concurrent facts a completed run actually produced.
+
+    Never substitutes the profile target for a measurement.  A missing field
+    stays null and `kind` is not `measured_concurrent_1i2t`; the benchmark then
+    reports PROJECTED_ONLY_NOT_ADMITTED instead of admitting a synthetic run.
+    """
+    run = Path(run)
+    shard = _as_run_path(rl6.get("shard_dir"), run, "shards")
+    rows = 0
+    page_bytes = 0
+    try:
+        from stpd.p1.v3.batch import ColumnarWirePage
+    except Exception:  # noqa: BLE001 - telemetry must never break a chain
+        ColumnarWirePage = None  # type: ignore[assignment]
+    for page_path in sorted(shard.glob("*.p1v3page")) if shard.is_dir() else []:
+        try:
+            page_bytes += page_path.stat().st_size
+            if ColumnarWirePage is not None:
+                with ColumnarWirePage.open(page_path) as page:
+                    rows += int(page.row_count)
+        except Exception:  # noqa: BLE001 - a half-written page is skipped
+            continue
+    inference: dict[str, Any] = {}
+    inference_report = run / "rl6-inference-report.json"
+    if inference_report.is_file():
+        try:
+            inference = json.loads(inference_report.read_text()).get("runtime") or {}
+        except (OSError, ValueError):
+            inference = {}
+    learner: dict[str, Any] = {}
+    for name in ("learner-summary.json", "learner-report.json"):
+        path = run / name
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        learner = raw.get("summary") or raw
+        if learner:
+            break
+    wall = wall_seconds
+    if wall is None and (run / "plan.json").is_file():
+        try:
+            wall = float(json.loads((run / "plan.json").read_text())["wall_seconds"])
+        except (OSError, ValueError, KeyError, TypeError):
+            wall = None
+    elapsed = learner.get("elapsed_seconds") if isinstance(learner, dict) else None
+    training_rate = (float(learner.get("rows", 0)) / float(elapsed)
+                     if isinstance(elapsed, (int, float)) and elapsed else None)
+    wire_bytes = inference.get("wire_bytes")
+    committed = rows or inference.get("commits_acked") or None
+    evidence = {
+        "schema": RL6_EVIDENCE_SCHEMA,
+        "kind": "projected_measured_partial",
+        "committed_rows_per_second": (float(committed) / float(wall)
+                                      if committed and wall else None),
+        "env_core_ms": None,
+        "ethernet_bytes_per_second": (float(wire_bytes) / float(wall)
+                                      if wire_bytes and wall else None),
+        "training_rows_per_second": training_rate,
+        "sources": {
+            "committed_rows": ("shard pages" if rows else
+                               "inference CommitAck count" if inference.get("commits_acked")
+                               else None),
+            "env_core_ms": None,
+            "ethernet_bytes_per_second": ("inference wire_bytes" if wire_bytes else None),
+            "training_rows_per_second": ("learner summary" if training_rate else None),
+        },
+        "counts": {"shard_rows": rows, "shard_pages": len(
+            sorted(shard.glob("*.p1v3page"))) if shard.is_dir() else 0,
+            "shard_bytes": page_bytes, "wire_bytes": wire_bytes,
+            "commits_acked": inference.get("commits_acked"),
+            "rows_forwarded": inference.get("rows_forwarded")},
+    }
+    required = ("committed_rows_per_second", "env_core_ms",
+                "ethernet_bytes_per_second", "training_rows_per_second")
+    if all(evidence[name] is not None for name in required):
+        evidence["kind"] = "measured_concurrent_1i2t"
+    return evidence
+
+
+def benchmark_command(profile: str | os.PathLike[str] | None,
+                      output_dir: str | os.PathLike[str],
+                      evidence_path: str | os.PathLike[str], *,
+                      device: str = "cuda", rows: int = 32,
+                      python: str | None = None) -> list[str]:
+    """The post-window `rl6_benchmark.py` invocation (measured system evidence)."""
+    command = [python or sys.executable, str(HERE / "rl6_benchmark.py"),
+               "--mode", "all", "--device", device,
+               "--output-dir", str(output_dir),
+               "--system-evidence", str(evidence_path),
+               "--rows", str(int(rows)), "--train-steps", "2"]
+    if profile:
+        command += ["--profile", str(profile)]
+    return command
