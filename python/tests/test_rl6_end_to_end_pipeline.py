@@ -46,7 +46,11 @@ from stpd.p1.rl6_model import Rl6GpuBatch, Rl6MFast, Rl6ModelConfig
 from stpd.p1.v3 import schema, wire
 from stpd.p1.v3.batch import (
     ACTION_NUMERIC_FEATURES,
+    ACTION_PREVIEW_DAMAGE_MAX_INDEX,
+    ACTION_PREVIEW_DAMAGE_MIN_INDEX,
+    ENTITY_INTENT_HISTORY_SLOT_SIGNATURE_INDEX,
     ENTITY_NUMERIC_FEATURES,
+    GLOBAL_CARDS_PLAYED_INDEX,
     GLOBAL_NUMERIC_FEATURES,
     TEXT_SEPARATOR_ID,
     ColumnarWirePage,
@@ -59,6 +63,7 @@ from stpd.p1.v3.encode import encode_observation
 from stpd.p1.v3.vocab import Vocabulary, vocabulary_from_observations
 from stpd.rl.rl6_heads import (
     OUTCOME_CLASSES,
+    discrete_lambda_targets,
     legal_outcome_mask,
     outcome_class_for_terminal,
 )
@@ -81,11 +86,19 @@ def _terminal_observation(ascension: int, floor: int, bosses: int) -> dict:
     run["ascension"] = ascension
     run["floor"] = floor
     definitions = ("HEXAGHOST", "CHAMP", "AWAKENED_ONE", "DOUBLE_BOSS")
+    # The roster lists the act's Boss encounters; it is not clearance progress.
     run["bosses"] = [
         {"definition_id": definitions[index], "name": definitions[index].title(),
          "order": index + 1}
-        for index in range(bosses)
+        for index in range(max(1, bosses))
     ]
+    run["boss_clearance"] = {
+        "witnesses": [
+            {"kind": "completed_boss_reward", "act": index + 1,
+             "boss_id": definitions[index]}
+            for index in range(bosses)
+        ],
+    }
     return observation
 
 
@@ -364,6 +377,150 @@ def test_bridge_preserves_tristate_ordering_variable_actions_and_text():
         _assert_batches_equal(batch, candidate)
 
 
+def test_bridge_runs_host_validation_before_any_device_move(monkeypatch):
+    import stpd.p1.v3.batch as batch_module
+
+    calls: list[str] = []
+    original = batch_module.validate_batch_host
+
+    def spy(batch, config):
+        calls.append(batch.entity_kind.device.type)
+        return original(batch, config)
+
+    monkeypatch.setattr(batch_module, "validate_batch_host", spy)
+    vocabulary = combat_vocabulary()
+    row = encode_observation(combat_observation(), vocabulary=vocabulary).row
+    wire_rows_to_gpu_batch(row, vocabulary=vocabulary)
+    assert calls == ["cpu"]
+
+
+def test_act_boss_roster_is_not_cumulative_bosses_cleared():
+    """Act 1 Floor 5 with one Boss on the map roster means zero clears."""
+    observation = combat_observation()
+    assert observation["run"]["content"]["act"] == 1
+    assert observation["run"]["content"]["floor"] == 5
+    assert len(observation["run"]["content"]["bosses"]) == 1
+    vocabulary = combat_vocabulary()
+    row = encode_observation(observation, vocabulary=vocabulary).row
+    assert row.run_bosses.count == 1
+    batch = wire_rows_to_gpu_batch(row, vocabulary=vocabulary)
+    assert batch.bosses_cleared.tolist() == [0]
+    assert bool(legal_outcome_mask(10, 5, 0)[10])
+    assert not bool(legal_outcome_mask(10, 5, 1)[10])
+
+
+def test_confirmed_cumulative_boss_witnesses_distinguish_a10_floor49_and_golden_compass():
+    vocabulary = combat_vocabulary()
+
+    def bridge(observation):
+        row = encode_observation(observation, vocabulary=vocabulary).row
+        return row, wire_rows_to_gpu_batch(row, vocabulary=vocabulary)
+
+    # The roster never contributes: Act 1 Floor 5 remains 0 even with 1 Boss.
+    two = _terminal_observation(10, 49, 2)
+    three = _terminal_observation(10, 49, 3)
+    row_two, batch_two = bridge(two)
+    row_three, batch_three = bridge(three)
+    assert row_two.run_bosses.count == 2 and row_three.run_bosses.count == 3
+    assert batch_two.bosses_cleared.tolist() == [2]
+    assert batch_three.bosses_cleared.tolist() == [3]
+
+    # Deduped by (act, boss_id): a repeated witness does not add progress, while
+    # two different Bosses in the same act do (A10 DoubleBoss).
+    duplicate = _terminal_observation(10, 49, 2)
+    duplicate["run"]["content"]["boss_clearance"]["witnesses"].append(
+        {"kind": "completed_boss_reward", "act": 1, "boss_id": "HEXAGHOST"})
+    assert bridge(duplicate)[1].bosses_cleared.tolist() == [2]
+    same_act = _terminal_observation(10, 49, 2)
+    same_act["run"]["content"]["boss_clearance"]["witnesses"] = [
+        {"kind": "completed_boss_reward", "act": 4, "boss_id": "AWAKENED_ONE"},
+        {"kind": "completed_boss_reward", "act": 4, "boss_id": "DOUBLE_BOSS"},
+    ]
+    assert bridge(same_act)[1].bosses_cleared.tolist() == [2]
+
+    # Golden Compass: Act 2 Floor 35 with only the Act-1 Boss confirmed is one
+    # witness even though the Act-2 roster names two Bosses.
+    golden = copy.deepcopy(combat_observation())
+    run = golden["run"]["content"]
+    run["act"] = 2
+    run["floor"] = 35
+    run["ascension"] = 0
+    run["bosses"] = [
+        {"definition_id": "AUTOMATON", "name": "Automaton", "order": 0},
+        {"definition_id": "CHAMP", "name": "Champ", "order": 1},
+    ]
+    run["boss_clearance"] = {
+        "witnesses": [{"kind": "public_act_advance", "act": 1,
+                       "boss_id": "HEXAGHOST"}]}
+    golden_row, golden_batch = bridge(golden)
+    assert golden_row.run_bosses.count == 2
+    assert golden_batch.bosses_cleared.tolist() == [1]
+    assert bool(legal_outcome_mask(0, 35, 1)[50])
+
+
+def test_model_input_preserves_cards_played_intent_history_and_per_target_previews():
+    vocabulary = combat_vocabulary()
+
+    def bridge(observation):
+        row = encode_observation(observation, vocabulary=vocabulary).row
+        return row, wire_rows_to_gpu_batch(row, vocabulary=vocabulary)
+
+    base_row, base = bridge(combat_observation())
+    assert float(base.global_nums[0, GLOBAL_CARDS_PLAYED_INDEX]) == 1.0
+    assert int(base.global_mask[0, GLOBAL_CARDS_PLAYED_INDEX]) == 1
+    # turn_number and free travel are public Markov facts, not hidden state.
+    from stpd.p1.v3.batch import GLOBAL_TURN_INDEX
+    assert float(base.global_nums[0, GLOBAL_TURN_INDEX]) == 3.0
+    assert float(base.global_nums[0, GLOBAL_NUMERIC_FEATURES.index(
+        "free_travel_times_used")]) == 1.0
+    assert float(base.global_nums[0, GLOBAL_NUMERIC_FEATURES.index(
+        "free_travel_used_up")]) == 0.0
+
+    more_cards = copy.deepcopy(combat_observation())
+    more_cards["scene"]["content"]["context"]["cards_played_this_turn"] = 2
+    _, changed_cards = bridge(more_cards)
+    assert float(changed_cards.global_nums[0, GLOBAL_CARDS_PLAYED_INDEX]) == 2.0
+    assert not torch.equal(base.global_nums, changed_cards.global_nums)
+
+    changed_history = copy.deepcopy(combat_observation())
+    entry = changed_history["scene"]["content"]["context"]["enemies"][0][
+        "intent_history"][0]
+    entry["label"] = "A different rendered intent"
+    entry["description"] = "Deal 9 damage."
+    history_row, history_batch = bridge(changed_history)
+    cultist = vocabulary.def_id("enemy", "CULTIST")
+    enemy_index = int(base_row.enemies.entity_idx[
+        np.flatnonzero(base_row.enemies.def_id == cultist)[0]])
+    signature_feature = ENTITY_INTENT_HISTORY_SLOT_SIGNATURE_INDEX
+    assert float(base.entity_nums[0, enemy_index, signature_feature]) != float(
+        history_batch.entity_nums[0, enemy_index, signature_feature])
+    assert not torch.equal(base.entity_nums, history_batch.entity_nums)
+
+    first = copy.deepcopy(combat_observation())
+    second = copy.deepcopy(combat_observation())
+    first["catalog"][0]["previews"] = [
+        {"target_entity_id": "e1", "damage": 6},
+        {"target_entity_id": "e2", "damage": 2},
+    ]
+    second["catalog"][0]["previews"] = [
+        {"target_entity_id": "e1", "damage": 4},
+        {"target_entity_id": "e2", "damage": 4},
+    ]
+    first_row, first_batch = bridge(first)
+    second_row, second_batch = bridge(second)
+    assert int(first_row.actions.preview_count[0]) == 2
+    assert int(second_row.actions.preview_count[0]) == 2
+    # The aggregate total is identical; the distribution is not.
+    assert float(first_batch.action_nums[0, 0, 6]) == float(
+        second_batch.action_nums[0, 0, 6]) == 8.0
+    assert float(first_batch.action_nums[0, 0, ACTION_PREVIEW_DAMAGE_MAX_INDEX]) == 6.0
+    assert float(second_batch.action_nums[0, 0, ACTION_PREVIEW_DAMAGE_MAX_INDEX]) == 4.0
+    assert float(first_batch.action_nums[0, 0, ACTION_PREVIEW_DAMAGE_MIN_INDEX]) == 2.0
+    assert float(second_batch.action_nums[0, 0, ACTION_PREVIEW_DAMAGE_MIN_INDEX]) == 4.0
+    assert not torch.equal(first_batch.action_nums, second_batch.action_nums)
+    assert not torch.equal(first_batch.entity_nums, second_batch.entity_nums)
+
+
 def test_long_tail_rows_are_never_truncated_and_page_roundtrips(tmp_path):
     big = sphere()
     cells = [{"entity_id": f"cell-{x}-{y}", "x": x, "y": y, "cleared": x == 0,
@@ -520,6 +677,78 @@ def _distill_batch() -> tuple[Rl6GpuBatch, Tensor, Tensor]:
     teacher = teacher.masked_fill(~batch.action_valid, 0.0)
     teacher = teacher / teacher.sum(-1, keepdim=True)
     return batch, teacher, _true_labels(batch)
+
+
+def test_ppo_consumes_soft_lambda_targets_with_hard_terminal_rows_and_masks_illegal_logits():
+    vocabulary = combat_vocabulary()
+    row = encode_observation(combat_observation(), vocabulary=vocabulary).row
+    batch = wire_rows_to_gpu_batch([row] * 4, vocabulary=vocabulary)
+    batch.validate(Rl6ModelConfig())
+    config = Rl6ModelConfig.mfast_192()
+    torch.manual_seed(13)
+    model = Rl6MFast(config)
+    with torch.no_grad():
+        for readout in (model.outcome_hp.outcome, model.outcome_hp.hp):
+            readout.mlp[-1].weight.normal_(0.0, 0.05)
+    optimizer = _optimizer(model)
+    ema = copy.deepcopy(model).eval()
+
+    torch.manual_seed(3)
+    probabilities = torch.rand(4, OUTCOME_CLASSES).softmax(-1)
+    boundary = torch.rand(OUTCOME_CLASSES).softmax(-1)
+    soft, _advantage = discrete_lambda_targets(
+        probabilities, boundary, gae_lambda=0.9, ascension=10)
+    assert soft.shape == (4, OUTCOME_CLASSES)
+    legal = legal_outcome_mask(10, 5, 0)
+    illegal_a = 4  # floor-4 class was already passed at public floor 5
+    illegal_b = 3
+    assert not bool(legal[illegal_a]) and not bool(legal[illegal_b])
+    legal_base = soft.masked_fill(~legal, 0.0)
+    legal_base = legal_base / legal_base.sum(-1, keepdim=True)
+    soft_a = 0.9 * legal_base
+    soft_a[:, illegal_a] += 0.1
+    soft_b = 0.9 * legal_base
+    soft_b[:, illegal_b] += 0.1
+    assert torch.allclose(soft_a.sum(-1), torch.ones(4))
+    assert torch.allclose(soft_b.sum(-1), torch.ones(4))
+    terminal = torch.tensor([False, False, False, True])
+    with torch.no_grad():
+        old_logp = model(batch, validate=False).scores.log_softmax(-1)[:, 0]
+    targets = {
+        "actions": torch.zeros(4, dtype=torch.long),
+        "old_logp": old_logp,
+        "advantages": torch.linspace(-0.5, 0.5, 4),
+        "outcome_classes": torch.full((4,), 5, dtype=torch.long),
+        "hp_targets": torch.full((4,), 10.0),
+        "terminal_mask": terminal,
+        "td_mask": ~terminal,
+        "hp_mask": torch.ones(4, dtype=torch.bool),
+    }
+    with torch.no_grad():
+        logits = model(batch, validate=False).outcome_logits
+    assert torch.isneginf(logits[:, illegal_a]).all()
+    assert torch.isneginf(logits[:, illegal_b]).all()
+    twin = copy.deepcopy(model)
+    twin_optimizer = _optimizer(twin)
+    twin_ema = copy.deepcopy(twin).eval()
+    diagnostics_a = rl6_ppo_step(
+        model, optimizer, ema, batch, Rl6PpoTargets(outcome_soft=soft_a, **targets),
+        Rl6TrainConfig(), update=0, validate_batch=True)
+    assert diagnostics_a["stepped"] is True
+    assert math.isfinite(float(diagnostics_a["value_loss"]))
+    assert math.isfinite(float(diagnostics_a["terminal_loss"]))
+
+    # The illegal mass is discarded and the legal distribution is renormalised:
+    # moving it between two illegal classes cannot change the TD loss.
+    diagnostics_b = rl6_ppo_step(
+        twin, twin_optimizer, twin_ema, batch,
+        Rl6PpoTargets(outcome_soft=soft_b, **targets),
+        Rl6TrainConfig(), update=0, validate_batch=True)
+    assert diagnostics_b["stepped"] is True
+    assert diagnostics_b["value_loss"] == pytest.approx(
+        diagnostics_a["value_loss"], rel=1e-6, abs=1e-7)
+    assert diagnostics_b["terminal_loss"] == pytest.approx(
+        diagnostics_a["terminal_loss"], rel=1e-6, abs=1e-7)
 
 
 def test_distill_drives_kl_down_monotonically_and_heads_use_true_labels():

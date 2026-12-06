@@ -94,10 +94,40 @@ def _optional_public_object(value: Any) -> dict[str, Any]:
     return value
 
 
+def _record_boss_witness(cleared: set[tuple[int, str]], witnesses: list[dict[str, Any]],
+                         *, act: int, boss_id: str, kind: str, observation_index: int,
+                         next_act: int | None = None, second_boss: bool = False) -> None:
+    key = (act, boss_id)
+    if key in cleared:
+        return
+    if boss_id and not second_boss:
+        anonymous = (act, "")
+        if anonymous in cleared:
+            # The act-advance witness was the same Boss under an anonymous key:
+            # re-identify rather than double count.
+            cleared.remove(anonymous)
+            cleared.add(key)
+            return
+    cleared.add(key)
+    witness: dict[str, Any] = {"kind": kind, "act": act,
+                               "observation_index": observation_index}
+    if boss_id:
+        witness["boss_id"] = boss_id
+    if kind == "public_act_advance":
+        witness["next_act"] = next_act
+    witnesses.append(witness)
+
+
 def boss_clearance(observations: list[dict[str, Any]]) -> dict[str, Any]:
-    """Count only public consecutive-act advances or completed Boss rewards."""
+    """Count only public consecutive-act advances or completed Boss rewards.
+
+    Witnesses are deduplicated by ``(act, boss_id)`` so A10's two Bosses in the
+    same act stay distinct; a completed reward that names the same Boss as the
+    act-advance witness replaces that anonymous key instead of adding a second
+    clear.  The count is still exactly the number of confirmed public Bosses.
+    """
     witnesses = []
-    cleared: set[int] = set()
+    cleared: set[tuple[int, str]] = set()
     previous = None
     for item in observations:
         if not isinstance(item, dict) or type(item.get("index")) is not int:
@@ -108,21 +138,27 @@ def boss_clearance(observations: list[dict[str, Any]]) -> dict[str, Any]:
         act = run.get("act")
         if type(act) is not int or act < 1:
             continue
-        if previous is not None and act == previous + 1 and previous not in cleared:
-            cleared.add(previous)
-            witnesses.append({"kind": "public_act_advance", "act": previous,
-                              "observation_index": item["index"], "next_act": act})
         scene = _optional_public_object(observation.get("scene"))
         content = _optional_public_object(scene.get("content"))
         surface = _optional_public_object(content.get("surface"))
-        if (scene.get("native_kind") == "reward_completion" and surface.get("is_boss") is True
-                and act not in cleared):
-            cleared.add(act)
-            witnesses.append({"kind": "completed_boss_reward", "act": act,
-                              "observation_index": item["index"]})
+        boss_id = surface.get("boss_id")
+        if not isinstance(boss_id, str) or not boss_id:
+            boss_id = ""
+        second_boss = surface.get("is_second_boss") is True
+        if previous is not None and act == previous + 1 and not any(
+                witness_act == previous for witness_act, _ in cleared):
+            _record_boss_witness(cleared, witnesses, act=previous, boss_id="",
+                                 kind="public_act_advance",
+                                 observation_index=item["index"], next_act=act)
+        if (scene.get("native_kind") == "reward_completion"
+                and surface.get("is_boss") is True):
+            _record_boss_witness(cleared, witnesses, act=act, boss_id=boss_id,
+                                 kind="completed_boss_reward",
+                                 observation_index=item["index"],
+                                 second_boss=second_boss)
         previous = act
     return {"count": len(cleared) if cleared else None,
-            "cleared_acts": sorted(cleared), "witnesses": witnesses}
+            "cleared_acts": sorted({act for act, _ in cleared}), "witnesses": witnesses}
 
 
 def trajectory_score_eligible(identity: dict[str, Any]) -> bool:

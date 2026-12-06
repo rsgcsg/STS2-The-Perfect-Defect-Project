@@ -61,10 +61,10 @@ class Rl6ModelConfig:
     num_kinds: int = 64
     num_zones: int = 32
     num_flag_bits: int = 16
-    num_numeric_features: int = 16
-    num_global_features: int = 8
+    num_numeric_features: int = 28
+    num_global_features: int = 14
     num_action_kinds: int = 64
-    num_action_numeric_features: int = 8
+    num_action_numeric_features: int = 15
     value_config_dim: int = 4
     norm: str = "rmsnorm"
     rope_theta: float = 10000.0
@@ -251,6 +251,13 @@ class Rl6GpuBatch:
                 raise ValueError(f"rl6_batch_{name}_mask_code")
         if self.scene_valid.dtype is not torch.bool or self.action_valid.dtype is not torch.bool:
             raise ValueError("rl6_batch_valid_must_be_bool")
+        # Moved here from the heads/forward hot path: a captured graph must not
+        # call bool(tensor).  Every admitted row still needs a real token and a
+        # legal action.
+        if not bool(self.scene_valid.any(1).all()):
+            raise ValueError("rl6_batch_scene_row_without_tokens")
+        if not bool(self.action_valid.any(1).all()):
+            raise ValueError("rl6_batch_action_row_without_legal_actions")
         if self.entity_flags.dtype.is_floating_point:
             raise ValueError("rl6_batch_flags_must_be_integer")
         if bool((self.entity_def < 0).any()) or bool(
@@ -319,6 +326,22 @@ class Rl6GpuBatch:
                          else self.ascension.long())
             if bool((self.bosses_cleared > totals[ascension]).any()):
                 raise ValueError("rl6_batch_bosses")
+
+
+def validate_batch_host(batch: Rl6GpuBatch, config: Rl6ModelConfig) -> None:
+    """Run every range/shape admission check on the CPU batch assembly path.
+
+    This must be called before the batch moves to a CUDA device; ``Rl6MFast``
+    deliberately contains no value-range assertions in its forward hot path so a
+    captured graph never performs a GPU->host synchronisation.
+    """
+    if not isinstance(batch, Rl6GpuBatch):
+        raise TypeError("rl6_validate_batch_host_requires_Rl6GpuBatch")
+    if not isinstance(config, Rl6ModelConfig):
+        raise TypeError("rl6_validate_batch_host_requires_Rl6ModelConfig")
+    if batch.entity_kind.device.type != "cpu":
+        raise ValueError("rl6_validate_batch_host_requires_cpu_tensors")
+    batch.validate(config)
 
 
 class _RmsNorm(nn.Module):
@@ -573,8 +596,6 @@ class Rl6MFast(nn.Module):
             if text_valid is None or text_owner is None:
                 raise ValueError("rl6_batch_text_fields_must_be_all_or_none")
             self.text_encoder_calls += 1
-            if bool((text_valid.sum(1) == 0).any()):
-                raise ValueError("rl6_text_row_without_tokens")
             vectors = self._encode_text(text_ids, text_valid)
             tokens = tokens.reshape(batch_size * length, cfg.d_model).index_add(
                 0, text_owner, vectors).view(batch_size, length, cfg.d_model)

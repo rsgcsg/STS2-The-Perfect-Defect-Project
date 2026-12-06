@@ -229,26 +229,35 @@ def legal_outcome_mask(ascension: int, floor: int, bosses_cleared: int = 0, *,
         raise ValueError("rl6_invalid_boss_witnesses")
     return legal_outcome_mask_batch(
         torch.tensor([ascension]), torch.tensor([floor]), torch.tensor([bosses_cleared]),
-        device=device)[0]
+        device=device, validate=True)[0]
 
 
 def legal_outcome_mask_batch(ascension: Tensor, floor: Tensor, bosses_cleared: Tensor, *,
-                             device: torch.device | str | None = None) -> Tensor:
-    """Vectorised [B, 53] form of `legal_outcome_mask` (the GPU forward's path)."""
+                             device: torch.device | str | None = None,
+                             validate: bool = False) -> Tensor:
+    """Vectorised [B, 53] form of `legal_outcome_mask` (the GPU forward's path).
+
+    ``validate=False`` (the CUDA-graph path) performs tensor-only arithmetic and
+    never transfers a value to the host.  ``validate=True`` is the admission
+    boundary used by the trainer/assembly and raises on out-of-range progress.
+    """
     target = floor.device if device is None else torch.device(device)
     a = ascension.to(device=target, dtype=torch.long)
     f = floor.to(device=target, dtype=torch.long)
     b = bosses_cleared.to(device=target, dtype=torch.long)
     if a.ndim != 1 or f.shape != a.shape or b.shape != a.shape:
         raise ValueError("rl6_progress_batch_mismatch")
-    if bool((a < 0).any()) or bool((a >= len(SUPPORTED_ASCENSIONS)).any()):
-        raise ValueError("rl6_unsupported_ascension")
-    if bool((f < 0).any()):
-        raise ValueError("rl6_invalid_terminal_floor")
-    totals = torch.tensor([BOSS_TOTALS[int(level)] for level in range(11)],
-                          device=target, dtype=torch.long)
-    if bool((b < 0).any()) or bool((b > totals[a]).any()):
-        raise ValueError("rl6_invalid_boss_witnesses")
+    if validate:
+        if bool((a < 0).any()) or bool((a >= len(SUPPORTED_ASCENSIONS)).any()):
+            raise ValueError("rl6_unsupported_ascension")
+        if bool((f < 0).any()):
+            raise ValueError("rl6_invalid_terminal_floor")
+        totals = torch.tensor([BOSS_TOTALS[int(level)] for level in range(11)],
+                              device=target, dtype=torch.long)
+        if bool((b < 0).any()) or bool((b > totals[a]).any()):
+            raise ValueError("rl6_invalid_boss_witnesses")
+    # The mask itself stays a pure tensor expression for out-of-range inputs;
+    # callers that need rejection use ``validate=True`` above.
     rows = a.shape[0]
     classes = torch.arange(OUTCOME_CLASSES, device=target)
     witnesses = torch.tensor(CLASS_BOSS_WITNESSES, device=target, dtype=torch.long)
@@ -353,6 +362,22 @@ def categorical_lambda_targets(probabilities: Tensor, boundary: Tensor | None, *
     return targets, advantages
 
 
+def discrete_lambda_targets(probabilities: Tensor, boundary: Tensor | None, *,
+                            terminal_class: int | None = None,
+                            gae_lambda: float = 0.99,
+                            ascension: int = 0) -> tuple[Tensor, Tensor]:
+    """Caller-facing name for the discrete categorical lambda target generator.
+
+    The target is a ``[T, 53]`` soft distribution for TD rows and a one-hot row
+    for a terminal row; :func:`rl6_ppo_step` consumes it directly through
+    ``Rl6PpoTargets.outcome_soft`` while hard terminal labels remain in
+    ``outcome_classes``.
+    """
+    return categorical_lambda_targets(
+        probabilities, boundary, terminal_class=terminal_class,
+        gae_lambda=gae_lambda, ascension=ascension)
+
+
 class _AttentionReadout(nn.Module):
     """One learned query over the scene, then a small MLP on [pooled; mean]."""
 
@@ -447,8 +472,8 @@ class Rl6OutcomeHpHeads(nn.Module):
             raise ValueError("rl6_head_scene_shape_mismatch")
         if valid.shape != scene.shape[:2] or valid.dtype is not torch.bool:
             raise ValueError("rl6_head_valid_mask_mismatch")
-        if not bool(valid.any(1).all()):
-            raise ValueError("rl6_head_row_without_tokens")
+        # No host-side `valid.any()` here: graph capture must stay sync-free.  A
+        # row without valid tokens is rejected by the batch assembly contract.
         if mean is None:
             denominator = valid.sum(1, keepdim=True).clamp(min=1)
             mean = (scene * valid.unsqueeze(-1)).sum(1) / denominator

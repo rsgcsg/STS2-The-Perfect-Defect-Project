@@ -64,6 +64,7 @@ def combat_observation(cards=4):
             "act": 1, "floor": 5, "ascension": 10,
             "act_definition_id": "ACT_1", "act_name": "The Spire",
             "bosses": [{"definition_id": "HEXAGHOST", "name": "Hexaghost", "order": 1}],
+            "free_travel": {"times_used": 1, "is_used_up": False},
         }},
         "player": {"content": {
             "entity_id": "p1", "character_definition_id": "IRONCLAD",
@@ -78,6 +79,19 @@ def combat_observation(cards=4):
         }},
         "scene": {"family": "combat", "native_kind": "combat_turn", "content": {
             "round_number": 2, "turn_number": 3, "energy": 3, "stars": 1,
+            "context": {
+                "kind": "combat", "turn_number": 3,
+                "cards_played_this_turn": 1, "attacks_played_this_turn": 1,
+                "skills_played_this_turn": 0, "powers_played_this_turn": 0,
+                "enemies": [
+                    {"entity_id": "e1", "intent_history": [
+                        {"type": "Attack", "label": "Incantation",
+                         "title": "Incantation", "description": "Deal 6 damage."}]},
+                    {"entity_id": "e2", "intent_history": [
+                        {"type": "Defend", "label": "Bellow",
+                         "title": "Bellow", "description": "Gain 6 Block."}]},
+                ],
+            },
             "player": {"entity_id": "p1", "hp": 60, "max_hp": 80, "block": 5,
                        "statuses": [{"definition_id": "STRENGTH", "name": "Strength",
                                      "stacks": 2}]},
@@ -621,6 +635,33 @@ def test_header_catalog_digest_binds_action_structure_not_choice_id():
 # four audit gates
 
 
+def test_boss_roster_and_confirmed_clearance_are_distinct_public_facts():
+    from stpd.p1.v3.encode import EncodeError
+
+    observation = combat_observation()
+    vocabulary = combat_vocabulary()
+    encoded = encode_observation(observation, vocabulary=vocabulary)
+    assert encoded.row.run_bosses.count == 1  # the Act-1 roster
+    changed = copy.deepcopy(observation)
+    changed["run"]["content"]["boss_clearance"] = {
+        "witnesses": [{"act": 1, "boss_id": "HEXAGHOST"},
+                      {"act": 4, "boss_id": "AWAKENED_ONE"},
+                      {"act": 4, "boss_id": "DOUBLE_BOSS"}]}
+    confirmed = encode_observation(changed, vocabulary=vocabulary)
+    assert confirmed.row.run_bosses.count == 1
+    paths = [confirmed.row.texts.text(int(confirmed.row.extensions.field_ref[index]))
+             for index in range(confirmed.row.extensions.count)
+             if int(confirmed.row.extensions.field_ref[index])]
+    count_rows = [index for index, path in enumerate(paths)
+                  if path.endswith("boss_clearance.count")]
+    assert len(count_rows) == 1
+    assert int(confirmed.row.extensions.value[count_rows[0]]) == 3
+    contradictory = copy.deepcopy(changed)
+    contradictory["run"]["content"]["boss_clearance"]["count"] = 2
+    with pytest.raises(EncodeError, match="witness_count_mismatch"):
+        encode_observation(contradictory, vocabulary=vocabulary)
+
+
 def test_audit_field_coverage_has_no_silent_drops():
     observations = all_fixtures()
     vocabulary = fixture_vocabulary(list(observations.values()))
@@ -645,6 +686,75 @@ def test_audit_hidden_mutation_is_byte_identical():
         assert report.checked == 1
         assert "transport_aliases" in report.fields
         assert "choice_ids" in report.fields
+
+
+def test_private_move_id_relic_totals_hidden_draw_and_hp_never_enter_the_wire():
+    """BLOCKER: hidden native facts are stripped at the public boundary."""
+    observation = combat_observation()
+    vocabulary = combat_vocabulary()
+    base = encode_observation(observation, vocabulary=vocabulary)
+    changed = copy.deepcopy(observation)
+    secrets = (
+        "PRIVATE-MOVE-42",
+        "PRIVATE-NEXT-MOVE-43",
+        "PRIVATE-HIDDEN-HP-999",
+        "PRIVATE-RNG-777",
+        "PRIVATE-RELIC-LIFETIME-555",
+        "PRIVATE-CUMULATIVE-RELIC-556",
+        "PRIVATE-DRAW-ORDER-D2",
+        "PRIVATE-HIDDEN-CARD-HP-888",
+        "PRIVATE-CATALOG-MOVE-99",
+    )
+    enemy = changed["scene"]["content"]["enemies"][0]
+    enemy["move_id"] = "PRIVATE-MOVE-42"
+    enemy["next_move_id"] = "PRIVATE-NEXT-MOVE-43"
+    enemy["hidden_hp"] = "PRIVATE-HIDDEN-HP-999"
+    enemy["_private_rng"] = "PRIVATE-RNG-777"
+    # The same hidden fields inside the rendered combat context must be stripped
+    # from both coverage and the scene text table.
+    changed["scene"]["content"]["context"]["enemies"][0]["move_id"] = \
+        "PRIVATE-MOVE-42"
+    relic = changed["player"]["content"]["relics"][0]
+    relic["lifetime_counter"] = "PRIVATE-RELIC-LIFETIME-555"
+    relic["cumulative_relic_total"] = "PRIVATE-CUMULATIVE-RELIC-556"
+    zone = changed["piles"]["content"]["zones"][0]
+    zone["draw_order"] = ["PRIVATE-DRAW-ORDER-D2", "d1"]
+    zone["cards"][0]["hidden_hp"] = "PRIVATE-HIDDEN-CARD-HP-888"
+    changed["catalog"][0]["private_state"] = {
+        "move_id": "PRIVATE-CATALOG-MOVE-99"}
+
+    encoded = encode_observation(changed, vocabulary=vocabulary)
+    assert encoded.wire == base.wire
+    blob = encoded.row.texts.blob
+    for value in secrets:
+        assert value.encode() not in blob, value
+    fields = [encoded.row.texts.text(int(encoded.row.extensions.field_ref[index]))
+              for index in range(encoded.row.extensions.count)
+              if int(encoded.row.extensions.field_ref[index])]
+    for path in fields:
+        assert "move_id" not in path and "lifetime_counter" not in path
+        assert "cumulative_relic_total" not in path and "draw_order" not in path
+        assert "hidden_hp" not in path
+    ledger = FieldCoverageLedger()
+    encode_observation(changed, vocabulary=vocabulary, ledger=ledger)
+    reasons = {reason for entry in ledger.entries.values()
+               for reason in entry.dropped_reasons}
+    assert "hidden_private_state" in reasons
+
+
+def test_public_markov_context_and_intent_history_are_visible_but_not_private():
+    observation = combat_observation()
+    vocabulary = combat_vocabulary()
+    first = encode_observation(observation, vocabulary=vocabulary)
+    changed = copy.deepcopy(observation)
+    changed["scene"]["content"]["context"]["cards_played_this_turn"] = 2
+    second = encode_observation(changed, vocabulary=vocabulary)
+    assert first.wire != second.wire
+    changed = copy.deepcopy(observation)
+    changed["scene"]["content"]["context"]["enemies"][0]["intent_history"][0][
+        "label"] = "A different public rendered intent"
+    third = encode_observation(changed, vocabulary=vocabulary)
+    assert first.wire != third.wire
 
 
 def test_audit_ordering_semantics_unordered_vs_ordered():
@@ -731,7 +841,7 @@ def test_wire_size_has_no_fixed_slot_padding():
     large_vocab = fixture_vocabulary([large])
     small_size = encode_observation(small, vocabulary=small_vocab).byte_size
     large_size = encode_observation(large, vocabulary=large_vocab).byte_size
-    assert small_size < 3600
+    assert small_size < 5200
     assert large_size > small_size
     # 23 extra cards add less than the old fixed 16-slot empty-padding cost.
     assert large_size - small_size < 23 * 160

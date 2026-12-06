@@ -28,25 +28,47 @@ dense mask codes are ``0`` N/A, ``1`` present and ``2`` missing.  The bridge
 translates them explicitly (:func:`_model_mask`); a wire byte is never copied
 through as a mask.
 
-``entity_nums`` (16 features)::
+``entity_nums`` (28 features)::
 
     0 hp            1 max_hp        2 block         3 incoming
     4 incoming_hits 5 cost          6 damage        7 hits
     8 enchant_amount 9 gold         10 counter      11 passive
     12 evoke        13 charges      14 slot         15 status_stacks
+    16 preview_damage_to_entity  17 preview_block_to_entity
+    18 intent_history_length     19 intent_history_attack_count
+    20..23 intent_history_slot{0..3}_kind
+    24..27 intent_history_slot{0..3}_signature
 
-``global_nums`` (8 features)::
+``global_nums`` (14 features)::
 
     0 energy  1 stars  2 round  3 turn  4 floor  5 ascension  6 act  7 scene_family
+    8 cards_played_this_turn   9 attacks_played_this_turn
+    10 skills_played_this_turn 11 powers_played_this_turn
+    12 free_travel_times_used   13 free_travel_used_up
 
-``action_nums`` (8 features)::
+``action_nums`` (15 features)::
 
     0 operand_count  1 preview_count  2 target_count  3 mapped
     4 subject_kind   5 target_kind    6 preview_damage_total  7 preview_block_total
+    8 preview_target_count  9 preview_damage_max  10 preview_damage_min
+    11 preview_damage_sumsq 12 preview_block_max  13 preview_block_min
+    14 preview_signature
 
-Per-target previews stay complete in the immutable page; the dense projection
-carries their number and the total damage/block with the tri-state preserved
-(``MISSING`` wins over a partial total), so no preview is dropped or truncated.
+Per-target previews stay complete in the immutable page.  Besides the aggregate
+damage/block totals they also feed the distinct-target count, the per-action
+min/max and sum-of-squares of the public damage/block previews, and the summed
+incoming preview damage/block on each preview target entity.  A change in the
+distribution of per-target damage therefore changes the model input even when
+the total is identical.
+
+The public combat-turn counters, ``turn_number``, ``free_travel`` and enemy
+``intent_history`` are produced by the encoder as versioned extension facts
+(``scene.content.context`` / ``run.content``) and projected here into the dense
+tensors.  They are not hidden fields: the extension path is public and a private
+``move_id``/draw-order/RNG field is dropped before the wire.
+``bosses_cleared`` is the confirmed cumulative public witness count (deduped by
+``(act, boss_id)``); the act's ``run_bosses`` roster is kept separate and never
+counted as cleared progress.
 
 ``entity_flags`` is a per-kind bitfield: card ``CardFlag`` bits for ``CARD`` and
 ``intent_kind | intent_known << 8 | def_known << 9`` for ``ENEMY`` (other kinds
@@ -66,8 +88,10 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 import mmap
 import os
+import re
 import struct
 import tempfile
 import zlib
@@ -79,7 +103,7 @@ import numpy as np
 import torch
 
 from stpd.p1.rl6_forward import BucketSpec
-from stpd.p1.rl6_model import Rl6GpuBatch, Rl6ModelConfig
+from stpd.p1.rl6_model import Rl6GpuBatch, Rl6ModelConfig, validate_batch_host
 from stpd.rl.rl6_heads import BOSS_TOTALS, NUM_MISSING, NUM_NA, NUM_PRESENT
 
 from . import schema, wire
@@ -102,15 +126,55 @@ ENTITY_NUMERIC_FEATURES: tuple[str, ...] = (
     "hp", "max_hp", "block", "incoming", "incoming_hits", "cost", "damage",
     "hits", "enchant_amount", "gold", "counter", "passive", "evoke", "charges",
     "slot", "status_stacks",
+    "preview_damage_to_entity", "preview_block_to_entity",
+    "intent_history_length", "intent_history_attack_count",
+    "intent_history_slot0_kind", "intent_history_slot1_kind",
+    "intent_history_slot2_kind", "intent_history_slot3_kind",
+    "intent_history_slot0_signature", "intent_history_slot1_signature",
+    "intent_history_slot2_signature", "intent_history_slot3_signature",
 )
 GLOBAL_NUMERIC_FEATURES: tuple[str, ...] = (
     "energy", "stars", "round", "turn", "floor", "ascension", "act", "scene_family",
+    "cards_played_this_turn", "attacks_played_this_turn",
+    "skills_played_this_turn", "powers_played_this_turn",
+    "free_travel_times_used", "free_travel_used_up",
 )
 ACTION_NUMERIC_FEATURES: tuple[str, ...] = (
     "operand_count", "preview_count", "target_count", "mapped", "subject_kind",
     "target_kind", "preview_damage_total", "preview_block_total",
+    "preview_target_count", "preview_damage_max", "preview_damage_min",
+    "preview_damage_sumsq", "preview_block_max", "preview_block_min",
+    "preview_signature",
 )
 GLOBAL_SCENE_FAMILY_INDEX = GLOBAL_NUMERIC_FEATURES.index("scene_family")
+GLOBAL_TURN_INDEX = GLOBAL_NUMERIC_FEATURES.index("turn")
+GLOBAL_CARDS_PLAYED_INDEX = GLOBAL_NUMERIC_FEATURES.index("cards_played_this_turn")
+GLOBAL_TURN_COUNTER_FEATURES = (
+    "cards_played_this_turn", "attacks_played_this_turn",
+    "skills_played_this_turn", "powers_played_this_turn",
+)
+GLOBAL_FREE_TRAVEL_FEATURES = (
+    "free_travel_times_used", "free_travel_used_up",
+)
+ENTITY_PREVIEW_DAMAGE_INDEX = ENTITY_NUMERIC_FEATURES.index("preview_damage_to_entity")
+ENTITY_PREVIEW_BLOCK_INDEX = ENTITY_NUMERIC_FEATURES.index("preview_block_to_entity")
+ENTITY_INTENT_HISTORY_LENGTH_INDEX = ENTITY_NUMERIC_FEATURES.index(
+    "intent_history_length")
+ENTITY_INTENT_HISTORY_ATTACKS_INDEX = ENTITY_NUMERIC_FEATURES.index(
+    "intent_history_attack_count")
+ENTITY_INTENT_HISTORY_SLOT_KIND_INDEX = ENTITY_NUMERIC_FEATURES.index(
+    "intent_history_slot0_kind")
+ENTITY_INTENT_HISTORY_SLOT_SIGNATURE_INDEX = ENTITY_NUMERIC_FEATURES.index(
+    "intent_history_slot0_signature")
+ACTION_PREVIEW_TARGET_COUNT_INDEX = ACTION_NUMERIC_FEATURES.index(
+    "preview_target_count")
+ACTION_PREVIEW_DAMAGE_MAX_INDEX = ACTION_NUMERIC_FEATURES.index("preview_damage_max")
+ACTION_PREVIEW_DAMAGE_MIN_INDEX = ACTION_NUMERIC_FEATURES.index("preview_damage_min")
+ACTION_PREVIEW_DAMAGE_SUMSQ_INDEX = ACTION_NUMERIC_FEATURES.index(
+    "preview_damage_sumsq")
+ACTION_PREVIEW_BLOCK_MAX_INDEX = ACTION_NUMERIC_FEATURES.index("preview_block_max")
+ACTION_PREVIEW_BLOCK_MIN_INDEX = ACTION_NUMERIC_FEATURES.index("preview_block_min")
+ACTION_PREVIEW_SIGNATURE_INDEX = ACTION_NUMERIC_FEATURES.index("preview_signature")
 
 _VIEW_PRIORITY = {
     int(ViewRole.HAND): 100,
@@ -672,6 +736,235 @@ def _preview_totals(states: np.ndarray, numbers: np.ndarray,
     return masks, totals
 
 
+def _preview_sumsq(states: np.ndarray, numbers: np.ndarray,
+                   action_index: np.ndarray, actions: int
+                   ) -> tuple[np.ndarray, np.ndarray]:
+    """Per-action (mask, sum of squared known values).
+
+    The aggregate total keeps the strict tri-state (``MISSING`` wins); these
+    distribution facts stay present when at least one value is known, so a
+    partial preview list can still distinguish [6, 2] from [4, 4].
+    """
+    masks = np.full(actions, NUM_NA, dtype=np.int8)
+    values = np.zeros(actions, dtype=np.float32)
+    if states.size == 0:
+        return masks, values
+    value_rows = states == int(TriState.VALUE)
+    value_counts = np.bincount(action_index[value_rows], minlength=actions)
+    missing = np.bincount(action_index[states == int(TriState.MISSING)],
+                          minlength=actions)
+    masks[value_counts > 0] = NUM_PRESENT
+    masks[(value_counts == 0) & (missing > 0)] = NUM_MISSING
+    values = np.bincount(
+        action_index[value_rows],
+        weights=np.square(numbers[value_rows].astype(np.float64)),
+        minlength=actions).astype(np.float32)
+    values[value_counts == 0] = 0.0
+    return masks, values
+
+
+def _preview_extreme(states: np.ndarray, numbers: np.ndarray,
+                     action_index: np.ndarray, actions: int, *,
+                     maximum: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Per-action (mask, max/min) over the known public preview values."""
+    masks = np.full(actions, NUM_NA, dtype=np.int8)
+    values = np.zeros(actions, dtype=np.float32)
+    if states.size == 0:
+        return masks, values
+    value_rows = states == int(TriState.VALUE)
+    value_counts = np.bincount(action_index[value_rows], minlength=actions)
+    missing = np.bincount(action_index[states == int(TriState.MISSING)],
+                          minlength=actions)
+    masks[value_counts > 0] = NUM_PRESENT
+    masks[(value_counts == 0) & (missing > 0)] = NUM_MISSING
+    if value_rows.any():
+        reduced = np.full(actions, -np.inf if maximum else np.inf, dtype=np.float32)
+        if maximum:
+            np.maximum.at(reduced, action_index[value_rows],
+                          numbers[value_rows].astype(np.float32))
+        else:
+            np.minimum.at(reduced, action_index[value_rows],
+                          numbers[value_rows].astype(np.float32))
+        reduced[~np.isfinite(reduced)] = 0.0
+        values = reduced
+    return masks, values
+
+
+def _extension_number(dtype: int, value: int, text: str | None) -> float | None:
+    """Decode an extension payload into a finite float when it is numeric."""
+    kind = int(dtype)
+    if kind == int(schema.ExtensionDType.I64):
+        return float(value - (1 << 64) if value >= (1 << 63) else value)
+    if kind == int(schema.ExtensionDType.BOOL):
+        return float(value)
+    if kind == int(schema.ExtensionDType.F64):
+        return float(struct.unpack("<d", struct.pack("<Q", value))[0])
+    if kind == int(schema.ExtensionDType.TEXT) and text is not None:
+        try:
+            number = float(text)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+    return None
+
+
+_EXTENSION_SLOT = re.compile(r"intent_history\.slot(\d+)\.(kind|signature)$")
+
+
+def _extension_entries(row: P1v3Row, vocabulary: Any | None) -> list[tuple[str, int,
+                                                                          int, int, str | None]]:
+    """Public extension rows as ``(path, owner, dtype, value, text)``."""
+    extensions = row.extensions
+    entries: list[tuple[str, int, int, int, str | None]] = []
+    for index in range(extensions.count):
+        field_id = int(extensions.field_id[index])
+        if field_id:
+            path = (vocabulary.identifier("field", field_id)
+                    if vocabulary is not None else None)
+        else:
+            field_ref = int(extensions.field_ref[index])
+            path = row.texts.text(field_ref) if field_ref else None
+        if not path:
+            continue
+        text_ref = int(extensions.text_ref[index])
+        text = row.texts.text(text_ref) if text_ref else None
+        entries.append((path, int(extensions.owner_entity_idx[index]),
+                        int(extensions.dtype[index]), int(extensions.value[index]),
+                        text))
+    return entries
+
+
+def _confirmed_bosses(entries: list[tuple[str, int, int, int, str | None]]) -> int:
+    """Read the confirmed cumulative witness count, never the act roster."""
+    values: list[int] = []
+    for path, _owner, dtype, value, text in entries:
+        lowered = path.casefold()
+        if not (lowered.endswith("boss_clearance.count")
+                or lowered.endswith("bosses_cleared")):
+            continue
+        number = _extension_number(dtype, value, text)
+        if number is None:
+            continue
+        if not number.is_integer() or number < 0:
+            raise BridgeError("bridge_boss_witnesses",
+                              f"{path} is not a non-negative integer")
+        values.append(int(number))
+    if not values:
+        return 0
+    if len(set(values)) != 1:
+        raise BridgeError("bridge_boss_witnesses",
+                          f"conflicting confirmed Boss witness counts {sorted(set(values))}")
+    return values[0]
+
+
+def _apply_context_facts(columns: _RowColumns,
+                         entries: list[tuple[str, int, int, int, str | None]]) -> None:
+    """Project public extension facts (counters/free travel/turn) into globals."""
+    counters = {name: GLOBAL_NUMERIC_FEATURES.index(name)
+                for name in GLOBAL_TURN_COUNTER_FEATURES}
+    free_travel = {name: GLOBAL_NUMERIC_FEATURES.index(name)
+                   for name in GLOBAL_FREE_TRAVEL_FEATURES}
+    seen_counters: dict[str, float] = {}
+    seen_free: dict[str, float] = {}
+    for path, _owner, dtype, value, text in entries:
+        lowered = path.casefold()
+        leaf = lowered.rsplit(".", 1)[-1]
+        number = _extension_number(dtype, value, text)
+        if number is None:
+            continue
+        if leaf in counters:
+            previous = seen_counters.get(leaf)
+            if previous is not None and previous != number:
+                raise BridgeError("bridge_context_fact_conflict",
+                                  f"{path} repeats conflicting values")
+            seen_counters[leaf] = number
+        elif leaf == "turn_number":
+            feature = GLOBAL_TURN_INDEX
+            if int(columns.global_mask[feature]) == NUM_NA:
+                columns.global_mask[feature] = NUM_PRESENT
+                columns.global_numbers[feature] = number
+        elif "free_travel" in lowered and leaf in {"times_used", "is_used_up"}:
+            feature_name = ("free_travel_times_used" if leaf == "times_used"
+                            else "free_travel_used_up")
+            previous = seen_free.get(feature_name)
+            if previous is not None and previous != number:
+                raise BridgeError("bridge_context_fact_conflict",
+                                  f"{path} repeats conflicting values")
+            seen_free[feature_name] = number
+    for leaf, number in seen_counters.items():
+        feature = counters[leaf]
+        columns.global_mask[feature] = NUM_PRESENT
+        columns.global_numbers[feature] = number
+    for name, number in seen_free.items():
+        feature = free_travel[name]
+        columns.global_mask[feature] = NUM_PRESENT
+        columns.global_numbers[feature] = number
+
+
+def _apply_intent_history(columns: _RowColumns,
+                          entries: list[tuple[str, int, int, int, str | None]]) -> None:
+    """Project public intent-history summary/slot extension facts per enemy."""
+    owners: dict[int, dict[str, float]] = {}
+    raw: dict[int, list[str]] = {}
+    for path, owner, dtype, value, _text in entries:
+        index = owner - 1
+        if owner <= 0 or index >= columns.entities:
+            continue
+        lowered = path.casefold()
+        if "intent_history" not in lowered:
+            continue
+        if lowered.endswith("intent_history.length"):
+            owners.setdefault(index, {})["length"] = float(
+                _extension_number(dtype, value, None) or 0.0)
+            continue
+        if lowered.endswith("intent_history.attack_count"):
+            owners.setdefault(index, {})["attacks"] = float(
+                _extension_number(dtype, value, None) or 0.0)
+            continue
+        match = _EXTENSION_SLOT.search(lowered)
+        if match is not None:
+            slot, field = int(match.group(1)), match.group(2)
+            if 0 <= slot < 4:
+                key = f"slot{slot}_{field}"
+                owners.setdefault(index, {})[key] = float(
+                    _extension_number(dtype, value, None) or 0.0)
+            continue
+        # Older rows may carry the raw rendered history only.  Its publication
+        # order was canonicalised away, but length/attack count remain public.
+        if lowered.endswith("intent_history[].type"):
+            text_value = _text
+            raw.setdefault(index, []).append(
+                text_value.casefold() if isinstance(text_value, str) else "")
+    for index, features in owners.items():
+        mask = columns.number_mask[index]
+        numbers = columns.numbers[index]
+        for name, feature in (("length", ENTITY_INTENT_HISTORY_LENGTH_INDEX),
+                              ("attacks", ENTITY_INTENT_HISTORY_ATTACKS_INDEX)):
+            if name in features:
+                mask[feature] = NUM_PRESENT
+                numbers[feature] = features[name]
+        for slot in range(4):
+            kind = features.get(f"slot{slot}_kind")
+            signature = features.get(f"slot{slot}_signature")
+            if kind is not None:
+                feature = ENTITY_INTENT_HISTORY_SLOT_KIND_INDEX + slot
+                mask[feature] = NUM_PRESENT
+                numbers[feature] = kind
+            if signature is not None:
+                feature = ENTITY_INTENT_HISTORY_SLOT_SIGNATURE_INDEX + slot
+                mask[feature] = NUM_PRESENT
+                numbers[feature] = signature
+    for index, kinds in raw.items():
+        mask = columns.number_mask[index]
+        if int(mask[ENTITY_INTENT_HISTORY_LENGTH_INDEX]) == NUM_NA:
+            mask[ENTITY_INTENT_HISTORY_LENGTH_INDEX] = NUM_PRESENT
+            columns.numbers[index, ENTITY_INTENT_HISTORY_LENGTH_INDEX] = float(
+                len(kinds))
+            mask[ENTITY_INTENT_HISTORY_ATTACKS_INDEX] = NUM_PRESENT
+            columns.numbers[index, ENTITY_INTENT_HISTORY_ATTACKS_INDEX] = float(
+                sum(kind == "attack" for kind in kinds))
+
+
 class _RowColumns:
     """Per-row dense columns before they are scattered into the batch."""
 
@@ -711,10 +1004,13 @@ class _RowColumns:
 
 
 def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
-                 max_text_tokens: int) -> _RowColumns:
+                 max_text_tokens: int, vocabulary: Any | None = None) -> _RowColumns:
     """Project one typed row into dense columns (no batch padding yet)."""
     count = row.entities.count
     columns = _RowColumns(count)
+    extensions = _extension_entries(row, vocabulary)
+    _apply_context_facts(columns, extensions)
+    _apply_intent_history(columns, extensions)
     kind = np.asarray(row.entities.entity_kind, dtype=np.int64)
     _check_entity_refs("entities.entity_kind", kind, config.num_kinds)
     columns.kind[:] = kind
@@ -822,7 +1118,9 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
     if int(row.scene.count):
         columns.global_mask[GLOBAL_SCENE_FAMILY_INDEX] = NUM_PRESENT
         columns.global_numbers[GLOBAL_SCENE_FAMILY_INDEX] = float(row.scene.family[0])
-    columns.bosses = int(row.run_bosses.count)
+    # The act's Boss roster (`row.run_bosses`) is *not* cleared progress; only
+    # confirmed cumulative public witnesses feed the outcome mask.
+    columns.bosses = _confirmed_bosses(extensions)
     if columns.floor < 0:
         raise BridgeError("bridge_floor", "public floor cannot be negative")
     if columns.ascension not in BOSS_TOTALS:
@@ -951,6 +1249,10 @@ def _extract_actions(row: P1v3Row, config: Rl6ModelConfig,
         preview_action = np.asarray(previews.action_idx, dtype=np.int64)
         if int(preview_action.min()) < 0 or int(preview_action.max()) >= count:
             raise BridgeError("bridge_previews", "preview action index outside the catalog")
+        preview_target = np.asarray(previews.target_entity_idx, dtype=np.int64)
+        targeted = preview_target != wire.NONE_ENTITY
+        _check_entity_refs("previews.target_entity_idx",
+                           preview_target[targeted], columns.entities)
         for feature, state_column, value_column in (
                 (6, "damage_state", "damage"), (7, "block_state", "block")):
             masks, totals = _preview_totals(
@@ -959,6 +1261,75 @@ def _extract_actions(row: P1v3Row, config: Rl6ModelConfig,
                 preview_action, count)
             columns.action_number_mask[:, feature] = masks
             columns.action_numbers[:, feature] = totals
+        # Per-action distribution facts: distinct target count, max/min and
+        # sum-of-squares, so [6, 2] and [4, 4] are not the same model input.
+        pair = np.stack((preview_action[targeted], preview_target[targeted]), axis=1)
+        distinct = (np.unique(pair, axis=0) if pair.size
+                    else np.zeros((0, 2), dtype=np.int64))
+        distinct_count = np.bincount(distinct[:, 0], minlength=count) if distinct.size \
+            else np.zeros(count, dtype=np.int64)
+        has_preview = preview_count > 0
+        columns.action_number_mask[has_preview, ACTION_PREVIEW_TARGET_COUNT_INDEX] = \
+            NUM_PRESENT
+        columns.action_numbers[has_preview, ACTION_PREVIEW_TARGET_COUNT_INDEX] = \
+            distinct_count[has_preview]
+        damage_state = _tri_state(previews, "damage_state")
+        damage = np.asarray(previews.damage, dtype=np.float32)
+        block_state = _tri_state(previews, "block_state")
+        block = np.asarray(previews.block, dtype=np.float32)
+        for feature, state, values, kind in (
+                (ACTION_PREVIEW_DAMAGE_MAX_INDEX, damage_state, damage, "max"),
+                (ACTION_PREVIEW_DAMAGE_MIN_INDEX, damage_state, damage, "min"),
+                (ACTION_PREVIEW_DAMAGE_SUMSQ_INDEX, damage_state, damage, "sumsq"),
+                (ACTION_PREVIEW_BLOCK_MAX_INDEX, block_state, block, "max"),
+                (ACTION_PREVIEW_BLOCK_MIN_INDEX, block_state, block, "min")):
+            if kind == "sumsq":
+                masks, result = _preview_sumsq(state, values, preview_action, count)
+            else:
+                masks, result = _preview_extreme(
+                    state, values, preview_action, count, maximum=kind == "max")
+            columns.action_number_mask[:, feature] = masks
+            columns.action_numbers[:, feature] = result
+        # A deterministic digest of every public preview fact for the action.
+        # It makes a changed target distribution distinguishable even when count,
+        # total, max/min and sum-of-squares happen to collide.
+        signature_rows: dict[int, list[bytes]] = {}
+        preview_flags = np.asarray(previews.flags, dtype=np.int64)
+        for row_index in range(previews.count):
+            action_row = int(preview_action[row_index])
+            signature_rows.setdefault(action_row, []).append(struct.pack(
+                "<ii di d i",
+                int(preview_target[row_index]), int(damage_state[row_index]),
+                float(damage[row_index]), int(block_state[row_index]),
+                float(block[row_index]), int(preview_flags[row_index])))
+        for action_row, items in signature_rows.items():
+            columns.action_number_mask[
+                action_row, ACTION_PREVIEW_SIGNATURE_INDEX] = NUM_PRESENT
+            columns.action_numbers[action_row, ACTION_PREVIEW_SIGNATURE_INDEX] = float(
+                int.from_bytes(hashlib.sha256(b"|".join(sorted(items))).digest()[:3],
+                               "big"))
+        # Per preview target entity: the summed incoming preview damage/block.
+        # A missing leaf keeps MISSING and contributes no fake zero.
+        target_index = preview_target[targeted]
+        for feature, state, values in (
+                (ENTITY_PREVIEW_DAMAGE_INDEX, damage_state, damage),
+                (ENTITY_PREVIEW_BLOCK_INDEX, block_state, block)):
+            if target_index.size == 0:
+                continue
+            state_rows = state[targeted]
+            value_rows = state_rows == int(TriState.VALUE)
+            value_counts = np.bincount(
+                target_index[value_rows], minlength=columns.entities)
+            missing = np.bincount(
+                target_index[state_rows == int(TriState.MISSING)],
+                minlength=columns.entities) > 0
+            present = value_counts > 0
+            sums = np.bincount(target_index[value_rows],
+                               weights=values[targeted][value_rows].astype(np.float64),
+                               minlength=columns.entities).astype(np.float32)
+            columns.number_mask[present, feature] = NUM_PRESENT
+            columns.number_mask[missing & ~present, feature] = NUM_MISSING
+            columns.numbers[present, feature] = sums[present]
         # The counts are also visible as features, including when no preview exists.
         columns.action_number_mask[:, 1] = NUM_PRESENT
         columns.action_numbers[:, 1] = preview_count
@@ -1005,7 +1376,10 @@ def wire_rows_to_gpu_batch(
     batch frame, a :class:`ColumnarWirePage`, or an iterable of those.  Every row
     is padded to the smallest common scene/action bucket (``BucketSpec``) that
     fits the whole call; a long-tail row uses its exact length, never a
-    truncated one.  The conversion is a pure function of the wire bytes.
+    truncated one.  The conversion is a pure function of the wire bytes.  Every
+    range/shape assertion runs here on the host tensors via
+    ``validate_batch_host`` before the optional device move, so the model's
+    ``validate=False`` forward path stays free of GPU->host synchronisation.
     """
     model_config = config or Rl6ModelConfig()
     if not isinstance(model_config, Rl6ModelConfig):
@@ -1017,11 +1391,17 @@ def wire_rows_to_gpu_batch(
         raise BridgeError("bridge_text_budget", "max_text_tokens must be positive")
     if model_config.text_vocab_size <= TEXT_SEPARATOR_ID:
         raise BridgeError("bridge_text_vocab", "text_vocab_size cannot hold byte tokens")
+    if (model_config.num_numeric_features != len(ENTITY_NUMERIC_FEATURES)
+            or model_config.num_global_features != len(GLOBAL_NUMERIC_FEATURES)
+            or model_config.num_action_numeric_features != len(ACTION_NUMERIC_FEATURES)):
+        raise BridgeError("bridge_feature_width_mismatch",
+                          "config numeric feature widths do not match the dense layout")
     decoded = _normalise_rows(rows, vocabulary=vocabulary,
                               verify_digests=verify_digests)
     if not decoded:
         raise BridgeError("bridge_empty", "at least one row is required")
-    columns = [_extract_row(row, model_config, max_text_tokens=max_text_tokens)
+    columns = [_extract_row(row, model_config, max_text_tokens=max_text_tokens,
+                            vocabulary=vocabulary)
                for row in decoded]
     batch = len(columns)
     scene_len = max(spec.scene_bucket(max(1, column.entities)) for column in columns)
@@ -1116,6 +1496,10 @@ def wire_rows_to_gpu_batch(
         bosses_cleared=torch.from_numpy(bosses),
         ascension=torch.from_numpy(ascension),
     )
+    # Admission boundary: every range/shape assertion runs here on the CPU
+    # tensors, before the batch can reach a CUDA graph capture.  The model's
+    # forward hot path deliberately contains no host synchronisation.
+    validate_batch_host(batch_value, model_config)
     if validate:
         batch_value.validate(model_config)
     return batch_value if device == "cpu" else batch_value.to(device)

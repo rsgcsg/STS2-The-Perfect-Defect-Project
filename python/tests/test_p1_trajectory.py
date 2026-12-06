@@ -132,6 +132,35 @@ def test_boss_clearance_requires_public_completion_witness_and_deduplicates():
     assert boss_clearance([observation(0, 1), observation(1, 3)])["count"] is None
 
 
+def test_boss_clearance_counts_two_same_act_bosses_by_act_and_boss_id():
+    from stpd.p1.trajectory import boss_clearance
+
+    def observation(index, act, boss_id=None, second=False):
+        surface = {"is_boss": True}
+        if boss_id is not None:
+            surface["boss_id"] = boss_id
+        surface["is_second_boss"] = second
+        return {"index": index, "observation": {
+            "run": {"content": {"act": act, "floor": 49}},
+            "scene": {"native_kind": "reward_completion",
+                      "content": {"surface": surface}}}}
+
+    first = observation(0, 3, "AWAKENED_ONE")
+    second = observation(1, 3, "DOUBLE_BOSS", second=True)
+    duplicate = observation(2, 3, "DOUBLE_BOSS", second=True)
+    summary = boss_clearance([first, second, duplicate])
+    assert summary["count"] == 2
+    assert summary["cleared_acts"] == [3]
+    assert [witness["boss_id"] for witness in summary["witnesses"]] == [
+        "AWAKENED_ONE", "DOUBLE_BOSS"]
+    assert all(witness["kind"] == "completed_boss_reward"
+               for witness in summary["witnesses"])
+    # Different acts still accumulate.
+    assert boss_clearance([
+        observation(0, 1, "HEXAGHOST"), observation(1, 2, "CHAMP"),
+        first, second])["count"] == 4
+
+
 def test_historical_v1_remains_readable_without_rewriting_missing_boss_fields():
     from stpd.p1.trajectory import LEGACY_SCHEMA
 

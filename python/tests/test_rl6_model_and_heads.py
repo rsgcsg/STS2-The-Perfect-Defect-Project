@@ -35,6 +35,7 @@ from stpd.rl.rl6_heads import (
     outcome_reward_table,
     verify_reward_parity,
 )
+from stpd.rl.rl6_trainer import Rl6TrainConfig
 
 
 def tiny_config(**overrides):
@@ -129,8 +130,8 @@ def test_mfast_presets_are_the_two_head_to_head_candidates():
 
 
 def test_parameter_counts_are_exact_and_analytical():
-    pinned = ((Rl6ModelConfig.mfast_256(), 11_819_831),
-              (Rl6ModelConfig.mfast_192(), 8_001_591))
+    pinned = ((Rl6ModelConfig.mfast_256(), 11_845_431),
+              (Rl6ModelConfig.mfast_192(), 8_020_791))
     for config, expected in pinned:
         model = Rl6MFast(config)
         actual = sum(parameter.numel() for parameter in model.parameters())
@@ -514,6 +515,30 @@ def test_model_masks_illegal_outcome_classes_for_each_ascension():
     assert torch.isneginf(output.scores[1, -1])
 
 
+def test_cooling_v21_keeps_head_lr_unscaled_from_step_zero():
+    """MINOR: the actor-only warm-up/decay must never scale the head group."""
+    config = Rl6TrainConfig(
+        learning_rate=3.0e-4, head_lr=1.0e-3, warmup_steps=10,
+        decay_mode="steps", decay_steps=100, decay_start_fraction=0.5,
+        decay_min_ratio=0.1)
+    actor_zero, head_zero = config.learning_rates(0)
+    assert actor_zero == pytest.approx(config.learning_rate / 10)
+    assert head_zero == pytest.approx(config.head_lr)
+
+    model = Rl6MFast(tiny_config())
+    optimizer = torch.optim.AdamW(model.parameter_groups(3e-4, 1e-3))
+    config.apply_learning_rates(optimizer, 0)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(actor_zero)
+    assert optimizer.param_groups[1]["lr"] == pytest.approx(config.head_lr)
+    actor_late, head_late = config.learning_rates(80)
+    assert actor_late < config.learning_rate
+    assert head_late == pytest.approx(config.head_lr)
+
+    warmed = Rl6TrainConfig(warmup_steps=10, warmup_head=True)
+    assert warmed.learning_rates(0)[1] == pytest.approx(warmed.head_lr / 10)
+    assert warmed.learning_rates(9)[1] == pytest.approx(warmed.head_lr)
+
+
 def test_parameter_groups_split_and_gradient_flow():
     torch.manual_seed(43)
     config = tiny_config()
@@ -566,6 +591,39 @@ def test_batch_contract_rejects_bad_shapes_codes_and_indices():
     bad.ascension[0] = 11
     with pytest.raises(ValueError, match="ascension"):
         bad.validate(config)
+
+
+def test_forward_validate_false_has_zero_host_syncs(monkeypatch):
+    """BLOCKER: the CUDA-graph forward path never calls bool(tensor)/.item()."""
+    torch.manual_seed(30)
+    config = tiny_config()
+    model = Rl6MFast(config).eval()
+    batch = tiny_batch(config)
+    calls: list[tuple[str, tuple[int, ...]]] = []
+
+    def spy_bool(tensor):
+        calls.append(("bool", tuple(tensor.shape)))
+        raise AssertionError("GPU->host sync via bool(tensor) in forward")
+
+    def spy_item(tensor):
+        calls.append(("item", tuple(tensor.shape)))
+        raise AssertionError("GPU->host sync via tensor.item() in forward")
+
+    monkeypatch.setattr(torch.Tensor, "__bool__", spy_bool)
+    monkeypatch.setattr(torch.Tensor, "item", spy_item)
+    with torch.no_grad():
+        output = model(batch, validate=False)
+        runner = CudaGraphBucketRunner(model)
+        replayed = runner.run(batch, validate=False)
+    assert calls == []
+    assert torch.equal(output.scores, replayed.scores)
+    monkeypatch.undo()
+    # The admission-boundary validator still rejects a bad host batch.
+    from stpd.p1.rl6_model import validate_batch_host
+    broken = copy.deepcopy(batch)
+    broken.entity_kind[0, 0] = config.num_kinds
+    with pytest.raises(ValueError, match="entity_kind_out_of_range"):
+        validate_batch_host(broken, config)
 
 
 def test_lambda_targets_stay_exact_over_the_discrete_table():

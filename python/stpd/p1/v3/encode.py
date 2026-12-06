@@ -50,10 +50,33 @@ _IDENTIFIER = re.compile(r"[A-Za-z0-9_]+")
 _INDEX = re.compile(r"\[\d+\]")
 _PRIVATE_ROOT_KEYS = frozenset({"schema", "profile", "revision", "envelope"})
 _PRIVATE_KEYS = frozenset({
-    "envelope", "source_snapshot_id", "native_handle", "session_id", "timeline_id",
+    "envelope", "source_snapshot_id", "native_handle", "native_ref", "native_id",
+    "native_object_id", "session_id", "timeline_id",
     "run_id", "rng", "rng_state", "random_state", "seed", "hidden", "hidden_state",
     "private", "cache_key", "source_content_id", "snapshot_id", "source_event_id",
+    # Future enemy move identity / queued transitions: the rendered intent is the
+    # public fact; the native move id and its sequence are hidden.
+    "move", "move_id", "move_index", "move_sequence", "move_history", "move_state",
+    "next_move", "next_move_id", "next_move_index", "queued_move", "queued_move_id",
+    # Hidden per-relic cumulative bookkeeping (the public fact is the displayed
+    # counter in the typed relic table).
+    "relic_totals", "relic_total", "relic_total_count", "relic_counts",
+    "cumulative_relics", "cumulative_relic_count", "lifetime_relics",
+    "lifetime_relic_count", "private_relic_total",
+    # Hidden draw/deck order and shuffles: the wire canonicalises a draw/deck
+    # multiset, so a native ordering hint is never a public input.
+    "draw_order", "draw_index", "draw_sequence", "deck_order", "deck_index",
+    "deck_sequence", "shuffle_order", "shuffle_seed", "hidden_draw_order",
+    # Hidden HP (display HP is the public fact).
+    "hidden_hp", "private_hp", "true_hp", "exact_hp", "internal_hp", "hp_hidden",
+    "total_counter", "cumulative_counter", "lifetime_counter",
 })
+_PRIVATE_SUFFIXES = (
+    "_move_id", "_move_index", "_move_sequence", "_move_history",
+    "_draw_order", "_draw_index", "_deck_order", "_deck_index",
+    "_shuffle_order", "_rng", "_rng_state", "_random_state", "_seed",
+    "_hidden_hp", "_private_hp", "_true_hp", "_exact_hp",
+)
 _REFERENCE_KEYS = frozenset({
     "subject", "target", "owner", "owner_entity_id", "target_entity_id", "targets",
     "target_ids", "target_entity_ids", "use_target_entity_ids", "to", "from",
@@ -79,6 +102,25 @@ _VIEW_PRIORITY = {
     ViewRole.PLAYABLE: 75,
 }
 _DEFAULT_PRIORITY = 40
+_INTENT_HISTORY_PATH = "$.scene.content.context.enemies[].intent_history"
+_INTENT_KIND_CODES = {
+    "none": 0, "attack": 1, "defend": 2, "buff": 3, "debuff": 4, "unknown": 5,
+}
+# Facts the dense GPU bridge reads back by extension path.  Keeping their path
+# text (even when a vocabulary registers a field id) makes the projection work
+# for raw wire bytes without a live vocabulary object.
+_BRIDGE_PUBLIC_FACT_LEAVES = frozenset({
+    "cards_played_this_turn", "attacks_played_this_turn",
+    "skills_played_this_turn", "powers_played_this_turn",
+    "turn_number", "times_used", "is_used_up",
+})
+
+
+def _intent_kind_code(intent: Mapping[str, Any]) -> int:
+    name = intent.get("type") or intent.get("kind")
+    return _INTENT_KIND_CODES.get(name.casefold() if isinstance(name, str) else "", 5)
+
+
 _KIND_RANK = {
     int(EntityKind.REFERENCE_ONLY): 0,
     int(EntityKind.UNKNOWN): 0,
@@ -138,6 +180,53 @@ def _canonical_json(value: Any) -> bytes:
                       allow_nan=False).encode()
 
 
+def is_private_key(key: object) -> bool:
+    """True for hidden/native bookkeeping keys that must never reach the wire.
+
+    This is the public semantic boundary: ``move_id``, hidden draw order, RNG /
+    seed material, hidden HP and private cumulative relic totals are dropped from
+    discovery, typed extraction, coverage and text.  Unknown *public* future keys
+    deliberately stay eligible for a versioned extension.
+    """
+    if not isinstance(key, str):
+        return False
+    if key in _PRIVATE_KEYS or key.startswith("_"):
+        return True
+    lowered = key.casefold()
+    if any(token in lowered for token in ("hidden", "private", "secret")):
+        return True
+    if lowered.startswith(("lifetime_", "cumulative_")):
+        return True
+    if lowered.endswith(_PRIVATE_SUFFIXES):
+        return True
+    if lowered.endswith(("moveid", "moveindex", "movehistory", "draworder",
+                         "deckorder", "rngstate", "randomstate", "exacthp",
+                         "truehp", "hiddenhp")):
+        return True
+    if lowered.startswith(("lifetimerelic", "cumulativerelic")):
+        return True
+    if lowered.startswith(("rng_", "seed_", "random_")):
+        return True
+    if "relic" in lowered and any(token in lowered for token in
+                                  ("total", "cumulative", "lifetime")):
+        return True
+    if "draw" in lowered and any(token in lowered for token in
+                                 ("order", "shuffle", "sequence")):
+        return True
+    return bool("hp" in lowered and any(token in lowered for token in
+                                         ("exact", "true", "internal")))
+
+
+def _strip_private(value: Any) -> Any:
+    """Recursively drop private keys (including transport aliases) from text."""
+    if isinstance(value, dict):
+        return {key: _strip_private(item) for key, item in value.items()
+                if not is_private_key(key) and key != "entity_id"}
+    if isinstance(value, list):
+        return [_strip_private(item) for item in value]
+    return value
+
+
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
@@ -185,6 +274,84 @@ def _tri_int(record: Mapping[str, Any], key: str, *, low: int = -32768,
     if state != int(TriState.VALUE):
         return state, 0
     return state, _bounded_int(value, low, high, key)
+
+
+def _boss_witness_key(value: object) -> tuple[int, str] | None:
+    """Canonical public witness identity: ``(act, boss_id)``.
+
+    The act is required because every act has its own Boss roster; the boss id
+    separates two Bosses in the same act (A10 DoubleBoss).  A missing boss id is
+    the act-advance witness and is keyed by the empty string, never by the act
+    alone, so a completed reward can add the second Boss of the same act.
+    """
+    if isinstance(value, str):
+        act_text, _, boss_id = value.partition(":")
+        if not act_text.isdigit():
+            return None
+        return int(act_text), boss_id
+    if not isinstance(value, Mapping):
+        return None
+    act = value.get("act")
+    if isinstance(act, str):
+        match = re.match(r"\d+", act)
+        act = int(match.group(0)) if match else None
+    if type(act) is not int:
+        return None
+    boss_id = (value.get("boss_id") or value.get("definition_id")
+               or value.get("id") or value.get("boss"))
+    if not isinstance(boss_id, str):
+        boss_id = ""
+    return act, boss_id
+
+
+def _boss_clearance_witnesses(clearance: Mapping[str, Any]) -> list[object]:
+    for key in ("witnesses", "cleared_bosses", "cleared", "bosses"):
+        value = clearance.get(key)
+        if isinstance(value, list):
+            return value
+    cleared_acts = clearance.get("cleared_acts")
+    if isinstance(cleared_acts, list):
+        # Legacy per-act witnesses.  They cannot represent a second Boss in the
+        # same act, but a missing count still gets the confirmed act count.
+        return [{"act": act} for act in cleared_acts]
+    return []
+
+
+def _confirmed_boss_count(clearance: object, scalar: object) -> int:
+    """Return the confirmed cumulative Boss count after ``(act, boss_id)`` dedupe."""
+    declared: int | None = None
+    witnesses: list[object] = []
+    if isinstance(clearance, Mapping):
+        value = clearance.get("count")
+        if value is not None:
+            if type(value) is not int or value < 0:
+                raise EncodeError("invalid_boss_clearance_count", repr(value))
+            declared = value
+        witnesses = _boss_clearance_witnesses(clearance)
+    elif isinstance(clearance, (list, tuple)):
+        witnesses = list(clearance)
+    elif clearance is not None:
+        raise EncodeError("invalid_boss_clearance", "boss_clearance must be an object")
+    deduped: set[tuple[int, str]] = set()
+    for witness in witnesses:
+        key = _boss_witness_key(witness)
+        if key is None:
+            raise EncodeError("invalid_boss_witness", repr(witness))
+        deduped.add(key)
+    if scalar is not None:
+        if type(scalar) is not int or scalar < 0:
+            raise EncodeError("invalid_bosses_cleared", repr(scalar))
+        if declared is not None and declared != scalar:
+            raise EncodeError("boss_clearance_count_mismatch",
+                              f"declared {declared} != scalar {scalar}")
+        if declared is None:
+            declared = scalar
+    if declared is not None and witnesses and declared != len(deduped):
+        raise EncodeError("boss_clearance_witness_count_mismatch",
+                          f"count {declared} != {len(deduped)} deduped witnesses")
+    if declared is None and witnesses:
+        declared = len(deduped)
+    return 0 if declared is None else declared
 
 
 def _flag(value: object) -> bool:
@@ -454,6 +621,7 @@ class _Encoder:
         self.map_edges: list[dict[str, Any]] = []
         self.run_row: dict[str, Any] | None = None
         self.run_bosses: list[dict[str, Any]] = []
+        self._intent_history_owners: set[str] = set()
         self.player_row: dict[str, Any] | None = None
         self.enemies: list[dict[str, Any]] = []
         self.statuses: list[dict[str, Any]] = []
@@ -483,6 +651,10 @@ class _Encoder:
                     draft.kind = hint
                 self.owner_by_id[id(value)] = alias
             for key, item in value.items():
+                if path == "$" and key in _PRIVATE_ROOT_KEYS:
+                    continue
+                if is_private_key(key):
+                    continue
                 if isinstance(item, str) and (key in _REFERENCE_KEYS
                                               or key.endswith("_entity_id")):
                     self.aliases.add(item)
@@ -548,7 +720,7 @@ class _Encoder:
         records = sorted(draft.records or [], key=lambda item: item[0])
         for _, record in records:
             for key, value in record.items():
-                if key == "entity_id":
+                if key == "entity_id" or is_private_key(key):
                     continue
                 merged[key] = copy.deepcopy(value)
         return merged
@@ -809,6 +981,28 @@ class _Encoder:
                             ("act_name", "run.name_ref")):
             if key in content:
                 self.ledger.encode(f"$.run.content.{key}", target)
+        # The act's Boss roster is *not* a clearance record: it lists the Bosses
+        # that may appear this act.  Confirmed cumulative progress comes only
+        # from explicit public witnesses (or an explicit confirmed scalar).
+        clearance = content.get("boss_clearance")
+        scalar = content.get("bosses_cleared")
+        if clearance is None:
+            # A scene-level common context may carry the same public run facts.
+            context_run = _as_dict(_as_dict(self.obs.get("scene")).get("content"))
+            context_run = _as_dict(context_run.get("context")).get("run")
+            if isinstance(context_run, Mapping):
+                clearance = context_run.get("boss_clearance")
+                if scalar is None:
+                    scalar = context_run.get("bosses_cleared")
+        declared = (clearance.get("count") if isinstance(clearance, Mapping) else None)
+        count = _confirmed_boss_count(clearance, scalar)
+        if (count or declared is not None or scalar is not None
+                or isinstance(clearance, (Mapping, list, tuple))) and declared is None:
+            # Canonical derived fact: a count witness that the GPU bridge can
+            # read by path text even when the producer omitted an explicit
+            # count leaf.
+            self._add_contract_extension(
+                None, "$.run.content.boss_clearance.count", count)
         for boss in _as_list(content.get("bosses")):
             if not isinstance(boss, dict):
                 continue
@@ -1248,18 +1442,53 @@ class _Encoder:
             self.ledger.encode(f"{base}.preview_options[].before", "views.entity_idx")
             self.ledger.encode(f"{base}.preview_options[].after", "targets.target_entity_idx")
 
+    def _intent_history_features(self, alias: object, history: object) -> None:
+        """Derive bounded per-enemy intent-history summary/slot facts.
+
+        The history entries are rendered public intents (no native move id).  A
+        deterministic digest of each entry keeps a label-only change visible to
+        the model while the slot order preserves publication order.
+        """
+        if not isinstance(alias, str) or alias not in self.drafts:
+            return
+        if alias in self._intent_history_owners:
+            return
+        entries = [entry for entry in _as_list(history) if isinstance(entry, Mapping)]
+        if not entries:
+            return
+        self._intent_history_owners.add(alias)
+        recent = entries[-4:]
+        for index, intent in enumerate(recent):
+            signature = int.from_bytes(
+                hashlib.sha256(_canonical_json(_strip_private(intent))).digest()[:3],
+                "big")
+            self._add_contract_extension(
+                alias, f"{_INTENT_HISTORY_PATH}.slot{index}.kind",
+                _intent_kind_code(intent))
+            self._add_contract_extension(
+                alias, f"{_INTENT_HISTORY_PATH}.slot{index}.signature", signature)
+        self._add_contract_extension(alias, f"{_INTENT_HISTORY_PATH}.length", len(entries))
+        self._add_contract_extension(
+            alias, f"{_INTENT_HISTORY_PATH}.attack_count",
+            sum(1 for intent in entries if _intent_kind_code(intent) == 1))
+
     def _extract_combat(self, content: Mapping[str, Any], path: str) -> None:
         if id(content) in self._combat_paths:
             return
         self._combat_paths.add(id(content))
         surface = _as_dict(content.get("surface"))
         player = _as_dict(content.get("player"))
+        context = _as_dict(content.get("context"))
         enemies = _as_list(content.get("enemies")) or _as_list(surface.get("enemies"))
         orbs = _as_list(content.get("orbs")) or _as_list(surface.get("orbs"))
         companions = _as_list(content.get("companions")) or _as_list(surface.get("companions"))
         if not player and not enemies and not orbs and not companions and \
                 not any(key in content for key in ("round", "round_number", "turn",
                                                    "turn_number", "energy", "stars")):
+            for enemy in _as_list(context.get("enemies")):
+                if isinstance(enemy, dict):
+                    self._intent_history_features(enemy.get("entity_id"),
+                                                  enemy.get("intent_history"))
             return
         player_alias: str | None = None
         if player:
@@ -1317,6 +1546,7 @@ class _Encoder:
                 "name": enemy.get("name"),
                 "text": _enemy_text(enemy, intent),
             })
+            self._intent_history_features(draft.alias, enemy.get("intent_history"))
             base = f"{path}.enemies[]"
             for key, target in (("definition_id", "enemies.def_id"), ("hp", "enemies.hp"),
                                 ("max_hp", "enemies.max_hp"), ("block", "enemies.block"),
@@ -1335,6 +1565,11 @@ class _Encoder:
                     self.ledger.encode(f"{base}.intent.{key}", target)
             self._extract_statuses(draft.alias, enemy.get("statuses"),
                                    f"{base}.statuses")
+        for enemy in _as_list(context.get("enemies")):
+            if not isinstance(enemy, dict):
+                continue
+            self._intent_history_features(enemy.get("entity_id"),
+                                          enemy.get("intent_history"))
         for orb in orbs:
             if not isinstance(orb, dict):
                 continue
@@ -1413,6 +1648,9 @@ class _Encoder:
                 key_path = field_path(path, key)
                 if key == "choice_id":
                     self.ledger.drop(key_path, "binding_only")
+                    continue
+                if is_private_key(key):
+                    self._drop_tree(value, key_path, "hidden_private_state")
                     continue
                 if key == "kind":
                     self.ledger.encode(key_path, "actions.kind_id")
@@ -2012,7 +2250,7 @@ class _Encoder:
                 if key == "entity_id":
                     self._drop_tree(item, child, "transport_alias")
                     continue
-                if key in _PRIVATE_KEYS or key.startswith("_"):
+                if is_private_key(key):
                     self._drop_tree(item, child, "hidden_private_state")
                     continue
                 self._walk_coverage(item, child, owner)
@@ -2042,9 +2280,7 @@ class _Encoder:
                 return
         self._add_extension(owner, canonical, value)
 
-    def _add_extension(self, owner: str | None, path: str, value: Any) -> None:
-        field_id = self.vocab.field_id(path)
-        field_ref = 0 if field_id else self.texts.add(path)
+    def _extension_payload(self, path: str, value: Any) -> tuple[int, int, int]:
         dtype: int
         payload = 0
         text_ref = 0
@@ -2074,7 +2310,29 @@ class _Encoder:
             dtype = int(ExtensionDType.EMPTY)
         else:
             dtype = int(ExtensionDType.EMPTY)
+        return dtype, payload, text_ref
+
+    def _add_extension(self, owner: str | None, path: str, value: Any) -> None:
+        leaf = path.rsplit(".", 1)[-1]
+        if (leaf in _BRIDGE_PUBLIC_FACT_LEAVES or "intent_history" in path
+                or "boss_clearance" in path or leaf == "bosses_cleared"):
+            self._add_contract_extension(owner, path, value)
+            return
+        field_id = self.vocab.field_id(path)
+        field_ref = 0 if field_id else self.texts.add(path)
+        dtype, payload, text_ref = self._extension_payload(path, value)
         self.extensions.append(_Extension(owner, field_id, field_ref, dtype, payload, text_ref))
+        self.ledger.encode(path, "extensions")
+
+    def _add_contract_extension(self, owner: str | None, path: str, value: Any) -> None:
+        """A derived public contract fact that the GPU bridge reads by path text.
+
+        ``field_ref`` is always the literal path (never a registered field id), so
+        the assembler can recognise the fact without a live vocabulary object.
+        """
+        dtype, payload, text_ref = self._extension_payload(path, value)
+        self.extensions.append(
+            _Extension(owner, 0, self.texts.add(path), dtype, payload, text_ref))
         self.ledger.encode(path, "extensions")
 
     def _assert_catalog_covered(self) -> None:
@@ -2353,8 +2611,7 @@ def _public_view(value: Any, aliases: set[str]) -> Any:
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
-            if key in _PRIVATE_KEYS or key.startswith("_") or key == "choice_id" \
-                    or key == "entity_id":
+            if is_private_key(key) or key == "choice_id" or key == "entity_id":
                 continue
             if key in {"schema", "profile", "revision", "envelope"}:
                 continue
@@ -2368,7 +2625,8 @@ def _public_view(value: Any, aliases: set[str]) -> Any:
 
 
 def _dynamic_text(values: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in values.items() if value not in (None, "", [], {})}
+    return {key: _strip_private(value) for key, value in values.items()
+            if value not in (None, "", [], {})}
 
 
 def _player_text(content: Mapping[str, Any]) -> dict[str, Any]:
@@ -2388,7 +2646,7 @@ def _potion_text(potion: Mapping[str, Any]) -> dict[str, Any]:
 
 def _run_text(content: Mapping[str, Any]) -> dict[str, Any]:
     return _dynamic_text({"act_name": content.get("act_name"),
-                          "modifiers": content.get("modifiers")})
+                          "modifiers": _strip_private(content.get("modifiers"))})
 
 
 def _node_text(node: Mapping[str, Any]) -> dict[str, Any]:
@@ -2466,7 +2724,7 @@ def _merge_text(text: Mapping[str, Any], record: Mapping[str, Any]) -> dict[str,
 
 
 def _scene_text(content: Mapping[str, Any]) -> dict[str, Any]:
-    return _dynamic_text({"context": content.get("context"),
+    return _dynamic_text({"context": _strip_private(content.get("context")),
                           "kind": _as_dict(content.get("surface")).get("kind")})
 
 
@@ -2509,5 +2767,6 @@ __all__ = [
     "encode_batch",
     "encode_observation",
     "field_path",
+    "is_private_key",
     "leaf_paths",
 ]
