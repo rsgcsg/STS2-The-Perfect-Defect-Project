@@ -681,7 +681,11 @@ class Rl6MFast(nn.Module):
         scores = scores.masked_fill(~batch.action_valid, -torch.inf)
         logits, hp = self.outcome_hp(hidden, scene_valid, pooled, value_config)
         ascension, floor, bosses = self._progress(batch, batch_size, device)
-        legal = legal_outcome_mask_batch(ascension, floor, bosses, device=device)
+        legal = legal_outcome_mask_batch(
+            ascension, floor, bosses, device=device,
+            class_floors=self.outcome_hp._outcome_floor,
+            class_witnesses=self.outcome_hp._outcome_clears,
+            boss_totals=self.outcome_hp._outcome_boss_totals)
         logits = logits.masked_fill(~legal, -torch.inf)
         if scores.shape != (batch_size, actions) or logits.shape != (
                 batch_size, cfg.outcome_classes) or hp.shape != (batch_size,):

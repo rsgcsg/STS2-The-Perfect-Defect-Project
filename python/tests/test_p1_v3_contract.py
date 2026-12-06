@@ -742,6 +742,148 @@ def test_private_move_id_relic_totals_hidden_draw_and_hp_never_enter_the_wire():
     assert "hidden_private_state" in reasons
 
 
+def test_private_boundary_is_case_insensitive_for_relics_and_extension_paths():
+    """BLOCKER: RNG/Seed/MoveId, extension path records and relic counters stay hidden."""
+    observation = combat_observation()
+    vocabulary = combat_vocabulary()
+    base = encode_observation(observation, vocabulary=vocabulary)
+
+    def assert_identical(changed):
+        encoded = encode_observation(changed, vocabulary=vocabulary)
+        assert encoded.wire == base.wire
+        return encoded
+
+    hidden_values = (
+        ("RNG", 17),
+        ("Seed", 23),
+        ("MoveId", "PRIVATE-CAMEL-MOVE-ID"),
+        ("move_id", "PRIVATE-SNAKE-MOVE-ID"),
+        ("hidden_hp", "PRIVATE-HIDDEN-HP"),
+        ("draw_order", ["PRIVATE-DRAW-ORDER"]),
+    )
+    for key, value in hidden_values:
+        changed = copy.deepcopy(observation)
+        changed["scene"]["content"]["enemies"][0][key] = value
+        encoded = assert_identical(changed)
+        if isinstance(value, str):
+            assert value.encode() not in encoded.row.texts.blob
+
+    # Extension records declare their own path; a hidden segment must drop the
+    # whole record instead of leaking the path text or its value.
+    changed = copy.deepcopy(observation)
+    changed["scene"]["content"]["surface"]["future_extensions"] = [
+        {"path": "enemy.move_id", "value": "PRIVATE-EXTENSION-MOVE"},
+        {"field_path": "$.run.content.Seed", "value": "PRIVATE-EXTENSION-SEED"},
+        {"key": "RNG", "value": "PRIVATE-EXTENSION-RNG"},
+    ]
+    encoded = assert_identical(changed)
+    fields = [encoded.row.texts.text(int(encoded.row.extensions.field_ref[index]))
+              for index in range(encoded.row.extensions.count)
+              if int(encoded.row.extensions.field_ref[index])]
+    assert not any("future_extensions" in path for path in fields)
+    for secret in ("PRIVATE-EXTENSION-MOVE", "PRIVATE-EXTENSION-SEED",
+                   "PRIVATE-EXTENSION-RNG"):
+        assert secret.encode() not in encoded.row.texts.blob
+
+    # LastingCandy/Kusarigama cumulative bookkeeping is private inside a relic,
+    # including nested extras; the displayed counter is the public relic fact.
+    for key, value in (("combat_rewards_seen", 3),
+                      ("attacksPlayedThisTurn", 2),
+                      ("attacks_played_this_turn", 2)):
+        changed = copy.deepcopy(observation)
+        changed["player"]["content"]["relics"][0][key] = value
+        assert_identical(changed)
+        nested = copy.deepcopy(observation)
+        nested["player"]["content"]["relics"][0]["extras"] = {key: value}
+        assert_identical(nested)
+
+    # The same snake_case counter under combat state is public and must move the
+    # dense bridge feature.
+    from stpd.p1.v3.batch import GLOBAL_NUMERIC_FEATURES, wire_rows_to_gpu_batch
+
+    changed = copy.deepcopy(observation)
+    changed["scene"]["content"]["context"]["attacks_played_this_turn"] = 2
+    public = encode_observation(changed, vocabulary=vocabulary)
+    assert public.wire != base.wire
+    batch = wire_rows_to_gpu_batch(public.row, vocabulary=vocabulary)
+    attacks = GLOBAL_NUMERIC_FEATURES.index("attacks_played_this_turn")
+    assert float(batch.global_nums[0, attacks]) == 2.0
+    assert int(batch.global_mask[0, attacks]) == 1
+
+
+def test_boss_witness_dedupe_absorbs_anonymous_advance_and_counts_second_anonymous_boss():
+    """BLOCKER: same-act named absorption and second anonymous Boss must both hold."""
+    from stpd.p1.v3.batch import wire_rows_to_gpu_batch
+
+    vocabulary = combat_vocabulary()
+    cases = (
+        ([{"kind": "public_act_advance", "act": 1},
+          {"kind": "completed_boss_reward", "act": 1, "boss_id": "HEXAGHOST"}], 1),
+        ([{"kind": "completed_boss_reward", "act": 1},
+          {"kind": "completed_boss_reward", "act": 1, "is_second_boss": True}], 2),
+        ([{"kind": "completed_boss_reward", "act": 1, "boss_slot": 0},
+          {"kind": "completed_boss_reward", "act": 1, "boss_slot": 1}], 2),
+        ([{"kind": "completed_boss_reward", "act": 1},
+          {"kind": "completed_boss_reward", "act": 1}], 1),
+    )
+    for witnesses, expected in cases:
+        changed = combat_observation()
+        changed["run"]["content"]["boss_clearance"] = {"witnesses": witnesses}
+        row = encode_observation(changed, vocabulary=vocabulary).row
+        batch = wire_rows_to_gpu_batch(row, vocabulary=vocabulary)
+        assert batch.bosses_cleared.tolist() == [expected], witnesses
+
+
+def test_gpu_bridge_rejects_decoded_row_with_wrong_vocabulary_identity():
+    """BLOCKER: an already-decoded P1v3Row cannot bypass the vocabulary binding."""
+    from stpd.p1.v3.batch import wire_rows_to_gpu_batch
+
+    vocabulary = combat_vocabulary()
+    encoded = encode_observation(combat_observation(), vocabulary=vocabulary)
+    document = vocabulary.to_json()
+    namespaces = {name: [dict(entry) for entry in entries]
+                  for name, entries in document["namespaces"].items()}
+    cards = namespaces["card"]
+    cards[0], cards[1] = cards[1], cards[0]
+    wrong = Vocabulary(namespaces, version=document["version"])
+    assert wrong.digest != vocabulary.digest
+    assert wrong.version_token != vocabulary.version_token
+    with pytest.raises(ValueError, match="wire_vocabulary"):
+        wire_rows_to_gpu_batch([encoded.row], vocabulary=wrong)
+    with pytest.raises(wire.WireError, match="wire_vocabulary"):
+        wire.unpack_wire_row(encoded.wire, vocabulary=wrong)
+    from dataclasses import replace
+
+    bad_schema = replace(encoded.row, header=replace(
+        encoded.row.header, schema_hash=schema.SCHEMA_HASH_U64 ^ 1))
+    with pytest.raises(ValueError, match="wire_vocabulary"):
+        wire_rows_to_gpu_batch([bad_schema], vocabulary=vocabulary)
+
+
+def test_extension_bridge_binds_exact_canonical_public_paths_only():
+    """MAJOR: a look-alike foreign leaf never feeds progress or counters."""
+    from stpd.p1.v3.batch import GLOBAL_CARDS_PLAYED_INDEX, wire_rows_to_gpu_batch
+
+    vocabulary = combat_vocabulary()
+    base = encode_observation(combat_observation(), vocabulary=vocabulary)
+    base_batch = wire_rows_to_gpu_batch(base.row, vocabulary=vocabulary)
+    base_cards = float(base_batch.global_nums[0, GLOBAL_CARDS_PLAYED_INDEX])
+
+    foreign = copy.deepcopy(combat_observation())
+    foreign["scene"]["content"]["context"]["foreign"] = {
+        "cards_played_this_turn": 999,
+    }
+    foreign_batch = wire_rows_to_gpu_batch(
+        encode_observation(foreign, vocabulary=vocabulary).row, vocabulary=vocabulary)
+    assert float(foreign_batch.global_nums[0, GLOBAL_CARDS_PLAYED_INDEX]) == base_cards
+
+    progress = copy.deepcopy(combat_observation())
+    progress["run"]["content"]["not_bosses_cleared"] = 3
+    progress_batch = wire_rows_to_gpu_batch(
+        encode_observation(progress, vocabulary=vocabulary).row, vocabulary=vocabulary)
+    assert progress_batch.bosses_cleared.tolist() == [0]
+
+
 def test_public_markov_context_and_intent_history_are_visible_but_not_private():
     observation = combat_observation()
     vocabulary = combat_vocabulary()

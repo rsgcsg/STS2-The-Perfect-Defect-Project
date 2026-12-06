@@ -751,6 +751,55 @@ def test_ppo_consumes_soft_lambda_targets_with_hard_terminal_rows_and_masks_ille
         diagnostics_a["terminal_loss"], rel=1e-6, abs=1e-7)
 
 
+def test_pure_td_row_accepts_placeholder_hard_class_but_terminal_row_cannot():
+    """MAJOR: hard-class legality applies only where hard supervision is used."""
+    vocabulary = combat_vocabulary()
+    row = encode_observation(combat_observation(), vocabulary=vocabulary).row
+    batch = wire_rows_to_gpu_batch(row, vocabulary=vocabulary)
+    assert int(batch.floor[0]) == 5 and int(batch.ascension[0]) == 10
+    legal = legal_outcome_mask(10, 5, 0)
+    assert not bool(legal[0])  # the placeholder class is illegal at Floor 5
+    torch.manual_seed(19)
+    weights = torch.rand(1, OUTCOME_CLASSES) * legal.float()
+    soft = weights / weights.sum(-1, keepdim=True)
+    assert bool((soft.masked_fill(~legal, 0.0).sum(-1) > 0).all())
+
+    config = Rl6ModelConfig.mfast_192()
+    model = Rl6MFast(config)
+    optimizer = _optimizer(model)
+    ema = copy.deepcopy(model).eval()
+    with torch.no_grad():
+        old_logp = model(batch, validate=False).scores.log_softmax(-1)[:, 0]
+    common = {
+        "actions": torch.zeros(1, dtype=torch.long),
+        "old_logp": old_logp,
+        "advantages": torch.zeros(1),
+        "outcome_classes": torch.zeros(1, dtype=torch.long),  # placeholder
+        "hp_targets": torch.full((1,), 10.0),
+        "hp_mask": torch.ones(1, dtype=torch.bool),
+        "noncombat": torch.tensor([False]),
+    }
+    pure_td = Rl6PpoTargets(
+        **common, outcome_soft=soft,
+        terminal_mask=torch.tensor([False]), td_mask=torch.tensor([True]))
+    diagnostics = rl6_ppo_step(
+        model, optimizer, ema, batch, pure_td, Rl6TrainConfig(), update=0,
+        validate_batch=True)
+    assert diagnostics["stepped"] is True
+    assert math.isfinite(float(diagnostics["value_loss"]))
+    assert float(diagnostics["terminal_loss"]) == 0.0
+
+    # The same illegal class on a row that really consumes the hard label is
+    # still rejected before any optimizer step.
+    terminal = Rl6PpoTargets(
+        **common, outcome_soft=soft,
+        terminal_mask=torch.tensor([True]), td_mask=torch.tensor([False]))
+    with pytest.raises(ValueError, match="outcome_class_illegal_at_progress"):
+        rl6_ppo_step(
+            model, optimizer, ema, batch, terminal, Rl6TrainConfig(), update=0,
+            validate_batch=True)
+
+
 def test_distill_drives_kl_down_monotonically_and_heads_use_true_labels():
     batch, teacher, labels = _distill_batch()
     zeros = torch.zeros(batch.batch_size, dtype=torch.bool)

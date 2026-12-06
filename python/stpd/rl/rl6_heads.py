@@ -75,6 +75,27 @@ NUM_PRESENT = 1
 NUM_MISSING = 2
 NUM_MASK_CODES = (NUM_NA, NUM_PRESENT, NUM_MISSING)
 
+# Static 53-class tables used by the mask.  The model registers identical
+# non-persistent buffers so a captured forward never constructs a tensor from a
+# Python list; standalone callers get a one-time per-device fallback (never a
+# fresh host->device copy after warmup).
+_STATIC_MASK_TABLES: dict[tuple[str, int | None], tuple[Tensor, ...]] = {}
+
+
+def _static_mask_tables(device: torch.device) -> tuple[Tensor, ...]:
+    key = (device.type, device.index)
+    cached = _STATIC_MASK_TABLES.get(key)
+    if cached is None:
+        cached = (
+            torch.tensor(CLASS_FLOORS, dtype=torch.long, device=device),
+            torch.tensor(CLASS_BOSS_WITNESSES, dtype=torch.long, device=device),
+            torch.arange(OUTCOME_CLASSES, dtype=torch.long, device=device),
+            torch.tensor([BOSS_TOTALS[level] for level in range(11)],
+                         dtype=torch.long, device=device),
+        )
+        _STATIC_MASK_TABLES[key] = cached
+    return cached
+
 
 @dataclass(frozen=True)
 class TerminalCase:
@@ -234,12 +255,20 @@ def legal_outcome_mask(ascension: int, floor: int, bosses_cleared: int = 0, *,
 
 def legal_outcome_mask_batch(ascension: Tensor, floor: Tensor, bosses_cleared: Tensor, *,
                              device: torch.device | str | None = None,
-                             validate: bool = False) -> Tensor:
+                             validate: bool = False,
+                             class_floors: Tensor | None = None,
+                             class_witnesses: Tensor | None = None,
+                             boss_totals: Tensor | None = None) -> Tensor:
     """Vectorised [B, 53] form of `legal_outcome_mask` (the GPU forward's path).
 
     ``validate=False`` (the CUDA-graph path) performs tensor-only arithmetic and
     never transfers a value to the host.  ``validate=True`` is the admission
     boundary used by the trainer/assembly and raises on out-of-range progress.
+
+    ``class_floors``/``class_witnesses``/``boss_totals`` may be pre-registered
+    module buffers.  When omitted, a per-device static cache supplies them; that
+    fallback allocates once per device and never rebuilds a tensor from Python
+    tuples on the hot path.
     """
     target = floor.device if device is None else torch.device(device)
     a = ascension.to(device=target, dtype=torch.long)
@@ -247,23 +276,31 @@ def legal_outcome_mask_batch(ascension: Tensor, floor: Tensor, bosses_cleared: T
     b = bosses_cleared.to(device=target, dtype=torch.long)
     if a.ndim != 1 or f.shape != a.shape or b.shape != a.shape:
         raise ValueError("rl6_progress_batch_mismatch")
+    fallback = (_static_mask_tables(target)
+                if class_floors is None or class_witnesses is None
+                or (validate and boss_totals is None) else None)
+    if class_floors is None:
+        class_floors = fallback[0]
+    if class_witnesses is None:
+        class_witnesses = fallback[1]
+    if validate and boss_totals is None:
+        boss_totals = fallback[3]
+    floors = class_floors.to(device=target, dtype=torch.long)
+    witnesses = class_witnesses.to(device=target, dtype=torch.long)
     if validate:
         if bool((a < 0).any()) or bool((a >= len(SUPPORTED_ASCENSIONS)).any()):
             raise ValueError("rl6_unsupported_ascension")
         if bool((f < 0).any()):
             raise ValueError("rl6_invalid_terminal_floor")
-        totals = torch.tensor([BOSS_TOTALS[int(level)] for level in range(11)],
-                              device=target, dtype=torch.long)
+        totals = boss_totals.to(device=target, dtype=torch.long)
         if bool((b < 0).any()) or bool((b > totals[a]).any()):
             raise ValueError("rl6_invalid_boss_witnesses")
     # The mask itself stays a pure tensor expression for out-of-range inputs;
     # callers that need rejection use ``validate=True`` above.
     rows = a.shape[0]
-    classes = torch.arange(OUTCOME_CLASSES, device=target)
-    witnesses = torch.tensor(CLASS_BOSS_WITNESSES, device=target, dtype=torch.long)
     legal = torch.zeros((rows, OUTCOME_CLASSES), dtype=torch.bool, device=target)
     # Standard floors 0..47 stand for exactly that terminal floor.
-    standard = classes[:FLOOR_CLASSES - 1]
+    standard = floors[:FLOOR_CLASSES - 1]
     legal[:, :FLOOR_CLASSES - 1] = (
         (f[:, None] <= standard[None, :])
         & (b[:, None] <= witnesses[None, :FLOOR_CLASSES - 1]))
@@ -432,6 +469,35 @@ class Rl6OutcomeHpHeads(nn.Module):
         self.num_classes = num_classes
         self.value_config_dim = value_config_dim
         self.fp32_readout = bool(fp32_readout)
+        # Static outcome-mask tables travel with the module (non-persistent:
+        # they are constants, not learned state) so a captured forward reads
+        # them on-device without a per-call host-to-device construction.
+        self.register_buffer("_outcome_class_index",
+                             torch.arange(OUTCOME_CLASSES, dtype=torch.long),
+                             persistent=False)
+        self.register_buffer("_outcome_floor",
+                             torch.tensor(CLASS_FLOORS, dtype=torch.long),
+                             persistent=False)
+        self.register_buffer("_outcome_clears",
+                             torch.tensor(CLASS_BOSS_WITNESSES, dtype=torch.long),
+                             persistent=False)
+        self.register_buffer("_outcome_act",
+                             torch.tensor([10 if index in A10_FLOOR49_CLASSES
+                                           else 0
+                                           for index in range(OUTCOME_CLASSES)],
+                                          dtype=torch.long), persistent=False)
+        self.register_buffer("_outcome_is_win",
+                             torch.tensor([index == WIN_CLASS
+                                           for index in range(OUTCOME_CLASSES)],
+                                          dtype=torch.bool), persistent=False)
+        self.register_buffer("_outcome_a10_only",
+                             torch.tensor([index in A10_FLOOR49_CLASSES
+                                           for index in range(OUTCOME_CLASSES)],
+                                          dtype=torch.bool), persistent=False)
+        self.register_buffer(
+            "_outcome_boss_totals",
+            torch.tensor([BOSS_TOTALS[level] for level in range(11)],
+                         dtype=torch.long), persistent=False)
         self.outcome = _AttentionReadout(d_model, hidden, num_classes, n_heads)
         self.hp = _AttentionReadout(d_model, hidden, 1, n_heads)
         if init_frequencies is not None:

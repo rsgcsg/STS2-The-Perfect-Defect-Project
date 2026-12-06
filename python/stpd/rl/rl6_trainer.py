@@ -277,7 +277,16 @@ class Rl6PpoTargets:
             else torch.zeros(rows, dtype=torch.long, device=classes.device),
             device=classes.device, validate=True)
         selected = legal.gather(1, classes[:, None].long())[:, 0]
-        if not bool(selected.all()):
+        # A pure TD row's hard class is an unused placeholder; only rows that
+        # actually consume hard supervision (the full batch when no soft target
+        # exists, else the terminal rows) must carry a legal hard label.
+        if soft is None:
+            hard_rows = torch.ones(rows, dtype=torch.bool, device=classes.device)
+        elif self.terminal_mask is not None:
+            hard_rows = self.terminal_mask
+        else:
+            hard_rows = torch.zeros(rows, dtype=torch.bool, device=classes.device)
+        if not bool(selected[hard_rows].all()):
             raise ValueError("rl6_targets_outcome_class_illegal_at_progress")
         if soft is not None:
             legal_mass = soft.masked_fill(~legal, 0.0).sum(-1)
@@ -482,13 +491,14 @@ def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
         weights_soft = weights_soft / soft_mass.clamp_min(1.0e-12)
         safe_logp = outcome_logp.masked_fill(~legal, 0.0)
         soft_ce = -(weights_soft * safe_logp).sum(-1)
-        td_ce = torch.where(td_mask, soft_ce, hard_ce)
+        td_ce = torch.where(td_mask, soft_ce, torch.zeros_like(soft_ce))
     else:
-        td_ce = hard_ce
-    terminal_loss = (hard_ce * terminal_mask.float()).sum() \
-        / terminal_mask.sum().clamp_min(1).float()
-    value_loss = (td_ce * td_mask.float()).sum() \
-        / td_mask.sum().clamp_min(1).float()
+        td_ce = torch.where(td_mask, hard_ce, torch.zeros_like(hard_ce))
+    # A pure TD row may carry a placeholder class whose hard CE is +inf; it is
+    # not part of hard/terminal supervision, so never let it poison the loss.
+    terminal_ce = torch.where(terminal_mask, hard_ce, torch.zeros_like(hard_ce))
+    terminal_loss = terminal_ce.sum() / terminal_mask.sum().clamp_min(1).float()
+    value_loss = td_ce.sum() / td_mask.sum().clamp_min(1).float()
     hp_huber = F.huber_loss(output.hp.float(), targets.hp_targets.float(),
                             delta=_HUBER_DELTA, reduction="none")
     hp_loss = (hp_huber * hp_mask.float()).sum() / hp_mask.sum().clamp_min(1).float()

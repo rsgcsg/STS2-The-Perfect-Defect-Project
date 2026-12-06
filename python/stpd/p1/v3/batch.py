@@ -66,9 +66,11 @@ The public combat-turn counters, ``turn_number``, ``free_travel`` and enemy
 (``scene.content.context`` / ``run.content``) and projected here into the dense
 tensors.  They are not hidden fields: the extension path is public and a private
 ``move_id``/draw-order/RNG field is dropped before the wire.
-``bosses_cleared`` is the confirmed cumulative public witness count (deduped by
-``(act, boss_id)``); the act's ``run_bosses`` roster is kept separate and never
-counted as cleared progress.
+``bosses_cleared`` is the confirmed cumulative public witness count (a named
+Boss absorbs the anonymous act-advance witness for the same act, while a
+second anonymous Boss with ``is_second_boss``/``boss_slot`` stays distinct); the
+act's ``run_bosses`` roster is kept separate and never counted as cleared
+progress.
 
 ``entity_flags`` is a per-kind bitfield: card ``CardFlag`` bits for ``CARD`` and
 ``intent_kind | intent_known << 8 | def_known << 9`` for ``ENEMY`` (other kinds
@@ -810,6 +812,43 @@ def _extension_number(dtype: int, value: int, text: str | None) -> float | None:
 
 _EXTENSION_SLOT = re.compile(r"intent_history\.slot(\d+)\.(kind|signature)$")
 
+# Exact canonical public fact paths.  A suffix match is not an identity: an
+# extension at ``$.run.content.not_bosses_cleared`` or
+# ``$.scene.content.context.foreign.cards_played_this_turn`` is a different
+# field and must never feed (or conflict with) the declared public fact.
+_BOSS_CLEARANCE_PATHS = frozenset({
+    "$.run.content.boss_clearance.count",
+    "$.run.boss_clearance.count",
+    "$.run.content.bosses_cleared",
+    "$.run.bosses_cleared",
+})
+
+
+def _combat_fact_paths(leaf: str) -> frozenset[str]:
+    return frozenset({
+        f"$.scene.content.context.{leaf}",
+        f"$.combat.{leaf}",
+        f"$.combat.content.{leaf}",
+        f"$.combat.content.context.{leaf}",
+    })
+
+
+_CONTEXT_FACT_FEATURES: dict[str, str] = {}
+for _leaf in GLOBAL_TURN_COUNTER_FEATURES:
+    for _path in _combat_fact_paths(_leaf):
+        _CONTEXT_FACT_FEATURES[_path] = _leaf
+for _path in _combat_fact_paths("turn_number"):
+    _CONTEXT_FACT_FEATURES[_path] = "turn_number"
+_FREE_TRAVEL_PATHS = {
+    "$.run.content.free_travel.times_used": "free_travel_times_used",
+    "$.run.content.free_travel.is_used_up": "free_travel_used_up",
+    "$.run.free_travel.times_used": "free_travel_times_used",
+    "$.run.free_travel.is_used_up": "free_travel_used_up",
+    "$.map.free_travel_times_used": "free_travel_times_used",
+    "$.map.free_travel_is_used_up": "free_travel_used_up",
+}
+_CONTEXT_FACT_FEATURES.update(_FREE_TRAVEL_PATHS)
+
 
 def _extension_entries(row: P1v3Row, vocabulary: Any | None) -> list[tuple[str, int,
                                                                           int, int, str | None]]:
@@ -838,9 +877,7 @@ def _confirmed_bosses(entries: list[tuple[str, int, int, int, str | None]]) -> i
     """Read the confirmed cumulative witness count, never the act roster."""
     values: list[int] = []
     for path, _owner, dtype, value, text in entries:
-        lowered = path.casefold()
-        if not (lowered.endswith("boss_clearance.count")
-                or lowered.endswith("bosses_cleared")):
+        if path not in _BOSS_CLEARANCE_PATHS:
             continue
         number = _extension_number(dtype, value, text)
         if number is None:
@@ -867,25 +904,24 @@ def _apply_context_facts(columns: _RowColumns,
     seen_counters: dict[str, float] = {}
     seen_free: dict[str, float] = {}
     for path, _owner, dtype, value, text in entries:
-        lowered = path.casefold()
-        leaf = lowered.rsplit(".", 1)[-1]
+        feature_name = _CONTEXT_FACT_FEATURES.get(path)
+        if feature_name is None:
+            continue
         number = _extension_number(dtype, value, text)
         if number is None:
             continue
-        if leaf in counters:
-            previous = seen_counters.get(leaf)
+        if feature_name in counters:
+            previous = seen_counters.get(feature_name)
             if previous is not None and previous != number:
                 raise BridgeError("bridge_context_fact_conflict",
                                   f"{path} repeats conflicting values")
-            seen_counters[leaf] = number
-        elif leaf == "turn_number":
+            seen_counters[feature_name] = number
+        elif feature_name == "turn_number":
             feature = GLOBAL_TURN_INDEX
             if int(columns.global_mask[feature]) == NUM_NA:
                 columns.global_mask[feature] = NUM_PRESENT
                 columns.global_numbers[feature] = number
-        elif "free_travel" in lowered and leaf in {"times_used", "is_used_up"}:
-            feature_name = ("free_travel_times_used" if leaf == "times_used"
-                            else "free_travel_used_up")
+        elif feature_name in free_travel:
             previous = seen_free.get(feature_name)
             if previous is not None and previous != number:
                 raise BridgeError("bridge_context_fact_conflict",
@@ -1400,6 +1436,20 @@ def wire_rows_to_gpu_batch(
                               verify_digests=verify_digests)
     if not decoded:
         raise BridgeError("bridge_empty", "at least one row is required")
+    if vocabulary is not None:
+        # Decoding already binds raw bytes to the vocabulary; typed rows bypass
+        # that path, so enforce the same identity on already-decoded inputs
+        # before any table is interpreted through this vocabulary.
+        expected_version = int(vocabulary.version_token)
+        for index, row in enumerate(decoded):
+            if int(row.header.vocab_version) != expected_version:
+                raise BridgeError(
+                    "wire_vocabulary",
+                    f"row {index} vocabulary version token mismatch")
+            if int(row.header.schema_hash) != int(schema.SCHEMA_HASH_U64):
+                raise BridgeError(
+                    "wire_vocabulary",
+                    f"row {index} schema hash does not match this contract")
     columns = [_extract_row(row, model_config, max_text_tokens=max_text_tokens,
                             vocabulary=vocabulary)
                for row in decoded]

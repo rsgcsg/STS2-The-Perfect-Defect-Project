@@ -258,12 +258,12 @@ def test_scenario_shapes_are_real_surfaces(csharp_parity,
     assert owner_slot - 1 != target
     names = {int(index): remap.texts.text(int(name_ref))
              for index, name_ref in zip(remap.objects.entity_idx,
-                                        remap.objects.name_ref)}
+                                        remap.objects.name_ref, strict=True)}
     assert names[owner_slot - 1] == "Ref Owner"
     assert names[target] == "Ref Target"
     keys = {int(index): int(key)
             for index, key in zip(remap.objects.entity_idx,
-                                  remap.objects.public_key)}
+                                  remap.objects.public_key, strict=True)}
     assert keys[owner_slot - 1] > keys[target]
 
     reward = decoded["reward"]
@@ -332,17 +332,34 @@ def test_mismatched_vocab_registration_order_is_rejected(
         csharp_parity, expected_vocab: Vocabulary) -> None:
     data, manifest = csharp_parity
     raw = _raw_fixtures(data, manifest)["combat"]
-    # Same definitions, different registration order: identical integer ids
-    # would otherwise be interpreted as different cards/actions.
-    entries = expected_vocab.to_json()["namespaces"]["card"]
-    reordered = Vocabulary({"card": list(reversed(entries))}, version=1)
+    # Keep every namespace and every entry identical; only swap the
+    # registration order of two keys inside one namespace.  Identical integer
+    # ids would otherwise be interpreted as different cards/actions, so an
+    # order-only difference must still fail the version-token binding.
+    document = expected_vocab.to_json()
+    namespaces = {name: [dict(entry) for entry in entries]
+                  for name, entries in document["namespaces"].items()}
+    cards = namespaces["card"]
+    assert len(cards) >= 2
+    cards[0], cards[1] = cards[1], cards[0]
+    reordered = Vocabulary(namespaces, version=document["version"])
+    assert set(reordered.namespaces) == set(expected_vocab.namespaces)
+    for name in namespaces:
+        if name == "card":
+            original = list(expected_vocab.entries(name)[1:])
+            expected = [original[1], original[0], *original[2:]]
+            assert list(reordered.entries(name)[1:]) == expected
+        else:
+            assert reordered.entries(name) == expected_vocab.entries(name)
     assert reordered.digest != expected_vocab.digest
     assert reordered.version_token != expected_vocab.version_token
-    assert unpack_wire_row(raw, expected_vocab=expected_vocab).header.vocab_version == \
-        expected_vocab.version_token
+    decoded = unpack_wire_row(raw, expected_vocab=expected_vocab)
+    assert decoded.header.vocab_version == expected_vocab.version_token
     with pytest.raises(wire.WireError) as rejected:
         wire.unpack_wire_row(raw, vocabulary=reordered)
     assert rejected.value.code == "wire_vocabulary"
+    with pytest.raises(ValueError, match="wire_vocabulary"):
+        wire_rows_to_gpu_batch([decoded], vocabulary=reordered)
 
 
 def test_second_emission_is_deterministic(csharp_parity, tmp_path: Path) -> None:

@@ -16,7 +16,6 @@ the wire bytes -- the audit suite checks this.
 """
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import math
@@ -77,6 +76,13 @@ _PRIVATE_SUFFIXES = (
     "_shuffle_order", "_rng", "_rng_state", "_random_state", "_seed",
     "_hidden_hp", "_private_hp", "_true_hp", "_exact_hp",
 )
+# Case- and underscore-insensitive key identities.  A native producer can spell
+# the same hidden fact as ``RNG``/``Seed``/``MoveId``/``move_id``; the public
+# boundary must not depend on that spelling.
+_PRIVATE_COMPACT = frozenset(key.replace("_", "") for key in _PRIVATE_KEYS)
+_PRIVATE_SUFFIX_COMPACT = tuple(suffix.replace("_", "") for suffix in _PRIVATE_SUFFIXES)
+_RELIC_COUNTER_COMPACT = frozenset({"combatrewardsseen", "attacksplayedthisturn"})
+_EXTENSION_PATH_KEYS = ("path", "field_path", "key")
 _REFERENCE_KEYS = frozenset({
     "subject", "target", "owner", "owner_entity_id", "target_entity_id", "targets",
     "target_ids", "target_entity_ids", "use_target_entity_ids", "to", "from",
@@ -180,32 +186,66 @@ def _canonical_json(value: Any) -> bytes:
                       allow_nan=False).encode()
 
 
-def is_private_key(key: object) -> bool:
+def _path_segments(path: str) -> tuple[str, ...]:
+    """Best-effort field segments of a public path (``$.a.b[0].c`` -> a,b,0,c)."""
+    return tuple(part for part in re.split(r"[.\[\]\"'$]+", path) if part)
+
+
+def _in_relic_path(path: str | None) -> bool:
+    return bool(path) and any(segment.casefold() in {"relic", "relics"}
+                              for segment in _path_segments(path))
+
+
+def _path_has_private_segment(path: str) -> bool:
+    return any(is_private_key(segment) for segment in _path_segments(path))
+
+
+def _is_private_extension_record(value: object) -> bool:
+    """True for an extension record whose declared path names a private fact.
+
+    Producers may describe dynamic extensions as ``{"path": ..., "value": ...}``
+    (or ``field_path``/``key``).  The path itself is public text, so a hidden
+    segment such as ``enemy.move_id`` must drop the whole record; keeping the
+    record (or only its path value) would leak native bookkeeping into the wire.
+    """
+    if not isinstance(value, Mapping):
+        return False
+    for name in _EXTENSION_PATH_KEYS:
+        candidate = value.get(name)
+        if isinstance(candidate, str) and _path_has_private_segment(candidate):
+            return True
+    return False
+
+
+def is_private_key(key: object, *, path: str | None = None) -> bool:
     """True for hidden/native bookkeeping keys that must never reach the wire.
 
-    This is the public semantic boundary: ``move_id``, hidden draw order, RNG /
-    seed material, hidden HP and private cumulative relic totals are dropped from
-    discovery, typed extraction, coverage and text.  Unknown *public* future keys
-    deliberately stay eligible for a versioned extension.
+    This is the public semantic boundary: ``RNG``/``Seed``/``MoveId``, hidden
+    draw order, hidden HP and private cumulative relic totals are dropped from
+    discovery, typed extraction, coverage and text regardless of case or
+    underscore spelling.  ``attacksPlayedThisTurn`` is hidden only in relic
+    context: the same fact is a public combat-level counter under combat state.
+    Unknown *public* future keys deliberately stay eligible for a versioned
+    extension.
     """
     if not isinstance(key, str):
         return False
-    if key in _PRIVATE_KEYS or key.startswith("_"):
-        return True
     lowered = key.casefold()
+    compact = lowered.replace("_", "")
+    if lowered.startswith("_") or compact in _PRIVATE_COMPACT:
+        return True
+    if (path is not None and compact in _RELIC_COUNTER_COMPACT
+            and _in_relic_path(path)):
+        return True
     if any(token in lowered for token in ("hidden", "private", "secret")):
         return True
     if lowered.startswith(("lifetime_", "cumulative_")):
         return True
-    if lowered.endswith(_PRIVATE_SUFFIXES):
-        return True
-    if lowered.endswith(("moveid", "moveindex", "movehistory", "draworder",
-                         "deckorder", "rngstate", "randomstate", "exacthp",
-                         "truehp", "hiddenhp")):
+    if lowered.endswith(_PRIVATE_SUFFIXES) or compact.endswith(_PRIVATE_SUFFIX_COMPACT):
         return True
     if lowered.startswith(("lifetimerelic", "cumulativerelic")):
         return True
-    if lowered.startswith(("rng_", "seed_", "random_")):
+    if lowered.startswith(("rng_", "seed_", "random_")) or lowered in {"random"}:
         return True
     if "relic" in lowered and any(token in lowered for token in
                                   ("total", "cumulative", "lifetime")):
@@ -217,13 +257,39 @@ def is_private_key(key: object) -> bool:
                                          ("exact", "true", "internal")))
 
 
-def _strip_private(value: Any) -> Any:
-    """Recursively drop private keys (including transport aliases) from text."""
+class _DropPrivate:
+    """Sentinel: drop the containing entry, not just its value."""
+
+
+_DROP_PRIVATE = _DropPrivate()
+
+
+def _strip_private(value: Any, path: str = "$") -> Any:
+    """Recursively drop private keys/extension records (including aliases) from text."""
     if isinstance(value, dict):
-        return {key: _strip_private(item) for key, item in value.items()
-                if not is_private_key(key) and key != "entity_id"}
+        if _is_private_extension_record(value):
+            return _DROP_PRIVATE
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if is_private_key(key, path=path) or key == "entity_id":
+                continue
+            cleaned = _strip_private(item, field_path(path, key))
+            if cleaned is not _DROP_PRIVATE:
+                out[key] = cleaned
+        if value and not out:
+            # The whole container existed only to hold private facts; keeping
+            # an empty shell would still perturb the public identity/wire.
+            return _DROP_PRIVATE
+        return out
     if isinstance(value, list):
-        return [_strip_private(item) for item in value]
+        items: list[Any] = []
+        for item in value:
+            cleaned = _strip_private(item, path + "[]")
+            if cleaned is not _DROP_PRIVATE:
+                items.append(cleaned)
+        if value and not items:
+            return _DROP_PRIVATE
+        return items
     return value
 
 
@@ -276,34 +342,6 @@ def _tri_int(record: Mapping[str, Any], key: str, *, low: int = -32768,
     return state, _bounded_int(value, low, high, key)
 
 
-def _boss_witness_key(value: object) -> tuple[int, str] | None:
-    """Canonical public witness identity: ``(act, boss_id)``.
-
-    The act is required because every act has its own Boss roster; the boss id
-    separates two Bosses in the same act (A10 DoubleBoss).  A missing boss id is
-    the act-advance witness and is keyed by the empty string, never by the act
-    alone, so a completed reward can add the second Boss of the same act.
-    """
-    if isinstance(value, str):
-        act_text, _, boss_id = value.partition(":")
-        if not act_text.isdigit():
-            return None
-        return int(act_text), boss_id
-    if not isinstance(value, Mapping):
-        return None
-    act = value.get("act")
-    if isinstance(act, str):
-        match = re.match(r"\d+", act)
-        act = int(match.group(0)) if match else None
-    if type(act) is not int:
-        return None
-    boss_id = (value.get("boss_id") or value.get("definition_id")
-               or value.get("id") or value.get("boss"))
-    if not isinstance(boss_id, str):
-        boss_id = ""
-    return act, boss_id
-
-
 def _boss_clearance_witnesses(clearance: Mapping[str, Any]) -> list[object]:
     for key in ("witnesses", "cleared_bosses", "cleared", "bosses"):
         value = clearance.get(key)
@@ -317,8 +355,60 @@ def _boss_clearance_witnesses(clearance: Mapping[str, Any]) -> list[object]:
     return []
 
 
+def _boss_slot_key(value: object) -> object | None:
+    """Normalise an explicit anonymous Boss slot (``second_boss``/slot index)."""
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+        if text.casefold() in {"second", "second_boss"}:
+            return 1
+        return text
+    return None
+
+
+def _boss_witness_identity(value: object) -> tuple[int, str, object] | None:
+    """Canonical public witness identity: ``(act, kind, key)``.
+
+    ``kind`` separates an explicitly named Boss from an anonymous slot.  An
+    anonymous act-advance witness is ``("generic", "")``: a named witness for
+    the same act absorbs it because both describe the same Boss.  Anonymous
+    Boss rewards are slot ``0`` by default, so a second anonymous Boss that the
+    native marks ``is_second_boss`` (or gives a distinct slot/order) adds a
+    second clear instead of collapsing into the first.
+    """
+    if isinstance(value, str):
+        act_text, _, boss_id = value.partition(":")
+        if not act_text.isdigit():
+            return None
+        act = int(act_text)
+        return (act, "named", boss_id) if boss_id else (act, "generic", "")
+    if not isinstance(value, Mapping):
+        return None
+    act = value.get("act")
+    if isinstance(act, str):
+        match = re.match(r"\d+", act)
+        act = int(match.group(0)) if match else None
+    if type(act) is not int:
+        return None
+    boss_id = (value.get("boss_id") or value.get("definition_id")
+               or value.get("id") or value.get("boss"))
+    if isinstance(boss_id, str) and boss_id:
+        return act, "named", boss_id
+    for slot_field in ("boss_slot", "order_index", "slot", "boss_order"):
+        if slot_field in value:
+            slot = _boss_slot_key(value.get(slot_field))
+            if slot is not None:
+                return act, "slot", slot
+    if value.get("is_second_boss") is True or value.get("second_boss") is True:
+        return act, "slot", 1
+    return act, "generic", ""
+
+
 def _confirmed_boss_count(clearance: object, scalar: object) -> int:
-    """Return the confirmed cumulative Boss count after ``(act, boss_id)`` dedupe."""
+    """Return the confirmed cumulative Boss count after public witness dedupe."""
     declared: int | None = None
     witnesses: list[object] = []
     if isinstance(clearance, Mapping):
@@ -332,12 +422,29 @@ def _confirmed_boss_count(clearance: object, scalar: object) -> int:
         witnesses = list(clearance)
     elif clearance is not None:
         raise EncodeError("invalid_boss_clearance", "boss_clearance must be an object")
-    deduped: set[tuple[int, str]] = set()
+    named_by_act: dict[int, set[object]] = {}
+    slots_by_act: dict[int, set[object]] = {}
+    generic_acts: set[int] = set()
     for witness in witnesses:
-        key = _boss_witness_key(witness)
-        if key is None:
+        identity = _boss_witness_identity(witness)
+        if identity is None:
             raise EncodeError("invalid_boss_witness", repr(witness))
-        deduped.add(key)
+        act, kind, key = identity
+        if kind == "named":
+            named_by_act.setdefault(act, set()).add(key)
+        elif kind == "slot":
+            slots_by_act.setdefault(act, set()).add(key)
+        else:
+            generic_acts.add(act)
+    count = 0
+    for act in set(named_by_act) | set(slots_by_act) | generic_acts:
+        named = named_by_act.get(act, set())
+        slots = set(slots_by_act.get(act, set()))
+        if not named and act in generic_acts:
+            # The generic anonymous witness is the first Boss slot.  A named
+            # witness for the same act already absorbs that generic identity.
+            slots.add(0)
+        count += len(named) + len(slots)
     if scalar is not None:
         if type(scalar) is not int or scalar < 0:
             raise EncodeError("invalid_bosses_cleared", repr(scalar))
@@ -346,11 +453,11 @@ def _confirmed_boss_count(clearance: object, scalar: object) -> int:
                               f"declared {declared} != scalar {scalar}")
         if declared is None:
             declared = scalar
-    if declared is not None and witnesses and declared != len(deduped):
+    if declared is not None and witnesses and declared != count:
         raise EncodeError("boss_clearance_witness_count_mismatch",
-                          f"count {declared} != {len(deduped)} deduped witnesses")
+                          f"count {declared} != {count} deduped witnesses")
     if declared is None and witnesses:
-        declared = len(deduped)
+        declared = count
     return 0 if declared is None else declared
 
 
@@ -640,6 +747,8 @@ class _Encoder:
 
     def _walk_discover(self, value: Any, path: str, parent_key: str) -> None:
         if isinstance(value, dict):
+            if _is_private_extension_record(value):
+                return
             alias = value.get("entity_id")
             if isinstance(alias, str) and alias:
                 self.aliases.add(alias)
@@ -653,7 +762,7 @@ class _Encoder:
             for key, item in value.items():
                 if path == "$" and key in _PRIVATE_ROOT_KEYS:
                     continue
-                if is_private_key(key):
+                if is_private_key(key, path=path):
                     continue
                 if isinstance(item, str) and (key in _REFERENCE_KEYS
                                               or key.endswith("_entity_id")):
@@ -717,19 +826,22 @@ class _Encoder:
     @staticmethod
     def _merged(draft: _Draft) -> dict[str, Any]:
         merged: dict[str, Any] = {}
+        root = ("$.player.content.relics[]"
+                if draft.kind == int(EntityKind.RELIC) else "$")
         records = sorted(draft.records or [], key=lambda item: item[0])
         for _, record in records:
-            for key, value in record.items():
-                if key == "entity_id" or is_private_key(key):
-                    continue
-                merged[key] = copy.deepcopy(value)
+            cleaned = _strip_private(record, root)
+            if isinstance(cleaned, dict):
+                merged.update(cleaned)
         return merged
 
     def _identity(self, draft: _Draft) -> tuple[bytes, int]:
         if draft.kind == int(EntityKind.REFERENCE_ONLY) or not draft.records:
             return b"", 0
         merged = self._merged(draft)
-        public = _public_view(merged, self.aliases)
+        root = ("$.player.content.relics[]"
+                if draft.kind == int(EntityKind.RELIC) else "$")
+        public = _public_view(merged, self.aliases, root)
         body = _canonical_json(public)
         key = int.from_bytes(hashlib.sha256(body).digest()[:8], "little") or 1
         return body, key
@@ -1459,8 +1571,11 @@ class _Encoder:
         self._intent_history_owners.add(alias)
         recent = entries[-4:]
         for index, intent in enumerate(recent):
+            public_intent = _strip_private(intent)
+            if public_intent is _DROP_PRIVATE:
+                public_intent = {}
             signature = int.from_bytes(
-                hashlib.sha256(_canonical_json(_strip_private(intent))).digest()[:3],
+                hashlib.sha256(_canonical_json(public_intent)).digest()[:3],
                 "big")
             self._add_contract_extension(
                 alias, f"{_INTENT_HISTORY_PATH}.slot{index}.kind",
@@ -2230,6 +2345,9 @@ class _Encoder:
 
     def _walk_coverage(self, value: Any, path: str, owner: str | None) -> None:
         if isinstance(value, dict):
+            if _is_private_extension_record(value):
+                self._drop_tree(value, path, "hidden_private_state")
+                return
             entity = value.get("entity_id")
             if isinstance(entity, str) and entity in self.drafts:
                 owner = entity
@@ -2250,7 +2368,7 @@ class _Encoder:
                 if key == "entity_id":
                     self._drop_tree(item, child, "transport_alias")
                     continue
-                if is_private_key(key):
+                if is_private_key(key, path=path):
                     self._drop_tree(item, child, "hidden_private_state")
                     continue
                 self._walk_coverage(item, child, owner)
@@ -2607,26 +2725,38 @@ def _operand_role(key: str) -> int | None:
     }.get(key)
 
 
-def _public_view(value: Any, aliases: set[str]) -> Any:
+def _public_view(value: Any, aliases: set[str], path: str = "$") -> Any:
     if isinstance(value, dict):
+        if _is_private_extension_record(value):
+            return {}
         out = {}
         for key, item in value.items():
-            if is_private_key(key) or key == "choice_id" or key == "entity_id":
+            if is_private_key(key, path=path) or key in {"choice_id", "entity_id"}:
                 continue
             if key in {"schema", "profile", "revision", "envelope"}:
                 continue
-            out[key] = _public_view(item, aliases)
+            if _is_private_extension_record(item):
+                continue
+            out[key] = _public_view(item, aliases, field_path(path, key))
         return out
     if isinstance(value, list):
-        return [_public_view(item, aliases) for item in value]
+        return [_public_view(item, aliases, path + "[]") for item in value
+                if not _is_private_extension_record(item)]
     if isinstance(value, str) and value in aliases:
         return "<REF>"
     return value
 
 
 def _dynamic_text(values: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: _strip_private(value) for key, value in values.items()
-            if value not in (None, "", [], {})}
+    out: dict[str, Any] = {}
+    for key, value in values.items():
+        if value in (None, "", [], {}):
+            continue
+        cleaned = _strip_private(value)
+        if cleaned is _DROP_PRIVATE or cleaned in (None, "", [], {}):
+            continue
+        out[key] = cleaned
+    return out
 
 
 def _player_text(content: Mapping[str, Any]) -> dict[str, Any]:

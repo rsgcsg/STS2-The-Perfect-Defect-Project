@@ -31,6 +31,7 @@ from stpd.rl.rl6_heads import (
     categorical_lambda_targets,
     class_reward_values,
     legal_outcome_mask,
+    legal_outcome_mask_batch,
     outcome_class_for_terminal,
     outcome_reward_table,
     verify_reward_parity,
@@ -594,11 +595,20 @@ def test_batch_contract_rejects_bad_shapes_codes_and_indices():
 
 
 def test_forward_validate_false_has_zero_host_syncs(monkeypatch):
-    """BLOCKER: the CUDA-graph forward path never calls bool(tensor)/.item()."""
+    """BLOCKER: forward/replay never build host tensors or sync GPU->host."""
     torch.manual_seed(30)
     config = tiny_config()
     model = Rl6MFast(config).eval()
     batch = tiny_batch(config)
+    runner = CudaGraphBucketRunner(model)
+    floors = torch.zeros_like(batch.floor)
+    # Warm every path (including the standalone per-device table fallback)
+    # before spying; the hot call must then reuse registered/cached buffers.
+    with torch.no_grad():
+        model(batch, validate=False)
+        runner.run(batch, validate=False)
+        legal_outcome_mask_batch(batch.ascension, batch.floor, floors,
+                                 device=batch.floor.device, validate=False)
     calls: list[tuple[str, tuple[int, ...]]] = []
 
     def spy_bool(tensor):
@@ -609,14 +619,32 @@ def test_forward_validate_false_has_zero_host_syncs(monkeypatch):
         calls.append(("item", tuple(tensor.shape)))
         raise AssertionError("GPU->host sync via tensor.item() in forward")
 
+    def spy_tensor(*args, **kwargs):
+        calls.append(("tensor", ()))
+        raise AssertionError("host-to-device tensor construction in forward/replay")
+
+    def spy_as_tensor(*args, **kwargs):
+        calls.append(("as_tensor", ()))
+        raise AssertionError("host-to-device tensor construction in forward/replay")
+
     monkeypatch.setattr(torch.Tensor, "__bool__", spy_bool)
     monkeypatch.setattr(torch.Tensor, "item", spy_item)
+    monkeypatch.setattr(torch, "tensor", spy_tensor)
+    monkeypatch.setattr(torch, "as_tensor", spy_as_tensor)
     with torch.no_grad():
         output = model(batch, validate=False)
-        runner = CudaGraphBucketRunner(model)
         replayed = runner.run(batch, validate=False)
+        standalone = legal_outcome_mask_batch(
+            batch.ascension, batch.floor, floors,
+            device=batch.floor.device, validate=False)
     assert calls == []
     assert torch.equal(output.scores, replayed.scores)
+    assert torch.equal(standalone, legal_outcome_mask_batch(
+        batch.ascension, batch.floor, floors, device=batch.floor.device))
+    buffers = dict(model.outcome_hp.named_buffers())
+    for name in ("_outcome_floor", "_outcome_act", "_outcome_clears",
+                 "_outcome_is_win", "_outcome_boss_totals"):
+        assert name in buffers and not buffers[name].requires_grad
     monkeypatch.undo()
     # The admission-boundary validator still rejects a bad host batch.
     from stpd.p1.rl6_model import validate_batch_host

@@ -94,40 +94,118 @@ def _optional_public_object(value: Any) -> dict[str, Any]:
     return value
 
 
-def _record_boss_witness(cleared: set[tuple[int, str]], witnesses: list[dict[str, Any]],
-                         *, act: int, boss_id: str, kind: str, observation_index: int,
-                         next_act: int | None = None, second_boss: bool = False) -> None:
-    key = (act, boss_id)
-    if key in cleared:
-        return
-    if boss_id and not second_boss:
-        anonymous = (act, "")
-        if anonymous in cleared:
-            # The act-advance witness was the same Boss under an anonymous key:
-            # re-identify rather than double count.
-            cleared.remove(anonymous)
-            cleared.add(key)
-            return
-    cleared.add(key)
+def _boss_slot_key(value: object) -> object | None:
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+        if text.casefold() in {"second", "second_boss"}:
+            return 1
+        return text
+    return None
+
+
+def _boss_witness_identity(witness: dict[str, Any]) -> tuple[str, object] | None:
+    """Public Boss identity inside one act: named id, explicit slot or generic."""
+    boss_id = witness.get("boss_id")
+    if isinstance(boss_id, str) and boss_id:
+        return "named", boss_id
+    for field in ("boss_slot", "order_index", "slot"):
+        if field in witness:
+            slot = _boss_slot_key(witness.get(field))
+            if slot is not None:
+                return "slot", slot
+    if witness.get("second_boss") is True:
+        return "slot", 1
+    return "generic", ""
+
+
+def _record_boss_witness(witnesses: list[dict[str, Any]], *, act: int, boss_id: str,
+                         kind: str, observation_index: int,
+                         next_act: int | None = None, second_boss: bool = False,
+                         boss_slot: object | None = None) -> None:
     witness: dict[str, Any] = {"kind": kind, "act": act,
                                "observation_index": observation_index}
     if boss_id:
         witness["boss_id"] = boss_id
+    elif boss_slot is not None:
+        witness["boss_slot"] = boss_slot
+    elif second_boss:
+        witness["second_boss"] = True
     if kind == "public_act_advance":
         witness["next_act"] = next_act
     witnesses.append(witness)
 
 
+def _deduplicate_boss_witnesses(
+        witnesses: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[int]]:
+    """Drop duplicate/absorbed witnesses; return kept witnesses and their acts.
+
+    A named witness for act A absorbs the anonymous act-advance witness for A
+    (they are the same Boss).  Anonymous rewards use slot 0 by default, so a
+    second anonymous Boss explicitly marked ``second_boss``/``boss_slot`` is a
+    distinct clear rather than another copy of the first.
+    """
+    named_by_act: dict[int, set[object]] = {}
+    slots_by_act: dict[int, set[object]] = {}
+    generic_acts: set[int] = set()
+    for witness in witnesses:
+        act = witness["act"]
+        identity = _boss_witness_identity(witness)
+        if identity is None:
+            continue
+        kind, key = identity
+        if kind == "named":
+            named_by_act.setdefault(act, set()).add(key)
+        elif kind == "slot":
+            slots_by_act.setdefault(act, set()).add(key)
+        else:
+            generic_acts.add(act)
+    keep: dict[int, set[tuple[str, object]]] = {}
+    for act in set(named_by_act) | set(slots_by_act) | generic_acts:
+        named = named_by_act.get(act, set())
+        kept = {("named", key) for key in named}
+        kept |= {("slot", key) for key in slots_by_act.get(act, set())}
+        if not named and act in generic_acts:
+            # The generic anonymous witness is the first Boss slot.
+            kept.add(("slot", 0))
+        keep[act] = kept
+    emitted: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, object]] = set()
+    for witness in witnesses:
+        act = witness["act"]
+        identity = _boss_witness_identity(witness)
+        if identity is None:
+            continue
+        kind, value = identity
+        if kind == "generic":
+            if act in named_by_act:
+                continue
+            key: tuple[str, object] = ("slot", 0)
+        else:
+            key = (kind, value)
+        if key not in keep.get(act, set()):
+            continue
+        seen_key = (act, key[0], key[1])
+        if seen_key in seen:
+            continue
+        seen.add(seen_key)
+        emitted.append(witness)
+    return emitted, sorted(keep)
+
+
 def boss_clearance(observations: list[dict[str, Any]]) -> dict[str, Any]:
     """Count only public consecutive-act advances or completed Boss rewards.
 
-    Witnesses are deduplicated by ``(act, boss_id)`` so A10's two Bosses in the
-    same act stay distinct; a completed reward that names the same Boss as the
-    act-advance witness replaces that anonymous key instead of adding a second
-    clear.  The count is still exactly the number of confirmed public Bosses.
+    Witnesses are deduplicated per act: a named Boss absorbs the anonymous
+    act-advance witness for that act, anonymous Boss rewards occupy distinct
+    slots (0 by default, ``is_second_boss``/``boss_slot`` for the second Boss),
+    and repeated copies of one witness add no progress.  The count is exactly
+    the number of confirmed public Bosses.
     """
-    witnesses = []
-    cleared: set[tuple[int, str]] = set()
+    witnesses: list[dict[str, Any]] = []
     previous = None
     for item in observations:
         if not isinstance(item, dict) or type(item.get("index")) is not int:
@@ -144,21 +222,26 @@ def boss_clearance(observations: list[dict[str, Any]]) -> dict[str, Any]:
         boss_id = surface.get("boss_id")
         if not isinstance(boss_id, str) or not boss_id:
             boss_id = ""
-        second_boss = surface.get("is_second_boss") is True
+        second_boss = (surface.get("is_second_boss") is True
+                       or surface.get("second_boss") is True)
+        boss_slot = surface.get("boss_slot")
+        if boss_slot is None:
+            boss_slot = surface.get("order_index")
         if previous is not None and act == previous + 1 and not any(
-                witness_act == previous for witness_act, _ in cleared):
-            _record_boss_witness(cleared, witnesses, act=previous, boss_id="",
+                witness["act"] == previous for witness in witnesses):
+            _record_boss_witness(witnesses, act=previous, boss_id="",
                                  kind="public_act_advance",
                                  observation_index=item["index"], next_act=act)
         if (scene.get("native_kind") == "reward_completion"
                 and surface.get("is_boss") is True):
-            _record_boss_witness(cleared, witnesses, act=act, boss_id=boss_id,
+            _record_boss_witness(witnesses, act=act, boss_id=boss_id,
                                  kind="completed_boss_reward",
                                  observation_index=item["index"],
-                                 second_boss=second_boss)
+                                 second_boss=second_boss, boss_slot=boss_slot)
         previous = act
-    return {"count": len(cleared) if cleared else None,
-            "cleared_acts": sorted({act for act, _ in cleared}), "witnesses": witnesses}
+    emitted, acts = _deduplicate_boss_witnesses(witnesses)
+    return {"count": len(emitted) if emitted else None,
+            "cleared_acts": acts, "witnesses": emitted}
 
 
 def trajectory_score_eligible(identity: dict[str, Any]) -> bool:

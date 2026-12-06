@@ -161,6 +161,48 @@ def test_boss_clearance_counts_two_same_act_bosses_by_act_and_boss_id():
         first, second])["count"] == 4
 
 
+def test_boss_clearance_absorbs_anonymous_advance_and_counts_second_anonymous_boss():
+    """BLOCKER: named absorption and same-act second anonymous Boss both hold."""
+    from stpd.p1.trajectory import boss_clearance
+
+    def observation(index, act, kind="map_select", boss=False, **surface):
+        payload = {"is_boss": boss, **surface}
+        return {"index": index, "observation": {
+            "run": {"content": {"act": act, "floor": 49}},
+            "scene": {"native_kind": kind, "content": {"surface": payload}}}}
+
+    # Entering act 2 records the anonymous act-1 advance; the later named
+    # act-1 reward is the same Boss and must not add a second clear.
+    same_act = boss_clearance([
+        observation(0, 1),
+        observation(1, 2),
+        observation(2, 1, "reward_completion", True, boss_id="HEXAGHOST"),
+    ])
+    assert same_act["count"] == 1
+    assert same_act["cleared_acts"] == [1]
+    assert [witness.get("boss_id") for witness in same_act["witnesses"]] == [
+        "HEXAGHOST"]
+
+    # Two anonymous same-act Boss rewards, the second explicitly marked, are
+    # two different Bosses (A10 DoubleBoss), not one deduplicated reward.
+    second_boss = boss_clearance([
+        observation(0, 3, "reward_completion", True),
+        observation(1, 3, "reward_completion", True, is_second_boss=True),
+    ])
+    assert second_boss["count"] == 2
+    assert second_boss["cleared_acts"] == [3]
+    assert len(second_boss["witnesses"]) == 2
+
+    # A repeated second-Boss witness stays deduplicated.
+    duplicate = boss_clearance([
+        observation(0, 3, "reward_completion", True),
+        observation(1, 3, "reward_completion", True, is_second_boss=True),
+        observation(2, 3, "reward_completion", True, is_second_boss=True),
+    ])
+    assert duplicate["count"] == 2
+    assert len(duplicate["witnesses"]) == 2
+
+
 def test_historical_v1_remains_readable_without_rewriting_missing_boss_fields():
     from stpd.p1.trajectory import LEGACY_SCHEMA
 
