@@ -124,6 +124,9 @@ _TERMINAL_BOOTSTRAP = 0.0
 # The frozen vocabulary every RL6 role shares.  A `[rl6].vocab_path` overrides it;
 # the default is the same fixture the direct host encodes against.
 RL6_DEFAULT_VOCAB_PATH = "components/direct-host/fixtures/p1v3_vocab_v1.json"
+# `stpd.rl.rl6_teacher_export` writes one `teacher.json` beside the pages: the
+# self-describing teacher-supervision payload this learner consumes directly.
+RL6_TEACHER_FILENAME = "teacher.json"
 RL6_DISTILL_ENTRIES = frozenset({"distill", "distill_5m", "distill_then_ppo"})
 RL6_MAX_EPISODE_TARGET_ROWS = 64  # categorical_lambda_targets' frozen window
 
@@ -2363,8 +2366,15 @@ def _teacher_from_records(records: Any) -> Callable[
     return teacher
 
 
-def _resolve_teacher(rl6: dict[str, Any]) -> Callable[..., Any] | None:
-    """A real teacher callable from the dispatch (callable, mapping or JSON path)."""
+def _resolve_teacher(rl6: dict[str, Any],
+                     shard_root: str | os.PathLike[str] | None = None
+                     ) -> Callable[..., Any] | None:
+    """A real teacher callable from the dispatch (callable, mapping or JSON path).
+
+    When a distillation run names only its shard directory, a
+    :data:`RL6_TEACHER_FILENAME` payload written beside the pages is admitted
+    directly: that is the exporter's exact output and needs no conversion.
+    """
     teacher = rl6.get("teacher")
     if callable(teacher):
         return cast(Callable[..., Any], teacher)
@@ -2394,6 +2404,10 @@ def _resolve_teacher(rl6: dict[str, Any]) -> Callable[..., Any] | None:
 
         return from_mapping
     path = rl6.get("teacher_path")
+    if (not isinstance(path, str) or not path) and shard_root is not None:
+        candidate = Path(shard_root) / RL6_TEACHER_FILENAME
+        if candidate.is_file():
+            path = str(candidate)
     if isinstance(path, str) and path:
         source = Path(path)
         if not source.is_file():
@@ -2504,7 +2518,7 @@ def run_learner(config: Any, work: Path, io: Any, *, initialize_only: bool = Fal
             }
         elif mode in RL6_DISTILL_ENTRIES:
             assert dataset is not None
-            teacher = _resolve_teacher(rl6)
+            teacher = _resolve_teacher(rl6, shard_root=shard_root)
             if teacher is None:
                 raise Rl6RunnerError(
                     "rl6_teacher_required",
@@ -2607,8 +2621,9 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _distill_cli(args: argparse.Namespace) -> dict[str, Any]:
-    teacher = (_resolve_teacher({"teacher_path": args.teacher_json})
-               if args.teacher_json else None)
+    teacher = (_resolve_teacher({"teacher_path": args.teacher_json},
+                                shard_root=args.shard_root)
+               if args.teacher_json or args.shard_root else None)
     if args.shard_root:
         vocabulary = _load_vocabulary(args.vocab_path)
         dataset = Rl6ShardDataset.from_directory(
@@ -2727,6 +2742,7 @@ __all__ = [
     "RL6_DISTILL_ENTRIES",
     "RL6_MODEL_ARCHES",
     "RL6_RUN_SCHEMA",
+    "RL6_TEACHER_FILENAME",
     "RL6_LEGACY_SIDECAR_SCHEMAS",
     "RL6_SIDECAR_SCHEMA",
     "RL6_SIDECAR_SCHEMAS",
