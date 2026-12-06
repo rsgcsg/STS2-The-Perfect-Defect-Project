@@ -53,7 +53,7 @@ The direct path is opt-in at runtime (`STS2_HEADLESS_DIRECT=1` plus
 `load_save`/`reset`; shadow parity samples the first and every 64th frame against
 a fresh legacy JSON capture and fails closed. `STS2_HEADLESS_DIRECT_SELFTEST`
 exercises the real game without a host socket and reports core ms, µs/row,
-bytes/row and allocated bytes/row. The local exact v0.111.0 measurement is
+bytes/row and allocated bytes/row. The initial stack’s recorded local exact v0.111.0 measurement is
 2.6 ms p50 core, 1.68 ms capture, 42 µs encode and 0 B/row wire allocation;
 P95 included cold native card-reward rendering transitions. No new prepared
 artifact SHA/MVID, Windows admission, cross-host qualification or Human evidence
