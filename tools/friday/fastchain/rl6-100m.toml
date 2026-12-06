@@ -38,6 +38,10 @@ layout = "1i+2t"
 inference_cards = 1
 training_cards = 2
 
+# --- live dispatch identity (frozen vocabulary crosses every role) ----------
+entry = "ppo"
+vocab_path = "components/direct-host/fixtures/p1v3_vocab_v1.json"
+
 # --- the two A0 -> A10 race candidates -------------------------------------
 primary_model = "mfast_256"
 fallback_model = "mfast_192"

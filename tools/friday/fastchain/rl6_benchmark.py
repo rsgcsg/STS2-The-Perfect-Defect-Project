@@ -21,28 +21,34 @@ schema, no JSON round trip):
    and never gates the result.
 
 Runs on CPU (projected hardware numbers, useful for the harness smoke) and on
-CUDA (real A100 measurements).  Emits ``rl6-benchmark.json`` and
-``rl6-benchmark.md`` under ``--output-dir``.
+CUDA (real A100 measurements).  A projected CPU/isolated single-rank report is
+**never admitted**: ``run_system_gate`` requires measured concurrent 1i+2t
+committed rows/s, env core-ms, 10GbE bytes/s, multi-rank training rows/s and
+Nsight Compute DRAM counters, otherwise it returns ``passed=False`` with
+``verdict="PROJECTED_ONLY_NOT_ADMITTED"`` and the CLI exits non-zero (except for
+an explicit ``--allow-projected-exit-zero`` local smoke).  Emits
+``rl6-benchmark.json`` and ``rl6-benchmark.md`` under ``--output-dir``.
 
     python tools/friday/fastchain/rl6_benchmark.py --mode all --device cpu --rows 8
     python tools/friday/fastchain/rl6_benchmark.py --mode inference --device cuda
     torchrun --nproc_per_node=2 tools/friday/fastchain/rl6_benchmark.py --mode ddp
 """
+# ruff: noqa: E402 -- the stpd imports follow the explicit sys.path bootstrap.
 from __future__ import annotations
 
 import argparse
 import contextlib
 import json
+import math
 import os
 import statistics
 import sys
 import tempfile
 import time
+import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT / "python") not in sys.path:
@@ -78,9 +84,10 @@ from stpd.rl.rl6_runner import (
     Rl6RunnerError,
     Rl6TrainConfig,
     build_fixture_page,
-    mfu_percent,
+    mfu_percent_at_shape,
     release_roofline_estimate,
     rl6_flops_per_row,
+    shape_flops_per_row,
     write_fixture_run,
 )
 from torch import nn
@@ -115,22 +122,34 @@ def _sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
-def _activation_bytes_per_row(config: Any, scene_len: int, action_len: int) -> float:
-    """An explicit HBM accounting of one row's activation stream (bytes).
+def _activation_bytes_per_row(config: Any, scene_len: int, action_len: int,
+                              *, fused_attention: bool = True) -> float:
+    """An explicit analytical HBM estimate of one row's activation stream.
 
-    Per scene layer the row reads and writes the ``d_model`` stream, writes and
-    re-reads the attention scores and probabilities; the action cross layer does
-    the same at ``action_len``.  The point is a documented, auditable number, not
-    a profiler trace: the benchmark reports it beside the measured utilisation so
-    a drift in the model shape cannot silently change the roofline story.
+    ``fused_attention=True`` models the production Flash/SDPA path: QKV and the
+    context output stream through HBM at ``O(L_scene * d_model)``; the ``L x L``
+    score/probability matrices never materialize.  The legacy
+    ``materialized_attention_bytes_per_row`` is reported separately for audit and
+    is never mixed into the roofline numerator.
     """
     element = 2  # BF16 activation stream
-    scene_per_layer = 2 * scene_len * config.d_model * element
-    attention_per_layer = 2 * config.n_heads * scene_len * scene_len * element
+    scene_stream = 2 * scene_len * config.d_model * element
+    attention_stream = (4 * scene_len * config.d_model * element
+                        if fused_attention else
+                        2 * config.n_heads * scene_len * scene_len * element)
     cross = 2 * action_len * config.d_model * element
-    cross_attention = 2 * config.n_heads * action_len * scene_len * element
-    return float(config.n_layers * (scene_per_layer + attention_per_layer)
+    cross_attention = (2 * action_len * config.d_model * element
+                       if fused_attention else
+                       2 * config.n_heads * action_len * scene_len * element)
+    return float(config.n_layers * (scene_stream + attention_stream)
                  + config.action_cross_layers * (cross + cross_attention))
+
+
+def _materialized_attention_bytes_per_row(config: Any, scene_len: int,
+                                          action_len: int) -> float:
+    """The old L x L materialization estimate, kept only as a labelled audit."""
+    return _activation_bytes_per_row(config, scene_len, action_len,
+                                     fused_attention=False)
 
 
 def _inference_bytes_per_row(config: Any, model_bytes: int, microbatch: int,
@@ -140,11 +159,79 @@ def _inference_bytes_per_row(config: Any, model_bytes: int, microbatch: int,
 
 
 def _training_bytes_per_row(config: Any, model_bytes: int, microbatch: int,
-                            scene_len: int, action_len: int) -> float:
-    # fwd+bwd activations, then per step the parameter read/write, gradient and
-    # two AdamW moments amortised over the microbatch.
+                            scene_len: int, action_len: int, *,
+                            rows_per_optimizer_step: int | None = None) -> float:
+    # Forward+backward activation traffic per row.  Optimizer state traffic
+    # (parameter, gradient and two AdamW moments read/write = 6x model bytes) is
+    # charged ONCE per optimizer step and amortised over the accumulated rows,
+    # never per microbatch.  Fused attention keeps L x L out of HBM.
+    rows_per_step = max(1, int(rows_per_optimizer_step or microbatch))
     return (2.0 * _activation_bytes_per_row(config, scene_len, action_len)
-            + 6.0 * model_bytes / max(1, microbatch))
+            + 6.0 * model_bytes / rows_per_step)
+
+
+def _hbm_evidence(value: dict[str, Any] | None, *,
+                  analytical_bytes_per_row: float) -> dict[str, Any]:
+    """Normalize one gate's HBM evidence; only ncu counters are admissible."""
+    if value is None:
+        return {
+            "kind": "analytical_estimate",
+            "admitted": False,
+            "analytical_bytes_per_row": analytical_bytes_per_row,
+            "materialized_attention_bytes_per_row": None,
+            "note": ("analytical estimate only: the HBM gate needs measured Nsight "
+                     "Compute DRAM counters (dram__bytes_read/write.sum)"),
+        }
+    if not isinstance(value, dict):
+        raise Rl6RunnerError("rl6_benchmark_invalid_ncu_evidence")
+    source = str(value.get("source", "ncu"))
+    bytes_per_row = value.get("dram_bytes_per_row")
+    if type(bytes_per_row) not in (int, float) or not math.isfinite(bytes_per_row) \
+            or bytes_per_row <= 0:
+        raise Rl6RunnerError("rl6_benchmark_invalid_ncu_dram_bytes")
+    return {
+        "kind": "measured_ncu_dram",
+        "admitted": True,
+        "source": source,
+        "dram_bytes_per_row": float(bytes_per_row),
+        "dram_bytes": float(value.get("dram_bytes", 0.0)),
+        "rows": int(value.get("rows", 0)),
+        "metrics": list(value.get("metrics", [])) or [
+            "dram__bytes_read.sum", "dram__bytes_write.sum"],
+        "analytical_bytes_per_row": analytical_bytes_per_row,
+    }
+
+
+def load_ncu_evidence(path: str | os.PathLike[str] | None) -> dict[str, Any] | None:
+    """Load explicit Nsight Compute DRAM counters exported as JSON.
+
+    Shape::
+
+        {"schema": "stpd/rl6-ncu-dram-1",
+         "inference": {"dram_bytes_per_row": ..., "dram_bytes": ..., "rows": ...},
+         "training":  {"dram_bytes_per_row": ..., "dram_bytes": ..., "rows": ...}}
+
+    The file is evidence, not configuration: without it every HBM number stays an
+    analytical estimate and the system gate is projected-only.
+    """
+    if path is None:
+        return None
+    source = Path(path)
+    if not source.is_file():
+        raise Rl6RunnerError("rl6_benchmark_ncu_evidence_missing", str(source))
+    try:
+        data = json.loads(source.read_bytes())
+    except (OSError, ValueError) as error:
+        raise Rl6RunnerError("rl6_benchmark_ncu_evidence_invalid", str(error)) from None
+    if not isinstance(data, dict) or data.get("schema") != "stpd/rl6-ncu-dram-1":
+        raise Rl6RunnerError("rl6_benchmark_ncu_evidence_invalid", "schema")
+    return data
+
+
+def _required_number(value: Any) -> float | None:
+    if type(value) not in (int, float) or not math.isfinite(float(value)) or value <= 0:
+        return None
+    return float(value)
 
 
 def load_profile(path: str | os.PathLike[str] | None) -> dict[str, Any]:
@@ -195,7 +282,8 @@ def _model_bytes(model: Rl6MFast) -> int:
 
 
 def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
-                       microbatch: int, queue_depth: int, target_pct: float
+                       microbatch: int, queue_depth: int, target_pct: float,
+                       hbm_evidence: dict[str, Any] | None = None
                        ) -> dict[str, Any]:
     """Gate 1: single-card inference throughput, latency, parity, roofline."""
     device = torch.device(device_name)
@@ -243,9 +331,15 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     scene_len, action_len = batches[0].scene_len, batches[0].action_len
     inference_bytes = _inference_bytes_per_row(
         config, model_bytes, batch_rows, scene_len, action_len)
-    compute_util = 100.0 * rows_per_second * rl6_flops_per_row(
-        model_arch, forward_and_backward=False) / (A100_BF16_TFLOPS * 1e12)
-    hbm_util = 100.0 * rows_per_second * inference_bytes / A100_HBM_BYTES_PER_S
+    materialized_bytes = _materialized_attention_bytes_per_row(
+        config, scene_len, action_len)
+    computing_flops = float(estimate_flops_per_row(config, scene_len, action_len))
+    compute_util = 100.0 * rows_per_second * computing_flops / (A100_BF16_TFLOPS * 1e12)
+    evidence = _hbm_evidence(hbm_evidence, analytical_bytes_per_row=inference_bytes)
+    admitted_bytes = (float(evidence["dram_bytes_per_row"]) if evidence["admitted"]
+                      else inference_bytes)
+    hbm_util = 100.0 * rows_per_second * admitted_bytes / A100_HBM_BYTES_PER_S
+    analytical_hbm_util = 100.0 * rows_per_second * inference_bytes / A100_HBM_BYTES_PER_S
     parity: dict[str, Any]
     try:
         runner = CudaGraphBucketRunner(model)
@@ -282,10 +376,16 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
         "queue_bounded_rows_per_hour": queue_bound * 3600.0,
         "compute_util_pct": compute_util,
         "hbm_util_pct": hbm_util,
+        "analytical_hbm_util_pct": analytical_hbm_util,
         "tightest_util_pct": tightest_util,
-        "computing_flops_per_row": float(estimate_flops_per_row(config, scene_len, action_len)),
+        "evidence_kind": ("measured_cuda" if device.type == "cuda"
+                          else "synthetic_cpu_projection"),
+        "hbm_evidence": evidence,
+        "admitted_bytes_per_row": admitted_bytes,
+        "computing_flops_per_row": computing_flops,
         "published_flops_per_row": rl6_flops_per_row(model_arch, forward_and_backward=False),
         "inference_bytes_per_row": inference_bytes,
+        "materialized_attention_bytes_per_row": materialized_bytes,
         "wire_bytes_per_row": page.bytes_total / page.row_count,
         "model_bytes": model_bytes,
         "scene_len": scene_len,
@@ -293,7 +393,8 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
         "eager_graph_parity": parity,
         "target_roofline_pct": target_pct,
         "gap_to_target_pct": target_pct - tightest_util,
-        "passed": bool(parity["passed"] and tightest_util >= target_pct),
+        "passed": bool(device.type == "cuda" and parity["passed"]
+                       and tightest_util >= target_pct),
     }
 
 
@@ -305,7 +406,8 @@ def _slice_indices(indices: list[int], start: int, count: int) -> list[int]:
 
 def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatch: int,
                       steps: int, world_size: int, rank: int, target_pct: float,
-                      ddp_requested: bool) -> dict[str, Any]:
+                      ddp_requested: bool, optimizer_rows: int | None = None,
+                      hbm_evidence: dict[str, Any] | None = None) -> dict[str, Any]:
     """Gate 2 (single card or DDP): throughput, exact MFU, HBM and breakdown."""
     device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -357,10 +459,22 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     model_bytes = int(analytical_parameter_count(trainer.model_config)) * 2
     scene_len = prepared.batch.scene_len
     action_len = prepared.batch.action_len
+    rows_per_optimizer_step = max(1, int(optimizer_rows or microbatch))
     training_bytes = _training_bytes_per_row(
-        trainer.model_config, model_bytes, microbatch, scene_len, action_len)
-    compute_util = mfu_percent(model_arch, rows_per_second, world_size)
-    hbm_util = 100.0 * rows_per_second * training_bytes / (A100_HBM_BYTES_PER_S * world_size)
+        trainer.model_config, model_bytes, microbatch, scene_len, action_len,
+        rows_per_optimizer_step=rows_per_optimizer_step)
+    materialized_bytes = _materialized_attention_bytes_per_row(
+        trainer.model_config, scene_len, action_len)
+    computing_flops = shape_flops_per_row(
+        model_arch, scene_len, action_len, forward_and_backward=True)
+    compute_util = mfu_percent_at_shape(
+        model_arch, rows_per_second, world_size, scene_len, action_len)
+    evidence = _hbm_evidence(hbm_evidence, analytical_bytes_per_row=training_bytes)
+    admitted_bytes = (float(evidence["dram_bytes_per_row"]) if evidence["admitted"]
+                      else training_bytes)
+    hbm_util = 100.0 * rows_per_second * admitted_bytes / (A100_HBM_BYTES_PER_S * world_size)
+    analytical_hbm_util = (100.0 * rows_per_second * training_bytes
+                           / (A100_HBM_BYTES_PER_S * world_size))
     breakdown = {
         "decode_ms": _mean([float(entry["decode_ms"]) for entry in history]),
         "h2d_ms": _mean([float(entry["h2d_ms"]) for entry in history]),
@@ -389,39 +503,53 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "e2e_rows_per_second": e2e_rows_per_second,
         "e2e_rows_per_hour": e2e_rows_per_second * 3600.0,
         "mfu_pct": compute_util,
-        "e2e_mfu_pct": mfu_percent(model_arch, e2e_rows_per_second, world_size),
+        "e2e_mfu_pct": mfu_percent_at_shape(
+            model_arch, e2e_rows_per_second, world_size, scene_len, action_len),
         "hbm_util_pct": hbm_util,
+        "analytical_hbm_util_pct": analytical_hbm_util,
         "tightest_util_pct": max(compute_util, hbm_util),
+        "evidence_kind": ("measured_cuda" if device.type == "cuda"
+                          else "synthetic_cpu_projection"),
+        "hbm_evidence": evidence,
+        "admitted_bytes_per_row": admitted_bytes,
+        "computing_flops_per_row": computing_flops,
+        "optimizer_rows_per_step": rows_per_optimizer_step,
         "step_breakdown_ms": breakdown,
         "training_bytes_per_row": training_bytes,
+        "materialized_attention_bytes_per_row": materialized_bytes,
         "model_bytes": model_bytes,
         "scene_len": scene_len,
         "action_len": action_len,
         "last_telemetry": history[-1],
         "target_roofline_pct": target_pct,
         "gap_to_target_pct": target_pct - max(compute_util, hbm_util),
-        "passed": bool(max(compute_util, hbm_util) >= target_pct),
+        "passed": bool(device.type == "cuda"
+                       and max(compute_util, hbm_util) >= target_pct),
         "fixture_root": str(fixture_root),
     }
 
 
 def _bound_capacity_rows_per_second(name: str, *, inference: dict[str, Any],
-                                    training: dict[str, Any], profile: dict[str, Any]
+                                    training: dict[str, Any], profile: dict[str, Any],
+                                    env_core_ms: float | None = None
                                     ) -> float:
     """Rows/s at 100% of one hardware bound for the whole ``1i+2t`` system."""
     train_cards = 2.0  # the audit layout is 1 inference + 2 training cards
     if name == "compute":
-        inference_capacity = A100_BF16_TFLOPS * 1e12 / rl6_flops_per_row(
-            inference["model_arch"], forward_and_backward=False)
-        training_capacity = (train_cards * A100_BF16_TFLOPS * 1e12
-                             / rl6_flops_per_row(training["model_arch"],
-                                                 forward_and_backward=True))
+        inference_flops = float(inference.get("computing_flops_per_row")
+                                or rl6_flops_per_row(
+                                    inference["model_arch"], forward_and_backward=False))
+        training_flops = float(training.get("computing_flops_per_row")
+                               or rl6_flops_per_row(
+                                   training["model_arch"], forward_and_backward=True))
+        inference_capacity = A100_BF16_TFLOPS * 1e12 / inference_flops
+        training_capacity = train_cards * A100_BF16_TFLOPS * 1e12 / training_flops
         return min(inference_capacity, training_capacity)
     if name == "hbm":
         inference_capacity = (A100_HBM_BYTES_PER_S
-                              / max(1.0, float(inference["inference_bytes_per_row"])))
+                              / max(1.0, float(inference["admitted_bytes_per_row"])))
         training_capacity = (train_cards * A100_HBM_BYTES_PER_S
-                             / max(1.0, float(training["training_bytes_per_row"])))
+                             / max(1.0, float(training["admitted_bytes_per_row"])))
         return min(inference_capacity, training_capacity)
     if name == "ethernet":
         wire_bytes = float(profile.get("wire_bytes_per_row", 0.0))
@@ -431,13 +559,16 @@ def _bound_capacity_rows_per_second(name: str, *, inference: dict[str, Any],
             wire_bytes = 4096.0  # conservative page row with padding
         return TEN_GIGABIT_BYTES_PER_S / wire_bytes
     if name == "env_cpu":
-        core_ms = float(profile.get("target_env_core_ms", DEFAULT_TARGET_ENV_CORE_MS))
+        core_ms = (float(env_core_ms) if env_core_ms is not None
+                   else float(profile.get("target_env_core_ms",
+                                          DEFAULT_TARGET_ENV_CORE_MS)))
         cores = float(profile.get("env_cores", DEFAULT_ENV_CORES))
         return cores / max(1e-9, core_ms / 1000.0)
     raise Rl6RunnerError("rl6_benchmark_unknown_bound", name)
 
 
-def _recommendations(tightest: str, gap: float, passed: bool) -> list[str]:
+def _recommendations(tightest: str, gap: float, passed: bool,
+                     admitted: bool = True) -> list[str]:
     actions = {
         "compute": [
             ("raise MFU: 256-row packed microbatches, bucketed CUDA graphs, BF16 "
@@ -465,7 +596,12 @@ def _recommendations(tightest: str, gap: float, passed: bool) -> list[str]:
         ],
     }
     out = list(actions[tightest])
-    if passed:
+    if not admitted:
+        out.insert(0, "projected-only report: collect measured concurrent 1i+2t "
+                      "committed rows/s, env core-ms, 10GbE bytes/s, multi-rank "
+                      "training rows/s and Nsight Compute DRAM counters before "
+                      "claiming the Roofline gate")
+    elif passed:
         out.insert(0, ">= 80% Roofline reached; continue while high ROI and keep "
                       "re-auditing, because the next bound moves once this one clears")
     else:
@@ -476,20 +612,70 @@ def _recommendations(tightest: str, gap: float, passed: bool) -> list[str]:
 
 
 def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
-                    profile: dict[str, Any]) -> dict[str, Any]:
-    """Gate 3: the ``1i+2t`` Roofline audit and next-bottleneck headroom."""
+                    profile: dict[str, Any],
+                    evidence: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Gate 3: the ``1i+2t`` Roofline audit and next-bottleneck headroom.
+
+    ``passed=True`` is only possible with ``evidence_kind ==
+    "measured_concurrent_1i2t"`` and every required measured field, a real
+    multi-rank training measurement, and measured Nsight Compute DRAM counters
+    from both gates.  Synthetic/projected runs (including ``--mode all`` on CPU)
+    always return ``passed=False`` with ``verdict="PROJECTED_ONLY_NOT_ADMITTED"``.
+    """
     target = float(profile.get("target_roofline_pct", DEFAULT_TARGET_ROOFLINE_PCT))
     reference = float(profile.get("reference_rows_per_hour",
                                   DEFAULT_REFERENCE_ROWS_PER_HOUR))
     world = max(1, int(training["world_size"]))
     inference_per_second = float(inference["rows_per_second"])
     training_per_second = float(training["rows_per_hour"]) / 3600.0 * (2.0 / world)
-    system_per_second = min(inference_per_second, training_per_second)
+    supplied = evidence or {}
+    evidence_kind = str(supplied.get("kind", "projected"))
+    required = ("committed_rows_per_second", "env_core_ms",
+                "ethernet_bytes_per_second", "training_rows_per_second")
+    measured = {name: _required_number(supplied.get(name)) for name in required}
+    missing = [name for name, value in measured.items() if value is None]
+    multi_rank_training = bool(world > 1 and training.get("ddp_active"))
+    hbm_counters = bool(
+        inference.get("hbm_evidence", {}).get("admitted")
+        and training.get("hbm_evidence", {}).get("admitted"))
+    admitted = (evidence_kind == "measured_concurrent_1i2t"
+                and not missing and multi_rank_training)
+    reasons: list[str] = []
+    if evidence_kind != "measured_concurrent_1i2t":
+        reasons.append("evidence_kind is not measured_concurrent_1i2t")
+    reasons += [f"missing measured {name}" for name in missing]
+    if not multi_rank_training:
+        reasons.append("training gate did not measure a real multi-rank run")
+    if not hbm_counters:
+        reasons.append("Nsight Compute DRAM counters are missing")
+    if admitted:
+        assert measured["committed_rows_per_second"] is not None
+        system_per_second = float(measured["committed_rows_per_second"])
+        ethernet_measured = float(measured["ethernet_bytes_per_second"])
+        wire_bytes = float(profile.get("wire_bytes_per_row")
+                           or inference.get("wire_bytes_per_row", 0.0) or 4096.0)
+        if ethernet_measured + 1e-9 < system_per_second * wire_bytes:
+            admitted = False
+            reasons.append("measured 10GbE bytes/s is below the claimed committed rate")
+    else:
+        system_per_second = min(inference_per_second, training_per_second)
+        ethernet_measured = None
     system_per_hour = system_per_second * 3600.0
+    env_core_ms = measured["env_core_ms"] if admitted else None
     capacities = {
         name: _bound_capacity_rows_per_second(
-            name, inference=inference, training=training, profile=profile)
+            name, inference=inference, training=training, profile=profile,
+            env_core_ms=env_core_ms)
         for name in ("compute", "hbm", "ethernet", "env_cpu")
+    }
+    sources = {
+        "compute": ("measured_bucket_flops"
+                    if inference.get("evidence_kind") == "measured_cuda"
+                    or training.get("evidence_kind") == "measured_cuda"
+                    else "synthetic_cpu_projection"),
+        "hbm": "measured_ncu_dram" if hbm_counters else "analytical_estimate",
+        "ethernet": "measured_10gbe" if admitted else "nominal_10gbe",
+        "env_cpu": "measured_env_core_ms" if admitted else "profile_target",
     }
     bounds = {
         name: {
@@ -497,13 +683,26 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
             "capacity_rows_per_hour": capacity * 3600.0,
             "util_pct": 100.0 * system_per_second / capacity if capacity > 0 else 0.0,
             "target_80_rows_per_hour": 0.8 * capacity * 3600.0,
+            "evidence": sources[name],
         }
         for name, capacity in capacities.items()
     }
+    if ethernet_measured is not None:
+        bounds["ethernet"]["measured_bytes_per_second"] = ethernet_measured
+        bounds["ethernet"]["measured_util_pct"] = (
+            100.0 * ethernet_measured / TEN_GIGABIT_BYTES_PER_S)
     tightest = max(bounds, key=lambda name: bounds[name]["util_pct"])
     tightest_util = float(bounds[tightest]["util_pct"])
     gap = target - tightest_util
-    passed = bool(tightest_util >= target)
+    if not admitted:
+        verdict = "PROJECTED_ONLY_NOT_ADMITTED"
+    elif not hbm_counters:
+        verdict = "HBM_COUNTERS_REQUIRED"
+    elif tightest_util >= target:
+        verdict = "ADMITTED"
+    else:
+        verdict = "MEASURED_BELOW_TARGET"
+    passed = bool(verdict == "ADMITTED")
     ordered = sorted(bounds, key=lambda name: bounds[name]["util_pct"], reverse=True)
     headroom = [
         {
@@ -527,7 +726,22 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         "system_rows_per_second": system_per_second,
         "system_rows_per_hour": system_per_hour,
         "inference_rows_per_hour": inference["rows_per_hour"],
-        "training_rows_per_hour_two_cards": training["rows_per_hour"] * (2.0 / world),
+        "training_rows_per_hour_two_cards": (
+            float(measured["training_rows_per_second"]) * 3600.0
+            if admitted and measured["training_rows_per_second"] is not None
+            else training["rows_per_hour"] * (2.0 / world)),
+        "evidence_kind": evidence_kind,
+        "verdict": verdict,
+        "admission": {
+            "admitted": admitted,
+            "required": list(required),
+            "missing": missing,
+            "multi_rank_training": multi_rank_training,
+            "hbm_counters": hbm_counters,
+            "reasons": reasons,
+            "note": ("a projected or isolated single-rank run can never admit the "
+                     "1i+2t hardware Roofline gate"),
+        },
         "target_roofline_pct": target,
         "reference_rows_per_hour": reference,
         "reference_is_baseline_only": True,
@@ -542,7 +756,7 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         "continue_past_80_if_high_roi": continue_past,
         "bounds": bounds,
         "next_bottleneck_headroom": headroom,
-        "recommendations": _recommendations(tightest, gap, passed),
+        "recommendations": _recommendations(tightest, gap, passed, admitted),
     }
 
 
@@ -572,6 +786,10 @@ def _render_markdown(report: dict[str, Any]) -> str:
             f"| queue-bounded rows/h | {gate1['queue_bounded_rows_per_hour']:,.0f} |",
             f"| compute util | {gate1['compute_util_pct']:.1f}% |",
             f"| HBM util | {gate1['hbm_util_pct']:.1f}% |",
+            (f"| HBM evidence | {gate1['hbm_evidence']['kind']} "
+             f"(admitted: {gate1['hbm_evidence']['admitted']}) |"),
+            (f"| FLOPs/row (measured shape {gate1['scene_len']}x"
+             f"{gate1['action_len']}) | {gate1['computing_flops_per_row']:,.0f} |"),
             (f"| eager/graph parity | "
             f"{'PASS' if gate1['eager_graph_parity']['passed'] else 'FAIL'} "
             f"({gate1['eager_graph_parity'].get('max_abs_logp_delta', 'n/a')}) |"),
@@ -590,6 +808,11 @@ def _render_markdown(report: dict[str, Any]) -> str:
             f"| rows/h | {gate2['rows_per_hour']:,.0f} |",
             f"| MFU | {gate2['mfu_pct']:.1f}% |",
             f"| HBM util | {gate2['hbm_util_pct']:.1f}% |",
+            (f"| HBM evidence | {gate2['hbm_evidence']['kind']} "
+             f"(admitted: {gate2['hbm_evidence']['admitted']}) |"),
+            (f"| FLOPs/row (measured shape {gate2['scene_len']}x"
+             f"{gate2['action_len']}) | {gate2['computing_flops_per_row']:,.0f} |"),
+            (f"| optimizer rows/step | {gate2['optimizer_rows_per_step']} |"),
             (f"| decode / h2d / fwd+bwd / allreduce / opt / snapshot (ms) | "
             f"{breakdown['decode_ms']:.2f} / {breakdown['h2d_ms']:.2f} / "
             f"{breakdown['fwd_bwd_ms']:.2f} / {breakdown['allreduce_ms']:.2f} / "
@@ -602,6 +825,9 @@ def _render_markdown(report: dict[str, Any]) -> str:
             "## Gate 3 - 1i+2t Roofline audit",
             "",
             f"- system rate: **{gate3['system_rows_per_hour']:,.0f} rows/h**",
+            f"- verdict: **{gate3['verdict']}**",
+            (f"- evidence: `{gate3['evidence_kind']}`; HBM counters: "
+             f"{gate3['admission']['hbm_counters']}"),
             (f"- tightest bound: **{gate3['tightest_bound']} at "
             f"{gate3['tightest_util_pct']:.1f}%**"),
             (f"- gap to {gate3['target_roofline_pct']:.0f}%: "
@@ -610,12 +836,15 @@ def _render_markdown(report: dict[str, Any]) -> str:
             f"{gate3['reference_attainment_pct']:.1f}% "
             f"(baseline only, never a stop rule)"),
             "",
-            "| bound | util | capacity rows/h | rows/h at 80% |",
-            "| --- | --- | --- | --- |",
+            "| bound | util | evidence | capacity rows/h | rows/h at 80% |",
+            "| --- | --- | --- | --- | --- |",
         ]
+        if not gate3["admission"]["admitted"]:
+            lines += ["", "Admission refused:"] + [
+                f"- {reason}" for reason in gate3["admission"]["reasons"]]
         for name, bound in gate3["bounds"].items():
             lines.append(
-                f"| {name} | {bound['util_pct']:.1f}% | "
+                f"| {name} | {bound['util_pct']:.1f}% | {bound['evidence']} | "
                 f"{bound['capacity_rows_per_hour']:,.0f} | "
                 f"{bound['target_80_rows_per_hour']:,.0f} |")
         lines += ["", "### Next-bottleneck headroom", ""]
@@ -657,6 +886,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-roofline-pct", type=float, default=None)
     parser.add_argument("--env-core-ms", type=float, default=None)
     parser.add_argument("--env-cores", type=float, default=None)
+    parser.add_argument("--system-evidence", type=str, default=None,
+                        help="JSON with measured concurrent 1i+2t committed rows/s, "
+                             "env core-ms, 10GbE bytes/s and multi-rank training rows/s")
+    parser.add_argument("--evidence-kind", type=str, default=None,
+                        help="measured_concurrent_1i2t for an admitted system run")
+    parser.add_argument("--measured-committed-rows-per-second", type=float, default=None)
+    parser.add_argument("--measured-env-core-ms", type=float, default=None)
+    parser.add_argument("--measured-ethernet-bytes-per-second", type=float, default=None)
+    parser.add_argument("--measured-training-rows-per-second", type=float, default=None)
+    parser.add_argument("--ncu-dram-json", type=str, default=None,
+                        help="exported Nsight Compute DRAM counters (HBM gate evidence)")
+    parser.add_argument("--allow-projected-exit-zero", action="store_true",
+                        help="explicit local CPU dry-run only: exit 0 although the "
+                             "projected gate is not admitted")
     return parser
 
 
@@ -689,18 +932,49 @@ def main(argv: list[str] | None = None) -> int:
                 "rl6_benchmark_ddp_requires_torchrun",
                 "launch with torchrun --nproc_per_node=2 ... --mode ddp")
         target = float(profile.get("target_roofline_pct", DEFAULT_TARGET_ROOFLINE_PCT))
+        ncu = load_ncu_evidence(args.ncu_dram_json)
+        evidence: dict[str, Any] | None = None
+        if args.system_evidence:
+            source = Path(args.system_evidence)
+            if not source.is_file():
+                raise Rl6RunnerError("rl6_benchmark_system_evidence_missing",
+                                     str(source))
+            try:
+                evidence = json.loads(source.read_bytes())
+            except (OSError, ValueError) as error:
+                raise Rl6RunnerError("rl6_benchmark_system_evidence_invalid",
+                                     str(error)) from None
+            if not isinstance(evidence, dict):
+                raise Rl6RunnerError("rl6_benchmark_system_evidence_invalid")
+        elif any(value is not None for value in (
+                args.evidence_kind, args.measured_committed_rows_per_second,
+                args.measured_env_core_ms, args.measured_ethernet_bytes_per_second,
+                args.measured_training_rows_per_second)):
+            evidence = {
+                "kind": args.evidence_kind or "measured_concurrent_1i2t",
+                "committed_rows_per_second": args.measured_committed_rows_per_second,
+                "env_core_ms": args.measured_env_core_ms,
+                "ethernet_bytes_per_second": args.measured_ethernet_bytes_per_second,
+                "training_rows_per_second": args.measured_training_rows_per_second,
+            }
+        optimizer_rows = (int(profile["batch_rows"])
+                          if profile.get("gradient_accumulation")
+                          else args.microbatch_rows)
         gates: dict[str, Any] = {}
         if args.mode in ("inference", "all") and rank == 0:
             gates["gate1_inference"] = run_inference_gate(
                 model_arch=model_arch, device_name=args.device, rows=args.rows,
                 microbatch=args.microbatch_rows, queue_depth=args.queue_depth,
-                target_pct=target)
+                target_pct=target,
+                hbm_evidence=(ncu or {}).get("inference"))
         if args.mode in ("train", "ddp", "all"):
             training = run_training_gate(
                 model_arch=model_arch, device_name=args.device, rows=args.rows,
                 microbatch=args.microbatch_rows, steps=args.train_steps,
                 world_size=world, rank=rank, target_pct=target,
-                ddp_requested=args.mode == "ddp")
+                ddp_requested=args.mode == "ddp",
+                optimizer_rows=optimizer_rows,
+                hbm_evidence=(ncu or {}).get("training"))
             if rank == 0:
                 gates["gate2_training"] = training
         if rank != 0:
@@ -708,7 +982,7 @@ def main(argv: list[str] | None = None) -> int:
         if "gate1_inference" in gates and "gate2_training" in gates:
             gates["gate3_roofline"] = run_system_gate(
                 inference=gates["gate1_inference"], training=gates["gate2_training"],
-                profile=profile)
+                profile=profile, evidence=evidence)
         gate3 = gates.get("gate3_roofline")
         overall = all(bool(gate.get("passed")) for gate in gates.values())
         report = {
@@ -749,7 +1023,11 @@ def main(argv: list[str] | None = None) -> int:
                 },
             },
             "gates": gates,
+            "system_evidence": evidence,
+            "ncu_dram_evidence": bool(ncu),
             "passed": overall,
+            "verdict": (gate3["verdict"] if gate3 is not None
+                        else ("ADMITTED" if overall else "PROJECTED_ONLY_NOT_ADMITTED")),
         }
         output_dir = Path(args.output_dir) if args.output_dir else (
             Path.cwd() / "rl6-benchmark")
@@ -757,6 +1035,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({
             "schema": BENCHMARK_SCHEMA,
             "passed": overall,
+            "verdict": report["verdict"],
             "json": str(json_path),
             "markdown": str(markdown_path),
             "target_roofline_pct": target,
@@ -767,7 +1046,16 @@ def main(argv: list[str] | None = None) -> int:
                                     if gate3 is not None else None),
             "reference_rows_per_hour": report["targets"]["reference_rows_per_hour"],
         }, indent=2, sort_keys=True))
-        return 0
+        if overall:
+            return 0
+        # Strict by default: a failed/projected gate exits non-zero.  The one
+        # explicit local CPU dry-run escape hatch must be requested by flag and
+        # is ignored as soon as any measured evidence or ncu counters are given.
+        projected = gate3 is None or gate3.get("verdict") == "PROJECTED_ONLY_NOT_ADMITTED"
+        if (args.allow_projected_exit_zero and args.device == "cpu" and projected
+                and args.system_evidence is None and args.ncu_dram_json is None):
+            return 0
+        return 1
     except (Rl6RunnerError, Rl6CheckpointError) as error:
         print(json.dumps({"schema": BENCHMARK_SCHEMA,
                           "failed": getattr(error, "code", type(error).__name__),

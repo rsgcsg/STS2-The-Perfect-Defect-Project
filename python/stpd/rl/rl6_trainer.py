@@ -392,6 +392,27 @@ def _scalar(value: Tensor | float | int) -> float:
     return float(value.detach()) if isinstance(value, Tensor) else float(value)
 
 
+def _synchronized_kl_gate(approx_kl: Tensor, policy_rows: Tensor, target_kl: float
+                          ) -> tuple[float, float, bool]:
+    """Reduce KL numerator/count over DDP ranks, then make one shared decision.
+
+    A rank-local batch can straddle ``target_kl``: if one rank returns before
+    ``backward`` while its peer enters DDP's gradient collectives, the job hangs.
+    Every rank therefore all-reduces ``(kl_sum, policy_rows)`` *before* comparing
+    against the target and every rank receives the exact same skip/continue.
+    """
+    numerator = approx_kl.detach().to(torch.float64)
+    count = policy_rows.detach().to(torch.float64)
+    if (torch.distributed.is_available() and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1):
+        packed = torch.stack((numerator, count))
+        torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
+        numerator, count = packed[0], packed[1]
+    value = float(numerator / count.clamp_min(1.0))
+    gate = bool(target_kl > 0 and value > target_kl)
+    return value, float(count), gate
+
+
 def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
                  ema: nn.Module | None, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
                  config: Rl6TrainConfig, *, update: int = 0,
@@ -505,7 +526,10 @@ def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
     loss = (policy_component + config.value_coef * value_loss
             + config.terminal_coef * terminal_loss + config.hp_coef * hp_loss)
     with torch.no_grad():
-        approx_kl = ((ratio - 1.0 - log_ratio) * weights).sum()
+        # Raw sum over policy rows; the DDP gate reduces this numerator and the
+        # row count, so ranks with different local batch sizes still average
+        # over the true global row count.
+        approx_kl = ((ratio - 1.0 - log_ratio) * policy_mask.float()).sum()
         labeled = terminal_mask | td_mask
         target_class = classes
         if targets.outcome_soft is not None:
@@ -516,8 +540,8 @@ def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
                     / labeled.sum().clamp_min(1).float())
         domain = _policy_diagnostics(probability, valid, weights, policy_rows,
                                      noncombat)
-    approx_kl_value = _scalar(approx_kl)
-    gate = bool(config.target_kl > 0 and approx_kl_value > config.target_kl)
+    approx_kl_value, global_policy_rows, gate = _synchronized_kl_gate(
+        approx_kl, policy_rows.float(), float(config.target_kl))
     lr_actor, lr_head = (float(optimizer.param_groups[0]["lr"]),
                          float(optimizer.param_groups[1]["lr"]))
     diagnostics: dict[str, Any] = {
@@ -548,6 +572,12 @@ def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
     for name in ("combat_rows", "noncombat_rows", "policy_rows", "top_p_mean",
                  "catalog_size_mean"):
         diagnostics[name] = _scalar(domain[name])
+    # The gate's denominator is the global one; report the same number every rank
+    # used for the decision rather than the rank-local domain count.
+    diagnostics["policy_rows"] = global_policy_rows
+    diagnostics["kl_synchronized"] = bool(
+        torch.distributed.is_available() and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1)
     if gate:
         optimizer.zero_grad(set_to_none=True)
         return diagnostics

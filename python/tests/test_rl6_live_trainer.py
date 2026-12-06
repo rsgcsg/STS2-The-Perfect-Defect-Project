@@ -15,36 +15,47 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 import tomllib
+import traceback
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-
+from stpd.p1.rl6_model import estimate_flops_per_row
+from stpd.p1.v3.batch import write_page
+from stpd.p1.v3.vocab import Vocabulary
 from stpd.rl.rl6_checkpoint import (
     RL6_LATEST_SCHEMA,
     Rl6Checkpoint,
     Rl6CheckpointError,
     Rl6WeightPublisher,
     load_checkpoint,
+    model_config_for_arch,
     save_checkpoint,
 )
 from stpd.rl.rl6_runner import (
+    RL6_DEFAULT_VOCAB_PATH,
     Rl6AdvantageConfig,
     Rl6DistillBatch,
     Rl6LiveConfig,
     Rl6LiveTrainer,
     Rl6ReplayBuffer,
+    Rl6RolloutRow,
     Rl6RolloutSidecar,
     Rl6RunnerError,
     Rl6ShardDataset,
+    Rl6TeacherSample,
     Rl6TrainConfig,
     build_fixture_page,
     build_fixture_sidecar,
     compute_gae_advantages,
+    fixture_outcome_distribution,
     normalize_advantages,
+    run_learner,
     write_fixture_run,
 )
 from stpd.rl.segment_learner import (
@@ -121,6 +132,44 @@ def _checkpoint_for(fixture_run, *, version: int = 1, optimizer_step: int = 1
                    total_rows=version * 256)
 
 
+def _frozen_vocabulary() -> Vocabulary:
+    return Vocabulary.loads((ROOT / RL6_DEFAULT_VOCAB_PATH).read_text())
+
+
+def _episode_row(*, trajectory: str, step: int, terminal: bool, reward: float,
+                 value: float = 0.0, boundary: tuple[float, ...] | None = None,
+                 outcome: tuple[float, ...] | None = None,
+                 outcome_class: int = 49) -> Rl6RolloutRow:
+    return Rl6RolloutRow(
+        trajectory_id=trajectory, step=step, action=step % 4, old_logp=-1.0,
+        reward=reward, value=value, terminal=terminal, combat=False,
+        outcome_class=outcome_class, hp_target=10.0,
+        outcome_probs=outcome, boundary_probs=boundary, natural_problem=None,
+        problem=False, weight=1.0, policy_version=1, ascension=10)
+
+
+def _write_episode_page(root: Path, name: str, rows: list[Rl6RolloutRow], *,
+                        vocabulary: Vocabulary) -> Path:
+    page, _ = build_fixture_page(len(rows), page_id=f"page-{name}",
+                                 vocabulary=vocabulary)
+    sidecar = Rl6RolloutSidecar(
+        page_id=page.page_id, page_sha256=page.page_sha256.hex(),
+        vocab_digest=vocabulary.digest, policy_version=1, rows=rows)
+    sidecar.validate()
+    path = write_page(page, root / f"page-{name}.p1v3")
+    (root / f"page-{name}.p1v3.rollout.json").write_bytes(
+        json.dumps(sidecar.to_json(), sort_keys=True).encode())
+    return path
+
+
+def _fastchain(name: str):
+    sys.path.insert(0, str(FASTCHAIN))
+    try:
+        return __import__(name)
+    finally:
+        sys.path.remove(str(FASTCHAIN))
+
+
 # ---------------------------------------------------------------------------
 # checkpoint contract, atomic publication and retention
 
@@ -188,6 +237,17 @@ def test_weight_publication_is_atomic_and_keeps_recent_plus_milestones(
     with pytest.raises(Rl6CheckpointError, match="already_published"):
         publisher.publish(duplicate)
 
+    # A publisher bound to the frozen vocabulary refuses another contract before
+    # any bytes are written (the live trainer creates it this way).
+    guarded = Rl6WeightPublisher(tmp_path / "guarded",
+                                 expected_contract=base.contract)
+    wrong_vocab = replace(base, policy_version=1, vocab_digest="f" * 64)
+    if base.vocab_digest == "f" * 64:
+        wrong_vocab = replace(base, policy_version=1, vocab_digest="e" * 64)
+    with pytest.raises(Rl6CheckpointError, match="vocab_digest"):
+        guarded.publish(wrong_vocab)
+    assert not (tmp_path / "guarded" / "latest.json").exists()
+
     # A rewritten pointer to a missing/edited file fails closed.
     pointer = root / "latest.json"
     record = json.loads(pointer.read_bytes())
@@ -251,6 +311,100 @@ def test_sidecar_validation_is_fail_closed(fixture_run):
     broken["rows"][0]["outcome_probs"] = [0.0] * 53
     with pytest.raises(Rl6RunnerError, match="outcome_probabilities"):
         Rl6RolloutSidecar.from_json(broken)
+
+
+def test_multi_page_episode_bootstraps_terminal_reward_and_lambda_targets(tmp_path):
+    """BLOCKER 1: a 4-step episode split 2+2 across pages keeps its terminal +1.
+
+    The step-3 terminal row (page 2) must propagate through the assembled GAE and
+    the distributional lambda target back to steps 0, 1 and 2.  A page-local
+    derivation would see two truncated segments and lose it.
+    """
+    vocabulary = _frozen_vocabulary()
+    probs = fixture_outcome_distribution()
+    split = tmp_path / "split"
+    split.mkdir()
+    first = _write_episode_page(split, "first", [
+        _episode_row(trajectory="episode", step=0, terminal=False, reward=0.0,
+                     outcome=probs),
+        _episode_row(trajectory="episode", step=1, terminal=False, reward=0.0,
+                     outcome=probs),
+    ], vocabulary=vocabulary)
+    second = _write_episode_page(split, "second", [
+        _episode_row(trajectory="episode", step=2, terminal=False, reward=0.0,
+                     outcome=probs),
+        _episode_row(trajectory="episode", step=3, terminal=True, reward=1.0,
+                     outcome_class=49),
+    ], vocabulary=vocabulary)
+    dataset = Rl6ShardDataset([first, second], vocabulary=vocabulary,
+                              require_committed=True)
+    try:
+        assert len(dataset) == 4
+        assert [row.step for row in dataset.rows] == [0, 1, 2, 3]
+        assert [row.terminal for row in dataset.rows] == [False, False, False, True]
+        # gamma=1, lambda=0.99, zero values: delta_3=1 and the tail propagates
+        # backwards as 0.99, 0.9801, 0.970299; normalisation keeps the order.
+        normalized = [row.advantage for row in dataset.rows]
+        assert normalized[0] < normalized[1] < normalized[2] < normalized[3]
+        # Distributional lambda target: the terminal class mass propagates back.
+        terminal_mass = [row.outcome_soft[49] for row in dataset.rows]
+        assert terminal_mass[2] == pytest.approx(1.0)
+        assert 0.97 < terminal_mass[1] < 1.0
+        assert 0.96 < terminal_mass[0] < 1.0
+        assert terminal_mass[0] < terminal_mass[1] < terminal_mass[2]
+        assert dataset.outcome_advantage[0] > 0.0
+        assert dataset.outcome_advantage[3] == pytest.approx(0.0, abs=1e-6)
+    finally:
+        dataset.close()
+
+    # The same four contiguous rows on one page give identical targets: the page
+    # boundary must be invisible to the learner.
+    whole = tmp_path / "whole"
+    whole.mkdir()
+    single = _write_episode_page(whole, "all", [
+        _episode_row(trajectory="episode", step=0, terminal=False, reward=0.0,
+                     outcome=probs),
+        _episode_row(trajectory="episode", step=1, terminal=False, reward=0.0,
+                     outcome=probs),
+        _episode_row(trajectory="episode", step=2, terminal=False, reward=0.0,
+                     outcome=probs),
+        _episode_row(trajectory="episode", step=3, terminal=True, reward=1.0,
+                     outcome_class=49),
+    ], vocabulary=vocabulary)
+    whole_dataset = Rl6ShardDataset([single], vocabulary=vocabulary,
+                                    require_committed=True)
+    try:
+        assert [row.step for row in whole_dataset.rows] == [0, 1, 2, 3]
+        for split_row, whole_row in zip(dataset.rows, whole_dataset.rows,
+                                        strict=True):
+            assert whole_row.outcome_soft == pytest.approx(split_row.outcome_soft)
+            assert whole_row.advantage == pytest.approx(split_row.advantage)
+            assert whole_row.outcome_advantage == pytest.approx(
+                split_row.outcome_advantage)
+    finally:
+        whole_dataset.close()
+
+
+def test_require_committed_refuses_a_self_bootstrapped_singleton(tmp_path):
+    """A one-row non-terminal page whose boundary is its own distribution is not
+    a committed transition: with ``require_committed=True`` it is refused rather
+    than trained against a synthetic zero-reward self-bootstrap."""
+    vocabulary = _frozen_vocabulary()
+    probs = fixture_outcome_distribution()
+    root = tmp_path / "bogus"
+    root.mkdir()
+    path = _write_episode_page(root, "bogus", [
+        _episode_row(trajectory="uncommitted", step=0, terminal=False, reward=0.0,
+                     boundary=probs, outcome=probs),
+    ], vocabulary=vocabulary)
+    with pytest.raises(Rl6RunnerError, match="uncommitted_synthetic_row"):
+        Rl6ShardDataset([path], vocabulary=vocabulary, require_committed=True)
+    # The legacy default keeps reading old shards; only the live dispatch is strict.
+    legacy = Rl6ShardDataset([path], vocabulary=vocabulary)
+    try:
+        assert len(legacy) == 1
+    finally:
+        legacy.close()
 
 
 def test_shard_dataset_derives_soft_td_targets_and_hard_terminal_labels(dataset):
@@ -457,6 +611,31 @@ def test_distillation_drives_kl_down_and_hands_off_via_checkpoint(fixture_run, t
                            trainer.module.state_dict()["score_head.0.weight"])
 
 
+def test_distillation_requires_a_teacher_bound_to_the_exact_catalog(fixture_run):
+    trainer = Rl6LiveTrainer(_config(fixture_run, microbatch_rows=8),
+                             vocabulary=fixture_run.vocabulary)
+    dataset = fixture_run.dataset()
+    try:
+        with pytest.raises(Rl6RunnerError, match="rl6_teacher_required"):
+            trainer.run_distillation(dataset=dataset, rows=8)
+        with pytest.raises(Rl6RunnerError, match="rl6_teacher_catalog_mismatch"):
+            trainer.run_distillation(
+                dataset=dataset, rows=8,
+                teacher=lambda rows, batch: [
+                    Rl6TeacherSample(catalog_len=3, action=0) for _ in rows])
+        catalog_len, digest = dataset.catalog(0)
+        wrong_digest = "f" * 64 if digest != "f" * 64 else "e" * 64
+        with pytest.raises(Rl6RunnerError, match="catalog_digest_mismatch"):
+            trainer.run_distillation(
+                dataset=dataset, rows=8,
+                teacher=lambda rows, batch: [
+                    Rl6TeacherSample(catalog_len=catalog_len, action=0,
+                                     catalog_digest=wrong_digest) for _ in rows])
+        assert trainer.optimizer_step == 0
+    finally:
+        dataset.close()
+
+
 # ---------------------------------------------------------------------------
 # dispatch hooks
 
@@ -504,6 +683,95 @@ def test_segment_learner_dispatches_rl6_before_building_rl5_state(fixture_run, t
         SegmentLearner(config, tmp_path, with_sgd)
 
 
+def test_run_learner_live_directory_ingests_growing_shards_and_publishes(tmp_path):
+    """BLOCKER 2: the live loop rescans the shard directory, defers an uncommitted
+    page, then ingests the terminal continuation exactly once and publishes."""
+    vocabulary = _frozen_vocabulary()
+    probs = fixture_outcome_distribution()
+    shard_root = tmp_path / "live-shards"
+    shard_root.mkdir()
+    _write_episode_page(shard_root, "0", [
+        _episode_row(trajectory="live", step=0, terminal=False, reward=0.0,
+                     boundary=probs, outcome=probs),
+    ], vocabulary=vocabulary)
+    work = tmp_path / "work"
+    work.mkdir()
+    dataplane = {"rl6": {
+        "mode": RL6_MODEL_FAMILY, "model_arch": "mfast_192",
+        "shard_root": str(shard_root), "entry": "ppo",
+        "microbatch_rows": 1, "steps": 2, "poll_seconds": 0.01,
+        "publish_every": 1, "target_kl": 0.0,
+        "vocab_path": str(ROOT / RL6_DEFAULT_VOCAB_PATH),
+    }}
+    config = SimpleNamespace(rl6_mode=True, device="cpu", seed=2, threads=1,
+                             lr=3.0e-4, wall_seconds=60.0)
+    failures: list[str] = []
+
+    def grow() -> None:
+        try:
+            time.sleep(0.25)
+            _write_episode_page(shard_root, "1", [
+                _episode_row(trajectory="live", step=1, terminal=True, reward=1.0),
+            ], vocabulary=vocabulary)
+        except Exception:  # pragma: no cover - thread failure is reported below
+            failures.append(traceback.format_exc())
+
+    writer = threading.Thread(target=grow)
+    writer.start()
+    try:
+        summary = run_learner(
+            config, work, SimpleNamespace(dataplane=dataplane))
+    finally:
+        writer.join(30.0)
+    assert not writer.is_alive()
+    assert failures == []
+    assert summary["mode"] == "ppo"
+    assert summary["steps"] == 2
+    assert summary["live_shards"]["pages_consumed"] == 2
+    assert summary["live_shards"]["dedupe_key"] == "page_id"
+    assert summary["policy_version"] == 2
+    assert (work / "rl6-publish" / "latest.json").is_file()
+    assert (work / "learner-summary.json").is_file()
+
+
+def test_run_learner_distills_with_a_real_teacher_then_hands_off_to_ppo(tmp_path):
+    """MAJOR 6: no catalog-index fallback; a real teacher runs the 5M-style
+    warm-start and the same trainer state continues into live PPO."""
+    fixture = write_fixture_run(tmp_path / "shards", rows=8, page_size=8,
+                                trajectory_rows=4, policy_version=1)
+    vocab_path = str(ROOT / RL6_DEFAULT_VOCAB_PATH)
+    work = tmp_path / "work"
+    work.mkdir()
+    rl6 = {
+        "mode": RL6_MODEL_FAMILY, "model_arch": "mfast_192",
+        "shard_root": str(fixture.root), "entry": "distill_5m",
+        "microbatch_rows": 4, "distill_rows": 4, "ppo_steps": 1,
+        "poll_seconds": 0.01, "publish_every": 1, "target_kl": 0.0,
+        "vocab_path": vocab_path,
+    }
+    config = SimpleNamespace(rl6_mode=True, device="cpu", seed=2, threads=1,
+                             lr=3.0e-4, wall_seconds=60.0)
+    io = SimpleNamespace(dataplane={"rl6": rl6})
+    with pytest.raises(Rl6RunnerError, match="rl6_teacher_required"):
+        run_learner(config, work, io)
+
+    def teacher(rows, batch):
+        del batch
+        return [Rl6TeacherSample(catalog_len=4, action=1) for _ in rows]
+
+    rl6 = dict(rl6, teacher=teacher)
+    summary = run_learner(config, work, SimpleNamespace(dataplane={"rl6": rl6}))
+    assert summary["mode"] == "distill_then_ppo"
+    assert summary["distillation"]["rows"] == 4
+    assert summary["distillation"]["steps"] == 1
+    assert summary["handoff"]["verified"] is True
+    assert summary["ppo"]["steps"] == 1
+    assert summary["policy_version"] > summary["distillation"]["policy_version"]
+    assert summary["published_version"] >= summary["policy_version"]
+    latest = json.loads((work / "rl6-publish" / "latest.json").read_text())
+    assert latest["vocab_digest"] == fixture.vocabulary.digest
+
+
 # ---------------------------------------------------------------------------
 # Friday profile and benchmark harness
 
@@ -543,6 +811,8 @@ def test_rl6_100m_profile_is_portable_and_pins_the_hard_targets():
     assert rl6["reference_is_baseline_only"] is True
     assert rl6["target_env_core_ms"] == pytest.approx(5.0)
     assert rl6["continue_past_80_if_high_roi"] is True
+    assert rl6["entry"] == "ppo"
+    assert rl6["vocab_path"] == "components/direct-host/fixtures/p1v3_vocab_v1.json"
     # No hostname, IP or absolute path in the portable profile.
     assert not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", raw)
     assert not re.search(r"(/Users/|/home/|/mnt/|[A-Za-z]:\\\\)", raw)
@@ -554,6 +824,25 @@ def test_rl6_100m_profile_is_portable_and_pins_the_hard_targets():
         import run_profile
 
         profile = run_profile.load_profile(PROFILE)
+        assert "rl6" in profile
+        rl6_profile = profile["rl6"]["value"]
+        assert rl6_profile["schema"] == "spireagent/friday-fastchain-rl6-profile-1"
+        assert rl6_profile["entry"] == "ppo"
+        assert rl6_profile["model"] == "mfast_256"
+        assert rl6_profile["vocab_path"] == RL6_DEFAULT_VOCAB_PATH
+        assert rl6_profile["distill_rows"] == 5_000_000
+        overridden = run_profile.load_profile(
+            PROFILE, ["rl6.entry=distill_5m", "rl6.model=mfast_192",
+                      "rl6.vocab_path=components/direct-host/fixtures/other.json"])
+        assert overridden["rl6"]["value"]["entry"] == "distill_5m"
+        assert overridden["rl6"]["value"]["model"] == "mfast_192"
+        assert overridden["rl6"]["value"]["vocab_path"].endswith("other.json")
+        assert overridden["rl6"]["overridden_from"]["entry"] == "ppo"
+        assert overridden["rl6"]["overridden_from"]["model"] == "mfast_256"
+        with pytest.raises(run_profile.ProfileError, match="rl6.entry"):
+            run_profile.load_profile(PROFILE, ["rl6.entry=not_an_entry"])
+        with pytest.raises(run_profile.ProfileError, match="unknown rl6 key"):
+            run_profile.load_profile(PROFILE, ["rl6.no_such_key=1"])
     finally:
         sys.path.remove(str(FASTCHAIN))
     assert profile["score_head_fp32"]["value"] is True
@@ -568,13 +857,17 @@ def test_friday_benchmark_cpu_all_emits_roofline_json_and_markdown(tmp_path):
     completed = subprocess.run(
         [sys.executable, str(BENCHMARK), "--mode", "all", "--device", "cpu",
          "--model", "mfast_192", "--rows", "8", "--train-steps", "1",
-         "--output-dir", str(output)],
+         "--output-dir", str(output), "--allow-projected-exit-zero"],
         capture_output=True, text=True, env=env, timeout=600, check=False)
     assert completed.returncode == 0, completed.stderr
     summary = json.loads(completed.stdout)
     assert summary["schema"] == "stpd/rl6-benchmark-1"
+    assert summary["passed"] is False
+    assert summary["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
     report = json.loads((output / "rl6-benchmark.json").read_text())
     assert report["schema"] == "stpd/rl6-benchmark-1"
+    assert report["passed"] is False
+    assert report["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
     assert report["targets"]["target_roofline_pct"] == pytest.approx(80.0)
     assert report["targets"]["reference_rows_per_hour"] == pytest.approx(1e8)
     assert report["targets"]["reference_is_baseline_only"] is True
@@ -587,11 +880,25 @@ def test_friday_benchmark_cpu_all_emits_roofline_json_and_markdown(tmp_path):
     assert gate1["rows_per_hour"] > 0
     assert gate1["queue_bounded_rows_per_hour"] > 0
     assert gate1["compute_util_pct"] >= 0 and gate1["hbm_util_pct"] >= 0
+    # MFU uses the measured 128x32 fixture bucket, never the 128x64 constant.
+    assert (gate1["scene_len"], gate1["action_len"]) == (128, 32)
+    config = model_config_for_arch("mfast_192")
+    expected_fwd = float(estimate_flops_per_row(config, 128, 32))
+    assert gate1["computing_flops_per_row"] == pytest.approx(expected_fwd)
+    assert gate1["compute_util_pct"] == pytest.approx(
+        100.0 * gate1["rows_per_second"] * expected_fwd / (312.0e12))
+    assert gate1["hbm_evidence"]["kind"] == "analytical_estimate"
+    assert gate1["hbm_evidence"]["admitted"] is False
     gate2 = report["gates"]["gate2_training"]
     for key in ("decode_ms", "h2d_ms", "fwd_bwd_ms", "allreduce_ms",
                 "snapshot_ms", "opt_ms"):
         assert key in gate2["step_breakdown_ms"]
     assert gate2["mfu_pct"] >= 0 and gate2["hbm_util_pct"] >= 0
+    assert (gate2["scene_len"], gate2["action_len"]) == (128, 32)
+    assert gate2["computing_flops_per_row"] == pytest.approx(3.0 * expected_fwd)
+    assert gate2["hbm_evidence"]["kind"] == "analytical_estimate"
+    assert gate2["hbm_evidence"]["admitted"] is False
+    assert gate2["optimizer_rows_per_step"] == 16384
     gate3 = report["gates"]["gate3_roofline"]
     assert gate3["layout"] == "1i+2t"
     assert gate3["reference_is_baseline_only"] is True
@@ -606,9 +913,238 @@ def test_friday_benchmark_cpu_all_emits_roofline_json_and_markdown(tmp_path):
     assert gate3["system_rows_per_hour"] > 0
     assert gate3["next_bottleneck_headroom"]
     assert gate3["recommendations"]
+    assert gate3["passed"] is False
+    assert gate3["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
+    assert gate3["admission"]["missing"]
+    assert gate3["bounds"]["hbm"]["evidence"] == "analytical_estimate"
     assert report["roofline_model"]["a100_bf16_tflops"] == pytest.approx(312.0)
     for arch, values in report["roofline_model"]["flops_per_row"].items():
         assert values["fwd"] > 0 and values["fwd_bwd"] > values["fwd"], arch
     markdown = (output / "rl6-benchmark.md").read_text()
     assert "Gate 3 - 1i+2t Roofline audit" in markdown
     assert "reference milestone" in markdown
+    assert "PROJECTED_ONLY_NOT_ADMITTED" in markdown
+
+
+def test_system_gate_never_admits_codex_synthetic_projection():
+    """The exact trap: 50k synthetic inference + 25k single-rank training was
+    doubled to 50k and reported as an 82.24% Env-CPU pass with zero measurements.
+    It must now stay projected-only and fail."""
+    benchmark = _fastchain("rl6_benchmark")
+    inference = {
+        "model_arch": "mfast_256", "rows_per_second": 50_000.0,
+        "rows_per_hour": 50_000.0 * 3600.0,
+        "computing_flops_per_row": 1.437e9,
+        "inference_bytes_per_row": 1.0e6, "admitted_bytes_per_row": 1.0e6,
+        "wire_bytes_per_row": 4096.0,
+        "evidence_kind": "synthetic_cpu_projection",
+        "hbm_evidence": {"kind": "analytical_estimate", "admitted": False},
+    }
+    training = {
+        "model_arch": "mfast_256", "rows_per_second": 25_000.0,
+        "rows_per_hour": 25_000.0 * 3600.0, "world_size": 1,
+        "ddp_active": False, "computing_flops_per_row": 4.311e9,
+        "training_bytes_per_row": 1.0e7, "admitted_bytes_per_row": 1.0e7,
+        "evidence_kind": "synthetic_cpu_projection",
+        "hbm_evidence": {"kind": "analytical_estimate", "admitted": False},
+    }
+    profile = {
+        "target_roofline_pct": 80.0, "reference_rows_per_hour": 1e8,
+        "env_cores": 304.0, "target_env_core_ms": 5.0,
+        "continue_past_80_if_high_roi": True, "fallback_model": "mfast_192",
+        "wire_bytes_per_row": 4096.0,
+    }
+    report = benchmark.run_system_gate(
+        inference=inference, training=training, profile=profile)
+    # The old code reached 82.24% here; synthetic evidence can never pass now.
+    assert report["tightest_bound"] == "env_cpu"
+    assert report["tightest_util_pct"] > 80.0
+    assert report["passed"] is False
+    assert report["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
+    assert report["admission"]["admitted"] is False
+    assert "training gate did not measure a real multi-rank run" in \
+        report["admission"]["reasons"]
+
+    # Even a claimed evidence kind with missing measurements stays refused.
+    claimed = benchmark.run_system_gate(
+        inference=inference, training=training, profile=profile,
+        evidence={"kind": "measured_concurrent_1i2t",
+                  "committed_rows_per_second": 50_000.0})
+    assert claimed["passed"] is False
+    assert claimed["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
+    assert "env_core_ms" in claimed["admission"]["missing"]
+
+
+def test_training_hbm_accounting_is_fused_and_optimizer_once_per_step():
+    benchmark = _fastchain("rl6_benchmark")
+    config = model_config_for_arch("mfast_192")
+    fused = benchmark._activation_bytes_per_row(config, 128, 32)
+    materialized = benchmark._activation_bytes_per_row(
+        config, 128, 32, fused_attention=False)
+    assert fused < materialized  # no L x L attention matrix in HBM
+    model_bytes = 20_000_000
+    micro = benchmark._training_bytes_per_row(
+        config, model_bytes, 256, 128, 32, rows_per_optimizer_step=256)
+    step = benchmark._training_bytes_per_row(
+        config, model_bytes, 256, 128, 32, rows_per_optimizer_step=16384)
+    assert micro > step
+    # The only difference is optimizer traffic charged once per optimizer step.
+    assert micro - step == pytest.approx(
+        6.0 * model_bytes * (1.0 / 256.0 - 1.0 / 16384.0))
+
+
+def test_system_gate_admits_only_a_fully_measured_concurrent_run():
+    benchmark = _fastchain("rl6_benchmark")
+    inference = {
+        "model_arch": "mfast_256", "rows_per_second": 120_000.0,
+        "rows_per_hour": 120_000.0 * 3600.0,
+        "computing_flops_per_row": 1.437e9,
+        "inference_bytes_per_row": 1.0e6, "admitted_bytes_per_row": 1.0e6,
+        "wire_bytes_per_row": 4096.0, "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": "measured_ncu_dram", "admitted": True},
+    }
+    training = {
+        "model_arch": "mfast_256", "rows_per_second": 60_000.0,
+        "rows_per_hour": 60_000.0 * 3600.0, "world_size": 2,
+        "ddp_active": True, "computing_flops_per_row": 4.311e9,
+        "training_bytes_per_row": 1.0e7, "admitted_bytes_per_row": 1.0e7,
+        "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": "measured_ncu_dram", "admitted": True},
+    }
+    profile = {
+        "target_roofline_pct": 80.0, "reference_rows_per_hour": 1e8,
+        "env_cores": 304.0, "target_env_core_ms": 5.0,
+        "continue_past_80_if_high_roi": True, "fallback_model": "mfast_192",
+        "wire_bytes_per_row": 4096.0,
+    }
+    evidence = {
+        "kind": "measured_concurrent_1i2t",
+        "committed_rows_per_second": 120_000.0,
+        "env_core_ms": 0.1,
+        "ethernet_bytes_per_second": 120_000.0 * 4096.0,
+        "training_rows_per_second": 120_000.0,
+    }
+    report = benchmark.run_system_gate(
+        inference=inference, training=training, profile=profile, evidence=evidence)
+    assert report["passed"] is True
+    assert report["verdict"] == "ADMITTED"
+    assert report["admission"]["admitted"] is True
+    assert report["admission"]["hbm_counters"] is True
+    assert report["bounds"]["env_cpu"]["evidence"] == "measured_env_core_ms"
+    assert report["bounds"]["hbm"]["evidence"] == "measured_ncu_dram"
+
+
+def test_benchmark_cli_exits_nonzero_when_the_gate_is_not_admitted(tmp_path):
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(ROOT / "python"), str(FASTCHAIN), env.get("PYTHONPATH", "")])
+    output = tmp_path / "bench"
+    completed = subprocess.run(
+        [sys.executable, str(BENCHMARK), "--mode", "train", "--device", "cpu",
+         "--model", "mfast_192", "--rows", "2", "--train-steps", "1",
+         "--output-dir", str(output)],
+        capture_output=True, text=True, env=env, timeout=600, check=False)
+    assert completed.returncode == 1, completed.stderr
+    summary = json.loads(completed.stdout)
+    assert summary["passed"] is False
+    report = json.loads((output / "rl6-benchmark.json").read_text())
+    assert report["passed"] is False
+    assert report["gates"]["gate2_training"]["passed"] is False
+    assert report["gates"]["gate2_training"]["hbm_evidence"]["admitted"] is False
+
+
+# ---------------------------------------------------------------------------
+# synchronized two-rank KL gate (zero NCCL/gloo hang)
+
+
+def _ddp_kl_worker(rank: int, fixture_root: str, init_file: str, messages) -> None:
+    import torch.distributed as dist
+
+    torch.set_num_threads(1)
+    try:
+        dist.init_process_group(
+            "gloo", init_method=f"file://{init_file}", world_size=2, rank=rank)
+        vocabulary = _frozen_vocabulary()
+        dataset = Rl6ShardDataset(fixture_root, vocabulary=vocabulary)
+        config = Rl6LiveConfig(
+            model_arch="mfast_192",
+            train=Rl6TrainConfig(microbatch_rows=4, target_kl=0.03,
+                                 learning_rate=1.0e-4, head_lr=1.0e-4),
+            device="cpu", seed=5, world_size=2, rank=rank, backend="gloo")
+        trainer = Rl6LiveTrainer(config, vocabulary=vocabulary)
+        try:
+            prepared = dataset.batch([rank * 4 + offset for offset in range(4)])
+            with torch.no_grad():
+                output = trainer.module(prepared.batch)
+            logp = output.scores.float().masked_fill(
+                ~prepared.batch.action_valid, -torch.inf).log_softmax(-1)
+            actions = prepared.targets.actions.long()
+            old_logp = logp.gather(1, actions[:, None])[:, 0]
+            if rank == 1:
+                # Deliberately put rank 1 above target_kl while rank 0 stays near 0.
+                old_logp = old_logp - 1.0
+            prepared = replace(
+                prepared, targets=replace(prepared.targets, old_logp=old_logp))
+            telemetry = trainer.step_ppo(prepared)
+            messages.put({
+                "rank": rank,
+                "error": None,
+                "kl_gate_triggered": telemetry["kl_gate_triggered"],
+                "stepped": telemetry["stepped"],
+                "approx_kl": telemetry["approx_kl"],
+                "kl_synchronized": telemetry["kl_synchronized"],
+                "policy_rows": telemetry["policy_rows"],
+            })
+        finally:
+            dataset.close()
+    except Exception:  # pragma: no cover - reported to the parent process
+        messages.put({"rank": rank, "error": traceback.format_exc()})
+        raise
+    finally:
+        if dist.is_available() and dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_two_rank_gloo_kl_gate_makes_one_synchronized_skip_decision(tmp_path):
+    """BLOCKER 3: rank 0 KL < target while rank 1 KL > target.  Both ranks must
+    all-reduce before the gate and return the same skip without entering a
+    mismatched DDP backward (the old code hung here)."""
+    fixture = write_fixture_run(tmp_path / "ddp", rows=8, page_size=8,
+                                trajectory_rows=4, policy_version=1)
+    init_file = tmp_path / "ddp-init"
+    init_file.unlink(missing_ok=True)
+    context = torch.multiprocessing.get_context("spawn")
+    messages = context.Queue()
+    processes = torch.multiprocessing.start_processes(
+        _ddp_kl_worker,
+        args=(str(fixture.root), str(init_file), messages),
+        nprocs=2, start_method="spawn", join=False).processes
+    deadline = time.monotonic() + 300.0
+    while any(process.is_alive() for process in processes) \
+            and time.monotonic() < deadline:
+        time.sleep(0.2)
+    alive = [process for process in processes if process.is_alive()]
+    if alive:
+        for process in alive:
+            process.terminate()
+        for process in processes:
+            process.join(10.0)
+        pytest.fail("two-rank gloo KL gate hung instead of synchronizing")
+    for process in processes:
+        process.join(10.0)
+    results = []
+    for _ in range(2):
+        try:
+            results.append(messages.get(timeout=30.0))
+        except Exception:  # pragma: no cover - a crashed worker is a failure
+            pytest.fail("a DDP rank exited without reporting its KL decision")
+    errors = [result for result in results if result.get("error")]
+    assert errors == [], errors
+    assert sorted(result["rank"] for result in results) == [0, 1]
+    for result in results:
+        assert result["kl_gate_triggered"] is True
+        assert result["stepped"] is False
+        assert result["kl_synchronized"] is True
+        assert result["policy_rows"] == pytest.approx(8.0)
+    assert results[0]["approx_kl"] == pytest.approx(results[1]["approx_kl"])
+    assert results[0]["approx_kl"] > 0.03

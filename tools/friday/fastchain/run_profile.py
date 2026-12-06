@@ -45,6 +45,9 @@ EVAL_CLOSE_RESERVE_SECONDS = 900
 SCHEMA = "spireagent/friday-fastchain-profile-1"
 SITE_SCHEMA = "spireagent/friday-fastchain-site-1"
 FIELDS = ("value", "default", "why", "measured")
+RL6_SCHEMA = "spireagent/friday-fastchain-rl6-profile-1"
+RL6_ENTRIES = ("ppo", "distill", "distill_5m", "distill_then_ppo")
+RL6_DEFAULT_VOCAB = "components/direct-host/fixtures/p1v3_vocab_v1.json"
 
 
 def _int(low: int = 0, high: int | None = None) -> Callable[[Any], str | None]:
@@ -227,7 +230,7 @@ SAVE_STARTS_OPTIONAL = frozenset(SAVE_STARTS_OPTIONAL_CHECKS)
 
 def _save_starts(value: Any) -> str | None:
     """RL5-METHODS B: tickets.mjs parses the same table (share 0 = no save starts)."""
-    if (not isinstance(value, dict) or not SAVE_STARTS_KEYS <= set(value)
+    if (not isinstance(value, dict) or not set(value) >= SAVE_STARTS_KEYS
             or set(value) - SAVE_STARTS_KEYS - SAVE_STARTS_OPTIONAL):
         return (f"table with exactly {sorted(SAVE_STARTS_KEYS)} plus optional "
                 f"{sorted(SAVE_STARTS_OPTIONAL)}")
@@ -255,7 +258,7 @@ SEGMENT_FORMAT_4 = "stpd/rl-fast-segment-4"
 # RL5-METHODS A2: the format-4 HP-change weight per combat type (fast_assembly.hp_weights).
 HP_COMBAT_TYPES = ("normal", "elite", "boss")
 # Ticket H: how the per-combat HP score treats potions (fast_assembly.HP_POTION_MODES).
-HP_POTION_MODES = ("points", "value_head", "value_head_neutral", "plain")  # neutral: #608; plain: recipe A
+HP_POTION_MODES = ("points", "value_head", "value_head_neutral", "plain")  # #608; plain: recipe A
 # Ticket K: which policy rows the learner's KL stop measures (stpd.rl.loss.KL_STOP_SCOPES).
 KL_STOP_SCOPES = ("all", "control")
 # Owner 11-19: which policy a row updates (stpd.rl.loss.ARM_POLICY_UPDATES).
@@ -817,6 +820,183 @@ OPTIONAL_KNOB_DEFAULTS: dict[str, Any] = {
 }
 
 
+def _int_list(value: Any) -> str | None:
+    ok = (isinstance(value, list) and bool(value)
+          and all(type(item) is int and item > 0 for item in value))
+    return None if ok else "non-empty list of positive ints"
+
+
+def _flops_table(value: Any) -> str | None:
+    if not isinstance(value, dict) or not value:
+        return "table arch -> {fwd, fwd_bwd} GFLOP/row"
+    for arch, row in value.items():
+        if not isinstance(row, dict) or set(row) != {"fwd", "fwd_bwd"}:
+            return f"{arch}: exactly {{fwd, fwd_bwd}}"
+        if any(type(item) not in (int, float) or not math.isfinite(item) or item <= 0
+               for item in row.values()):
+            return f"{arch}: positive finite GFLOP/row"
+        if row["fwd_bwd"] < row["fwd"]:
+            return f"{arch}: fwd_bwd must be >= fwd"
+    return None
+
+
+def _non_empty_str(value: Any) -> str | None:
+    return None if isinstance(value, str) and value.strip() else "non-empty string"
+
+
+# The `[rl6]` section is one validated table, not free-form pass-through.  The
+# recipe keys mirror rl6-100m.toml; the operational keys make `--set
+# rl6.entry=...`, `rl6.model=...` and `rl6.vocab_path=...` first-class and typed.
+RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
+    "schema": _choice(RL6_SCHEMA),
+    "mode": _str,
+    "model_family": _str,
+    "layout": _choice("1i+2t"),
+    "inference_cards": _int(1, 8),
+    "training_cards": _int(1, 16),
+    "primary_model": _choice("mfast_256", "mfast_192"),
+    "fallback_model": _choice("mfast_256", "mfast_192"),
+    "batch_rows": _int(1),
+    "microbatch_rows": _int(1),
+    "dataset_steps": _int_list,
+    "gradient_accumulation": _bool,
+    "packed_microbatches": _bool,
+    "strict_fp32_score_head": _bool,
+    "entropy_normalization": _choice("ln_k", "nats"),
+    "entropy_coef": _num(0),
+    "noncombat_log_barrier": _num(0),
+    "clip": _num(0, 1),
+    "advantage_norm": _choice("joint", "by_combat"),
+    "combat_end_kappa": _num(0, 1),
+    "gae_lambda": _num(0, 1),
+    "ema_kl": _num(0),
+    "learning_rate": _num(0),
+    "head_lr": _num(0),
+    "head_lr_decoupled": _bool,
+    "cooling": _str,
+    "outcome_classes": _int(1),
+    "ascensions": _str,
+    "soft_td": _bool,
+    "discrete_lambda_targets": _bool,
+    "replay_problem_weight": _num(0),
+    "white_paper_from_scratch": _bool,
+    "distillation_enabled": _bool,
+    "distill_entry": _non_empty_str,
+    "distill_rows": _int(0),
+    "distill_temperature": _num(2, 4),
+    "distill_decay_steps": _int(0),
+    "distill_handoff": _choice("e2_ppo", "ppo", "none"),
+    "target_roofline_pct": _num(0, 100),
+    "reference_rows_per_hour": _num(0),
+    "reference_is_baseline_only": _bool,
+    "target_env_core_ms": _num(0),
+    "env_cores": _num(0),
+    "continue_past_80_if_high_roi": _bool,
+    "a100_bf16_tflops": _num(0),
+    "a100_hbm_bytes_per_second": _num(0),
+    "ten_gigabit_bytes_per_second": _num(0),
+    "flops_per_row": _flops_table,
+    # Operational dispatch keys (a profile may set them or --set override them).
+    "entry": _choice(*RL6_ENTRIES),
+    "model": _choice("mfast_256", "mfast_192"),
+    "vocab_path": _non_empty_str,
+    "device": _choice("cpu", "cuda"),
+    "shard_root": _str,
+    "publish_dir": _str,
+    "world_size": _int(1, 64),
+    "steps": _int(0),
+    "ppo_steps": _int(0),
+    "poll_seconds": _num(0),
+    "target_kl": _num(0),
+    "keep_recent": _int(1),
+    "publish_every": _int(1),
+    "milestone_every": _int(0),
+}
+
+
+def _raw_rl6(path: Path) -> dict[str, Any]:
+    """The merged `[rl6]` table of a profile chain (overlay keys win)."""
+    merged: dict[str, Any] = {}
+    for file in reversed(profile_files(path)):
+        data = _read_profile(file)
+        section = data.get("rl6")
+        if section is None:
+            continue
+        if not isinstance(section, dict):
+            raise ProfileError(f"{file.name}: [rl6] must be a table")
+        merged.update(section)
+    return merged
+
+
+def _load_rl6_section(path: Path, overrides: list[str],
+                      problems: list[str]) -> dict[str, Any] | None:
+    try:
+        raw = _raw_rl6(path)
+    except ProfileError as error:
+        problems.append(str(error))
+        return None
+    if not raw and not overrides:
+        return None
+    if not raw:
+        problems.append("--set rl6.* requires the profile to carry an [rl6] table")
+        return None
+    if "schema" not in raw:
+        problems.append("rl6.schema: missing")
+    for name in sorted(set(raw) - set(RL6_KEYS)):
+        problems.append(f"rl6.{name}: unknown key")
+    for name, value in raw.items():
+        checker = RL6_KEYS.get(name)
+        if checker is None:
+            continue
+        error = checker(value)
+        if error:
+            problems.append(f"rl6.{name}: expected {error}, got {value!r}")
+    current = dict(raw)
+    # Runtime defaults from the recipe itself: one entry point, one model, one
+    # vocabulary.  They are explicit in the returned section so the Friday roles
+    # never guess a different value.
+    current.setdefault("entry", "ppo")
+    if "model" not in current:
+        current["model"] = current.get("primary_model", "mfast_256")
+    current.setdefault("vocab_path", RL6_DEFAULT_VOCAB)
+    default_section = dict(current)
+    overridden_from: dict[str, Any] = {}
+    for item in overrides:
+        name, sep, text = item.partition("=")
+        key = name.partition(".")[2]
+        if not sep or not key or key not in RL6_KEYS:
+            problems.append(f"--set {item}: unknown rl6 key or missing '='")
+            continue
+        value = _parse_value(text)
+        error = RL6_KEYS[key](value)
+        if error:
+            problems.append(f"--set rl6.{key}: expected {error}, got {value!r}")
+            continue
+        if key not in overridden_from:
+            overridden_from[key] = current.get(key)
+        current[key] = value
+    if current["entry"] in ("distill", "distill_5m", "distill_then_ppo") \
+            and current.get("distillation_enabled") is False:
+        problems.append("rl6.entry requests distillation but distillation_enabled is false")
+    if current.get("layout") == "1i+2t" and (
+            current.get("inference_cards") != 1 or current.get("training_cards") != 2):
+        problems.append("rl6.layout 1i+2t needs inference_cards = 1 and "
+                        "training_cards = 2")
+    if current.get("target_roofline_pct", 0) > 0 \
+            and not bool(current.get("reference_is_baseline_only", False)):
+        problems.append("rl6.reference_is_baseline_only must stay true: the 100M "
+                        "rows/h reference is never the gate")
+    knob = {
+        "value": current,
+        "default": default_section,
+        "why": "validated [rl6] section from the Friday RL6 profile chain",
+        "measured": "run_profile.load_profile + --set rl6.<key> validation",
+    }
+    if overridden_from:
+        knob["overridden_from"] = overridden_from
+    return knob
+
+
 def load_profile(path: Path, overrides: list[str] | None = None) -> dict[str, Any]:
     """Validated profile: {name: {value, default, why, measured[, overridden_from]}}."""
     knobs = _raw_knobs(Path(path))
@@ -848,6 +1028,8 @@ def load_profile(path: Path, overrides: list[str] | None = None) -> dict[str, An
         result[name] = dict(knob)
     for item in overrides or []:
         name, sep, text = item.partition("=")
+        if name.startswith("rl6."):
+            continue  # validated as the [rl6] section below
         if not sep or name not in KNOBS:
             problems.append(f"--set {item}: unknown knob or missing '='")
             continue
@@ -859,6 +1041,11 @@ def load_profile(path: Path, overrides: list[str] | None = None) -> dict[str, An
         if name in result:  # a repeated --set keeps the profile value as the origin
             origin = result[name].get("overridden_from", result[name]["value"])
             result[name] = {**result[name], "overridden_from": origin, "value": value}
+    rl6_overrides = [item for item in overrides or []
+                     if item.partition("=")[0].startswith("rl6.")]
+    rl6 = _load_rl6_section(Path(path), rl6_overrides, problems)
+    if rl6 is not None:
+        result["rl6"] = rl6
     if not problems:
         problems += cross_problems(values(result))
     if problems:

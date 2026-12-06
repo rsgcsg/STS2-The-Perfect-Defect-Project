@@ -505,16 +505,24 @@ class Rl6WeightPublisher:
     """
 
     def __init__(self, root: str | os.PathLike[str], *, keep_recent: int = 5,
-                 milestone_every: int = 0, fsync: bool = True) -> None:
+                 milestone_every: int = 0, fsync: bool = True,
+                 expected_contract: Rl6Contract | None = None) -> None:
         if type(keep_recent) is not int or keep_recent < 1:
             raise Rl6CheckpointError("rl6_invalid_keep_recent", repr(keep_recent))
         if type(milestone_every) is not int or milestone_every < 0:
             raise Rl6CheckpointError("rl6_invalid_milestone_every", repr(milestone_every))
+        if expected_contract is not None and not isinstance(
+                expected_contract, Rl6Contract):
+            raise Rl6CheckpointError("rl6_invalid_expected_contract")
         self.root = Path(root)
         self.versions = self.root / "versions"
         self.keep_recent = keep_recent
         self.milestone_every = milestone_every
         self.fsync = bool(fsync)
+        # The publisher carries the same frozen contract (model arch + vocabulary
+        # digest) as the trainer, so the first scheduled publication cannot
+        # silently write weights another role's vocabulary cannot load.
+        self.expected_contract = expected_contract
 
     @property
     def latest_path(self) -> Path:
@@ -531,6 +539,10 @@ class Rl6WeightPublisher:
         if not isinstance(checkpoint, Rl6Checkpoint):
             raise Rl6CheckpointError("rl6_checkpoint_required")
         checkpoint.validate()
+        if self.expected_contract is not None:
+            problems = self.expected_contract.problems_with(checkpoint.contract)
+            if problems:
+                raise Rl6CheckpointError(problems[0], "; ".join(problems))
         version = checkpoint.policy_version
         final = self.version_directory(version)
         if final.exists():
@@ -623,8 +635,9 @@ class Rl6WeightPublisher:
         if record is None:
             return None
         checkpoint = load_checkpoint(self.root / cast(str, record["checkpoint"]))
-        if expected is not None:
-            problems = expected.problems_with(checkpoint.contract)
+        contract = expected if expected is not None else self.expected_contract
+        if contract is not None:
+            problems = contract.problems_with(checkpoint.contract)
             if problems:
                 raise Rl6CheckpointError(problems[0], "; ".join(problems))
         return checkpoint

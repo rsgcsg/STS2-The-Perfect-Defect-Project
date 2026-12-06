@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import hashlib
 import json
 import math
 import os
@@ -48,7 +49,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
@@ -58,7 +59,13 @@ from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel
 
 from stpd.p1.rl6_forward import BucketSpec
-from stpd.p1.rl6_model import Rl6GpuBatch, Rl6MFast, Rl6ModelConfig, analytical_parameter_count
+from stpd.p1.rl6_model import (
+    Rl6GpuBatch,
+    Rl6MFast,
+    Rl6ModelConfig,
+    analytical_parameter_count,
+    estimate_flops_per_row,
+)
 from stpd.p1.rl6_sidecar import (
     RL6_LEGACY_SIDECAR_SCHEMAS,
     RL6_SIDECAR_SCHEMA,
@@ -83,6 +90,7 @@ from stpd.rl.rl6_checkpoint import (
 )
 from stpd.rl.rl6_heads import (
     OUTCOME_CLASSES,
+    class_reward_values,
     discrete_lambda_targets,
     legal_outcome_mask_batch,
 )
@@ -113,6 +121,11 @@ MAX_SIDECAR_BYTES = 256 * 1024 * 1024
 MAX_PAGES = 100_000
 MODEL_FAMILY_RL6 = "rl6_mfast"
 _TERMINAL_BOOTSTRAP = 0.0
+# The frozen vocabulary every RL6 role shares.  A `[rl6].vocab_path` overrides it;
+# the default is the same fixture the direct host encodes against.
+RL6_DEFAULT_VOCAB_PATH = "components/direct-host/fixtures/p1v3_vocab_v1.json"
+RL6_DISTILL_ENTRIES = frozenset({"distill", "distill_5m", "distill_then_ppo"})
+RL6_MAX_EPISODE_TARGET_ROWS = 64  # categorical_lambda_targets' frozen window
 
 
 class Rl6RunnerError(ValueError):
@@ -144,6 +157,38 @@ def mfu_percent(arch: str, rows_per_second: float, cards: int) -> float:
     peak = A100_BF16_TFLOPS * 1e12 * cards
     return 100.0 * rows_per_second * rl6_flops_per_row(
         arch, forward_and_backward=True) / peak
+
+
+def shape_flops_per_row(arch: str, scene_len: int, action_len: int, *,
+                        forward_and_backward: bool) -> float:
+    """The exact analytical FLOPs of one row at the measured bucket shape.
+
+    The published 128x64 constants are a family summary, not the shape a
+    particular benchmark batch was padded to (the RL6 fixture uses 128x32).  The
+    MFU numerator must use the actual ``(L_scene, L_act)`` the model computed on,
+    following the frozen sparse-safe analytical accounting in
+    :func:`stpd.p1.rl6_model.estimate_flops_per_row`; the train/backward ratio
+    stays the published 3x (forward + 2x backward, matching both arch constants).
+    """
+    if scene_len < 1 or action_len < 1:
+        raise Rl6RunnerError("rl6_invalid_flop_shape",
+                             f"{scene_len}x{action_len}")
+    config = model_config_for_arch(arch)
+    forward = float(estimate_flops_per_row(config, scene_len, action_len))
+    return 3.0 * forward if forward_and_backward else forward
+
+
+def mfu_percent_at_shape(arch: str, rows_per_second: float, cards: int,
+                         scene_len: int, action_len: int, *,
+                         forward_and_backward: bool = True) -> float:
+    """MFU at the actual measured bucket shape (never the 128x64 constant)."""
+    if type(cards) is not int or cards < 1:
+        raise Rl6RunnerError("rl6_invalid_card_count", repr(cards))
+    if not math.isfinite(rows_per_second) or rows_per_second < 0:
+        raise Rl6RunnerError("rl6_invalid_throughput", repr(rows_per_second))
+    flops = shape_flops_per_row(
+        arch, scene_len, action_len, forward_and_backward=forward_and_backward)
+    return 100.0 * rows_per_second * flops / (A100_BF16_TFLOPS * 1e12 * cards)
 
 
 def release_roofline_estimate(arch: str, scene_len: int = RL6_CANONICAL_SCENE_LEN,
@@ -211,6 +256,9 @@ class Rl6RolloutRow:
     weight: float
     policy_version: int
     ascension: int
+    # Optional explicit successor value for a truncated segment tail.  When it is
+    # absent the tail value is the expected reward of ``boundary_probs``.
+    bootstrap_value: float | None = None
 
     def validate(self) -> None:
         if not isinstance(self.trajectory_id, str) or not self.trajectory_id:
@@ -224,6 +272,9 @@ class Rl6RolloutRow:
         for name in ("reward", "value", "hp_target"):
             if not math.isfinite(float(getattr(self, name))):
                 raise Rl6RunnerError("rl6_invalid_rollout_field", name)
+        if self.bootstrap_value is not None and not math.isfinite(
+                float(self.bootstrap_value)):
+            raise Rl6RunnerError("rl6_invalid_rollout_field", "bootstrap_value")
         if self.hp_target < 0:
             raise Rl6RunnerError("rl6_invalid_rollout_field", "hp_target")
         if type(self.terminal) is not bool or type(self.combat) is not bool \
@@ -262,6 +313,7 @@ class Rl6RolloutRow:
         outcome_probs = pick("outcome_probs", "probabilities")
         boundary_probs = pick("boundary_probs", "boundary")
         natural_problem = pick("natural_problem", "problem_slice")
+        bootstrap_value = pick("bootstrap_value", "successor_value")
         row = cls(
             trajectory_id=cast(str, pick("trajectory_id", "episode_id", "trajectory")),
             step=_integer(pick("step", "step_index", "index"), "step", low=0),
@@ -286,6 +338,8 @@ class Rl6RolloutRow:
                                     "policy_version", low=0),
             ascension=_integer(pick("ascension", default=default_ascension), "ascension",
                                low=0, high=10),
+            bootstrap_value=(None if bootstrap_value is None
+                             else _finite(bootstrap_value, "bootstrap_value")),
         )
         row.validate()
         return row
@@ -357,13 +411,11 @@ class Rl6RolloutSidecar:
             if terminals and terminals[0] != len(rows) - 1:
                 raise Rl6RunnerError("rl6_terminal_row_must_be_last", trajectory)
             last = rows[-1]
-            if last.terminal:
-                if last.boundary_probs is not None:
-                    raise Rl6RunnerError("rl6_terminal_row_has_a_boundary", trajectory)
-            else:
-                if last.boundary_probs is None:
-                    raise Rl6RunnerError("rl6_nonterminal_trajectory_requires_boundary",
-                                         trajectory)
+            if last.terminal and last.boundary_probs is not None:
+                raise Rl6RunnerError("rl6_terminal_row_has_a_boundary", trajectory)
+            # A page is only a segment: its non-terminal tail may continue in a
+            # later page, so the confirmed successor distribution is checked
+            # after every page is assembled by trajectory id (see _derive).
             for row in rows[:-1]:
                 if row.outcome_probs is None:
                     raise Rl6RunnerError("rl6_td_row_requires_outcome_probs",
@@ -410,6 +462,7 @@ class Rl6RolloutSidecar:
                 "weight": row.weight,
                 "policy_version": row.policy_version,
                 "ascension": row.ascension,
+                "bootstrap_value": row.bootstrap_value,
             }
 
         return {
@@ -613,6 +666,47 @@ class Rl6DistillBatch:
         )
 
 
+@dataclass(frozen=True)
+class Rl6TeacherSample:
+    """One row's fixed teacher distribution, bound to that row's exact catalog.
+
+    ``catalog_len`` is the row's own wire action count (not the padded bucket
+    width); ``catalog_digest`` is optional and, when present, must match the
+    SHA-256 of the row's action table.  Supply probabilities or a teacher action
+    on that catalog, never a catalog position inferred by the learner.
+    """
+
+    catalog_len: int
+    probabilities: tuple[float, ...] | None = None
+    action: int | None = None
+    catalog_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.catalog_len) is not int or self.catalog_len < 0:
+            raise Rl6RunnerError("rl6_invalid_teacher_catalog_len")
+        if (self.probabilities is None) == (self.action is None):
+            raise Rl6RunnerError(
+                "rl6_teacher_requires_exactly_one_of_probabilities_or_action")
+        if self.probabilities is not None:
+            if len(self.probabilities) != self.catalog_len:
+                raise Rl6RunnerError(
+                    "rl6_teacher_catalog_mismatch",
+                    f"{len(self.probabilities)} probabilities for "
+                    f"{self.catalog_len} actions")
+            if any(not math.isfinite(float(value)) or float(value) < 0
+                   for value in self.probabilities):
+                raise Rl6RunnerError("rl6_invalid_teacher_probabilities")
+            if not math.isclose(sum(float(value) for value in self.probabilities),
+                                1.0, abs_tol=1e-5):
+                raise Rl6RunnerError("rl6_teacher_probabilities_must_sum_to_one")
+        else:
+            if type(self.action) is not int or not 0 <= self.action < self.catalog_len:
+                raise Rl6RunnerError("rl6_teacher_action_outside_catalog")
+        if self.catalog_digest is not None and not _HEX_DIGEST.fullmatch(
+                self.catalog_digest):
+            raise Rl6RunnerError("rl6_invalid_teacher_catalog_digest")
+
+
 def _sidecar_for(page_path: Path) -> Path:
     """The rollout sidecar of one page: ``<page>.rollout.json`` (canonical) or
     the shorter ``<stem>.rollout.json`` / ``<page>.json`` names an operator may
@@ -647,7 +741,8 @@ class Rl6ShardDataset:
                  model_config: Rl6ModelConfig | None = None,
                  bucket_spec: BucketSpec | None = None,
                  advantage: Rl6AdvantageConfig | None = None,
-                 verify_pages: bool = True) -> None:
+                 verify_pages: bool = True,
+                 require_committed: bool = False) -> None:
         if isinstance(page_paths, (str, os.PathLike)):
             single = Path(page_paths)
             found = (sorted({*single.glob("*.p1v3"), *single.glob("*.p1v3page")})
@@ -667,9 +762,11 @@ class Rl6ShardDataset:
         self.advantage_config = advantage or Rl6AdvantageConfig()
         self.model_config = model_config or Rl6ModelConfig.mfast_256()
         self.bucket_spec = bucket_spec or BucketSpec.common()
+        self.require_committed = bool(require_committed)
         self._pages: list[ColumnarWirePage] = []
         self._page_paths = paths
         self._decoded: dict[tuple[int, int], schema.P1v3Row] = {}
+        self._catalog: dict[int, tuple[int, str]] = {}
         self._vocabulary = vocabulary
         self.rows: list[Rl6DatasetRow] = []
         self.page_ids: list[str] = []
@@ -721,70 +818,147 @@ class Rl6ShardDataset:
         if verify:
             page.verify(vocabulary=self._vocabulary, full=False)
 
+    @staticmethod
+    def _same_distribution(left: Sequence[float] | None,
+                           right: Sequence[float] | None) -> bool:
+        if left is None or right is None or len(left) != len(right):
+            return False
+        return bool(torch.allclose(torch.tensor(left, dtype=torch.float64),
+                                   torch.tensor(right, dtype=torch.float64),
+                                   atol=1e-9, rtol=0.0))
+
+    def _tail_bootstrap_value(self, row: Rl6RolloutRow, ascension: int) -> float:
+        """The confirmed successor value of a truncated (non-terminal) tail."""
+        if row.bootstrap_value is not None:
+            return float(row.bootstrap_value)
+        if row.boundary_probs is None:
+            raise Rl6RunnerError("rl6_nonterminal_trajectory_requires_boundary",
+                                 row.trajectory_id)
+        boundary = torch.tensor(row.boundary_probs, dtype=torch.float64)
+        rewards = class_reward_values(ascension, dtype=torch.float64)
+        return float(boundary @ rewards)
+
     def _derive(self) -> None:
-        rows: list[Rl6DatasetRow] = []
+        # Pages are segments, not episodes.  Group every row of every page by
+        # trajectory id first, sort by step, and derive GAE/λ targets on the
+        # assembled episode.  Deriving page-by-page is what lost the terminal
+        # reward of a multi-page episode (the handoff's BLOCKER 1).
+        grouped: dict[str, list[tuple[int, int, Rl6RolloutRow]]] = {}
+        first_seen: dict[str, tuple[int, int]] = {}
         for page_index, sidecar in enumerate(self.sidecars):
-            grouped: dict[str, list[tuple[int, Rl6RolloutRow]]] = {}
             for index, row in enumerate(sidecar.rows):
-                grouped.setdefault(row.trajectory_id, []).append((index, row))
-            for trajectory, entries in grouped.items():
-                rewards = torch.tensor([row.reward for _, row in entries], dtype=torch.float32)
-                values = torch.tensor([row.value for _, row in entries], dtype=torch.float32)
-                terminals = torch.tensor([row.terminal for _, row in entries], dtype=torch.bool)
-                combat = torch.tensor([row.combat for _, row in entries], dtype=torch.bool)
-                gae, blended = compute_gae_advantages(
-                    rewards, values, terminals, combat,
-                    config=self.advantage_config, bootstrap_value=0.0)
-                ascension = entries[-1][1].ascension
-                raw_probs = torch.zeros(len(entries), OUTCOME_CLASSES)
-                for position, (_, row) in enumerate(entries):
-                    if row.outcome_probs is not None:
-                        raw_probs[position] = torch.tensor(row.outcome_probs)
-                    elif row.terminal:
-                        raw_probs[position, row.outcome_class] = 1.0
-                    else:
-                        raise Rl6RunnerError("rl6_td_row_requires_outcome_probs",
-                                             f"{trajectory}:{row.step}")
-                if bool(terminals[-1]):
-                    soft, outcome_advantage = discrete_lambda_targets(
-                        raw_probs, None, terminal_class=entries[-1][1].outcome_class,
-                        gae_lambda=self.advantage_config.gae_lambda,
-                        ascension=ascension)
+                grouped.setdefault(row.trajectory_id, []).append(
+                    (page_index, index, row))
+                first_seen.setdefault(row.trajectory_id, (page_index, index))
+        derived: list[Rl6DatasetRow] = []
+        for trajectory in sorted(grouped, key=lambda name: first_seen[name]):
+            entries = sorted(grouped[trajectory], key=lambda entry: entry[2].step)
+            steps = [row.step for _, _, row in entries]
+            if len(set(steps)) != len(steps):
+                raise Rl6RunnerError("rl6_duplicate_trajectory_step", trajectory)
+            if steps != list(range(steps[0], steps[0] + len(steps))):
+                raise Rl6RunnerError(
+                    "rl6_non_contiguous_trajectory",
+                    f"{trajectory}:{steps[0]}..{steps[-1]}")
+            terminals = [position for position, (_, _, row) in enumerate(entries)
+                         if row.terminal]
+            if len(terminals) > 1:
+                raise Rl6RunnerError("rl6_duplicate_terminal_row", trajectory)
+            if terminals and terminals[0] != len(entries) - 1:
+                raise Rl6RunnerError("rl6_terminal_row_must_be_last", trajectory)
+            last_row = entries[-1][2]
+            if last_row.terminal and last_row.boundary_probs is not None:
+                raise Rl6RunnerError("rl6_terminal_row_has_a_boundary", trajectory)
+            if not last_row.terminal:
+                if last_row.boundary_probs is None:
+                    raise Rl6RunnerError(
+                        "rl6_nonterminal_trajectory_requires_boundary", trajectory)
+                if self.require_committed and self._same_distribution(
+                        last_row.boundary_probs, last_row.outcome_probs):
+                    if len(entries) == 1 and last_row.reward == 0.0:
+                        raise Rl6RunnerError(
+                            "rl6_uncommitted_synthetic_row",
+                            f"{trajectory}:{last_row.step} has only a self boundary")
+                    raise Rl6RunnerError(
+                        "rl6_bootstrap_requires_successor",
+                        f"{trajectory}:{last_row.step} boundary equals its own "
+                        "outcome distribution")
+            rewards = torch.tensor([row.reward for _, _, row in entries],
+                                   dtype=torch.float32)
+            values = torch.tensor([row.value for _, _, row in entries],
+                                  dtype=torch.float32)
+            terminal_flags = torch.tensor([row.terminal for _, _, row in entries],
+                                          dtype=torch.bool)
+            combat = torch.tensor([row.combat for _, _, row in entries],
+                                  dtype=torch.bool)
+            ascension = last_row.ascension
+            bootstrap_value = (0.0 if last_row.terminal
+                               else self._tail_bootstrap_value(last_row, ascension))
+            gae, blended = compute_gae_advantages(
+                rewards, values, terminal_flags, combat,
+                config=self.advantage_config, bootstrap_value=bootstrap_value)
+            raw_probs = torch.zeros(len(entries), OUTCOME_CLASSES)
+            for position, (_, _, row) in enumerate(entries):
+                if row.outcome_probs is not None:
+                    raw_probs[position] = torch.tensor(row.outcome_probs)
+                elif row.terminal:
+                    raw_probs[position, row.outcome_class] = 1.0
                 else:
-                    boundary = torch.tensor(entries[-1][1].boundary_probs)
-                    soft, outcome_advantage = discrete_lambda_targets(
-                        raw_probs, boundary,
-                        gae_lambda=self.advantage_config.gae_lambda,
-                        ascension=ascension)
-                for position, (page_row, row) in enumerate(entries):
-                    rows.append(Rl6DatasetRow(
-                        page_index=page_index,
-                        page_row=page_row,
-                        trajectory_id=trajectory,
-                        step=row.step,
-                        action=row.action,
-                        old_logp=row.old_logp,
-                        advantage=float(blended[position]),
-                        outcome_advantage=float(outcome_advantage[position]),
-                        outcome_class=row.outcome_class,
-                        hp_target=row.hp_target,
-                        terminal=row.terminal,
-                        combat=row.combat,
-                        outcome_soft=tuple(float(value) for value in soft[position]),
-                        natural_problem=row.natural_problem,
-                        problem=row.problem,
-                        weight=row.weight,
-                        policy_version=row.policy_version,
-                    ))
-        if not rows:
+                    raise Rl6RunnerError("rl6_td_row_requires_outcome_probs",
+                                         f"{trajectory}:{row.step}")
+            soft = torch.zeros(len(entries), OUTCOME_CLASSES)
+            outcome_advantage = torch.zeros(len(entries))
+            # categorical_lambda_targets is frozen to <=64 rows per window; a
+            # long episode is chunked with the next row's real distribution as
+            # each non-final window's confirmed successor boundary.
+            for start in range(0, len(entries), RL6_MAX_EPISODE_TARGET_ROWS):
+                end = min(start + RL6_MAX_EPISODE_TARGET_ROWS, len(entries))
+                if end < len(entries):
+                    boundary = raw_probs[end]
+                    terminal_class = None
+                elif last_row.terminal:
+                    boundary = None
+                    terminal_class = last_row.outcome_class
+                else:
+                    boundary = torch.tensor(last_row.boundary_probs)
+                    terminal_class = None
+                window_soft, window_advantage = discrete_lambda_targets(
+                    raw_probs[start:end], boundary,
+                    terminal_class=terminal_class,
+                    gae_lambda=self.advantage_config.gae_lambda,
+                    ascension=ascension)
+                soft[start:end] = window_soft
+                outcome_advantage[start:end] = window_advantage
+            for position, (page_index, page_row, row) in enumerate(entries):
+                derived.append(Rl6DatasetRow(
+                    page_index=page_index,
+                    page_row=page_row,
+                    trajectory_id=trajectory,
+                    step=row.step,
+                    action=row.action,
+                    old_logp=row.old_logp,
+                    advantage=float(blended[position]),
+                    outcome_advantage=float(outcome_advantage[position]),
+                    outcome_class=row.outcome_class,
+                    hp_target=row.hp_target,
+                    terminal=row.terminal,
+                    combat=row.combat,
+                    outcome_soft=tuple(float(value) for value in soft[position]),
+                    natural_problem=row.natural_problem,
+                    problem=row.problem,
+                    weight=row.weight,
+                    policy_version=row.policy_version,
+                ))
+        if not derived:
             raise Rl6RunnerError("rl6_empty_dataset")
-        advantages = torch.tensor([row.advantage for row in rows], dtype=torch.float32)
-        combat_flags = torch.tensor([row.combat for row in rows], dtype=torch.bool)
+        advantages = torch.tensor([row.advantage for row in derived],
+                                  dtype=torch.float32)
+        combat_flags = torch.tensor([row.combat for row in derived], dtype=torch.bool)
         normalized, self.advantage_stats = normalize_advantages(
             advantages, combat_flags, self.advantage_config)
         self.rows = [replace(row, advantage=float(normalized[index]))
-                     for index, row in enumerate(rows)]
-        self.outcome_advantage = [row.outcome_advantage for row in rows]
+                     for index, row in enumerate(derived)]
+        self.outcome_advantage = [row.outcome_advantage for row in derived]
 
     # -- read side ------------------------------------------------------
     def __len__(self) -> int:
@@ -814,6 +988,31 @@ class Rl6ShardDataset:
             cached = self._pages[page_index].decode(page_row, vocabulary=self._vocabulary)
             self._decoded[key] = cached
         return cached
+
+    def catalog(self, index: int) -> tuple[int, str]:
+        """``(action_count, digest)`` of the exact wire catalog of one row.
+
+        A teacher distribution is admissible only if it names this catalog: the
+        width must match the row's own action count and its optional digest must
+        match the SHA-256 of the action table (kind, mapped/known flags, label and
+        kind refs, operand/preview counts, extras).  This is the learner-side
+        binding the old catalog-position fallback never had.
+        """
+        cached = self._catalog.get(index)
+        if cached is not None:
+            return cached
+        row = self.rows[index]
+        actions = self.decoded_row(row.page_index, row.page_row).actions
+        digest = hashlib.sha256()
+        digest.update(b"stpd/rl6-action-catalog-1")
+        for name in ("kind_id", "kind_known", "mapped", "label_ref", "kind_ref",
+                     "operand_count", "preview_count", "extra_ref"):
+            column = getattr(actions, name)
+            digest.update(column.dtype.str.encode("ascii"))
+            digest.update(column.tobytes())
+        value = (int(actions.kind_id.size), digest.hexdigest())
+        self._catalog[index] = value
+        return value
 
     def batch(self, indices: Sequence[int], *, device: str | torch.device = "cpu"
               ) -> Rl6TrainingBatch:
@@ -896,6 +1095,7 @@ class Rl6ShardDataset:
                 page.close()
         self._pages = []
         self._decoded = {}
+        self._catalog = {}
 
 
 # ---------------------------------------------------------------------------
@@ -954,6 +1154,104 @@ class Rl6ReplayBuffer:
             permutation = torch.randperm(len(order), generator=self.generator).tolist()
             order = [order[index] for index in permutation]
         return order
+
+
+# ---------------------------------------------------------------------------
+# live growing shard directory
+# ---------------------------------------------------------------------------
+
+
+class Rl6LiveShardSource:
+    """Rescan a live shard directory and ingest only newly finalized pages.
+
+    A page is finalized when its ``*.p1v3page``/``*.p1v3`` file and a parsable
+    ``.rollout.json`` sidecar both exist.  Every ingest rebuilds the dataset over
+    all known pages (so an episode that continues in the new page is assembled
+    with its real successor) but returns only the rows of ``page_id``s that were
+    never consumed before; the caller trains those new rows.  Page identity, not
+    file name, is the dedupe key.
+    """
+
+    def __init__(self, root: str | os.PathLike[str], *,
+                 vocabulary: Vocabulary,
+                 advantage: Rl6AdvantageConfig | None = None,
+                 model_config: Rl6ModelConfig | None = None,
+                 bucket_spec: BucketSpec | None = None,
+                 verify_pages: bool = True,
+                 require_committed: bool = True) -> None:
+        self.root = Path(root)
+        self.vocabulary = vocabulary
+        self.advantage = advantage or Rl6AdvantageConfig()
+        self.model_config = model_config or Rl6ModelConfig.mfast_256()
+        self.bucket_spec = bucket_spec or BucketSpec.common()
+        self.verify_pages = bool(verify_pages)
+        self.require_committed = bool(require_committed)
+        self.dataset: Rl6ShardDataset | None = None
+        self.consumed_page_ids: set[str] = set()
+        self.poll_cycles = 0
+        self._finalized: dict[str, Path] = {}
+        self._known_paths: set[Path] = set()
+
+    @property
+    def pages_consumed(self) -> int:
+        return len(self.consumed_page_ids)
+
+    def refresh(self) -> tuple[Rl6ShardDataset | None, list[int]]:
+        """One scan; returns ``(dataset, new_row_indices)`` (``[]`` = nothing new)."""
+        self.poll_cycles += 1
+        if not self.root.is_dir():
+            return self.dataset, []
+        for path in sorted({*self.root.glob("*.p1v3"),
+                            *self.root.glob("*.p1v3page")}):
+            if path in self._known_paths or not path.is_file():
+                continue
+            sidecar_path = _sidecar_for(path)
+            if not sidecar_path.is_file():
+                continue  # the emitter is still writing this page pair
+            try:
+                sidecar = Rl6RolloutSidecar.from_path(sidecar_path)
+            except Rl6RunnerError as error:
+                if error.code in ("rl6_sidecar_unreadable", "rl6_corrupt_sidecar"):
+                    continue  # a half-written sidecar is retried next poll
+                raise
+            if sidecar.page_id in self._finalized:
+                if self._finalized[sidecar.page_id] != path:
+                    raise Rl6RunnerError(
+                        "rl6_duplicate_page_id",
+                        f"{sidecar.page_id}: {self._finalized[sidecar.page_id]} "
+                        f"and {path}")
+                self._known_paths.add(path)
+                continue
+            self._finalized[sidecar.page_id] = path
+            self._known_paths.add(path)
+        new_ids = [page_id for page_id in self._finalized
+                   if page_id not in self.consumed_page_ids]
+        if not new_ids:
+            return self.dataset, []
+        try:
+            dataset = Rl6ShardDataset(
+                list(self._finalized.values()), vocabulary=self.vocabulary,
+                model_config=self.model_config, bucket_spec=self.bucket_spec,
+                advantage=self.advantage, verify_pages=self.verify_pages,
+                require_committed=self.require_committed)
+        except Rl6RunnerError as error:
+            # A segment whose successor page has not landed yet is not a bogus
+            # trajectory: leave it unconsumed and retry after the next poll.
+            if error.code in ("rl6_uncommitted_synthetic_row",
+                              "rl6_bootstrap_requires_successor",
+                              "rl6_nonterminal_trajectory_requires_boundary",
+                              "rl6_empty_dataset"):
+                return self.dataset, []
+            raise
+        new_set = set(new_ids)
+        new_indices = [index for index, row in enumerate(dataset.rows)
+                       if dataset.page_ids[row.page_index] in new_set]
+        previous = self.dataset
+        self.dataset = dataset
+        self.consumed_page_ids.update(new_ids)
+        if previous is not None:
+            previous.close()
+        return dataset, new_indices
 
 
 # ---------------------------------------------------------------------------
@@ -1097,7 +1395,8 @@ class Rl6LiveTrainer:
         if config.publish_dir is not None:
             self.publisher = Rl6WeightPublisher(
                 config.publish_dir, keep_recent=config.keep_recent,
-                milestone_every=config.milestone_every)
+                milestone_every=config.milestone_every,
+                expected_contract=self.contract)
 
     # -- construction helpers -------------------------------------------
     @staticmethod
@@ -1436,6 +1735,8 @@ class Rl6LiveTrainer:
             "grad_norm": float(diagnostics.get("grad_norm", 0.0)),
             "stepped": bool(diagnostics.get("stepped")),
             "kl_gate_triggered": bool(diagnostics.get("kl_gate_triggered", False)),
+            "kl_synchronized": bool(diagnostics.get("kl_synchronized", False)),
+            "policy_rows": int(diagnostics.get("policy_rows", 0)),
             "lr_actor": float(diagnostics.get("lr_actor", 0.0)),
             "lr_head": float(diagnostics.get("lr_head", 0.0)),
             "head_lr_decoupled": bool(diagnostics.get("head_lr_decoupled", False)),
@@ -1511,17 +1812,130 @@ class Rl6LiveTrainer:
             summary["latest_publication"] = self.publisher.latest()
         return summary
 
+    def run_live(self, *, shard_root: str | os.PathLike[str],
+                 vocabulary: Vocabulary,
+                 target_rows: int | None = None,
+                 steps: int | None = None,
+                 wall_seconds: float | None = None,
+                 poll_seconds: float = 0.05,
+                 publish_every: int | None = None, seed: int = 1,
+                 source: Rl6LiveShardSource | None = None,
+                 progress: Callable[[dict[str, Any]], None] | None = None
+                 ) -> dict[str, Any]:
+        """PPO over a live shard directory, rescanning it on every iteration.
+
+        Newly finalized pages are ingested once (deduplicated by ``page_id``);
+        already consumed pages still participate in episode assembly, so a page
+        that adds a later step or the terminal row repairs the assembled target.
+        """
+        if source is None:
+            source = Rl6LiveShardSource(
+                shard_root, vocabulary=vocabulary,
+                advantage=self.config.advantage,
+                model_config=self.model_config,
+                require_committed=True)
+        target = (target_rows if target_rows is not None
+                  else self.train_config.dataset_rows)
+        max_steps = (steps if steps is not None
+                     else max(1, math.ceil(target / self.train_config.microbatch_rows)))
+        every = publish_every or self.config.publish_every
+        began = time.monotonic()
+        start_rows = self.total_rows
+        history: list[dict[str, Any]] = []
+        step = 0
+        idle_polls = 0
+        dataset = source.dataset
+        while step < max_steps:
+            elapsed = time.monotonic() - began
+            if wall_seconds is not None and elapsed >= wall_seconds:
+                break
+            dataset, new_indices = source.refresh()
+            if not new_indices:
+                idle_polls += 1
+                if wall_seconds is None and idle_polls >= 1:
+                    break
+                time.sleep(max(0.0, min(poll_seconds,
+                                        (wall_seconds - elapsed)
+                                        if wall_seconds is not None else poll_seconds)))
+                continue
+            idle_polls = 0
+            generator = torch.Generator().manual_seed(seed + self.rank + step)
+            order = [new_indices[index] for index in
+                     torch.randperm(len(new_indices), generator=generator).tolist()]
+            for offset in range(0, len(order), self.train_config.microbatch_rows):
+                chunk = order[offset:offset + self.train_config.microbatch_rows]
+                batch = dataset.batch(chunk, device="cpu")
+                telemetry = self.step_ppo(
+                    batch, publish=(self.rank == 0 and self.publisher is not None
+                                    and (self.policy_version + 1) % every == 0),
+                    elapsed_seconds=time.monotonic() - began)
+                history.append(telemetry)
+                if progress is not None and self.rank == 0:
+                    progress(telemetry)
+                step += 1
+                if step >= max_steps:
+                    break
+        elapsed = time.monotonic() - began
+        produced = self.total_rows - start_rows
+        summary = {
+            "schema": RL6_RUN_SCHEMA,
+            "mode": "ppo",
+            "model_arch": self.model_arch,
+            "device": str(self.device),
+            "world_size": self.world_size,
+            "rank": self.rank,
+            "steps": step,
+            "rows": produced,
+            "elapsed_seconds": elapsed,
+            "rows_per_hour": (produced / elapsed * 3600.0) if elapsed > 0 else 0.0,
+            "mfu_pct": (mfu_percent(self.model_arch, produced / elapsed, self.world_size)
+                        if elapsed > 0 else 0.0),
+            "policy_version": self.policy_version,
+            "optimizer_step": self.optimizer_step,
+            "total_rows": self.total_rows,
+            "head_lr_at_step_zero": self.head_lr_at_step_zero,
+            "head_lr_decoupled": True,
+            "advantage": asdict(self.config.advantage),
+            "advantage_stats": (dataset.advantage_stats
+                                if dataset is not None else None),
+            "live_shards": {
+                "root": str(shard_root),
+                "pages_consumed": source.pages_consumed,
+                "poll_cycles": source.poll_cycles,
+                "dedupe_key": "page_id",
+            },
+            "replay_problem_weight": self.config.problem_replay_weight,
+            "published_version": self.published_version,
+            "last": history[-1] if history else None,
+        }
+        if self.publisher is not None and self.rank == 0:
+            summary["latest_publication"] = self.publisher.latest()
+        return summary
+
     def run_distillation(self, *, dataset: Rl6ShardDataset, rows: int,
                          wall_seconds: float | None = None,
                          publish_every: int | None = None, seed: int = 1,
-                         teacher: Callable[[Rl6GpuBatch], Tensor] | None = None,
+                         teacher: Callable[[Sequence[Rl6DatasetRow], Rl6GpuBatch],
+                                           Sequence[Rl6TeacherSample] | Tensor] | None = None,
                          progress: Callable[[dict[str, Any]], None] | None = None
                          ) -> dict[str, Any]:
-        """The 5M-row warm-start loop, handing the same state to a later PPO run."""
+        """The 5M-row warm-start loop, handing the same state to a later PPO run.
+
+        ``teacher`` is mandatory: it receives the chunk's dataset rows (each with
+        its exact catalog length/digest available through ``dataset.catalog``)
+        and the packed batch, and returns one :class:`Rl6TeacherSample` per row
+        (or a ``[rows, action_len]`` probability tensor padded on the row's own
+        catalog).  There is deliberately no catalog-position fallback.
+        """
         if not isinstance(dataset, Rl6ShardDataset):
             raise TypeError("run_distillation requires an Rl6ShardDataset")
         if type(rows) is not int or rows < 0:
             raise Rl6RunnerError("rl6_invalid_distillation_rows")
+        if teacher is None:
+            raise Rl6RunnerError(
+                "rl6_teacher_required",
+                "distillation needs real teacher probabilities or actions bound "
+                "to each row's exact catalog")
         indices = dataset.rank_indices(self.rank, self.world_size)
         order = list(range(len(indices)))
         every = publish_every or self.config.publish_every
@@ -1536,8 +1950,8 @@ class Rl6LiveTrainer:
             chunk = [indices[order[(step * self.train_config.microbatch_rows + offset)
                                    % len(order)]] for offset in range(wanted)]
             prepared = dataset.batch(chunk)
-            teacher_probs = (teacher(prepared.batch) if teacher is not None
-                             else default_teacher_distribution(prepared.batch))
+            teacher_probs = self._teacher_tensor(
+                teacher, dataset, chunk, prepared.batch)
             # ``prepared.targets.outcome_classes`` already carries a class legal
             # at the row's progress for a TD placeholder, so the distill entry
             # point accepts the whole microbatch (it checks every hard label).
@@ -1582,6 +1996,64 @@ class Rl6LiveTrainer:
             "latest_publication": (self.publisher.latest()
                                    if self.publisher is not None and self.rank == 0 else None),
         }
+
+    @staticmethod
+    def _teacher_tensor(
+            teacher: Callable[[Sequence[Rl6DatasetRow], Rl6GpuBatch],
+                              Sequence[Rl6TeacherSample] | Tensor],
+            dataset: Rl6ShardDataset, chunk: Sequence[int],
+            batch: Rl6GpuBatch) -> Tensor:
+        """Validate teacher supervision against each row's own catalog."""
+        rows = [dataset.rows[index] for index in chunk]
+        catalogs = [dataset.catalog(index) for index in chunk]
+        supplied = teacher(rows, batch)
+        action_len = batch.action_len
+        if isinstance(supplied, Tensor):
+            probabilities = supplied.detach().float().to("cpu")
+            if probabilities.shape != (len(chunk), action_len):
+                raise Rl6RunnerError(
+                    "rl6_teacher_shape_mismatch",
+                    f"{tuple(probabilities.shape)} != {(len(chunk), action_len)}")
+            for position, (catalog_len, _digest) in enumerate(catalogs):
+                padded = probabilities[position, catalog_len:]
+                if bool(padded.abs().sum() > 1e-9):
+                    raise Rl6RunnerError(
+                        "rl6_teacher_catalog_mismatch",
+                        f"row {position} places teacher mass outside its "
+                        f"{catalog_len}-action catalog")
+            return probabilities
+        samples = list(supplied)
+        if len(samples) != len(chunk):
+            raise Rl6RunnerError("rl6_teacher_row_count_mismatch",
+                                 f"{len(samples)}!={len(chunk)}")
+        probabilities = torch.zeros(len(chunk), action_len)
+        for position, (sample, (catalog_len, catalog_digest)) in enumerate(
+                zip(samples, catalogs, strict=True)):
+            if not isinstance(sample, Rl6TeacherSample):
+                raise Rl6RunnerError("rl6_teacher_requires_probabilities_or_action")
+            if sample.catalog_len != catalog_len:
+                raise Rl6RunnerError(
+                    "rl6_teacher_catalog_mismatch",
+                    f"row {position}: {sample.catalog_len}!={catalog_len}")
+            if sample.catalog_digest is not None \
+                    and sample.catalog_digest.lower() != catalog_digest:
+                raise Rl6RunnerError("rl6_teacher_catalog_digest_mismatch",
+                                     f"row {position}")
+            if sample.probabilities is not None:
+                probabilities[position, :catalog_len] = torch.tensor(
+                    sample.probabilities, dtype=torch.float32)
+            else:
+                probabilities[position, int(sample.action)] = 1.0
+        valid = batch.action_valid
+        if not bool(torch.isfinite(probabilities).all()) \
+                or bool((probabilities < 0).any()):
+            raise Rl6RunnerError("rl6_invalid_teacher_probabilities")
+        if bool((probabilities.masked_select(~valid) > 0).any()):
+            raise Rl6RunnerError("rl6_teacher_mass_on_an_illegal_action")
+        mass = probabilities.masked_fill(~valid, 0.0).sum(-1)
+        if not bool(torch.allclose(mass, torch.ones_like(mass), atol=1e-5)):
+            raise Rl6RunnerError("rl6_teacher_probabilities_must_sum_to_one")
+        return probabilities
 
 
 def _distributed_initialized() -> bool:
@@ -1717,8 +2189,14 @@ def fixture_outcome_distribution(*, ascension: int = 10, floor: int = 5,
 def build_fixture_sidecar(page: ColumnarWirePage, *, vocabulary: Vocabulary,
                           trajectories: int = 4, trajectory_rows: int = 4,
                           policy_version: int = 0,
-                          problem_share: float = 0.5) -> Rl6RolloutSidecar:
-    """A valid sidecar: TD rows + one hard terminal row per terminal trajectory."""
+                          problem_share: float = 0.5,
+                          trajectory_prefix: str = "") -> Rl6RolloutSidecar:
+    """A valid sidecar: TD rows + one hard terminal row per terminal trajectory.
+
+    ``trajectory_prefix`` makes the ids unique when a single fixture run writes
+    several pages: the learner now assembles episodes across pages, so reusing
+    ``t0..t3`` on every page would (correctly) be refused as a duplicate step.
+    """
     if type(trajectories) is not int or trajectories <= 0:
         raise Rl6RunnerError("rl6_invalid_fixture_trajectories")
     if page.row_count != trajectories * trajectory_rows:
@@ -1736,7 +2214,7 @@ def build_fixture_sidecar(page: ColumnarWirePage, *, vocabulary: Vocabulary,
             outcome_class = (49 if terminal and last
                              else 0)
             rows.append(Rl6RolloutRow(
-                trajectory_id=f"t{trajectory}",
+                trajectory_id=f"{trajectory_prefix}t{trajectory}",
                 step=step,
                 action=step % 3 + (trajectory % 2),
                 old_logp=-math.log(4.0) - 0.01 * step,
@@ -1787,7 +2265,9 @@ def write_fixture_run(root: str | os.PathLike[str], *, rows: int = 64,
     sidecars: list[Path] = []
     directory = Path(root)
     directory.mkdir(parents=True, exist_ok=True)
-    vocabulary: Vocabulary | None = None
+    # Use the frozen direct-host vocabulary so the fixture shards are admissible
+    # by the same ``run_learner`` dispatch Friday uses (no parallel test vocab).
+    vocabulary: Vocabulary | None = _load_vocabulary(None)
     remaining = rows
     index = 0
     while remaining > 0:
@@ -1800,7 +2280,8 @@ def write_fixture_run(root: str | os.PathLike[str], *, rows: int = 64,
         page_path = write_page(page, directory / f"page-{index:03d}.p1v3")
         sidecar = build_fixture_sidecar(
             page, vocabulary=vocabulary, trajectories=count // trajectory_rows,
-            trajectory_rows=trajectory_rows, policy_version=policy_version)
+            trajectory_rows=trajectory_rows, policy_version=policy_version,
+            trajectory_prefix=f"p{index:03d}-")
         sidecar_path = directory / f"page-{index:03d}.p1v3.rollout.json"
         sidecar_path.write_bytes(json.dumps(sidecar.to_json(), sort_keys=True).encode())
         pages.append(page_path)
@@ -1812,13 +2293,107 @@ def write_fixture_run(root: str | os.PathLike[str], *, rows: int = 64,
                          vocabulary=vocabulary)
 
 
-def default_teacher_distribution(batch: Rl6GpuBatch) -> Tensor:
-    """The CLI's fixed teacher: a peaked but legal distribution over the catalog."""
-    valid = batch.action_valid
-    weights = torch.linspace(0.25, 1.0, batch.action_len)
-    weights = weights.masked_fill(~valid, 0.0)
-    weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-12)
-    return weights.detach().float()
+def _load_vocabulary(path: str | os.PathLike[str] | None) -> Vocabulary:
+    """Load the frozen vocabulary every RL6 role must share.
+
+    A relative configured path is resolved against the repository root, matching
+    the portable ``[rl6].vocab_path`` in the Friday profile; the default is the
+    same fixture the direct host encodes against.
+    """
+    root = Path(__file__).resolve().parents[3]
+    source = Path(path) if path else root / RL6_DEFAULT_VOCAB_PATH
+    if not source.is_absolute():
+        source = root / source
+    if not source.is_file():
+        raise Rl6RunnerError("rl6_vocabulary_missing", str(source))
+    try:
+        return Vocabulary.loads(source.read_bytes())
+    except (OSError, ValueError) as error:
+        raise Rl6RunnerError("rl6_vocabulary_invalid",
+                             f"{source}: {error}") from None
+
+
+def _teacher_from_records(records: Any) -> Callable[
+        [Sequence[Rl6DatasetRow], Rl6GpuBatch], Sequence[Rl6TeacherSample]]:
+    """Build a teacher callable from exported per-(trajectory, step) records."""
+    raw_rows = records.get("rows") if isinstance(records, dict) else records
+    if not isinstance(raw_rows, list) or not raw_rows:
+        raise Rl6RunnerError("rl6_teacher_records_invalid")
+    table: dict[tuple[str, int], Rl6TeacherSample] = {}
+    for raw in raw_rows:
+        if not isinstance(raw, dict):
+            raise Rl6RunnerError("rl6_teacher_records_invalid")
+        trajectory = raw.get("trajectory_id")
+        step = raw.get("step")
+        catalog_len = raw.get("catalog_len")
+        if not isinstance(trajectory, str) or not trajectory or type(step) is not int \
+                or type(catalog_len) is not int:
+            raise Rl6RunnerError("rl6_teacher_records_invalid")
+        probabilities = raw.get("probabilities")
+        action = raw.get("action")
+        table[(trajectory, step)] = Rl6TeacherSample(
+            catalog_len=catalog_len,
+            probabilities=(None if probabilities is None
+                           else tuple(float(value) for value in probabilities)),
+            action=action,
+            catalog_digest=raw.get("catalog_digest"))
+
+    def teacher(rows: Sequence[Rl6DatasetRow], _batch: Rl6GpuBatch
+                ) -> Sequence[Rl6TeacherSample]:
+        out: list[Rl6TeacherSample] = []
+        for row in rows:
+            sample = table.get((row.trajectory_id, row.step))
+            if sample is None:
+                raise Rl6RunnerError(
+                    "rl6_teacher_required",
+                    f"no teacher record for {row.trajectory_id}:{row.step}")
+            out.append(sample)
+        return out
+
+    return teacher
+
+
+def _resolve_teacher(rl6: dict[str, Any]) -> Callable[..., Any] | None:
+    """A real teacher callable from the dispatch (callable, mapping or JSON path)."""
+    teacher = rl6.get("teacher")
+    if callable(teacher):
+        return cast(Callable[..., Any], teacher)
+    if isinstance(teacher, Mapping):
+        table = dict(teacher)
+
+        def from_mapping(rows: Sequence[Rl6DatasetRow], _batch: Rl6GpuBatch
+                         ) -> Sequence[Rl6TeacherSample]:
+            out: list[Rl6TeacherSample] = []
+            for row in rows:
+                sample = table.get((row.trajectory_id, row.step))
+                if sample is None:
+                    raise Rl6RunnerError(
+                        "rl6_teacher_required",
+                        f"no teacher record for {row.trajectory_id}:{row.step}")
+                if isinstance(sample, Mapping):
+                    sample = Rl6TeacherSample(
+                        catalog_len=sample["catalog_len"],
+                        probabilities=(None if sample.get("probabilities") is None
+                                       else tuple(sample["probabilities"])),
+                        action=sample.get("action"),
+                        catalog_digest=sample.get("catalog_digest"))
+                if not isinstance(sample, Rl6TeacherSample):
+                    raise Rl6RunnerError("rl6_teacher_records_invalid")
+                out.append(sample)
+            return out
+
+        return from_mapping
+    path = rl6.get("teacher_path")
+    if isinstance(path, str) and path:
+        source = Path(path)
+        if not source.is_file():
+            raise Rl6RunnerError("rl6_teacher_required", str(source))
+        try:
+            records = json.loads(source.read_bytes())
+        except (OSError, ValueError) as error:
+            raise Rl6RunnerError("rl6_teacher_records_invalid", str(error)) from None
+        return _teacher_from_records(records)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1893,25 +2468,92 @@ def run_learner(config: Any, work: Path, io: Any, *, initialize_only: bool = Fal
     shard_root = rl6.get("shard_root")
     if not isinstance(shard_root, str) or not shard_root:
         raise Rl6RunnerError("rl6_dispatch_requires_shard_root")
-    dataset = Rl6ShardDataset.from_directory(
-        shard_root, vocabulary=None, advantage=live.advantage)
-    trainer = Rl6LiveTrainer(live)
-    if initialize_only:
-        summary = {
-            "schema": RL6_RUN_SCHEMA, "mode": "initialize_only",
-            "model_arch": trainer.model_arch, "rows": 0,
-            "policy_version": trainer.policy_version,
-        }
-    else:
-        mode = str(rl6.get("entry", "ppo"))
-        if mode in ("distill", "distill_5m"):
-            summary = trainer.run_distillation(
-                dataset=dataset, rows=int(rl6.get("distill_rows", 5_000_000)),
-                wall_seconds=float(getattr(config, "wall_seconds", 0.0)) or None)
+    # One frozen vocabulary crosses every role: the shard reader, the trainer,
+    # the snapshot/publisher and therefore the first scheduled publication.
+    vocabulary = _load_vocabulary(rl6.get("vocab_path"))
+    mode = str(rl6.get("entry", "ppo"))
+    # The live PPO path must not eagerly reject an uncommitted page that a later
+    # poll completes into a terminal trajectory; the source defers it instead.
+    dataset = None
+    if initialize_only or mode in RL6_DISTILL_ENTRIES:
+        dataset = Rl6ShardDataset.from_directory(
+            shard_root, vocabulary=vocabulary, advantage=live.advantage,
+            require_committed=True)
+    trainer = Rl6LiveTrainer(live, vocabulary=vocabulary)
+    wall_seconds = float(getattr(config, "wall_seconds", 0.0)) or None
+    poll_seconds = float(rl6.get("poll_seconds", 0.05))
+    try:
+        if initialize_only:
+            assert dataset is not None
+            summary = {
+                "schema": RL6_RUN_SCHEMA, "mode": "initialize_only",
+                "model_arch": trainer.model_arch, "rows": 0,
+                "policy_version": trainer.policy_version,
+                "vocabulary_digest": vocabulary.digest,
+                "pages": dataset.page_count,
+            }
+        elif mode in RL6_DISTILL_ENTRIES:
+            assert dataset is not None
+            teacher = _resolve_teacher(rl6)
+            if teacher is None:
+                raise Rl6RunnerError(
+                    "rl6_teacher_required",
+                    "entry requests distillation but supplies no teacher "
+                    "probabilities/actions")
+            distill_rows = int(rl6.get("distill_rows", 5_000_000))
+            distillation = trainer.run_distillation(
+                dataset=dataset, rows=distill_rows, wall_seconds=wall_seconds,
+                teacher=teacher)
+            handoff = trainer.snapshot()
+            if handoff.vocab_digest != vocabulary.digest:
+                raise Rl6CheckpointError("rl6_vocabulary_contract_required")
+            if trainer.publisher is not None \
+                    and trainer.policy_version > trainer.published_version:
+                trainer.publish(milestone=True)
+            dataset.close()
+            ppo_steps = rl6.get("ppo_steps") or rl6.get("steps") or 1
+            ppo = trainer.run_live(
+                shard_root=shard_root, vocabulary=vocabulary,
+                steps=int(ppo_steps), wall_seconds=wall_seconds,
+                poll_seconds=poll_seconds,
+                seed=int(getattr(config, "seed", 1)))
+            summary = {
+                "schema": RL6_RUN_SCHEMA,
+                "mode": "distill_then_ppo",
+                "model_arch": trainer.model_arch,
+                "device": str(trainer.device),
+                "vocabulary_digest": vocabulary.digest,
+                "distillation": distillation,
+                "handoff": {
+                    "policy_version": handoff.policy_version,
+                    "optimizer_step": handoff.optimizer_step,
+                    "vocab_digest": handoff.vocab_digest,
+                    "verified": True,
+                },
+                "ppo": ppo,
+                "steps": int(distillation["steps"]) + int(ppo["steps"]),
+                "rows": int(distillation["rows"]) + int(ppo["rows"]),
+                "policy_version": trainer.policy_version,
+                "optimizer_step": trainer.optimizer_step,
+                "total_rows": trainer.total_rows,
+                "published_version": trainer.published_version,
+                "latest_publication": (trainer.publisher.latest()
+                                       if trainer.publisher is not None else None),
+            }
         else:
-            summary = trainer.run(
-                dataset=dataset, steps=rl6.get("steps"),
-                wall_seconds=float(getattr(config, "wall_seconds", 0.0)) or None)
+            if dataset is not None:
+                dataset.close()
+            summary = trainer.run_live(
+                shard_root=shard_root, vocabulary=vocabulary,
+                target_rows=rl6.get("dataset_rows"),
+                steps=rl6.get("steps"), wall_seconds=wall_seconds,
+                poll_seconds=poll_seconds,
+                seed=int(getattr(config, "seed", 1)))
+            summary["vocabulary_digest"] = vocabulary.digest
+    finally:
+        if dataset is not None:
+            with contextlib.suppress(Exception):
+                dataset.close()
     (work / "learner-summary.json").write_bytes(
         json.dumps(summary, sort_keys=True).encode("utf-8"))
     return summary
@@ -1927,8 +2569,9 @@ def _default_run_dir(prefix: str) -> Path:
 
 def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
     if args.shard_root:
-        dataset = Rl6ShardDataset.from_directory(args.shard_root)
-        vocabulary = dataset.vocabulary
+        vocabulary = _load_vocabulary(args.vocab_path)
+        dataset = Rl6ShardDataset.from_directory(
+            args.shard_root, vocabulary=vocabulary, require_committed=True)
     else:
         fixture = write_fixture_run(_default_run_dir("rl6-ppo-"), rows=args.fixture_rows,
                                     page_size=args.microbatch_rows)
@@ -1954,9 +2597,12 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _distill_cli(args: argparse.Namespace) -> dict[str, Any]:
+    teacher = (_resolve_teacher({"teacher_path": args.teacher_json})
+               if args.teacher_json else None)
     if args.shard_root:
-        dataset = Rl6ShardDataset.from_directory(args.shard_root)
-        vocabulary = dataset.vocabulary
+        vocabulary = _load_vocabulary(args.vocab_path)
+        dataset = Rl6ShardDataset.from_directory(
+            args.shard_root, vocabulary=vocabulary, require_committed=True)
     else:
         fixture = write_fixture_run(_default_run_dir("rl6-distill-"),
                                     rows=min(args.rows, args.fixture_rows),
@@ -1977,7 +2623,7 @@ def _distill_cli(args: argparse.Namespace) -> dict[str, Any]:
         trainer.restore(_load_checkpoint_for_cli(args.checkpoint, trainer))
     return trainer.run_distillation(dataset=dataset, rows=args.rows,
                                     wall_seconds=args.wall_seconds or None,
-                                    seed=args.seed)
+                                    seed=args.seed, teacher=teacher)
 
 
 def _load_checkpoint_for_cli(path: str, trainer: Rl6LiveTrainer) -> Rl6Checkpoint:
@@ -2020,6 +2666,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--wall-seconds", type=float, default=0.0)
     parser.add_argument("--shard-root", type=str, default=None)
+    parser.add_argument("--vocab-path", type=str,
+                        default=str(Path(__file__).resolve().parents[3]
+                                    / RL6_DEFAULT_VOCAB_PATH))
+    parser.add_argument("--teacher-json", type=str, default=None)
     parser.add_argument("--fixture-rows", type=int, default=64)
     parser.add_argument("--publish-dir", type=str, default=None)
     parser.add_argument("--publish-every", type=int, default=1)
@@ -2063,6 +2713,8 @@ __all__ = [
     "RL6_ARCHITECTURE_FLOPS",
     "RL6_CANONICAL_ACTION_LEN",
     "RL6_CANONICAL_SCENE_LEN",
+    "RL6_DEFAULT_VOCAB_PATH",
+    "RL6_DISTILL_ENTRIES",
     "RL6_MODEL_ARCHES",
     "RL6_RUN_SCHEMA",
     "RL6_LEGACY_SIDECAR_SCHEMAS",
@@ -2074,6 +2726,7 @@ __all__ = [
     "Rl6DistillBatch",
     "Rl6FixtureRun",
     "Rl6LiveConfig",
+    "Rl6LiveShardSource",
     "Rl6LiveTrainer",
     "Rl6PpoTargets",
     "Rl6ReplayBuffer",
@@ -2081,21 +2734,23 @@ __all__ = [
     "Rl6RolloutSidecar",
     "Rl6RunnerError",
     "Rl6ShardDataset",
+    "Rl6TeacherSample",
     "Rl6TrainConfig",
     "Rl6TrainingBatch",
     "build_fixture_page",
     "build_fixture_sidecar",
     "compute_gae_advantages",
-    "default_teacher_distribution",
     "fixture_outcome_distribution",
     "fixture_vocabulary",
     "live_config_from_learner",
     "main",
     "mfu_percent",
+    "mfu_percent_at_shape",
     "normalize_advantages",
     "release_roofline_estimate",
     "rl6_flops_per_row",
     "run_learner",
+    "shape_flops_per_row",
     "synthetic_decision_observation",
     "write_fixture_run",
 ]
