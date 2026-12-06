@@ -208,7 +208,7 @@ public static class P1v3Wire
     // little-endian 64-bit prefixes below.  These are constants of the contract,
     // never derived from local source bytes.
     public const ulong SchemaHashU64 = 8754799548104304890UL;
-    public const ulong EncoderShaU64 = 1079085617758510433UL;
+    public const ulong EncoderShaU64 = 10504180631868608519UL;
 
     // Fixed header offsets (HEADER_STRUCT "<4sHHHBBQQQ32s32sIII" + counts + text bytes).
     internal const int MagicOffset = 0;
