@@ -620,10 +620,14 @@ class Dhr1Aggregator:
     ``rl-inference-4`` service path untouched.  This bridge is the binary
     alternative for the RL6 data plane: a C# ``DirectHost`` worker writes one
     framed P1v3 row, the runtime scores it and the same request gets a ``DHR1``
-    receipt back, with no JSON parse or re-encode on the hot path.
+    receipt back, with no JSON parse or re-encode on the hot path.  A later
+    ``CommitAck`` request (``flags & 0x0003 == 1``) on the same socket finalizes
+    the row natively; the runtime's ``require_commit_ack`` mode decides whether
+    a Decide row may be written before that ack.
 
-    The runtime owns batching, CUDA graphs, weight reloads and shard emission;
-    this class only owns the listening socket and its lifetime.
+    The runtime owns batching, CUDA graphs, weight reloads, CommitAck
+    finalization and the asynchronous shard writer; this class only owns the
+    listening socket and its lifetime.
     """
 
     def __init__(self, runtime: Rl6InferenceRuntime,
@@ -641,6 +645,9 @@ class Dhr1Aggregator:
         if not hasattr(runtime, "handle_request"):
             raise TypeError("Dhr1Aggregator requires an Rl6InferenceRuntime")
         self.runtime = runtime
+        # Live serving finalizes only on a native CommitAck; the bridge owns no
+        # policy of its own and simply reports/relays the runtime's mode.
+        self.require_commit_ack = bool(getattr(runtime, "require_commit_ack", True))
         self.socket_path = os.fspath(socket_path)
         self._server = Dhr1UnixServer(
             self.socket_path, runtime.handle_request,
@@ -659,11 +666,22 @@ class Dhr1Aggregator:
 
     async def close(self) -> dict[str, Any]:
         server = await self._server.close()
-        return {"server": server, "runtime": self.runtime.stats()}
+        # Finalized rows already buffered for an episode must reach disk even
+        # when the socket closes before the runtime's own close().
+        report = self.runtime.stats()
+        try:
+            self.runtime.flush()
+        except Exception as error:  # noqa: BLE001 - reported, never hidden
+            report["flush_error"] = f"{type(error).__name__}:{str(error)[:512]}"
+        else:
+            report = self.runtime.stats()
+        return {"server": server, "runtime": report,
+                "require_commit_ack": self.require_commit_ack}
 
     def stats(self) -> dict[str, Any]:
         return {"server": dict(self._server.stats),
-                "runtime": self.runtime.stats()}
+                "runtime": self.runtime.stats(),
+                "require_commit_ack": self.require_commit_ack}
 
     async def __aenter__(self) -> Dhr1Aggregator:
         await self.start()

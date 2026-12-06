@@ -107,19 +107,30 @@ def _boss_slot_key(value: object) -> object | None:
     return None
 
 
-def _boss_witness_identity(witness: dict[str, Any]) -> tuple[str, object] | None:
-    """Public Boss identity inside one act: named id, explicit slot or generic."""
+def _boss_witness_identity(witness: dict[str, Any]) -> tuple[str, object, object] | None:
+    """Public Boss identity inside one act: ``(kind, key, slot)``.
+
+    Each witness occupies one Boss slot.  A named Boss keeps its explicit
+    ``boss_slot``/``order_index`` (default 0; ``is_second_boss`` implies 1);
+    an anonymous witness without an explicit slot is slot 0.  A named Boss's
+    slot may live in the private ``_boss_slot`` field: the public witness shape
+    of earlier trajectories omitted it and must keep validating byte for byte.
+    """
+    slot: object | None = witness.get("_boss_slot")
+    if slot is None:
+        for field in ("boss_slot", "order_index", "slot"):
+            if field in witness:
+                slot = _boss_slot_key(witness.get(field))
+                if slot is not None:
+                    break
+    if slot is None and witness.get("second_boss") is True:
+        slot = 1
+    if slot is None:
+        slot = 0
     boss_id = witness.get("boss_id")
     if isinstance(boss_id, str) and boss_id:
-        return "named", boss_id
-    for field in ("boss_slot", "order_index", "slot"):
-        if field in witness:
-            slot = _boss_slot_key(witness.get(field))
-            if slot is not None:
-                return "slot", slot
-    if witness.get("second_boss") is True:
-        return "slot", 1
-    return "generic", ""
+        return "named", boss_id, slot
+    return "slot", slot, slot
 
 
 def _record_boss_witness(witnesses: list[dict[str, Any]], *, act: int, boss_id: str,
@@ -130,6 +141,10 @@ def _record_boss_witness(witnesses: list[dict[str, Any]], *, act: int, boss_id: 
                                "observation_index": observation_index}
     if boss_id:
         witness["boss_id"] = boss_id
+        # The old public witness for a named Boss did not carry its slot.  Keep
+        # the exact historical JSON shape and dedupe on a private field instead.
+        if boss_slot is not None or second_boss:
+            witness["_boss_slot"] = boss_slot if boss_slot is not None else 1
     elif boss_slot is not None:
         witness["boss_slot"] = boss_slot
     elif second_boss:
@@ -143,34 +158,30 @@ def _deduplicate_boss_witnesses(
         witnesses: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[int]]:
     """Drop duplicate/absorbed witnesses; return kept witnesses and their acts.
 
-    A named witness for act A absorbs the anonymous act-advance witness for A
-    (they are the same Boss).  Anonymous rewards use slot 0 by default, so a
-    second anonymous Boss explicitly marked ``second_boss``/``boss_slot`` is a
-    distinct clear rather than another copy of the first.
+    A named Boss owns its slot inside the act, so an anonymous witness for that
+    same slot is the same clear.  Anonymous rewards default to slot 0 and a
+    second anonymous Boss marked ``second_boss``/``boss_slot`` is a distinct
+    clear; a repeat copy of one witness adds no progress.
     """
-    named_by_act: dict[int, set[object]] = {}
+    named_by_act: dict[int, dict[object, object]] = {}
     slots_by_act: dict[int, set[object]] = {}
-    generic_acts: set[int] = set()
     for witness in witnesses:
         act = witness["act"]
         identity = _boss_witness_identity(witness)
         if identity is None:
             continue
-        kind, key = identity
+        kind, key, slot = identity
         if kind == "named":
-            named_by_act.setdefault(act, set()).add(key)
-        elif kind == "slot":
-            slots_by_act.setdefault(act, set()).add(key)
+            named_by_act.setdefault(act, {}).setdefault(key, slot)
         else:
-            generic_acts.add(act)
+            slots_by_act.setdefault(act, set()).add(key)
     keep: dict[int, set[tuple[str, object]]] = {}
-    for act in set(named_by_act) | set(slots_by_act) | generic_acts:
-        named = named_by_act.get(act, set())
+    for act in set(named_by_act) | set(slots_by_act):
+        named = named_by_act.get(act, {})
+        named_slots = set(named.values())
         kept = {("named", key) for key in named}
-        kept |= {("slot", key) for key in slots_by_act.get(act, set())}
-        if not named and act in generic_acts:
-            # The generic anonymous witness is the first Boss slot.
-            kept.add(("slot", 0))
+        kept |= {("slot", slot) for slot in slots_by_act.get(act, set())
+                 if slot not in named_slots}
         keep[act] = kept
     emitted: list[dict[str, Any]] = []
     seen: set[tuple[int, str, object]] = set()
@@ -179,21 +190,19 @@ def _deduplicate_boss_witnesses(
         identity = _boss_witness_identity(witness)
         if identity is None:
             continue
-        kind, value = identity
-        if kind == "generic":
-            if act in named_by_act:
-                continue
-            key: tuple[str, object] = ("slot", 0)
-        else:
-            key = (kind, value)
+        kind, value, _slot = identity
+        key = (kind, value)
         if key not in keep.get(act, set()):
             continue
-        seen_key = (act, key[0], key[1])
+        seen_key = (act, kind, value)
         if seen_key in seen:
             continue
         seen.add(seen_key)
+        # ``_boss_slot`` is dedupe metadata only; the public witness JSON keeps
+        # the historical shape so already stored trajectories still validate.
+        witness.pop("_boss_slot", None)
         emitted.append(witness)
-    return emitted, sorted(keep)
+    return emitted, sorted(act for act, keys in keep.items() if keys)
 
 
 def boss_clearance(observations: list[dict[str, Any]]) -> dict[str, Any]:

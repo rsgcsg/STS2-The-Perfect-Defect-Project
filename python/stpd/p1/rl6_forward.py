@@ -12,6 +12,7 @@ valid action set.
 """
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -21,6 +22,19 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .rl6_model import Rl6ForwardOutput, Rl6GpuBatch, Rl6MFast
+
+
+def precision_scope(device: torch.device | str, use_bf16: bool
+                    ) -> contextlib.AbstractContextManager[Any]:
+    """The one BF16 autocast scope shared by eager, capture and live serving.
+
+    ``Rl6MFast.score_actions`` disables autocast around the score head itself,
+    so ``strict_fp32_scores`` stays authoritative while the trunk runs BF16.
+    Non-CUDA devices and ``use_bf16=False`` are an exact no-op.
+    """
+    if use_bf16 and torch.device(device).type == "cuda":
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
 
 
 @dataclass(frozen=True)
@@ -174,11 +188,13 @@ class CudaGraphBucketRunner:
 
     def __init__(self, model: Rl6MFast, buckets: BucketSpec | None = None, *,
                  device: torch.device | str | None = None, enabled: bool = True,
-                 max_graphs: int = 64) -> None:
+                 max_graphs: int = 64, use_bf16: bool = True) -> None:
         if not isinstance(model, Rl6MFast):
             raise TypeError("rl6_graph_runner_requires_mfast_model")
         if type(max_graphs) is not int or max_graphs <= 0:
             raise ValueError("rl6_invalid_max_graphs")
+        if type(use_bf16) is not bool:
+            raise ValueError("rl6_use_bf16_must_be_boolean")
         self.model = model
         self.buckets = buckets or BucketSpec.common()
         if not isinstance(self.buckets, BucketSpec):
@@ -188,6 +204,7 @@ class CudaGraphBucketRunner:
         self.device = torch.device(device)
         self.enabled = bool(enabled)
         self.max_graphs = max_graphs
+        self.use_bf16 = use_bf16
         self.graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
         self._static_batches: dict[tuple[int, int, int], Rl6GpuBatch] = {}
         self._static_outputs: dict[tuple[int, int, int], Rl6ForwardOutput] = {}
@@ -237,11 +254,14 @@ class CudaGraphBucketRunner:
         graph = torch.cuda.CUDAGraph()
         warmup_stream = torch.cuda.Stream(device=self.device)
         warmup_stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.no_grad(), torch.cuda.stream(warmup_stream):
-            self.model(static, validate=False)
-        torch.cuda.current_stream(self.device).wait_stream(warmup_stream)
-        with torch.no_grad(), torch.cuda.graph(graph):
-            output = self.model(static, validate=False)
+        # Warmup, capture and live replay all share the same BF16 scope, so the
+        # captured graph is the exact precision path the service runs.
+        with precision_scope(self.device, self.use_bf16):
+            with torch.no_grad(), torch.cuda.stream(warmup_stream):
+                self.model(static, validate=False)
+            torch.cuda.current_stream(self.device).wait_stream(warmup_stream)
+            with torch.no_grad(), torch.cuda.graph(graph):
+                output = self.model(static, validate=False)
         self.graphs[key] = graph
         self._static_batches[key] = static
         self._static_outputs[key] = output
@@ -253,13 +273,15 @@ class CudaGraphBucketRunner:
         """Replay a captured graph, or run the model eagerly when not graphable."""
         if value_config is not None:
             self.eager_fallbacks += 1
-            eager: Rl6ForwardOutput = self.model(
-                batch, value_config=value_config, validate=validate)
+            with precision_scope(self.device, self.use_bf16):
+                eager: Rl6ForwardOutput = self.model(
+                    batch, value_config=value_config, validate=validate)
             return eager
         key = self.graph_key(batch)
         if key is None:
             self.eager_fallbacks += 1
-            eager = self.model(batch, validate=validate)
+            with precision_scope(self.device, self.use_bf16):
+                eager = self.model(batch, validate=validate)
             return eager
         if key not in self.graphs:
             try:
@@ -267,7 +289,8 @@ class CudaGraphBucketRunner:
             except (RuntimeError, ValueError):
                 self.capture_failures += 1
                 self.eager_fallbacks += 1
-                eager = self.model(batch, validate=validate)
+                with precision_scope(self.device, self.use_bf16):
+                    eager = self.model(batch, validate=validate)
                 return eager
         self._copy_batch(batch, self._static_batches[key])
         self.graphs[key].replay()

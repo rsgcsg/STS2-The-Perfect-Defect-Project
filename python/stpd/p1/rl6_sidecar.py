@@ -17,8 +17,18 @@ RL6_SIDECAR_SCHEMA = "stpd/rl6-rollout-sidecar-1"
 RL6_LEGACY_SIDECAR_SCHEMAS = ("stpd/p1-rl6-rollout-1",)
 RL6_SIDECAR_SCHEMAS = (RL6_SIDECAR_SCHEMA, *RL6_LEGACY_SIDECAR_SCHEMAS)
 
+# Commit-verified rows carry the native successor identity that admitted them.
+# The fields are additive: historical readers ignore unknown keys and offline
+# scoring rows emit ``committed=False`` with no successor snapshot.
+RL6_SIDECAR_COMMITTED_FIELD = "committed"
+RL6_SIDECAR_NEXT_SNAPSHOT_FIELD = "next_snapshot_id"
+RL6_SIDECAR_COMMIT_STATUS_FIELD = "commit_status"
+
 __all__ = [
     "RL6_LEGACY_SIDECAR_SCHEMAS",
+    "RL6_SIDECAR_COMMIT_STATUS_FIELD",
+    "RL6_SIDECAR_COMMITTED_FIELD",
+    "RL6_SIDECAR_NEXT_SNAPSHOT_FIELD",
     "RL6_SIDECAR_SCHEMA",
     "RL6_SIDECAR_SCHEMAS",
 ]

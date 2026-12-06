@@ -9,16 +9,25 @@ transfer, decoded with the frozen vocabulary, packed into Track 2's dense
 
 The runtime is deliberately independent of the RL5 JSON aggregator: a C#
 ``DirectHost`` worker can send a P1v3 row over a Unix socket and receive a
-``DHR1`` action receipt without a JSON parse or re-encode.  Every delivered row
-is also written to an immutable ``ColumnarWirePage`` shard plus an atomically
-renamed rollout sidecar, so the learner consumes the exact public bytes that
-produced the action.
+``DHR1`` action receipt without a JSON parse or re-encode.
+
+Live serving defaults to ``require_commit_ack=True``.  A Decide request is
+scored and answered immediately; the pending ``(frame, draft)`` waits in a
+bounded TTL map keyed by ``receipt_id``.  Only a native ``DHR1`` CommitAck
+(``flags & 0x0003 == 1``) with ``commit_status=Delivered`` attaches the real
+terminal/reward/outcome and admits the row to a per-episode contiguous buffer.
+Completed multi-step chunks are written as immutable ``ColumnarWirePage``
+shards plus atomically renamed rollout sidecars by one background writer
+thread, so durable I/O never blocks the Decide reply.  ``flush()``/``close()``
+drain that writer; no un-acked row is ever written.
+
+Offline scoring (``require_commit_ack=False``) keeps the original one-shot
+path and waits for the page, which is what standalone scoring tests use.
 
 ``DHR1`` carries only ``snapshot_id`` and ``control_token``; it has no game id.
 The default sidecar ``episode_id`` therefore labels the control lease
 (``control-<token>``) and ``step_index`` is the per-lease request ordinal.  A
-direct caller that does know the game can pass explicit values to
-:meth:`submit` / :meth:`process`.
+CommitAck may replace both with the native episode id / step index.
 
 Fail-closed rules:
 
@@ -27,8 +36,9 @@ Fail-closed rules:
 * the device forward always runs ``validate=False`` (the host-admission checks
   already ran in ``wire_rows_to_gpu_batch``), so a captured graph performs no
   GPU->host synchronisation;
-* a page/sidecar write failure refuses the whole batch rather than reporting a
-  delivered action whose training row was silently lost.
+* a page/sidecar write failure refuses the whole batch/ack rather than
+  reporting a delivered action whose training row was silently lost;
+* an unknown or stale ``receipt_id`` can never be admitted by a late ack.
 """
 from __future__ import annotations
 
@@ -42,9 +52,10 @@ import re
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from concurrent.futures import Future
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -59,16 +70,26 @@ from stpd.p1.v3.batch import (
     write_page,
 )
 from stpd.p1.v3.transport import (
+    DHR1_MSG_COMMIT_ACK,
+    DHR1_MSG_DECIDE,
+    DHR1_MSG_FLAGS_MASK,
     MAX_FRAME_BYTES,
+    CommitAckPayload,
     Dhr1Receipt,
     Dhr1Request,
     DirectReceiptStatus,
+    read_commit_ack,
 )
 from stpd.p1.v3.vocab import Vocabulary
 
-from .rl6_forward import BucketSpec, CudaGraphBucketRunner
+from .rl6_forward import BucketSpec, CudaGraphBucketRunner, precision_scope
 from .rl6_model import Rl6GpuBatch, Rl6MFast, Rl6ModelConfig
-from .rl6_sidecar import RL6_SIDECAR_SCHEMA
+from .rl6_sidecar import (
+    RL6_SIDECAR_COMMIT_STATUS_FIELD,
+    RL6_SIDECAR_COMMITTED_FIELD,
+    RL6_SIDECAR_NEXT_SNAPSHOT_FIELD,
+    RL6_SIDECAR_SCHEMA,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_VOCABULARY_PATH = (
@@ -79,8 +100,25 @@ LOGPROB_TOLERANCE = 1e-4
 DEFAULT_MAX_BATCH_ROWS = 256
 DEFAULT_MAX_WAIT_MS = 2.0
 DEFAULT_REQUEST_TIMEOUT_S = 60.0
+DEFAULT_COMMIT_TTL_S = 120.0
+DEFAULT_MAX_PENDING_COMMITS = 65536
+DEFAULT_MAX_PENDING_BYTES = 256 * 1024 * 1024
+DEFAULT_EPISODE_CHUNK_STEPS = 16
+DEFAULT_WRITER_QUEUE_PAGES = 512
+DEFAULT_MAX_EPISODE_BUFFERS = 4096
 _PROBE_ROWS = 4
 _ERROR_DETAIL_CHARS = 4096
+# One packed host row: outcome logits | outcome probs | hp | value | action |
+# selected logp.  Fixed width, so a batch is fetched with exactly one D2H copy.
+_PACKED_HP_OFFSET = 0
+_PACKED_VALUE_OFFSET = 1
+_PACKED_ACTION_OFFSET = 2
+_PACKED_LOGP_OFFSET = 3
+_PACKED_SCALARS = 4
+
+
+def _packed_width(outcome_classes: int) -> int:
+    return 2 * outcome_classes + _PACKED_SCALARS
 
 
 class Rl6InferenceError(ValueError):
@@ -95,7 +133,13 @@ class Rl6InferenceError(ValueError):
 
 @dataclass(frozen=True)
 class Rl6Decision:
-    """One scored row, including the immutable shard that carries it."""
+    """One scored row.
+
+    Offline scoring fills ``page_*``/``sidecar_path`` with the page it waited
+    for.  Live commit-ack serving resolves before any shard exists, so those
+    fields stay ``None`` and the row's final page is reported through the
+    runtime's writer stats.
+    """
 
     action_index: int
     behavior_logp: float
@@ -125,6 +169,30 @@ class _PendingRow:
     reward: float
     outcome_class: int | None
     future: Future[Rl6Decision]
+    draft: dict[str, Any] | None = None
+
+
+@dataclass
+class _PendingCommit:
+    """One Decide result awaiting its native CommitAck, keyed by receipt id."""
+
+    frame: bytes
+    draft: dict[str, Any]
+    episode_id: str
+    step_index: int
+    snapshot_id: int
+    control_token: int
+    created: float
+
+
+@dataclass
+class _EpisodeBuffer:
+    """Contiguous committed rows of one episode, ready for multi-step chunks."""
+
+    version: int | None = None
+    next_step: int | None = None
+    ordered: list[tuple[bytes, dict[str, Any]]] = field(default_factory=list)
+    waiting: dict[int, tuple[bytes, dict[str, Any]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -132,6 +200,14 @@ class _PageEmission:
     page_id: str
     page_path: Path
     sidecar_path: Path
+
+
+@dataclass(frozen=True)
+class _PageJob:
+    frames: tuple[bytes, ...]
+    drafts: tuple[dict[str, Any], ...]
+    policy_version: int
+    done: Future[_PageEmission] | None = None
 
 
 def _model_config(model: Rl6ModelConfig | str | None) -> Rl6ModelConfig:
@@ -201,13 +277,21 @@ class Rl6InferenceRuntime:
                  vocabulary: Vocabulary | None = None,
                  vocabulary_path: str | os.PathLike[str] | None = None,
                  state_dict: Mapping[str, Any] | None = None,
-                 policy_version: int = 1,
+                 policy_version: int = 0,
                  encoder_sha_u64: int | None = None,
                  max_batch_rows: int = DEFAULT_MAX_BATCH_ROWS,
                  max_wait_ms: float = DEFAULT_MAX_WAIT_MS,
                  queue_capacity: int | None = None,
                  buckets: BucketSpec | None = None,
                  use_cuda_graph: bool = True,
+                 use_bf16: bool = True,
+                 require_commit_ack: bool = True,
+                 commit_ttl_s: float = DEFAULT_COMMIT_TTL_S,
+                 max_pending_commits: int = DEFAULT_MAX_PENDING_COMMITS,
+                 max_pending_bytes: int = DEFAULT_MAX_PENDING_BYTES,
+                 episode_chunk_steps: int = DEFAULT_EPISODE_CHUNK_STEPS,
+                 writer_queue_pages: int = DEFAULT_WRITER_QUEUE_PAGES,
+                 max_episode_buffers: int = DEFAULT_MAX_EPISODE_BUFFERS,
                  shard_dir: str | os.PathLike[str] | None = None,
                  page_prefix: str = "rl6",
                  action_selection: str = "sample",
@@ -219,6 +303,20 @@ class Rl6InferenceRuntime:
         self.config = _model_config(model)
         if not self.config.strict_fp32_scores:
             raise ValueError("rl6_strict_fp32_action_scores_required")
+        if type(require_commit_ack) is not bool:
+            raise ValueError("rl6_require_commit_ack_must_be_boolean")
+        if type(use_bf16) is not bool:
+            raise ValueError("rl6_use_bf16_must_be_boolean")
+        for name, value in (("max_pending_commits", max_pending_commits),
+                            ("max_pending_bytes", max_pending_bytes),
+                            ("episode_chunk_steps", episode_chunk_steps),
+                            ("writer_queue_pages", writer_queue_pages),
+                            ("max_episode_buffers", max_episode_buffers)):
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"rl6_{name}_must_be_positive")
+        if isinstance(commit_ttl_s, bool) or not isinstance(commit_ttl_s, (int, float)) \
+                or not math.isfinite(commit_ttl_s) or commit_ttl_s <= 0:
+            raise ValueError("rl6_commit_ttl_s_must_be_positive")
         if type(max_batch_rows) is not int or not 1 <= max_batch_rows <= 4096:
             raise ValueError("rl6_max_batch_rows_must_be_1_to_4096")
         if isinstance(max_wait_ms, bool) or not isinstance(max_wait_ms, (int, float)) \
@@ -259,6 +357,14 @@ class Rl6InferenceRuntime:
         self.seed = seed
         self.policy_version = int(policy_version)
         self._use_cuda_graph = bool(use_cuda_graph)
+        self.use_bf16 = use_bf16
+        self.require_commit_ack = require_commit_ack
+        self.commit_ttl_s = float(commit_ttl_s)
+        self.max_pending_commits = max_pending_commits
+        self.max_pending_bytes = max_pending_bytes
+        self.episode_chunk_steps = episode_chunk_steps
+        self.writer_queue_pages = writer_queue_pages
+        self.max_episode_buffers = max_episode_buffers
 
         if vocabulary is not None and vocabulary_path is not None:
             raise ValueError("rl6_vocabulary_or_vocabulary_path_not_both")
@@ -290,7 +396,6 @@ class Rl6InferenceRuntime:
         self.page_prefix = page_prefix
         self._run_id = os.urandom(4).hex()
         self._shard_sequence = 0
-        self._emit_lock = threading.Lock()
         self._model_lock = threading.RLock()
         self._stats_lock = threading.Lock()
         self._receipt_lock = threading.Lock()
@@ -302,6 +407,15 @@ class Rl6InferenceRuntime:
         self._stopping = threading.Event()
         self._closed = False
         self._queue: queue.Queue[_PendingRow] = queue.Queue(maxsize=queue_capacity)
+        self._commit_lock = threading.RLock()
+        self._pending_commits: OrderedDict[int, _PendingCommit] = OrderedDict()
+        self._pending_bytes = 0
+        self._episode_buffers: OrderedDict[str, _EpisodeBuffer] = OrderedDict()
+        self._writer_queue: queue.Queue[_PageJob | None] = queue.Queue(
+            maxsize=writer_queue_pages)
+        self._writer_error: BaseException | None = None
+        self._packed_host: torch.Tensor | None = None
+        self._reward_table: torch.Tensor | None = None
         self._stats: dict[str, Any] = {
             "requests": 0,
             "rows": 0,
@@ -316,9 +430,20 @@ class Rl6InferenceRuntime:
             "max_queue_depth": 0,
             "reloads": 0,
             "last_reload_parity": None,
+            "commits_acked": 0,
+            "commits_failed": 0,
+            "commits_expired": 0,
+            "commits_dropped": 0,
+            "commit_failures": {},
+            "episode_gaps": 0,
+            "page_write_failures": 0,
+            "flush_error": None,
             "refused": {},
         }
         self._thread: threading.Thread | None = None
+        self._writer_thread = threading.Thread(
+            target=self._writer_loop, daemon=True, name="rl6-shard-writer")
+        self._writer_thread.start()
         if start:
             self._thread = threading.Thread(target=self._batch_loop, daemon=True,
                                             name="rl6-inference-batch")
@@ -328,7 +453,8 @@ class Rl6InferenceRuntime:
     def _new_runner(self, model: Rl6MFast) -> CudaGraphBucketRunner:
         return CudaGraphBucketRunner(
             model, self.buckets, device=self.device,
-            enabled=self._use_cuda_graph and self.device.type == "cuda")
+            enabled=self._use_cuda_graph and self.device.type == "cuda",
+            use_bf16=self.use_bf16)
 
     @property
     def strict_fp32_scores(self) -> bool:
@@ -337,7 +463,7 @@ class Rl6InferenceRuntime:
     def _bucket_parity(self, model: Rl6MFast, runner: CudaGraphBucketRunner,
                        probe: Rl6GpuBatch) -> dict[str, Any]:
         batch = probe.to(self.device)
-        with torch.no_grad():
+        with torch.no_grad(), precision_scope(self.device, self.use_bf16):
             eager = model(batch, validate=False)
             bucketed = runner.run(batch, validate=False, clone=True)
         valid = batch.action_valid
@@ -355,6 +481,16 @@ class Rl6InferenceRuntime:
             raise Rl6InferenceError(
                 "reload_parity",
                 f"eager/bucketed max|dlogp|={maximum:.3e} agreement={agreement:.4f}",
+                fatal=True)
+        graphable = (self._use_cuda_graph and self.device.type == "cuda"
+                     and self.buckets.graphable(probe.scene_len, probe.action_len))
+        if graphable and (runner.captures <= 0 or runner.replays <= 0):
+            # A "passing" parity probe on an eager fallback would silently keep
+            # the benchmark's graph path unverified in live serving.
+            raise Rl6InferenceError(
+                "cuda_graph_not_replayed",
+                f"captures={runner.captures} replays={runner.replays} "
+                f"capture_failures={runner.capture_failures}",
                 fatal=True)
         return {"max_abs_logp_delta": maximum, "greedy_agreement": agreement,
                 "rows": int(valid.shape[0]), "valid_actions": int(valid.sum()),
@@ -391,7 +527,8 @@ class Rl6InferenceRuntime:
             self._stats["last_reload_parity"] = parity
         return {"policy_version": policy_version,
                 "parity": parity,
-                "graph_captures": runner.captures}
+                "graph_captures": runner.captures,
+                "graph_replays": runner.replays}
 
     # -- published checkpoint hot reload --------------------------------
     def _checkpoint_contract(self) -> Any:
@@ -403,6 +540,31 @@ class Rl6InferenceRuntime:
             schema_hash_u64=schema.SCHEMA_HASH_U64,
             encoder_sha_u64=self.encoder_sha_u64,
             vocab_digest=self.vocabulary.digest)
+
+    def _install_checkpoint(self, checkpoint: Any, *, use_ema: bool,
+                            checkpoint_path: str | os.PathLike[str],
+                            source: Mapping[str, Any] | None = None
+                            ) -> dict[str, Any]:
+        """Swap one already-validated checkpoint; never mutates on refusal."""
+        if checkpoint.policy_version <= self.policy_version:
+            return {"reloaded": False, "policy_version": self.policy_version}
+        previous = self.policy_version
+        state = checkpoint.ema_state if use_ema else checkpoint.model_state
+        report = self.reload_weights(state, checkpoint.policy_version)
+        parity = report.get("parity")
+        installed = {"reloaded": True,
+                     "policy_version": report["policy_version"],
+                     "previous_policy_version": previous,
+                     "checkpoint_policy_version": checkpoint.policy_version,
+                     "max_abs_logp_delta": (None if parity is None
+                                            else parity["max_abs_logp_delta"]),
+                     "parity": parity,
+                     "graph_captures": report.get("graph_captures", 0),
+                     "checkpoint": os.fspath(checkpoint_path),
+                     "use_ema": use_ema}
+        if source is not None:
+            installed["pointer"] = dict(source)
+        return installed
 
     def reload_from_checkpoint(self, checkpoint_path: str | os.PathLike[str], *,
                                use_ema: bool = False) -> dict[str, Any]:
@@ -420,22 +582,37 @@ class Rl6InferenceRuntime:
 
         checkpoint = load_checkpoint(checkpoint_path,
                                      expected=self._checkpoint_contract())
-        if checkpoint.policy_version <= self.policy_version:
-            return {"reloaded": False, "policy_version": self.policy_version}
-        previous = self.policy_version
-        state = checkpoint.ema_state if use_ema else checkpoint.model_state
-        report = self.reload_weights(state, checkpoint.policy_version)
-        parity = report.get("parity")
-        return {"reloaded": True,
-                "policy_version": report["policy_version"],
-                "previous_policy_version": previous,
-                "checkpoint_policy_version": checkpoint.policy_version,
-                "max_abs_logp_delta": (None if parity is None
-                                       else parity["max_abs_logp_delta"]),
-                "parity": parity,
-                "graph_captures": report.get("graph_captures", 0),
-                "checkpoint": os.fspath(checkpoint_path),
-                "use_ema": use_ema}
+        return self._install_checkpoint(checkpoint, use_ema=use_ema,
+                                        checkpoint_path=checkpoint_path)
+
+    @staticmethod
+    def _validate_pointer(record: Mapping[str, Any], expected: Any) -> int:
+        """Validate ``latest.json`` identity before any checkpoint is installed."""
+        from stpd.rl.rl6_checkpoint import Rl6CheckpointError
+
+        version = record.get("policy_version")
+        if type(version) is not int or version < 0:
+            raise Rl6CheckpointError("rl6_invalid_policy_version", repr(version))
+        if record.get("model_arch") != expected.model_arch:
+            raise Rl6CheckpointError(
+                "rl6_checkpoint_model_arch_mismatch",
+                f"{record.get('model_arch')!r} != {expected.model_arch!r}")
+        if record.get("schema_hash_u64") != expected.schema_hash_u64:
+            raise Rl6CheckpointError(
+                "rl6_checkpoint_schema_hash_mismatch",
+                f"{record.get('schema_hash_u64')!r} != {expected.schema_hash_u64}")
+        if record.get("encoder_sha_u64") != expected.encoder_sha_u64:
+            raise Rl6CheckpointError(
+                "rl6_checkpoint_encoder_sha_mismatch",
+                f"{record.get('encoder_sha_u64')!r} != {expected.encoder_sha_u64}")
+        if record.get("vocab_digest") != expected.vocab_digest:
+            raise Rl6CheckpointError(
+                "rl6_checkpoint_vocab_digest_mismatch",
+                f"{record.get('vocab_digest')!r} != {expected.vocab_digest}")
+        digest = record.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise Rl6CheckpointError("rl6_invalid_latest_digest", repr(digest))
+        return version
 
     def reload_from_published(self, publish_dir: str | os.PathLike[str], *,
                               use_ema: bool = False) -> dict[str, Any]:
@@ -444,14 +621,16 @@ class Rl6InferenceRuntime:
         The cheap pointer read runs on every poll; the checkpoint payload is
         decoded only when ``latest.json`` advances.  A missing publication is a
         clean no-op so a service may start before the learner's first publish.
-        Any contract/tamper/parity failure propagates and leaves the serving
-        model untouched.
+        Version, digest and contract identity are all validated against the
+        decoded payload **before** ``self.model``/``self.runner`` are swapped;
+        any failure propagates and leaves the serving model untouched.
         """
         if type(use_ema) is not bool:
             raise ValueError("rl6_use_ema_must_be_boolean")
         from stpd.rl.rl6_checkpoint import (
             Rl6CheckpointError,
             Rl6WeightPublisher,
+            load_checkpoint,
         )
 
         publisher = Rl6WeightPublisher(publish_dir)
@@ -463,35 +642,23 @@ class Rl6InferenceRuntime:
             raise Rl6CheckpointError("rl6_invalid_policy_version", repr(version))
         if version <= self.policy_version:
             return {"reloaded": False, "policy_version": self.policy_version}
-        # The pointer is not trusted merely because its version advanced:
-        # re-verify the payload digest and the record's contract identity.
+        # The pointer is not trusted merely because its version advanced: the
+        # verified read re-hashes the payload file and pins its byte size.
         latest = publisher.latest()
         if latest is None:
             return {"reloaded": False, "policy_version": self.policy_version}
         expected = self._checkpoint_contract()
-        if latest.get("model_arch") != expected.model_arch:
-            raise Rl6CheckpointError(
-                "rl6_checkpoint_model_arch_mismatch",
-                f"{latest.get('model_arch')!r} != {expected.model_arch!r}")
-        if latest.get("schema_hash_u64") != expected.schema_hash_u64:
-            raise Rl6CheckpointError(
-                "rl6_checkpoint_schema_hash_mismatch",
-                f"{latest.get('schema_hash_u64')!r} != {expected.schema_hash_u64}")
-        if latest.get("encoder_sha_u64") != expected.encoder_sha_u64:
-            raise Rl6CheckpointError(
-                "rl6_checkpoint_encoder_sha_mismatch",
-                f"{latest.get('encoder_sha_u64')!r} != {expected.encoder_sha_u64}")
-        if latest.get("vocab_digest") != expected.vocab_digest:
-            raise Rl6CheckpointError(
-                "rl6_checkpoint_vocab_digest_mismatch",
-                f"{latest.get('vocab_digest')!r} != {expected.vocab_digest}")
-        report = self.reload_from_checkpoint(
-            publisher.root / str(latest["checkpoint"]), use_ema=use_ema)
-        if report.get("checkpoint_policy_version") != version:
+        pointer_version = self._validate_pointer(latest, expected)
+        checkpoint_path = publisher.root / str(latest["checkpoint"])
+        checkpoint = load_checkpoint(checkpoint_path, expected=expected)
+        if checkpoint.policy_version != pointer_version:
             raise Rl6CheckpointError(
                 "rl6_latest_version_mismatch",
-                f"latest.json says {version}, checkpoint says "
-                f"{report.get('checkpoint_policy_version')}")
+                f"latest.json says {pointer_version}, checkpoint says "
+                f"{checkpoint.policy_version}")
+        report = self._install_checkpoint(
+            checkpoint, use_ema=use_ema, checkpoint_path=checkpoint_path,
+            source=latest)
         report["publish_dir"] = os.fspath(publish_dir)
         return report
 
@@ -551,14 +718,21 @@ class Rl6InferenceRuntime:
                timeout_s: float | None = None) -> Future[Rl6Decision]:
         """Queue one frame and return a future resolved by the batch worker.
 
-        ``terminal=False`` / ``reward=0.0`` are the live default: a served
-        action is an intermediate step until an episode closer says otherwise.
-        A terminal row must name its explicit 53-class ``outcome_class``; a
-        non-terminal row may omit it and receives the first class legal at the
-        decoded public progress.
+        In the default :attr:`require_commit_ack` mode the future resolves with
+        the scored action as soon as the forward finishes; the native outcome is
+        accepted only through :meth:`acknowledge_commit`, so supplying
+        ``terminal`` / ``reward`` / ``outcome_class`` here is refused.  In
+        offline scoring mode (``require_commit_ack=False``) those arguments are
+        the row's labels: a terminal row must name its explicit 53-class
+        ``outcome_class``.
         """
         if self._stopping.is_set() or self._closed:
             raise Rl6InferenceError("runtime_stopped", "runtime is closed", fatal=True)
+        if self.require_commit_ack and (terminal or reward != 0.0
+                                        or outcome_class is not None):
+            raise Rl6InferenceError(
+                "commit_ack_required",
+                "native terminal/reward/outcome_class must arrive in a CommitAck")
         try:
             self._validate_frame_header(frame)
         except Rl6InferenceError as error:
@@ -630,7 +804,19 @@ class Rl6InferenceRuntime:
             raise Rl6InferenceError("inference_timeout", "no batch result in time") from error
 
     def handle_request(self, request: Dhr1Request) -> Dhr1Receipt:
-        """Serve one ``DHR1`` request; the server calls this off the event loop."""
+        """Serve one ``DHR1`` request; the server calls this off the event loop.
+
+        ``flags & 0x0003 == 1`` is a CommitAck and is finalized here; ``== 0`` is
+        the Decide path.  A Decide reply is written as soon as the forward
+        returns; no shard I/O runs on this path in commit-ack mode.
+        """
+        message = request.header.flags & DHR1_MSG_FLAGS_MASK
+        if message == DHR1_MSG_COMMIT_ACK:
+            return self._handle_commit_ack_request(request)
+        if message != DHR1_MSG_DECIDE:
+            return Dhr1Receipt(
+                DirectReceiptStatus.NotStarted, 0, 0,
+                f"dhr1_flags: unsupported message flags {request.header.flags:#06x}")
         try:
             decision = self.process(request.frame, snapshot_id=request.snapshot_id,
                                     control_token=request.control_token)
@@ -645,8 +831,40 @@ class Rl6InferenceRuntime:
         return Dhr1Receipt(DirectReceiptStatus.Delivered, decision.action_index,
                            decision.receipt_id, "")
 
+    def _handle_commit_ack_request(self, request: Dhr1Request) -> Dhr1Receipt:
+        """Decode one CommitAck request and finalize (or discard) its row."""
+        try:
+            ack = read_commit_ack(request)
+        except Exception as error:  # noqa: BLE001 - malformed ack is a typed refusal
+            return Dhr1Receipt(
+                DirectReceiptStatus.EnvCrash, 0, 0,
+                f"commit_ack_wire:{type(error).__name__}:"
+                f"{str(error)[:_ERROR_DETAIL_CHARS]}")
+        try:
+            self.acknowledge_commit(
+                ack, next_snapshot_id=request.snapshot_id,
+                control_token=request.control_token,
+                next_flags=ack.next_flags)
+        except Rl6InferenceError as error:
+            status = (DirectReceiptStatus.EnvCrash if error.fatal
+                      else DirectReceiptStatus.NotStarted)
+            return Dhr1Receipt(status, 0, ack.receipt_id, self._receipt_detail(error))
+        except Exception as error:  # noqa: BLE001
+            return Dhr1Receipt(
+                DirectReceiptStatus.EnvCrash, 0, ack.receipt_id,
+                f"commit_ack_failed:{type(error).__name__}:"
+                f"{str(error)[:_ERROR_DETAIL_CHARS]}")
+        return Dhr1Receipt(DirectReceiptStatus.Delivered, 0, ack.receipt_id, "")
+
     async def async_handle_request(self, request: Dhr1Request) -> Dhr1Receipt:
         """Async variant for an in-loop ``Dhr1UnixServer`` handler."""
+        message = request.header.flags & DHR1_MSG_FLAGS_MASK
+        if message == DHR1_MSG_COMMIT_ACK:
+            return await asyncio.to_thread(self._handle_commit_ack_request, request)
+        if message != DHR1_MSG_DECIDE:
+            return Dhr1Receipt(
+                DirectReceiptStatus.NotStarted, 0, 0,
+                f"dhr1_flags: unsupported message flags {request.header.flags:#06x}")
         try:
             future = self.submit(request.frame, snapshot_id=request.snapshot_id,
                                  control_token=request.control_token)
@@ -666,6 +884,220 @@ class Rl6InferenceRuntime:
     def _receipt_detail(error: Rl6InferenceError) -> str:
         detail = f"{error.code}: {error.detail}" if error.detail else error.code
         return detail[:_ERROR_DETAIL_CHARS]
+
+    # -- native CommitAck finalization ----------------------------------
+    def _remember_pending(self, receipt_id: int, item: _PendingRow) -> None:
+        """Bind one Decide result to its receipt, bounded by TTL and capacity."""
+        if item.draft is None:  # pragma: no cover - set by _run_batch first
+            raise Rl6InferenceError("internal_draft", "pending row has no draft",
+                                    fatal=True)
+        entry = _PendingCommit(
+            frame=item.frame, draft=item.draft, episode_id=item.episode_id,
+            step_index=item.step_index, snapshot_id=item.snapshot_id,
+            control_token=item.control_token, created=time.monotonic())
+        now = time.monotonic()
+        size = len(item.frame)
+        with self._commit_lock:
+            self._expire_pending_locked(now)
+            while self._pending_commits and (
+                    len(self._pending_commits) >= self.max_pending_commits
+                    or self._pending_bytes + size > self.max_pending_bytes):
+                _old_receipt, old = self._pending_commits.popitem(last=False)
+                self._pending_bytes -= len(old.frame)
+                with self._stats_lock:
+                    self._stats["commits_expired"] += 1
+            self._pending_commits[receipt_id] = entry
+            self._pending_bytes += size
+
+    def _expire_pending_locked(self, now: float) -> None:
+        cutoff = now - self.commit_ttl_s
+        expired = 0
+        while self._pending_commits:
+            _receipt_id, entry = next(iter(self._pending_commits.items()))
+            if entry.created > cutoff:
+                break
+            self._pending_commits.popitem(last=False)
+            self._pending_bytes -= len(entry.frame)
+            expired += 1
+        if expired:
+            with self._stats_lock:
+                self._stats["commits_expired"] += expired
+
+    def _take_pending(self, receipt_id: int) -> _PendingCommit | None:
+        with self._commit_lock:
+            self._expire_pending_locked(time.monotonic())
+            entry = self._pending_commits.pop(receipt_id, None)
+            if entry is not None:
+                self._pending_bytes -= len(entry.frame)
+            return entry
+
+    def _count_commit_failure(self, status: DirectReceiptStatus) -> None:
+        with self._stats_lock:
+            self._stats["commits_failed"] += 1
+            failures = self._stats["commit_failures"]
+            name = status.name
+            failures[name] = failures.get(name, 0) + 1
+
+    def acknowledge_commit(self, ack: CommitAckPayload, *,
+                           next_snapshot_id: int = 0,
+                           control_token: int | None = None,
+                           next_flags: int | None = None) -> dict[str, Any]:
+        """Finalize one ``receipt_id`` from its native CommitAck.
+
+        ``Delivered`` attaches the native outcome, appends the row to its
+        per-episode contiguous buffer and queues complete chunks on the
+        background shard writer.  Every other status discards the pending row
+        and never admits it.  An unknown/stale receipt is a typed refusal.
+        """
+        if not isinstance(ack, CommitAckPayload):
+            raise TypeError("ack must be a CommitAckPayload")
+        if self._stopping.is_set() or self._closed:
+            raise Rl6InferenceError("runtime_stopped", "runtime is closed", fatal=True)
+        if type(next_snapshot_id) is not int or not 0 <= next_snapshot_id < 1 << 64:
+            raise Rl6InferenceError("next_snapshot_id", "must be a uint64")
+        if next_flags is not None and (type(next_flags) is not int
+                                       or not 0 <= next_flags < 1 << 32):
+            raise Rl6InferenceError("next_flags", "must be a uint32")
+        pending = self._take_pending(ack.receipt_id)
+        if pending is None:
+            raise Rl6InferenceError(
+                "commit_ack_unknown_receipt",
+                f"receipt {ack.receipt_id} is not pending",
+                fatal=False)
+        if (control_token is not None and control_token != 0
+                and pending.control_token != control_token):
+            self._count_commit_failure(ack.commit_status)
+            raise Rl6InferenceError(
+                "commit_ack_control_token_mismatch",
+                f"receipt {ack.receipt_id} belongs to control "
+                f"{pending.control_token}, ack names {control_token}")
+        if ack.commit_status != DirectReceiptStatus.Delivered:
+            self._count_commit_failure(ack.commit_status)
+            return {"accepted": True, "committed": False,
+                    "receipt_id": ack.receipt_id,
+                    "commit_status": int(ack.commit_status)}
+        outcome_classes = self.config.outcome_classes
+        if ack.outcome_class >= outcome_classes or ack.ascension > 10:
+            self._count_commit_failure(ack.commit_status)
+            raise Rl6InferenceError(
+                "commit_ack_label",
+                f"class {ack.outcome_class}/ascension {ack.ascension} is outside "
+                "the RL6 outcome contract")
+        episode_id = (f"episode-{ack.episode_id:016x}" if ack.episode_id
+                      else pending.episode_id)
+        step_index = ack.step_index if ack.step_index else pending.step_index
+        draft = dict(pending.draft)
+        draft.update({
+            "terminal": ack.terminal,
+            "reward": float(ack.reward),
+            "outcome_class": int(ack.outcome_class),
+            "hp_target": float(ack.hp_target),
+            "hp": float(ack.hp_target),
+            "ascension": int(ack.ascension),
+            "combat": bool(ack.combat),
+            "episode_id": episode_id,
+            "trajectory_id": episode_id,
+            "step_index": step_index,
+            "step": step_index,
+            "receipt_id": ack.receipt_id,
+            "next_snapshot_id": int(next_snapshot_id),
+            "next_flags": int(ack.next_flags if next_flags is None else next_flags),
+            RL6_SIDECAR_COMMITTED_FIELD: True,
+            RL6_SIDECAR_COMMIT_STATUS_FIELD: int(DirectReceiptStatus.Delivered),
+            "boundary_probs": (None if ack.terminal
+                               else list(pending.draft.get("outcome_probs") or ())),
+        })
+        with self._commit_lock:
+            admitted = self._append_committed_locked(episode_id, pending.frame, draft)
+        with self._stats_lock:
+            self._stats["commits_acked"] += 1
+            if admitted:
+                self._stats["rows"] += 1
+        return {"accepted": True, "committed": True,
+                "receipt_id": ack.receipt_id, "episode_id": episode_id,
+                "step_index": step_index, "terminal": ack.terminal}
+
+    def _append_committed_locked(self, episode_id: str,
+                                 frame: bytes, draft: dict[str, Any]) -> bool:
+        version = int(draft["policy_version"])
+        buffer = self._episode_buffers.get(episode_id)
+        if buffer is not None and buffer.version != version:
+            # One page never mixes policy versions: close the old segment
+            # completely (including any out-of-order rows) and start fresh.
+            self._flush_episode_locked(episode_id, buffer, force=True)
+            buffer = None
+        if buffer is None:
+            buffer = _EpisodeBuffer(version=version)
+            self._episode_buffers[episode_id] = buffer
+            while len(self._episode_buffers) > self.max_episode_buffers:
+                oldest, evicted = next(iter(self._episode_buffers.items()))
+                self._episode_buffers.pop(oldest, None)
+                self._flush_episode_locked(oldest, evicted, force=True)
+        step = int(draft["step_index"])
+        if buffer.next_step is None:
+            buffer.next_step = step
+        if step < buffer.next_step or step in buffer.waiting:
+            # A repeated/late ack cannot rewind or duplicate a segment.
+            with self._stats_lock:
+                self._stats["commits_dropped"] += 1
+            return False
+        buffer.waiting[step] = (frame, draft)
+        self._drain_episode_locked(episode_id, buffer)
+        return True
+
+    def _drain_episode_locked(self, episode_id: str, buffer: _EpisodeBuffer) -> None:
+        while buffer.next_step is not None and buffer.next_step in buffer.waiting:
+            frame, draft = buffer.waiting.pop(buffer.next_step)
+            buffer.ordered.append((frame, draft))
+            buffer.next_step += 1
+            terminal = bool(draft["terminal"])
+            if terminal or len(buffer.ordered) >= self.episode_chunk_steps:
+                self._flush_episode_locked(episode_id, buffer)
+                if terminal:
+                    if buffer.waiting:
+                        # Rows after the terminal step cannot belong to this
+                        # episode; never write them into a training shard.
+                        with self._stats_lock:
+                            self._stats["episode_gaps"] += len(buffer.waiting)
+                        buffer.waiting.clear()
+                    self._episode_buffers.pop(episode_id, None)
+                    return
+
+    def _flush_episode_locked(self, episode_id: str, buffer: _EpisodeBuffer, *,
+                              force: bool = False) -> None:
+        if buffer.ordered:
+            frames = [frame for frame, _ in buffer.ordered]
+            drafts = [draft for _, draft in buffer.ordered]
+            buffer.ordered = []
+            self._enqueue_page_locked(frames, drafts)
+        if not force:
+            return
+        # A forced flush (shutdown / policy change) may see an out-of-order gap.
+        # Emit each waiting row as its own one-row segment rather than dropping
+        # a finalized row or writing a non-contiguous page.
+        if buffer.waiting:
+            with self._stats_lock:
+                self._stats["episode_gaps"] += len(buffer.waiting)
+            for step in sorted(buffer.waiting):
+                frame, draft = buffer.waiting.pop(step)
+                self._enqueue_page_locked([frame], [draft])
+        self._episode_buffers.pop(episode_id, None)
+
+    def _enqueue_page_locked(self, frames: list[bytes],
+                             drafts: list[dict[str, Any]]) -> None:
+        if self.shard_dir is None or not frames:
+            return
+        job = _PageJob(frames=tuple(frames),
+                       drafts=tuple(dict(draft) for draft in drafts),
+                       policy_version=int(drafts[0]["policy_version"]))
+        self._put_page_job(job)
+
+    def _put_page_job(self, job: _PageJob) -> None:
+        if self._writer_error is not None:
+            raise Rl6InferenceError(
+                "page_flush_failed",
+                f"background shard writer failed: {self._writer_error}", fatal=True)
+        self._writer_queue.put(job)
 
     # -- batch worker ----------------------------------------------------
     def _batch_loop(self) -> None:
@@ -762,14 +1194,27 @@ class Rl6InferenceRuntime:
                 return
         self._remember_probe([row for _, row in decoded])
 
+        classes = self.config.outcome_classes
         with self._model_lock:
             runner = self.runner
             version = self.policy_version
             device_batch = batch.to(self.device)
+            # Receipt ids are stable per request and key the sampling draw, so
+            # two singleton batches never share batch-slot-0's uniform.
+            receipt_ids = self._next_receipts(len(decoded))
             forward_started = time.perf_counter()
             try:
-                with torch.no_grad():
+                with torch.no_grad(), precision_scope(self.device, self.use_bf16):
                     output = runner.run(device_batch, validate=False)
+                    packed_host = self._score_and_fetch(
+                        device_batch, output, version, receipt_ids)
+            except Rl6InferenceError as error:
+                forward_ms = (time.perf_counter() - forward_started) * 1000.0
+                with self._stats_lock:
+                    self._stats["forward_ms"] += forward_ms
+                for item, _ in decoded:
+                    self._refuse(item, error.code, error.detail)
+                return
             except Exception as error:  # noqa: BLE001 - device failure is fatal
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
                 with self._stats_lock:
@@ -780,44 +1225,35 @@ class Rl6InferenceRuntime:
                                  fatal=True)
                 return
             forward_ms = (time.perf_counter() - forward_started) * 1000.0
-        scores = output.scores.detach().float().cpu()
-        outcome = output.outcome_logits.detach().float().cpu()
-        hp = output.hp.detach().float().cpu()
-        valid = batch.action_valid
-        choices = self._choose(scores, valid, version)
-        # The forward already masks classes that the decoded public progress
-        # cannot reach with ``-inf``; softmax therefore yields exact zeros there.
-        outcome_probs = F.softmax(outcome, dim=-1)
-        # Imported lazily so the p1 serving path does not pull the research
-        # package at module import; the table is still the one frozen RL6 owner.
-        from stpd.rl.rl6_heads import outcome_reward_table
-
-        reward_table = outcome_reward_table(dtype=torch.float64)
-        # Receipt ids are allocated before the page so the sidecar row and the
-        # DHR1 response describe the same delivered action.
-        receipt_ids = self._next_receipts(len(decoded))
+        host_rows = packed_host.tolist()
         drafts: list[dict[str, Any]] = []
-        for index, ((item, row), (action, logp)) in enumerate(
-                zip(decoded, choices, strict=True)):
+        for index, (item, row) in enumerate(decoded):
+            host_row = host_rows[index]
+            value_logits = host_row[:classes]
+            probabilities = host_row[classes:2 * classes]
+            hp_target = float(host_row[2 * classes + _PACKED_HP_OFFSET])
+            value = float(host_row[2 * classes + _PACKED_VALUE_OFFSET])
+            action = int(host_row[2 * classes + _PACKED_ACTION_OFFSET])
+            logp = float(host_row[2 * classes + _PACKED_LOGP_OFFSET])
             ascension = (int(batch.ascension[index])
                          if batch.ascension is not None else 0)
-            legal = torch.isfinite(outcome[index])
+            legal = [math.isfinite(float(logit)) for logit in value_logits]
             if item.outcome_class is None:
                 if item.terminal:
                     raise Rl6InferenceError(
                         "terminal_outcome_class",
                         "a terminal row must name its explicit outcome class")
-                outcome_class = int(legal.to(torch.int8).argmax())
+                try:
+                    outcome_class = legal.index(True)
+                except ValueError as error:
+                    raise Rl6InferenceError(
+                        "no_legal_outcome_class", "no outcome class is legal") from error
             else:
                 outcome_class = item.outcome_class
-                if outcome_class >= legal.shape[0] or not bool(legal[outcome_class]):
+                if outcome_class >= classes or not legal[outcome_class]:
                     raise Rl6InferenceError(
                         "outcome_class_illegal",
                         f"class {outcome_class} is not legal at ascension {ascension}")
-            probability_row = outcome_probs[index]
-            value = float(probability_row.double() @ reward_table[ascension])
-            probabilities = [float(value) for value in probability_row]
-            hp_target = float(hp[index])
             combat = (int(row.scene.count) > 0
                       and int(row.scene.family[0]) == int(schema.SceneFamily.COMBAT))
             drafts.append({
@@ -826,7 +1262,7 @@ class Rl6InferenceRuntime:
                 "old_logp": logp,
                 "step": item.step_index,
                 "trajectory_id": item.episode_id,
-                "outcome_probs": probabilities,
+                "outcome_probs": [float(value) for value in probabilities],
                 "value": value,
                 "combat": combat,
                 "ascension": ascension,
@@ -835,13 +1271,14 @@ class Rl6InferenceRuntime:
                 "outcome_class": outcome_class,
                 "hp_target": hp_target,
                 # Live TD segments bootstrap from their own current outcome
-                # distribution; a terminal row has no successor boundary.
+                # distribution; a terminal row has no successor boundary.  A
+                # CommitAck rewrites this from the native outcome.
                 "boundary_probs": None if item.terminal else list(probabilities),
                 # Existing 4B fields stay present for operators and tests.
                 "action_index": action,
                 "behavior_logp": logp,
                 "value_logits": [None if not math.isfinite(float(value)) else float(value)
-                                 for value in outcome[index]],
+                                 for value in value_logits],
                 "hp": hp_target,
                 "policy_version": version,
                 "snapshot_id": item.snapshot_id,
@@ -852,61 +1289,125 @@ class Rl6InferenceRuntime:
                 "row_index": index,
                 "catalog_len": int(row.actions.count),
                 "frame_sha256": hashlib.sha256(item.frame).hexdigest(),
+                RL6_SIDECAR_COMMITTED_FIELD: False,
+                RL6_SIDECAR_NEXT_SNAPSHOT_FIELD: None,
+                RL6_SIDECAR_COMMIT_STATUS_FIELD: None,
             })
         with self._stats_lock:
             self._stats["batches"] += 1
             self._stats["rows_forwarded"] += len(decoded)
             self._stats["forward_ms"] += forward_ms
+        if self.require_commit_ack:
+            # Decide answers immediately.  The row stays in flight until its
+            # native CommitAck arrives; no shard write is on the reply path.
+            for index, (item, _row) in enumerate(decoded):
+                item.draft = drafts[index]
+                self._remember_pending(receipt_ids[index], item)
+            for index, (item, _row) in enumerate(decoded):
+                if not item.future.done():
+                    item.future.set_result(self._decision(item, drafts[index], None))
+            return
         emission = self._emit_page([item.frame for item, _ in decoded], drafts, version)
-        for index, ((item, _row), draft) in enumerate(zip(decoded, drafts, strict=True)):
-            decision = Rl6Decision(
-                action_index=draft["action_index"],
-                behavior_logp=draft["behavior_logp"],
-                value_logits=tuple(draft["value_logits"]),
-                hp=draft["hp"],
-                policy_version=version,
-                snapshot_id=item.snapshot_id,
-                control_token=item.control_token,
-                episode_id=item.episode_id,
-                step_index=item.step_index,
-                receipt_id=receipt_ids[index],
-                row_index=index,
-                catalog_len=draft["catalog_len"],
-                page_id=None if emission is None else emission.page_id,
-                page_path=None if emission is None else str(emission.page_path),
-                sidecar_path=None if emission is None else str(emission.sidecar_path),
-            )
+        for index, (item, _row) in enumerate(decoded):
             if not item.future.done():
-                item.future.set_result(decision)
+                item.future.set_result(self._decision(item, drafts[index], emission))
         with self._stats_lock:
             self._stats["rows"] += len(decoded)
 
-    def _choose(self, scores: torch.Tensor, valid: torch.Tensor,
-                policy_version: int) -> list[tuple[int, float]]:
+    def _decision(self, item: _PendingRow, draft: dict[str, Any],
+                  emission: _PageEmission | None) -> Rl6Decision:
+        return Rl6Decision(
+            action_index=draft["action_index"],
+            behavior_logp=draft["behavior_logp"],
+            value_logits=tuple(draft["value_logits"]),
+            hp=draft["hp"],
+            policy_version=draft["policy_version"],
+            snapshot_id=item.snapshot_id,
+            control_token=item.control_token,
+            episode_id=item.episode_id,
+            step_index=item.step_index,
+            receipt_id=draft["receipt_id"],
+            row_index=draft["row_index"],
+            catalog_len=draft["catalog_len"],
+            page_id=None if emission is None else emission.page_id,
+            page_path=None if emission is None else str(emission.page_path),
+            sidecar_path=None if emission is None else str(emission.sidecar_path))
+
+    def _score_and_fetch(self, batch: Rl6GpuBatch, output: Any,
+                         policy_version: int,
+                         receipt_ids: list[int]) -> torch.Tensor:
+        """Score, sample and pack the whole batch, then one async D2H copy.
+
+        Categorical sampling/argmax, selected logp, outcome probabilities and
+        the expected value all run on the model device.  The returned host
+        tensor is ``[rows, 2*classes+4]`` (see ``_PACKED_*``).
+        """
+        classes = self.config.outcome_classes
+        scores = output.scores.float()
         logits = scores / self.temperature
         logp = F.log_softmax(logits, dim=-1)
-        choices: list[tuple[int, float]] = []
-        for index in range(logits.shape[0]):
-            legal = torch.nonzero(valid[index], as_tuple=False).flatten().tolist()
-            if not legal:
-                raise Rl6InferenceError("no_legal_actions", f"row {index} has no action")
-            if self.action_selection == "greedy":
-                masked = logits[index].masked_fill(~valid[index], -torch.inf)
-                action = int(masked.argmax())
-            else:
-                uniform = self._uniform(index, policy_version)
-                action = legal[-1]
-                cumulative = 0.0
-                for candidate in legal:
-                    cumulative += math.exp(float(logp[index, candidate]))
-                    if uniform < cumulative:
-                        action = candidate
-                        break
-            choices.append((action, float(logp[index, action])))
-        return choices
+        # ``validate_batch_host`` already refused a row without a legal action
+        # before this batch moved to the device, so no host sync is needed here.
+        valid = batch.action_valid
+        if self.action_selection == "greedy":
+            actions = logits.masked_fill(~valid, -torch.inf).argmax(-1)
+        else:
+            uniforms = torch.tensor(
+                [self._uniform(receipt_id, policy_version) for receipt_id in receipt_ids],
+                dtype=torch.float32, device=logits.device)
+            cumulative = logp.exp().cumsum(-1)
+            actions = (cumulative < uniforms[:, None]).sum(-1).clamp(
+                max=logits.shape[-1] - 1)
+            last_legal = ((logits.shape[-1] - 1)
+                          - valid.flip(1).to(torch.int8).argmax(1))
+            legal_choice = valid.gather(1, actions[:, None]).squeeze(1)
+            actions = torch.where(legal_choice, actions, last_legal)
+        selected_logp = logp.gather(1, actions[:, None]).squeeze(1)
+        outcome_logits = output.outcome_logits.float()
+        # The forward masks unreachable classes with ``-inf``; softmax therefore
+        # yields exact zeros and the expected value stays finite.
+        probabilities = F.softmax(outcome_logits, dim=-1)
+        ascension = (batch.ascension if batch.ascension is not None
+                     else torch.zeros(batch.batch_size, dtype=torch.long,
+                                      device=self.device))
+        if self._reward_table is None or self._reward_table.device != self.device:
+            # Imported lazily so the p1 serving path does not pull the research
+            # package at module import; the table is the one frozen RL6 owner.
+            from stpd.rl.rl6_heads import outcome_reward_table
 
-    def _uniform(self, row_index: int, policy_version: int) -> float:
-        material = (f"{self.seed}:{policy_version}:{row_index}").encode()
+            self._reward_table = outcome_reward_table(
+                device=self.device, dtype=torch.float32)
+        reward_table = self._reward_table
+        values = (probabilities * reward_table[ascension.long()]).sum(-1)
+        hp = output.hp.float()
+        packed = torch.empty((batch.batch_size, _packed_width(classes)),
+                             dtype=torch.float32, device=self.device)
+        packed[:, :classes] = outcome_logits
+        packed[:, classes:2 * classes] = probabilities
+        packed[:, 2 * classes + _PACKED_HP_OFFSET] = hp
+        packed[:, 2 * classes + _PACKED_VALUE_OFFSET] = values
+        packed[:, 2 * classes + _PACKED_ACTION_OFFSET] = actions.float()
+        packed[:, 2 * classes + _PACKED_LOGP_OFFSET] = selected_logp
+        return self._fetch_packed(packed)
+
+    def _fetch_packed(self, packed: torch.Tensor) -> torch.Tensor:
+        """Exactly one (asynchronous) device-to-host transfer for the batch."""
+        if self.device.type != "cuda":
+            return packed
+        rows, width = packed.shape
+        if (self._packed_host is None or self._packed_host.shape[0] < rows
+                or self._packed_host.shape[1] != width):
+            self._packed_host = torch.empty((max(self.max_batch_rows, rows), width),
+                                            dtype=torch.float32, pin_memory=True)
+        host = self._packed_host[:rows]
+        host.copy_(packed, non_blocking=True)
+        # One sync for the one packed copy; nothing else is read from device.
+        torch.cuda.current_stream(self.device).synchronize()
+        return host.clone()
+
+    def _uniform(self, receipt_id: int, policy_version: int) -> float:
+        """The per-request sampling draw, stable only for its own receipt."""
+        material = (f"{self.seed}:{policy_version}:{receipt_id}").encode()
         digest = hashlib.sha256(material).digest()
         return int.from_bytes(digest[:8], "big") / float(1 << 64)
 
@@ -936,60 +1437,126 @@ class Rl6InferenceRuntime:
         if not item.future.done():
             item.future.set_exception(Rl6InferenceError(code, detail, fatal=fatal))
 
-    # -- immutable shard emission ---------------------------------------
+    # -- immutable shard emission (background writer) --------------------
     def _emit_page(self, frames: list[bytes], drafts: list[dict[str, Any]],
                    policy_version: int) -> _PageEmission | None:
+        """Queue one page for the writer; offline scoring waits for its result."""
         if self.shard_dir is None:
             return None
         if len(frames) != len(drafts) or not frames:
             raise Rl6InferenceError("page_shape", "frames and drafts disagree", fatal=True)
-        with self._emit_lock:
-            sequence = self._shard_sequence
-            self._shard_sequence += 1
-            page_id = (f"{self.page_prefix}-{self._run_id}-v{policy_version}-"
-                       f"{sequence:08d}")
+        done: Future[_PageEmission] = Future()
+        self._put_page_job(_PageJob(frames=tuple(frames),
+                                    drafts=tuple(dict(draft) for draft in drafts),
+                                    policy_version=policy_version, done=done))
+        try:
+            return done.result(timeout=self.request_timeout_s + 60.0)
+        except Rl6InferenceError:
+            raise
+        except BaseException as error:
+            raise Rl6InferenceError(
+                "page_flush_failed", f"{type(error).__name__}:{str(error)[:512]}",
+                fatal=True) from error
+
+    def _writer_loop(self) -> None:
+        while True:
+            job = self._writer_queue.get()
             try:
-                page = ColumnarWirePage.build(frames, page_id=page_id)
-            except (BridgeError, ValueError) as error:
-                raise Rl6InferenceError("page_build", str(error)[:512], fatal=True) from error
-            page_path = self.shard_dir / f"{page_id}.p1v3page"
-            sidecar_path = self.shard_dir / f"{page_id}.rollout.json"
-            sidecar = {
-                "schema": ROLLOUT_SCHEMA,
-                "page_id": page_id,
-                "page_file": page_path.name,
-                "page_sha256": page.page_sha256.hex(),
-                "vocab_digest": self.vocabulary.digest,
-                "schema_hash_u64": schema.SCHEMA_HASH_U64,
-                "encoder_sha_u64": self.encoder_sha_u64,
-                "row_count": len(frames),
-                "policy_version": policy_version,
-                "temperature": self.temperature,
-                "action_selection": self.action_selection,
-                "created_at": time.time(),
-                "rows": drafts,
-            }
-            temporary_page = self.shard_dir / f".{page_id}.p1v3page.tmp-{os.getpid()}"
-            try:
-                write_page(page, temporary_page, fsync=True)
-                # Sidecar first: a visible page always has its labels.
-                _atomic_json(sidecar_path, sidecar)
-                os.replace(temporary_page, page_path)
-            except BaseException as error:
-                temporary_page.unlink(missing_ok=True)
-                sidecar_path.unlink(missing_ok=True)
-                raise Rl6InferenceError(
-                    "page_flush_failed", f"{type(error).__name__}:{str(error)[:512]}",
-                    fatal=True) from error
+                if job is None:
+                    return
+                emission = self._write_page_job(job)
+            except BaseException as error:  # noqa: BLE001 - never kill the writer
+                self._record_writer_error(error)
+                if job is not None and job.done is not None and not job.done.done():
+                    job.done.set_exception(
+                        error if isinstance(error, Rl6InferenceError)
+                        else Rl6InferenceError(
+                            "page_flush_failed",
+                            f"{type(error).__name__}:{str(error)[:512]}", fatal=True))
+            else:
+                if job is not None and job.done is not None and not job.done.done():
+                    job.done.set_result(emission)
+            finally:
+                self._writer_queue.task_done()
+
+    def _write_page_job(self, job: _PageJob) -> _PageEmission:
+        if self.shard_dir is None:
+            raise Rl6InferenceError("page_flush", "shard dir is not configured", fatal=True)
+        self.shard_dir.mkdir(parents=True, exist_ok=True)
+        sequence = self._shard_sequence
+        self._shard_sequence += 1
+        page_id = (f"{self.page_prefix}-{self._run_id}-v{job.policy_version}-"
+                   f"{sequence:08d}")
+        try:
+            page = ColumnarWirePage.build(list(job.frames), page_id=page_id)
+        except (BridgeError, ValueError) as error:
+            raise Rl6InferenceError("page_build", str(error)[:512], fatal=True) from error
+        page_path = self.shard_dir / f"{page_id}.p1v3page"
+        sidecar_path = self.shard_dir / f"{page_id}.rollout.json"
+        sidecar = {
+            "schema": ROLLOUT_SCHEMA,
+            "page_id": page_id,
+            "page_file": page_path.name,
+            "page_sha256": page.page_sha256.hex(),
+            "vocab_digest": self.vocabulary.digest,
+            "schema_hash_u64": schema.SCHEMA_HASH_U64,
+            "encoder_sha_u64": self.encoder_sha_u64,
+            "row_count": len(job.frames),
+            "policy_version": job.policy_version,
+            "temperature": self.temperature,
+            "action_selection": self.action_selection,
+            "created_at": time.time(),
+            "committed": all(bool(draft.get(RL6_SIDECAR_COMMITTED_FIELD))
+                             for draft in job.drafts),
+            "rows": list(job.drafts),
+        }
+        temporary_page = self.shard_dir / f".{page_id}.p1v3page.tmp-{os.getpid()}"
+        try:
+            write_page(page, temporary_page, fsync=True)
+            # Sidecar first: a visible page always has its labels.
+            _atomic_json(sidecar_path, sidecar)
+            os.replace(temporary_page, page_path)
+        except BaseException as error:
+            temporary_page.unlink(missing_ok=True)
+            sidecar_path.unlink(missing_ok=True)
+            raise Rl6InferenceError(
+                "page_flush_failed", f"{type(error).__name__}:{str(error)[:512]}",
+                fatal=True) from error
         with self._stats_lock:
             self._stats["pages_flushed"] += 1
         return _PageEmission(page_id, page_path, sidecar_path)
 
+    def _record_writer_error(self, error: BaseException) -> None:
+        if self._writer_error is None:
+            self._writer_error = error
+        with self._stats_lock:
+            self._stats["page_write_failures"] += 1
+            if self._stats["flush_error"] is None:
+                self._stats["flush_error"] = (
+                    f"{type(error).__name__}:{str(error)[:512]}")
+
     # -- lifecycle / stats ----------------------------------------------
+    def flush(self) -> dict[str, Any]:
+        """Force out finalized episode buffers and drain the shard writer.
+
+        Un-acked Decide rows are deliberately *not* admitted here: only a
+        native ``Delivered`` CommitAck ever reaches a training shard.
+        """
+        with self._commit_lock:
+            for episode_id, buffer in list(self._episode_buffers.items()):
+                self._flush_episode_locked(episode_id, buffer, force=True)
+        self._writer_queue.join()
+        if self._writer_error is not None:
+            raise Rl6InferenceError(
+                "page_flush_failed",
+                f"background shard writer failed: {self._writer_error}", fatal=True)
+        return self.stats()
+
     def stats(self) -> dict[str, Any]:
         with self._stats_lock:
             snapshot = dict(self._stats)
             snapshot["refused"] = dict(self._stats["refused"])
+            snapshot["commit_failures"] = dict(self._stats["commit_failures"])
             forwarded = int(snapshot["rows_forwarded"])
             batches = int(snapshot["batches"])
             snapshot["avg_batch_size"] = (forwarded / batches) if batches else 0.0
@@ -999,6 +1566,12 @@ class Rl6InferenceRuntime:
             snapshot["device"] = str(self.device)
             snapshot["model"] = self.config.name
             snapshot["pages_flushed"] = int(snapshot["pages_flushed"])
+            snapshot["require_commit_ack"] = self.require_commit_ack
+            snapshot["use_bf16"] = self.use_bf16
+            snapshot["commits_pending"] = len(self._pending_commits)
+            snapshot["commits_pending_bytes"] = self._pending_bytes
+            snapshot["episodes_buffered"] = len(self._episode_buffers)
+            snapshot["writer_queue_depth"] = self._writer_queue.qsize()
         return snapshot
 
     def close(self) -> dict[str, Any]:
@@ -1016,6 +1589,23 @@ class Rl6InferenceRuntime:
             except queue.Empty:
                 break
             self._refuse(item, "runtime_stopped", "runtime closed before batching")
+        with self._commit_lock:
+            dropped = len(self._pending_commits)
+            self._pending_commits.clear()
+            self._pending_bytes = 0
+            if dropped:
+                with self._stats_lock:
+                    self._stats["commits_dropped"] += dropped
+        try:
+            self.flush()
+        except Rl6InferenceError as error:
+            with self._stats_lock:
+                if self._stats["flush_error"] is None:
+                    self._stats["flush_error"] = self._receipt_detail(error)
+        self._writer_queue.put(None)
+        writer = self._writer_thread
+        if writer is not None and writer is not threading.current_thread():
+            writer.join(timeout=60.0)
         return self.stats()
 
     def __enter__(self) -> Rl6InferenceRuntime:
@@ -1026,9 +1616,15 @@ class Rl6InferenceRuntime:
 
 
 __all__ = [
+    "DEFAULT_COMMIT_TTL_S",
+    "DEFAULT_EPISODE_CHUNK_STEPS",
     "DEFAULT_MAX_BATCH_ROWS",
+    "DEFAULT_MAX_EPISODE_BUFFERS",
+    "DEFAULT_MAX_PENDING_BYTES",
+    "DEFAULT_MAX_PENDING_COMMITS",
     "DEFAULT_MAX_WAIT_MS",
     "DEFAULT_VOCABULARY_PATH",
+    "DEFAULT_WRITER_QUEUE_PAGES",
     "LOGPROB_TOLERANCE",
     "REPO_ROOT",
     "ROLLOUT_SCHEMA",

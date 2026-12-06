@@ -12,6 +12,12 @@ row, and a response is a 24-byte header followed by optional UTF-8 detail.
     response = magic | version | status | reserved | action_index |
                reserved | receipt_id | detail_len | detail
 
+``flags & 0x0003`` selects the message: ``0`` is the Decide request above and
+``1`` is a CommitAck request, whose header is followed by exactly 48 payload
+bytes (:class:`CommitAckPayload`, ``<QBBHBBHffQQII``) and whose header
+``snapshot_id`` is the successor snapshot id.  Its response is the same
+24-byte header with ``status=Delivered`` and ``action_index=0``.
+
 Every integer is little-endian.  The Python codec below is deliberately
 independent of the P1v3 row codec: it only frames bytes, so a C# host worker
 and a Python aggregator can share the same socket without a JSON step.
@@ -26,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import math
 import os
 import socket
 import struct
@@ -41,6 +48,21 @@ REQUEST_HEADER_BYTES = 32
 RESPONSE_HEADER_BYTES = 24
 MAX_FRAME_BYTES = 1 << 20
 MAX_DETAIL_BYTES = 1 << 20
+
+# ``flags & 0x0003`` selects the DHR1 message.  Higher bits stay free for the
+# decision header's ``next_flags`` and are ignored by this codec.
+DHR1_MSG_DECIDE = 0
+DHR1_MSG_COMMIT_ACK = 1
+DHR1_MSG_FLAGS_MASK = 0x0003
+
+# The locked CommitAck payload (see DirectBinaryTransport.cs):
+#   receipt_id u64 | commit_status u8 | terminal u8 | outcome_class u16 |
+#   ascension u8 | combat u8 | reserved_u16 | reward f32 | hp_target f32 |
+#   episode_id u64 | step_index u64 | next_flags u32 | reserved_u32
+COMMIT_ACK_BYTES = 48
+COMMIT_ACK_STRUCT = struct.Struct("<QBBHBBHffQQII")
+if COMMIT_ACK_STRUCT.size != COMMIT_ACK_BYTES:  # pragma: no cover - import invariant
+    raise RuntimeError("dhr1_commit_ack_layout")
 
 REQUEST_HEADER = struct.Struct("<4sHHIQQI")
 RESPONSE_HEADER = struct.Struct("<4sHBBHHQI")
@@ -87,6 +109,15 @@ class Dhr1Request:
     def control_token(self) -> int:
         return self.header.control_token
 
+    @property
+    def message_type(self) -> int:
+        """``DHR1_MSG_DECIDE`` (0) or ``DHR1_MSG_COMMIT_ACK`` (1)."""
+        return self.header.flags & DHR1_MSG_FLAGS_MASK
+
+    @property
+    def is_commit_ack(self) -> bool:
+        return self.message_type == DHR1_MSG_COMMIT_ACK
+
 
 @dataclass(frozen=True)
 class Dhr1Receipt:
@@ -98,6 +129,105 @@ class Dhr1Receipt:
     @property
     def is_retryable(self) -> bool:
         return self.status == DirectReceiptStatus.NotStarted
+
+
+@dataclass(frozen=True)
+class CommitAckPayload:
+    """The locked 48-byte ``DHR1`` CommitAck payload, byte for byte.
+
+    ``commit_status`` uses :class:`DirectReceiptStatus` (``Delivered`` settles
+    the receipt; every other status discards the pending row).  ``episode_id``
+    and ``step_index`` are native identifiers, ``next_flags`` is the decision
+    header flags the host intends for the successor request.  The request
+    header's ``snapshot_id`` carries the successor snapshot id.
+    """
+
+    receipt_id: int
+    commit_status: DirectReceiptStatus
+    terminal: bool
+    outcome_class: int
+    ascension: int
+    combat: bool
+    reward: float
+    hp_target: float
+    episode_id: int
+    step_index: int
+    next_flags: int = 0
+
+    def __post_init__(self) -> None:
+        try:
+            if isinstance(self.commit_status, bool):
+                raise TypeError("boolean is not a receipt status")
+            status = DirectReceiptStatus(self.commit_status)
+        except (TypeError, ValueError) as error:
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_status",
+                f"unknown commit status {self.commit_status!r}") from error
+        object.__setattr__(self, "commit_status", status)
+        if type(self.terminal) is not bool or type(self.combat) is not bool:
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_flag", "terminal/combat must be booleans")
+        for name, value, limit in (
+                ("receipt_id", self.receipt_id, 1 << 64),
+                ("outcome_class", self.outcome_class, 1 << 16),
+                ("ascension", self.ascension, 1 << 8),
+                ("episode_id", self.episode_id, 1 << 64),
+                ("step_index", self.step_index, 1 << 64),
+                ("next_flags", self.next_flags, 1 << 32)):
+            if type(value) is not int or not 0 <= value < limit:
+                raise Dhr1ProtocolError(
+                    f"dhr1_commit_ack_{name}", f"invalid uint {value!r} for {name}")
+        for name in ("reward", "hp_target"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or type(value) not in (int, float) \
+                    or not math.isfinite(float(value)):
+                raise Dhr1ProtocolError(
+                    f"dhr1_commit_ack_{name}", f"{name} must be finite")
+
+    def pack(self) -> bytes:
+        """The exact 48 payload bytes (both reserved fields are zero)."""
+        return COMMIT_ACK_STRUCT.pack(
+            self.receipt_id, int(self.commit_status), int(self.terminal),
+            self.outcome_class, self.ascension, int(self.combat), 0,
+            float(self.reward), float(self.hp_target), self.episode_id,
+            self.step_index, self.next_flags, 0)
+
+    @classmethod
+    def unpack(cls, data: bytes | bytearray | memoryview) -> CommitAckPayload:
+        raw = bytes(data)
+        if len(raw) != COMMIT_ACK_BYTES:
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_length",
+                f"CommitAck needs {COMMIT_ACK_BYTES} bytes, got {len(raw)}")
+        (receipt_id, status, terminal, outcome_class, ascension, combat,
+         reserved_u16, reward, hp_target, episode_id, step_index, next_flags,
+         reserved_u32) = COMMIT_ACK_STRUCT.unpack(raw)
+        if reserved_u16 != 0 or reserved_u32 != 0:
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_reserved",
+                "CommitAck reserved fields must be zero")
+        if terminal > 1 or combat > 1:
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_flag", "terminal/combat must be 0 or 1")
+        return cls(
+            receipt_id=receipt_id, commit_status=status, terminal=bool(terminal),
+            outcome_class=outcome_class, ascension=ascension, combat=bool(combat),
+            reward=reward, hp_target=hp_target, episode_id=episode_id,
+            step_index=step_index, next_flags=next_flags)
+
+    @classmethod
+    def from_request(cls, request: Dhr1Request) -> CommitAckPayload:
+        """Decode one already-framed CommitAck request (flags and length checked)."""
+        if request.message_type != DHR1_MSG_COMMIT_ACK:
+            raise Dhr1ProtocolError(
+                "dhr1_flags",
+                f"request flags {request.header.flags:#06x} are not CommitAck")
+        if request.header.frame_len != COMMIT_ACK_BYTES:
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_length",
+                f"CommitAck frame_len {request.header.frame_len} != "
+                f"{COMMIT_ACK_BYTES}")
+        return cls.unpack(request.frame)
 
 
 def _as_status(status: DirectReceiptStatus | int) -> DirectReceiptStatus:
@@ -139,6 +269,31 @@ def encode_request(frame: bytes | bytearray | memoryview, snapshot_id: int,
     header = REQUEST_HEADER.pack(MAGIC, VERSION, flags, len(raw), snapshot_id,
                                  control_token, 0)
     return header + raw
+
+
+def encode_commit_ack_request(ack: CommitAckPayload, next_snapshot_id: int = 0,
+                              control_token: int = 0) -> bytes:
+    """Frame one CommitAck request: 32-byte header + exact 48-byte payload.
+
+    The request header's ``snapshot_id`` is the *successor* snapshot id and its
+    ``frame_len`` is exactly :data:`COMMIT_ACK_BYTES`.
+    """
+    if not isinstance(ack, CommitAckPayload):
+        raise TypeError("DHR1 commit ack must be a CommitAckPayload")
+    return encode_request(ack.pack(), next_snapshot_id, control_token,
+                          flags=DHR1_MSG_COMMIT_ACK)
+
+
+def read_commit_ack(request: Dhr1Request) -> CommitAckPayload:
+    """Decode a CommitAck request (server side); Decide requests are refused."""
+    if not isinstance(request, Dhr1Request):
+        raise TypeError("DHR1 request is required")
+    return CommitAckPayload.from_request(request)
+
+
+def decode_commit_ack(data: bytes | bytearray | memoryview) -> CommitAckPayload:
+    """Decode the bare 48-byte CommitAck payload."""
+    return CommitAckPayload.unpack(data)
 
 
 def decode_request_header(header: bytes | bytearray | memoryview, *,
@@ -409,6 +564,25 @@ async def async_write_response(writer: asyncio.StreamWriter,
 Dhr1Handler = Callable[[Dhr1Request], Dhr1Receipt | Awaitable[Dhr1Receipt]]
 
 
+def _validate_server_request(request: Dhr1Request) -> None:
+    """Dispatch by ``flags & 0x0003`` before the handler ever sees the request."""
+    message = request.message_type
+    if message == DHR1_MSG_DECIDE:
+        return
+    if message == DHR1_MSG_COMMIT_ACK:
+        if request.header.frame_len != COMMIT_ACK_BYTES:
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_length",
+                f"CommitAck frame_len {request.header.frame_len} != "
+                f"{COMMIT_ACK_BYTES}")
+        # Decode once at the server boundary so a malformed payload (reserved
+        # bytes, non-finite reward, bad status) never reaches any handler.
+        CommitAckPayload.unpack(request.frame)
+        return
+    raise Dhr1ProtocolError(
+        "dhr1_flags", f"unsupported DHR1 message flags {request.header.flags:#06x}")
+
+
 class Dhr1UnixServer:
     """A small Unix-socket DHR1 server.
 
@@ -434,7 +608,8 @@ class Dhr1UnixServer:
         self.max_connections = max_connections
         self.backlog = backlog
         self.run_handler_in_thread = bool(run_handler_in_thread)
-        self.stats: dict[str, int] = {"requests": 0, "protocol_errors": 0,
+        self.stats: dict[str, int] = {"requests": 0, "decisions": 0,
+                                      "commit_acks": 0, "protocol_errors": 0,
                                       "handler_errors": 0, "connections": 0}
         self._server: asyncio.AbstractServer | None = None
         self._connections: set[asyncio.Task[Any]] = set()
@@ -479,6 +654,17 @@ class Dhr1UnixServer:
                     if request is None:
                         return
                     self.stats["requests"] += 1
+                    try:
+                        _validate_server_request(request)
+                    except Dhr1ProtocolError as error:
+                        self.stats["protocol_errors"] += 1
+                        await self._reply(writer, DirectReceiptStatus.EnvCrash, 0, 0,
+                                          f"{error.code}: {error.detail}".strip(": "))
+                        return
+                    if request.is_commit_ack:
+                        self.stats["commit_acks"] += 1
+                    else:
+                        self.stats["decisions"] += 1
                     try:
                         receipt = await self._call_handler(request)
                     except Exception as error:  # noqa: BLE001 - fail closed per request
@@ -597,6 +783,20 @@ class Dhr1UnixClient:
         self.request_count += 1
         return receipt
 
+    def send_commit_ack(self, ack: CommitAckPayload, *,
+                        next_snapshot_id: int = 0,
+                        control_token: int = 0) -> Dhr1Receipt:
+        """Send one CommitAck request and read its standard DHR1 response."""
+        if not isinstance(ack, CommitAckPayload):
+            raise TypeError("DHR1 commit ack must be a CommitAckPayload")
+        return self.exchange(ack.pack(), next_snapshot_id, control_token,
+                             flags=DHR1_MSG_COMMIT_ACK)
+
+    @staticmethod
+    def read_commit_ack(request: Dhr1Request) -> CommitAckPayload:
+        """Symmetric decode helper for a server-side CommitAck request."""
+        return read_commit_ack(request)
+
     def close(self) -> None:
         reader, sock = self._reader, self._socket
         self._reader, self._socket = None, None
@@ -649,6 +849,20 @@ class AsyncDhr1UnixClient:
         self.request_count += 1
         return receipt
 
+    async def send_commit_ack(self, ack: CommitAckPayload, *,
+                              next_snapshot_id: int = 0,
+                              control_token: int = 0) -> Dhr1Receipt:
+        """Send one CommitAck request and read its standard DHR1 response."""
+        if not isinstance(ack, CommitAckPayload):
+            raise TypeError("DHR1 commit ack must be a CommitAckPayload")
+        return await self.exchange(ack.pack(), next_snapshot_id, control_token,
+                                   flags=DHR1_MSG_COMMIT_ACK)
+
+    @staticmethod
+    def read_commit_ack(request: Dhr1Request) -> CommitAckPayload:
+        """Symmetric decode helper for a server-side CommitAck request."""
+        return read_commit_ack(request)
+
     async def close(self) -> None:
         writer = self._writer
         self._reader, self._writer = None, None
@@ -666,6 +880,11 @@ class AsyncDhr1UnixClient:
 
 
 __all__ = [
+    "COMMIT_ACK_BYTES",
+    "COMMIT_ACK_STRUCT",
+    "DHR1_MSG_COMMIT_ACK",
+    "DHR1_MSG_DECIDE",
+    "DHR1_MSG_FLAGS_MASK",
     "MAGIC",
     "MAX_DETAIL_BYTES",
     "MAX_FRAME_BYTES",
@@ -675,6 +894,7 @@ __all__ = [
     "RESPONSE_HEADER_BYTES",
     "VERSION",
     "AsyncDhr1UnixClient",
+    "CommitAckPayload",
     "Dhr1Handler",
     "Dhr1ProtocolError",
     "Dhr1Receipt",
@@ -687,12 +907,15 @@ __all__ = [
     "async_read_response",
     "async_write_request",
     "async_write_response",
+    "decode_commit_ack",
     "decode_request",
     "decode_request_header",
     "decode_response",
     "decode_response_header",
+    "encode_commit_ack_request",
     "encode_request",
     "encode_response",
+    "read_commit_ack",
     "read_request",
     "read_response",
     "write_request",

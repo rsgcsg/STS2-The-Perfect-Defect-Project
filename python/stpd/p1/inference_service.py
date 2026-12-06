@@ -343,7 +343,9 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--weights", default=None,
                         help="optional torch state_dict checkpoint for the chosen model")
-    parser.add_argument("--policy-version", type=int, default=1)
+    parser.add_argument("--policy-version", type=int, default=0,
+                        help="serving version; 0 marks unshared initial weights so "
+                             "the learner's first published v1 is applied")
     parser.add_argument("--max-batch-rows", type=int, default=256)
     parser.add_argument("--max-wait-ms", type=float, default=2.0)
     parser.add_argument("--queue-rows", type=int, default=None)

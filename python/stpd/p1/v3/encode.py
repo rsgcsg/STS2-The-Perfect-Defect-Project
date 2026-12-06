@@ -369,22 +369,23 @@ def _boss_slot_key(value: object) -> object | None:
     return None
 
 
-def _boss_witness_identity(value: object) -> tuple[int, str, object] | None:
-    """Canonical public witness identity: ``(act, kind, key)``.
+def _boss_witness_identity(value: object) -> tuple[int, str, object, object] | None:
+    """Canonical public witness identity: ``(act, kind, key, slot)``.
 
-    ``kind`` separates an explicitly named Boss from an anonymous slot.  An
-    anonymous act-advance witness is ``("generic", "")``: a named witness for
-    the same act absorbs it because both describe the same Boss.  Anonymous
-    Boss rewards are slot ``0`` by default, so a second anonymous Boss that the
-    native marks ``is_second_boss`` (or gives a distinct slot/order) adds a
-    second clear instead of collapsing into the first.
+    Every witness occupies one Boss slot in its act.  A named witness keeps its
+    explicit ``boss_slot``/``order_index`` (default ``0``; ``is_second_boss``
+    implies ``1``), while an anonymous witness with no explicit slot is the
+    first Boss slot ``0``.  Tracking the slot is what stops a repeat anonymous
+    witness for slot 1 from adding a third clear after named slots 0 and 1 are
+    already witnessed: a slot that already has a named Boss absorbs the
+    anonymous copy.
     """
     if isinstance(value, str):
         act_text, _, boss_id = value.partition(":")
         if not act_text.isdigit():
             return None
         act = int(act_text)
-        return (act, "named", boss_id) if boss_id else (act, "generic", "")
+        return (act, "named", boss_id, 0) if boss_id else (act, "slot", 0, 0)
     if not isinstance(value, Mapping):
         return None
     act = value.get("act")
@@ -393,18 +394,22 @@ def _boss_witness_identity(value: object) -> tuple[int, str, object] | None:
         act = int(match.group(0)) if match else None
     if type(act) is not int:
         return None
-    boss_id = (value.get("boss_id") or value.get("definition_id")
-               or value.get("id") or value.get("boss"))
-    if isinstance(boss_id, str) and boss_id:
-        return act, "named", boss_id
+    slot: object | None = None
     for slot_field in ("boss_slot", "order_index", "slot", "boss_order"):
         if slot_field in value:
             slot = _boss_slot_key(value.get(slot_field))
             if slot is not None:
-                return act, "slot", slot
-    if value.get("is_second_boss") is True or value.get("second_boss") is True:
-        return act, "slot", 1
-    return act, "generic", ""
+                break
+    if slot is None and (value.get("is_second_boss") is True
+                         or value.get("second_boss") is True):
+        slot = 1
+    if slot is None:
+        slot = 0
+    boss_id = (value.get("boss_id") or value.get("definition_id")
+               or value.get("id") or value.get("boss"))
+    if isinstance(boss_id, str) and boss_id:
+        return act, "named", boss_id, slot
+    return act, "slot", slot, slot
 
 
 def _confirmed_boss_count(clearance: object, scalar: object) -> int:
@@ -422,29 +427,25 @@ def _confirmed_boss_count(clearance: object, scalar: object) -> int:
         witnesses = list(clearance)
     elif clearance is not None:
         raise EncodeError("invalid_boss_clearance", "boss_clearance must be an object")
-    named_by_act: dict[int, set[object]] = {}
+    named_by_act: dict[int, dict[object, object]] = {}
     slots_by_act: dict[int, set[object]] = {}
-    generic_acts: set[int] = set()
     for witness in witnesses:
         identity = _boss_witness_identity(witness)
         if identity is None:
             raise EncodeError("invalid_boss_witness", repr(witness))
-        act, kind, key = identity
+        act, kind, key, slot = identity
         if kind == "named":
-            named_by_act.setdefault(act, set()).add(key)
-        elif kind == "slot":
-            slots_by_act.setdefault(act, set()).add(key)
+            named_by_act.setdefault(act, {}).setdefault(key, slot)
         else:
-            generic_acts.add(act)
+            slots_by_act.setdefault(act, set()).add(key)
     count = 0
-    for act in set(named_by_act) | set(slots_by_act) | generic_acts:
-        named = named_by_act.get(act, set())
-        slots = set(slots_by_act.get(act, set()))
-        if not named and act in generic_acts:
-            # The generic anonymous witness is the first Boss slot.  A named
-            # witness for the same act already absorbs that generic identity.
-            slots.add(0)
-        count += len(named) + len(slots)
+    for act in set(named_by_act) | set(slots_by_act):
+        named = named_by_act.get(act, {})
+        named_slots = set(named.values())
+        # A named Boss owns its slot; an anonymous witness for an already
+        # named slot is the same clear and must not be counted again.
+        anonymous = slots_by_act.get(act, set()) - named_slots
+        count += len(named) + len(anonymous)
     if scalar is not None:
         if type(scalar) is not int or scalar < 0:
             raise EncodeError("invalid_bosses_cleared", repr(scalar))

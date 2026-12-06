@@ -834,6 +834,31 @@ def test_boss_witness_dedupe_absorbs_anonymous_advance_and_counts_second_anonymo
         assert batch.bosses_cleared.tolist() == [expected], witnesses
 
 
+def test_boss_witness_named_slots_absorb_repeat_anonymous_witness():
+    """MAJOR: named slots 0 and 1 plus an anonymous slot-1 copy stay two clears."""
+    from stpd.p1.v3.batch import wire_rows_to_gpu_batch
+    from stpd.p1.v3.encode import EncodeError
+
+    vocabulary = combat_vocabulary()
+    witnesses = [
+        {"kind": "completed_boss_reward", "act": 3,
+         "boss_id": "AWAKENED_ONE", "boss_slot": 0},
+        {"kind": "completed_boss_reward", "act": 3,
+         "boss_id": "DOUBLE_BOSS", "boss_slot": 1},
+        # A repeat anonymous witness for the slot the named DOUBLE_BOSS owns is
+        # absorbed, not a third clear.
+        {"kind": "completed_boss_reward", "act": 3, "is_second_boss": True},
+    ]
+    changed = combat_observation()
+    changed["run"]["content"]["boss_clearance"] = {"witnesses": witnesses}
+    row = encode_observation(changed, vocabulary=vocabulary).row
+    batch = wire_rows_to_gpu_batch(row, vocabulary=vocabulary)
+    assert batch.bosses_cleared.tolist() == [2]
+    changed["run"]["content"]["boss_clearance"]["count"] = 3
+    with pytest.raises(EncodeError, match="witness_count_mismatch"):
+        encode_observation(changed, vocabulary=vocabulary)
+
+
 def test_gpu_bridge_rejects_decoded_row_with_wrong_vocabulary_identity():
     """BLOCKER: an already-decoded P1v3Row cannot bypass the vocabulary binding."""
     from stpd.p1.v3.batch import wire_rows_to_gpu_batch

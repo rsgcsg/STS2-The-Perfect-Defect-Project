@@ -203,6 +203,29 @@ def test_boss_clearance_absorbs_anonymous_advance_and_counts_second_anonymous_bo
     assert len(duplicate["witnesses"]) == 2
 
 
+def test_boss_clearance_named_slots_absorb_repeat_anonymous_witness():
+    """MAJOR: named slots 0 and 1 plus an anonymous slot-1 copy stay two clears."""
+    from stpd.p1.trajectory import boss_clearance
+
+    def observation(index, act, **surface):
+        payload = {"is_boss": True, **surface}
+        return {"index": index, "observation": {
+            "run": {"content": {"act": act, "floor": 49}},
+            "scene": {"native_kind": "reward_completion",
+                      "content": {"surface": payload}}}}
+
+    summary = boss_clearance([
+        observation(0, 3, boss_id="AWAKENED_ONE", boss_slot=0),
+        observation(1, 3, boss_id="DOUBLE_BOSS", boss_slot=1),
+        observation(2, 3, is_second_boss=True),
+    ])
+    assert summary["count"] == 2
+    assert summary["cleared_acts"] == [3]
+    assert len(summary["witnesses"]) == 2
+    assert [witness["boss_id"] for witness in summary["witnesses"]] == [
+        "AWAKENED_ONE", "DOUBLE_BOSS"]
+
+
 def test_historical_v1_remains_readable_without_rewriting_missing_boss_fields():
     from stpd.p1.trajectory import LEGACY_SCHEMA
 
