@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using DirectHost.Core.Host;
 using DirectHost.Core.P1v3;
 using DirectHost.Fixtures;
 using Xunit;
@@ -28,7 +29,8 @@ public sealed class P1v3WireWriterTests
         Assert.Equal(P1v3Wire.HeaderBytes, view.Raw.Length - view.PayloadBytes);
         Assert.Equal(P1v3Wire.SchemaHashU64, view.SchemaHash);
         Assert.Equal(P1v3Wire.EncoderShaU64, view.EncoderSha);
-        Assert.Equal(0UL, view.VocabVersion);
+        Assert.Equal(DefVocab.Standard().VersionToken, view.VocabVersion);
+        Assert.NotEqual(0UL, view.VocabVersion);
         Assert.Equal(fixture.Bytes.Length, view.TotalBytes);
         Assert.Equal(fixture.Bytes.Length - P1v3Wire.HeaderBytes, view.PayloadBytes);
         Assert.Equal(Crc32.Compute(view.Payload), view.Crc);
@@ -267,5 +269,23 @@ public sealed class P1v3WireWriterTests
             }
         }
         Assert.Equal(1, unknownActions);
+    }
+
+    [Fact]
+    public void ExtensionRefFollowsCanonicalEntityReorder()
+    {
+        var view = WireView.Parse(ParityFixtures.Build("ref_remap").Bytes);
+        Assert.Equal(1, view.Counts[27]);
+        Assert.Equal((byte)ExtensionDType.Ref, view.U8(27, 3, 0));
+        Assert.Equal("$.object.ref_target", view.Text(view.U32(27, 1, 0)));
+        var ownerSlot = view.U16(27, 2, 0);
+        var target = checked((ushort)view.U64(27, 4, 0));
+        Assert.Equal((ushort)2, ownerSlot);
+        Assert.Equal((ushort)0, target);
+        var owner = (ushort)(ownerSlot - 1);
+        Assert.NotEqual(owner, target);
+        Assert.Equal("Ref Owner", view.Text(view.U32(28, 2, owner)));
+        Assert.Equal("Ref Target", view.Text(view.U32(28, 2, target)));
+        Assert.True(view.U64(28, 1, owner) > view.U64(28, 1, target));
     }
 }

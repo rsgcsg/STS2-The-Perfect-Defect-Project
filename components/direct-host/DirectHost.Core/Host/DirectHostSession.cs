@@ -10,13 +10,18 @@ public sealed class ReceiptAccounting
     public long Unknown { get; private set; }
     public long EnvCrash { get; private set; }
 
+    /// <summary>
+    /// Count one request and its transport status.  <see cref="Delivered"/> is
+    /// deliberately not incremented here: a server-side "delivered" receipt only
+    /// starts the native commit and the session settles it after the bridge
+    /// returns a verified successor.
+    /// </summary>
     public void Record(DirectReceiptStatus status)
     {
         Requests++;
         switch (status)
         {
             case DirectReceiptStatus.Delivered:
-                Delivered++;
                 break;
             case DirectReceiptStatus.NotStarted:
                 NotStarted++;
@@ -32,6 +37,8 @@ public sealed class ReceiptAccounting
                     $"unknown receipt status {(byte)status}");
         }
     }
+
+    public void RecordDelivered() => Delivered++;
 }
 
 public readonly record struct DirectStepOutcome(
@@ -69,11 +76,22 @@ public sealed class DirectHostSession : IDisposable
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _writer = writer ?? throw new ArgumentNullException(nameof(writer));
         _vocab = vocab ?? throw new ArgumentNullException(nameof(vocab));
+        if (!vocab.IsFrozen)
+        {
+            throw new ArgumentException("DirectHostSession requires a frozen DefVocab",
+                nameof(vocab));
+        }
+        if (vocab.VersionToken == 0)
+        {
+            throw new ArgumentException("vocabulary version token must be non-zero",
+                nameof(vocab));
+        }
         IntentHistory = new RenderIntentRing(intentCapacity);
     }
 
     public ReceiptAccounting Accounting { get; } = new();
     public RenderIntentRing IntentHistory { get; }
+    public ulong VocabVersion => _vocab.VersionToken;
     public int LoadMapSaveCount { get; private set; }
     public bool Faulted => _faulted;
 
@@ -87,8 +105,19 @@ public sealed class DirectHostSession : IDisposable
         }
         var snapshotId = _bridge.SnapshotId;
         var controlToken = _bridge.ControlToken;
-        using var builder = new P1v3FrameBuilder { VocabVersion = 0 };
+        using var builder = new P1v3FrameBuilder
+        {
+            VocabVersion = _vocab.VersionToken,
+            SnapshotId = snapshotId,
+            ControlToken = controlToken,
+        };
         var frame = _bridge.BuildFrame(builder, _vocab);
+        if (frame.VocabVersion != _vocab.VersionToken)
+        {
+            throw new DirectHostSessionException("vocab_token",
+                $"frame vocabulary token {frame.VocabVersion} != " +
+                $"frozen token {_vocab.VersionToken}");
+        }
         if (frame.Actions.Length == 0)
         {
             throw new DirectHostSessionException("empty_catalog",
@@ -126,11 +155,42 @@ public sealed class DirectHostSession : IDisposable
                 throw new DirectHostSessionException("action_index",
                     $"server returned action {receipt.ActionIndex} outside the catalog");
             }
-            if (!_bridge.ApplyAction(receipt.ActionIndex))
+            var binding = frame.LoweredAction(receipt.ActionIndex);
+            if (binding is null)
+            {
+                _faulted = true;
+                throw new DirectHostSessionException("binding_missing",
+                    $"action {receipt.ActionIndex} has no native binding");
+            }
+            // The aggregator may have waited on the GPU.  The binding carries the
+            // exact state the frame was built against, so a changed snapshot or
+            // control token refuses the commit before the native call.
+            if (_bridge.SnapshotId != binding.ExpectedSnapshotId ||
+                _bridge.ControlToken != binding.ControlToken)
+            {
+                throw new DirectHostSessionException("stale_snapshot",
+                    $"native snapshot/token changed while awaiting action " +
+                    $"{receipt.ActionIndex}; commit refused");
+            }
+            var commit = _bridge.CommitAction(binding);
+            if (!commit.Delivered)
             {
                 throw new DirectHostSessionException("apply_refused",
-                    $"native bridge refused action {receipt.ActionIndex}");
+                    $"native bridge refused action {receipt.ActionIndex}: {commit.Detail}");
             }
+            if (commit.SuccessorSnapshotId == 0 ||
+                commit.SuccessorSnapshotId == binding.ExpectedSnapshotId ||
+                _bridge.SnapshotId != commit.SuccessorSnapshotId)
+            {
+                _faulted = true;
+                throw new DirectHostSessionException("commit_successor",
+                    $"native commit for action {receipt.ActionIndex} has no verified " +
+                    $"successor (receipt {commit.SuccessorSnapshotId}, " +
+                    $"bridge {_bridge.SnapshotId})");
+            }
+            // Only a confirmed native commit with a verified successor settles
+            // a delivered request.
+            Accounting.RecordDelivered();
         }
         foreach (var intent in CaptureRenderedIntents())
         {

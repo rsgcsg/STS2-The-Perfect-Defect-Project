@@ -15,8 +15,12 @@ public interface INativeGameBridge
     /// <summary>Populate and build one public P1v3 decision frame.</summary>
     P1v3Frame BuildFrame(P1v3FrameBuilder builder, DefVocab vocab);
 
-    /// <summary>Apply one legal P1 catalog action index; returns false on refusal.</summary>
-    bool ApplyAction(int actionIndex);
+    /// <summary>
+    /// Commit exactly one lowered action.  The bridge must re-verify the native
+    /// handle, expected snapshot and control token against its current state and
+    /// return a successor only after the exact native operation executed.
+    /// </summary>
+    CommitResult CommitAction(LoweredActionBinding binding);
 
     /// <summary>Load a map save in-process; false means the save was refused.</summary>
     bool LoadMapSave(ReadOnlySpan<byte> save);

@@ -31,10 +31,19 @@ public sealed class NativeCatalogEntry
     public bool MultiTarget { get; init; }
     public string ExtraJson { get; init; } = string.Empty;
 
-    // Optional visible payload operand (shop card/relic/potion, event option
+    // Optional native payload operand (shop card/relic/potion, event option
     // consequence, etc.).  It is a public entity, not an alias.
     public int AttachedDraft { get; init; } = -1;
     public OperandRole AttachedRole { get; init; } = OperandRole.Ref;
+
+    // Stable native handle for this legal catalog entry.  Zero means the
+    // lowering falls back to the catalog ordinal; a real Sts2Headless bridge
+    // supplies the exact native action handle.  One-to-many lowerings further
+    // distinguish their alternatives by SplitOrdinal and exact operands.
+    public ulong NativeHandle { get; init; }
+
+    // Optional override; Unknown derives the opcode from the lowered kind.
+    public NativeActionOpcode NativeOpcode { get; init; } = NativeActionOpcode.Unknown;
 }
 
 public sealed class NativeCatalog

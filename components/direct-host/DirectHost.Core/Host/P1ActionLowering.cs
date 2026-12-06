@@ -16,6 +16,10 @@ namespace DirectHost.Core.Host;
 public sealed class P1ActionLowering
 {
     private readonly DefVocab _vocab;
+    private ulong _snapshotId;
+    private ulong _controlToken;
+    private int _entryOrdinal;
+    private int _splitOrdinal;
 
     public P1ActionLowering(DefVocab vocab) => _vocab = vocab;
 
@@ -36,12 +40,17 @@ public sealed class P1ActionLowering
             throw new P1ActionLoweringException("control_token_mismatch",
                 $"frame control token {binding.ControlToken} != expected {expected.ControlToken}");
         }
-        foreach (var entry in catalog.Entries)
+        _snapshotId = binding.SnapshotId;
+        _controlToken = binding.ControlToken;
+        for (var index = 0; index < catalog.Entries.Count; index++)
         {
+            var entry = catalog.Entries[index];
             if (entry is null)
             {
                 throw new P1ActionLoweringException("catalog_null", "catalog entry is null");
             }
+            _entryOrdinal = index;
+            _splitOrdinal = 0;
             LowerEntry(builder, entry);
         }
     }
@@ -210,12 +219,14 @@ public sealed class P1ActionLowering
         {
             operands.Add((OperandRole.Ref, entry.SubjectDraft));
         }
-        foreach (var target in TargetsOf(entry))
+        var targets = TargetsOf(entry);
+        foreach (var target in targets)
         {
             operands.Add((OperandRole.Target, target));
         }
         AddAction(builder, entry, entry.Kind, kindId, kindId != 0, entry.Mapped,
-            operands, entry.Previews.Select(preview => preview).ToArray());
+            operands, entry.Previews.Select(preview => preview).ToArray(),
+            entry.SubjectDraft, targets);
     }
 
     private void Emit(P1v3FrameBuilder builder, NativeCatalogEntry entry, string kind,
@@ -258,12 +269,14 @@ public sealed class P1ActionLowering
             }
             rows.Add(preview);
         }
-        AddAction(builder, entry, kind, kindId, kindId != 0, entry.Mapped, operands, rows);
+        AddAction(builder, entry, kind, kindId, kindId != 0, entry.Mapped, operands, rows,
+            subject, targets);
     }
 
     private void AddAction(P1v3FrameBuilder builder, NativeCatalogEntry entry, string kind,
         int kindId, bool known, bool mapped, List<(OperandRole Role, int Draft)> operands,
-        IReadOnlyList<NativePreview> previews)
+        IReadOnlyList<NativePreview> previews, int nativeSubject,
+        IReadOnlyList<int> nativeTargets)
     {
         var actionIndex = builder.ActionCount;
         if (actionIndex > ushort.MaxValue)
@@ -286,8 +299,10 @@ public sealed class P1ActionLowering
             PreviewCount = checked((ushort)previews.Count),
             ExtraRef = extraRef,
         });
-        foreach (var (role, draft) in operands)
+        var bindingOperands = new LoweredActionOperand[operands.Count];
+        for (var index = 0; index < operands.Count; index++)
         {
+            var (role, draft) = operands[index];
             if (draft < 0)
             {
                 throw new P1ActionLoweringException("catalog_operand_missing",
@@ -298,6 +313,7 @@ public sealed class P1ActionLowering
                 Role = role,
                 EntityIdx = checked((ushort)draft),
             });
+            bindingOperands[index] = new LoweredActionOperand(role, checked((ushort)draft));
         }
         foreach (var preview in previews)
         {
@@ -314,7 +330,37 @@ public sealed class P1ActionLowering
                 Flags = preview.Flags,
             });
         }
+
+        var opcode = entry.NativeOpcode != NativeActionOpcode.Unknown
+            ? entry.NativeOpcode
+            : OpcodeFor(kind);
+        var handle = entry.NativeHandle != 0
+            ? entry.NativeHandle
+            : (ulong)(_entryOrdinal + 1);
+        var nativeOp = new NativeActionOp(opcode, handle, _splitOrdinal++, nativeSubject,
+            entry.AttachedDraft, nativeTargets);
+        builder.AddLoweredAction(new LoweredActionBinding((ushort)actionIndex, nativeOp,
+            _snapshotId, _controlToken, kind, bindingOperands));
     }
+
+    private static NativeActionOpcode OpcodeFor(string kind) => kind switch
+    {
+        "combat.play_card" => NativeActionOpcode.PlayCard,
+        "combat.use_potion" => NativeActionOpcode.UsePotion,
+        "combat.end_turn" => NativeActionOpcode.EndTurn,
+        "reward.take_card" => NativeActionOpcode.TakeReward,
+        "reward.skip" => NativeActionOpcode.SkipReward,
+        "shop.buy" => NativeActionOpcode.ShopBuy,
+        "shop.purge" => NativeActionOpcode.ShopPurge,
+        "shop.leave" => NativeActionOpcode.ShopLeave,
+        "event.choose" => NativeActionOpcode.EventChoose,
+        "event.continue" => NativeActionOpcode.EventContinue,
+        "select.pick" => NativeActionOpcode.SelectPick,
+        "select.confirm" => NativeActionOpcode.SelectConfirm,
+        "select.skip" => NativeActionOpcode.SelectSkip,
+        "map.move" => NativeActionOpcode.MapMove,
+        _ => NativeActionOpcode.Unknown,
+    };
 
     private static List<int> TargetsOf(NativeCatalogEntry entry)
     {

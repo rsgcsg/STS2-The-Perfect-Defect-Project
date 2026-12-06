@@ -1,10 +1,11 @@
 """Cross-language C# -> Python -> RL6 GPU batch parity for ``stpd/p1-v3-wire-1``.
 
 The C# side (``components/direct-host``) is a standalone .NET 9 producer: no
-game DLL, no Node, no JSON.  This test builds its tiny ``EmitParityFixture``
-tool, decodes every emitted row with the Python contract, re-packs it to prove
-canonical byte parity, feeds the raw C# bytes straight into
-``wire_rows_to_gpu_batch`` and runs MFast-256 forward.
+game DLL, no Node, no per-row JSON.  The only JSON is the shared frozen
+vocabulary document plus the manifest emitted next to the binary rows.  This
+test builds its tiny ``EmitParityFixture`` tool, decodes every emitted row with
+the Python contract, re-packs it to prove canonical byte parity, feeds the raw
+C# bytes straight into ``wire_rows_to_gpu_batch`` and runs MFast-256 forward.
 
 It also proves the fairness invariant the C# encoder owns: shuffling the hidden
 draw pile changes the input multiset order but not a single wire byte.
@@ -27,14 +28,16 @@ import torch
 from stpd.p1.rl6_model import Rl6MFast, Rl6ModelConfig
 from stpd.p1.v3 import schema, wire
 from stpd.p1.v3.batch import GLOBAL_SCENE_FAMILY_INDEX, wire_rows_to_gpu_batch
+from stpd.p1.v3.vocab import Vocabulary
 
 ROOT = Path(__file__).resolve().parents[2]
 DIRECT_HOST = ROOT / "components" / "direct-host"
 TOOL_PROJECT = DIRECT_HOST / "DirectHost.ParityTool" / "DirectHost.ParityTool.csproj"
+VOCAB_FILE = DIRECT_HOST / "fixtures" / "p1v3_vocab_v1.json"
 
 SCENARIOS = (
     "combat", "draw", "draw_mutated", "shop", "event", "select", "map",
-    "unknown", "preview5", "reward",
+    "unknown", "preview5", "reward", "ref_remap",
 )
 
 
@@ -77,6 +80,31 @@ def csharp_parity(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict]
     return data, manifest
 
 
+@pytest.fixture(scope="session")
+def expected_vocab(csharp_parity: tuple[Path, dict]) -> Vocabulary:
+    """Load the exact frozen vocabulary the C# tool emitted and Python decodes."""
+    data, manifest = csharp_parity
+    raw = (data / manifest["vocab_file"]).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == manifest["vocab_sha256"]
+    vocabulary = Vocabulary.loads(raw)
+    assert vocabulary.digest == manifest["vocab_digest"]
+    assert vocabulary.version_token == manifest["vocab_version"]
+    assert vocabulary.version_token != 0
+    assert raw == VOCAB_FILE.read_bytes()
+    return vocabulary
+
+
+def unpack_wire_row(raw: bytes, *, expected_vocab: Vocabulary) -> wire.P1v3Row:
+    """Decode with strict vocabulary binding enabled.
+
+    The public P1v3 contract spells this parameter ``vocabulary``; it validates
+    the header token, every definition id/known flag and shop-offer namespace.
+    Passing it is mandatory here: decoding without a vocabulary would accept a
+    different registration order as the same integer ids.
+    """
+    return wire.unpack_wire_row(raw, vocabulary=expected_vocab, verify_digests=True)
+
+
 def _raw_fixtures(data: Path, manifest: dict) -> dict[str, bytes]:
     return {entry["name"]: (data / entry["file"]).read_bytes()
             for entry in manifest["scenarios"]}
@@ -86,13 +114,17 @@ def _header(raw: bytes) -> tuple:
     return wire.HEADER_STRUCT.unpack_from(raw, 0)
 
 
-def test_manifest_declares_the_exact_wire_contract(csharp_parity) -> None:
+def test_manifest_declares_the_exact_wire_contract(csharp_parity,
+                                                   expected_vocab: Vocabulary) -> None:
     _, manifest = csharp_parity
     assert manifest["protocol"] == schema.PROTOCOL
     assert manifest["format_version"] == schema.FORMAT_VERSION
     assert manifest["header_bytes"] == wire.HEADER_BYTES == 176
     assert manifest["schema_hash_u64"] == schema.SCHEMA_HASH_U64
     assert manifest["encoder_sha_u64"] == schema.ENCODER_SHA_U64
+    assert manifest["vocab_digest"] == expected_vocab.digest
+    assert manifest["vocab_version"] == expected_vocab.version_token != 0
+    assert manifest["vocab_file"] == "p1v3_vocab_v1.json"
     assert tuple(entry["name"] for entry in manifest["scenarios"]) == SCENARIOS
     assert len(manifest["scenarios"]) == len(SCENARIOS)
     for entry in manifest["scenarios"]:
@@ -107,18 +139,21 @@ def test_manifest_declares_the_exact_wire_contract(csharp_parity) -> None:
         assert header[4] == schema.NUMERIC_FORMAT_ID
         assert header[6] == schema.SCHEMA_HASH_U64
         assert header[7] == schema.ENCODER_SHA_U64
+        assert header[8] == expected_vocab.version_token != 0
+        assert entry["vocab_version"] == expected_vocab.version_token
         assert header[11] == len(raw) - wire.HEADER_BYTES
         assert header[12] == len(raw)
         assert header[13] == zlib.crc32(raw[wire.HEADER_BYTES:]) & 0xFFFFFFFF
         assert entry["total_bytes"] == len(raw)
 
 
-def test_every_csharp_row_decodes_and_repacks_byte_identically(csharp_parity) -> None:
+def test_every_csharp_row_decodes_and_repacks_byte_identically(
+        csharp_parity, expected_vocab: Vocabulary) -> None:
     data, manifest = csharp_parity
     raw_rows = _raw_fixtures(data, manifest)
     for name in SCENARIOS:
         raw = raw_rows[name]
-        row = wire.unpack_wire_row(raw)
+        row = unpack_wire_row(raw, expected_vocab=expected_vocab)
         header = _header(raw)
         payload = raw[wire.HEADER_BYTES:]
         counts = [struct.unpack_from("<H", raw, wire.COUNT_OFFSET + 2 * index)[0]
@@ -145,14 +180,15 @@ def test_every_csharp_row_decodes_and_repacks_byte_identically(csharp_parity) ->
         assert entry["observation_sha256"] == observation.hex()
 
 
-def test_hidden_draw_order_mutation_is_byte_identical(csharp_parity) -> None:
+def test_hidden_draw_order_mutation_is_byte_identical(
+        csharp_parity, expected_vocab: Vocabulary) -> None:
     data, manifest = csharp_parity
     raw_rows = _raw_fixtures(data, manifest)
     ordered = raw_rows["draw"]
     mutated = raw_rows["draw_mutated"]
     assert ordered == mutated
-    left = wire.unpack_wire_row(ordered)
-    right = wire.unpack_wire_row(mutated)
+    left = unpack_wire_row(ordered, expected_vocab=expected_vocab)
+    right = unpack_wire_row(mutated, expected_vocab=expected_vocab)
     assert left.header.catalog_sha256 == right.header.catalog_sha256
     assert left.header.observation_sha256 == right.header.observation_sha256
     for column in left.cards.COLUMNS:
@@ -164,10 +200,12 @@ def test_hidden_draw_order_mutation_is_byte_identical(csharp_parity) -> None:
     assert np.array_equal(left.actions.kind_id, right.actions.kind_id)
 
 
-def test_scenario_shapes_are_real_surfaces(csharp_parity) -> None:
+def test_scenario_shapes_are_real_surfaces(csharp_parity,
+                                           expected_vocab: Vocabulary) -> None:
     data, manifest = csharp_parity
     raw_rows = _raw_fixtures(data, manifest)
-    decoded = {name: wire.unpack_wire_row(raw) for name, raw in raw_rows.items()}
+    decoded = {name: unpack_wire_row(raw, expected_vocab=expected_vocab)
+               for name, raw in raw_rows.items()}
 
     combat = decoded["combat"]
     assert combat.scene.family[0] == schema.SceneFamily.COMBAT
@@ -205,6 +243,29 @@ def test_scenario_shapes_are_real_surfaces(csharp_parity) -> None:
     assert unknown.texts.text(int(unknown.extensions.field_ref[0])) == \
         "$.card.affliction_amount"
 
+    # Two objects are inserted in reverse canonical-key order, so Build() swaps
+    # their positions.  Both the owner slot and the REF payload must follow the
+    # exact target entity; a stale draft index would point at the owner itself.
+    remap = decoded["ref_remap"]
+    assert remap.extensions.count == 1
+    assert int(remap.extensions.dtype[0]) == schema.ExtensionDType.REF
+    assert remap.texts.text(int(remap.extensions.field_ref[0])) == \
+        "$.object.ref_target"
+    owner_slot = int(remap.extensions.owner_entity_idx[0])
+    target = int(remap.extensions.value[0])
+    assert owner_slot == 2
+    assert target == 0
+    assert owner_slot - 1 != target
+    names = {int(index): remap.texts.text(int(name_ref))
+             for index, name_ref in zip(remap.objects.entity_idx,
+                                        remap.objects.name_ref)}
+    assert names[owner_slot - 1] == "Ref Owner"
+    assert names[target] == "Ref Target"
+    keys = {int(index): int(key)
+            for index, key in zip(remap.objects.entity_idx,
+                                  remap.objects.public_key)}
+    assert keys[owner_slot - 1] > keys[target]
+
     reward = decoded["reward"]
     kinds = [reward.texts.text(int(reward.actions.label_ref[index]))
              for index in range(reward.actions.count)]
@@ -220,11 +281,13 @@ def test_scenario_shapes_are_real_surfaces(csharp_parity) -> None:
     assert decoded["draw_mutated"].actions.count == 8
 
 
-def test_csharp_bytes_feed_the_gpu_batch_bridge(csharp_parity) -> None:
+def test_csharp_bytes_feed_the_gpu_batch_bridge(csharp_parity,
+                                                expected_vocab: Vocabulary) -> None:
     data, manifest = csharp_parity
     raw_rows = _raw_fixtures(data, manifest)
     raw_list = [raw_rows[name] for name in SCENARIOS]
-    decoded = [wire.unpack_wire_row(raw) for raw in raw_list]
+    decoded = [unpack_wire_row(raw, expected_vocab=expected_vocab)
+               for raw in raw_list]
     config = Rl6ModelConfig.mfast_256()
     batch = wire_rows_to_gpu_batch(raw_list, config=config, validate=True)
     assert batch.entity_kind.shape[0] == len(SCENARIOS)
@@ -263,6 +326,23 @@ def test_mfast_256_forward_on_csharp_rows(csharp_parity) -> None:
     assert bool(torch.isfinite(output.outcome_logits).any(dim=1).all())
     assert bool(torch.isfinite(output.hp).all())
     assert bool(torch.isfinite(output.pooled).all())
+
+
+def test_mismatched_vocab_registration_order_is_rejected(
+        csharp_parity, expected_vocab: Vocabulary) -> None:
+    data, manifest = csharp_parity
+    raw = _raw_fixtures(data, manifest)["combat"]
+    # Same definitions, different registration order: identical integer ids
+    # would otherwise be interpreted as different cards/actions.
+    entries = expected_vocab.to_json()["namespaces"]["card"]
+    reordered = Vocabulary({"card": list(reversed(entries))}, version=1)
+    assert reordered.digest != expected_vocab.digest
+    assert reordered.version_token != expected_vocab.version_token
+    assert unpack_wire_row(raw, expected_vocab=expected_vocab).header.vocab_version == \
+        expected_vocab.version_token
+    with pytest.raises(wire.WireError) as rejected:
+        wire.unpack_wire_row(raw, vocabulary=reordered)
+    assert rejected.value.code == "wire_vocabulary"
 
 
 def test_second_emission_is_deterministic(csharp_parity, tmp_path: Path) -> None:

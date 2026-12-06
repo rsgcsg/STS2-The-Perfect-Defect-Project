@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text.Json;
+using DirectHost.Core.Host;
 using DirectHost.Core.P1v3;
 using DirectHost.Fixtures;
 
@@ -27,6 +29,11 @@ for (var index = 0; index < args.Length; index++)
     }
 }
 Directory.CreateDirectory(output);
+var vocab = DefVocab.Frozen();
+var vocabFile = "p1v3_vocab_v1.json";
+var vocabBytes = vocab.SaveJson();
+File.WriteAllBytes(Path.Combine(output, vocabFile), vocabBytes);
+var vocabSha256 = Convert.ToHexString(SHA256.HashData(vocabBytes)).ToLowerInvariant();
 var rows = new List<object>();
 foreach (var fixture in ParityFixtures.BuildAll())
 {
@@ -49,6 +56,7 @@ foreach (var fixture in ParityFixtures.BuildAll())
         catalog_sha256 = header.CatalogDigest,
         schema_hash_u64 = header.SchemaHash,
         encoder_sha_u64 = header.EncoderSha,
+        vocab_version = header.VocabVersion,
         note = fixture.Note,
     });
 }
@@ -60,6 +68,10 @@ var manifest = new
     header_bytes = P1v3Wire.HeaderBytes,
     schema_hash_u64 = P1v3Wire.SchemaHashU64,
     encoder_sha_u64 = P1v3Wire.EncoderShaU64,
+    vocab_file = vocabFile,
+    vocab_version = vocab.VersionToken,
+    vocab_digest = vocab.Digest,
+    vocab_sha256 = vocabSha256,
     scenarios = rows,
 };
 var json = JsonSerializer.Serialize(manifest, new JsonSerializerOptions
@@ -76,6 +88,7 @@ internal sealed class P1v3HeaderView
     {
         SchemaHash = BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(12));
         EncoderSha = BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(20));
+        VocabVersion = BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(28));
         PayloadBytes = (int)BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(100));
         TotalBytes = (int)BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(104));
         Crc32 = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(108));
@@ -85,6 +98,7 @@ internal sealed class P1v3HeaderView
 
     public ulong SchemaHash { get; }
     public ulong EncoderSha { get; }
+    public ulong VocabVersion { get; }
     public int PayloadBytes { get; }
     public int TotalBytes { get; }
     public uint Crc32 { get; }

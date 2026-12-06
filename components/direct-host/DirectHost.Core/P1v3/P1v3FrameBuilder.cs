@@ -1,3 +1,5 @@
+using DirectHost.Core.Host;
+
 namespace DirectHost.Core.P1v3;
 
 internal struct EntityMeta
@@ -58,11 +60,20 @@ public sealed class P1v3FrameBuilder : IDisposable
     private readonly PooledList<PreviewRow> _previews = new(16);
     private readonly PooledList<ExtensionRow> _extensions = new(4);
     private readonly PooledList<ObjectRow> _objects = new(4);
+    private readonly List<LoweredActionBinding> _loweredActions = new(16);
     private bool _built;
 
     public TextInterner Texts { get; } = new();
 
     public ulong VocabVersion { get; set; }
+
+    /// <summary>
+    /// Snapshot/control identity the frame is built against.  The host session
+    /// sets these before asking the bridge to fill the frame; every lowered
+    /// action binding inherits them.
+    /// </summary>
+    public ulong SnapshotId { get; set; }
+    public ulong ControlToken { get; set; }
 
     public int EntityCount => _meta.Count;
 
@@ -116,6 +127,26 @@ public sealed class P1v3FrameBuilder : IDisposable
     public void AddPreview(in PreviewRow row) => Add(_previews, row);
     public void AddExtension(in ExtensionRow row) => Add(_extensions, row);
     public void AddObject(in ObjectRow row) => Add(_objects, row);
+
+    /// <summary>
+    /// Record the exact native binding for the action that was just appended.
+    /// Every action row must have one binding before the frame can be built.
+    /// </summary>
+    public void AddLoweredAction(LoweredActionBinding binding)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        if (_built)
+        {
+            throw new InvalidOperationException("frame is already built");
+        }
+        if (binding.ActionIndex != _actions.Count - 1)
+        {
+            throw new InvalidOperationException(
+                $"binding action {binding.ActionIndex} does not match appended action " +
+                $"{_actions.Count - 1}");
+        }
+        _loweredActions.Add(binding);
+    }
 
     public void AddView(ViewRole role, int entityDraft, int sequence, int position = 0)
     {
@@ -200,6 +231,7 @@ public sealed class P1v3FrameBuilder : IDisposable
         RemapPreviews(remap);
         RemapExtensions(remap);
         RemapObjects(remap);
+        RemapLoweredActions(remap);
 
         _cards.Items.Sort(static (left, right) => left.EntityIdx.CompareTo(right.EntityIdx));
         _enemies.Items.Sort(static (left, right) => left.EntityIdx.CompareTo(right.EntityIdx));
@@ -425,6 +457,35 @@ public sealed class P1v3FrameBuilder : IDisposable
                 }
                 row.OwnerEntityIdx = (ushort)(remap[draft] + 1);
             }
+            if (row.DType == ExtensionDType.Ref)
+            {
+                if (row.Value >= (ulong)remap.Length)
+                {
+                    throw new P1v3WireException("wire_bounds",
+                        "extension REF target outside the row");
+                }
+                row.Value = remap[(int)row.Value];
+            }
+        }
+    }
+
+    private void RemapLoweredActions(ushort[] remap)
+    {
+        if (_loweredActions.Count != _actions.Count)
+        {
+            throw new P1v3WireException("binding_missing",
+                $"{_actions.Count} actions need {_actions.Count} native bindings, " +
+                $"found {_loweredActions.Count}");
+        }
+        for (var index = 0; index < _loweredActions.Count; index++)
+        {
+            var binding = _loweredActions[index];
+            if (binding.ActionIndex != index)
+            {
+                throw new P1v3WireException("binding_action",
+                    $"binding {index} names action {binding.ActionIndex}");
+            }
+            _loweredActions[index] = binding.Remap(remap);
         }
     }
 
@@ -521,6 +582,7 @@ public sealed class P1v3FrameBuilder : IDisposable
     internal ReadOnlySpan<PreviewRow> PreviewSpan => _previews.Items;
     internal ReadOnlySpan<ExtensionRow> ExtensionSpan => _extensions.Items;
     internal ReadOnlySpan<ObjectRow> ObjectSpan => _objects.Items;
+    internal IReadOnlyList<LoweredActionBinding> LoweredActionList => _loweredActions;
 
     public void Dispose()
     {
@@ -604,4 +666,12 @@ public sealed class P1v3Frame
     public ReadOnlySpan<PreviewRow> Previews => _owner.PreviewSpan;
     public ReadOnlySpan<ExtensionRow> Extensions => _owner.ExtensionSpan;
     public ReadOnlySpan<ObjectRow> Objects => _owner.ObjectSpan;
+
+    /// <summary>Exact native bindings, indexed by action row.</summary>
+    public IReadOnlyList<LoweredActionBinding> LoweredActions => _owner.LoweredActionList;
+
+    public LoweredActionBinding? LoweredAction(ushort actionIndex) =>
+        actionIndex < _owner.LoweredActionList.Count
+            ? _owner.LoweredActionList[actionIndex]
+            : null;
 }

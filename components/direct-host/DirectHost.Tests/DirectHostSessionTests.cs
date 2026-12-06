@@ -24,25 +24,54 @@ public sealed class DirectHostSessionTests
         public ulong SnapshotId { get; private set; } = 0x1111_2222_3333_4444UL;
         public ulong ControlToken { get; private set; } = 0x5555_6666_7777_8888UL;
         public int AppliedAction { get; private set; } = -1;
-        public int ApplyCount { get; private set; }
+        public int CommitCount { get; private set; }
         public int LoadCount { get; private set; }
         public int ResetCount { get; private set; }
-        public bool RefuseApply { get; set; }
+        public bool RefuseCommit { get; set; }
+        public bool TamperVocabVersion { get; set; }
+        public LoweredActionBinding? LastCommitted { get; private set; }
+        public IReadOnlyList<LoweredActionBinding> LastBindings { get; private set; } =
+            Array.Empty<LoweredActionBinding>();
         public byte[] LastSave { get; private set; } = Array.Empty<byte>();
 
         public P1v3Frame BuildFrame(P1v3FrameBuilder builder, DefVocab vocab)
         {
-            ParityFixtures.Populate(_scenario, builder, vocab);
-            return builder.Build();
+            ParityFixtures.Populate(_scenario, builder, vocab, SnapshotId, ControlToken);
+            var frame = builder.Build();
+            if (TamperVocabVersion)
+            {
+                frame.VocabVersion = 0;
+            }
+            LastBindings = frame.LoweredActions.ToArray();
+            return frame;
         }
 
-        public bool ApplyAction(int actionIndex)
+        public CommitResult CommitAction(LoweredActionBinding binding)
         {
-            ApplyCount++;
-            AppliedAction = actionIndex;
+            CommitCount++;
+            if (binding.ExpectedSnapshotId != SnapshotId ||
+                binding.ControlToken != ControlToken)
+            {
+                return new CommitResult(false, SnapshotId, "stale binding");
+            }
+            if (binding.ActionIndex >= LastBindings.Count ||
+                !binding.Equals(LastBindings[binding.ActionIndex]))
+            {
+                return new CommitResult(false, SnapshotId, "binding mismatch");
+            }
+            if (RefuseCommit)
+            {
+                return new CommitResult(false, SnapshotId, "refused");
+            }
+            AppliedAction = binding.ActionIndex;
+            LastCommitted = binding;
             SnapshotId++;
-            return !RefuseApply;
+            return new CommitResult(true, SnapshotId, "committed");
         }
+
+        public void AdvanceSnapshot() => SnapshotId++;
+
+        public void AdvanceControlToken() => ControlToken++;
 
         public bool LoadMapSave(ReadOnlySpan<byte> save)
         {
@@ -84,12 +113,16 @@ public sealed class DirectHostSessionTests
         Assert.Equal(42UL, outcome.ReceiptId);
         Assert.False(outcome.CanRetry);
         Assert.Equal(2, bridge.AppliedAction);
-        Assert.Equal(1, bridge.ApplyCount);
+        Assert.Equal(1, bridge.CommitCount);
         Assert.Equal(1, session.Accounting.Requests);
         Assert.Equal(1, session.Accounting.Delivered);
         var frames = server.Frames();
         Assert.Single(frames);
         Assert.True(frames[0].AsSpan(0, 4).SequenceEqual("P1V3"u8));
+        var header = WireView.Parse(frames[0]);
+        Assert.NotEqual(0UL, header.VocabVersion);
+        Assert.Equal(DefVocab.Standard().VersionToken, header.VocabVersion);
+        Assert.Equal(session.VocabVersion, header.VocabVersion);
         Assert.Equal(new[] { 0x1111_2222_3333_4444UL }, server.Snapshots());
         Assert.Equal(new[] { 0x5555_6666_7777_8888UL }, server.Tokens());
     }
@@ -112,7 +145,7 @@ public sealed class DirectHostSessionTests
         Assert.Equal(1, transport.RequestCount);
         Assert.Equal(1, session.Accounting.Unknown);
         Assert.Equal(0, session.Accounting.Delivered);
-        Assert.Equal(0, bridge.ApplyCount);
+        Assert.Equal(0, bridge.CommitCount);
     }
 
     [Fact]
@@ -132,11 +165,11 @@ public sealed class DirectHostSessionTests
         Assert.Equal(DirectReceiptStatus.NotStarted, first.Status);
         Assert.True(first.CanRetry);
         Assert.Equal(1, server.Requests);
-        Assert.Equal(0, bridge.ApplyCount);
+        Assert.Equal(0, bridge.CommitCount);
         var second = session.Step();
         Assert.Equal(DirectReceiptStatus.Delivered, second.Status);
         Assert.Equal(2, server.Requests);
-        Assert.Equal(1, bridge.ApplyCount);
+        Assert.Equal(1, bridge.CommitCount);
         Assert.Equal(1, session.Accounting.NotStarted);
         Assert.Equal(1, session.Accounting.Delivered);
     }
@@ -157,7 +190,7 @@ public sealed class DirectHostSessionTests
         Assert.True(session.Faulted);
         Assert.Equal(1, session.Accounting.EnvCrash);
         Assert.Equal(0, session.Accounting.Delivered);
-        Assert.Equal(0, bridge.ApplyCount);
+        Assert.Equal(0, bridge.CommitCount);
         var second = Assert.Throws<DirectHostSessionException>(() => session.Step());
         Assert.Equal("session_faulted", second.Code);
         Assert.Equal(1, server.Requests);
@@ -246,24 +279,151 @@ public sealed class DirectHostSessionTests
         var error = Assert.Throws<DirectHostSessionException>(() => session.Step());
         Assert.Equal("action_index", error.Code);
         Assert.True(session.Faulted);
-        Assert.Equal(0, bridge.ApplyCount);
-        Assert.Equal(1, session.Accounting.Delivered);
+        Assert.Equal(0, bridge.CommitCount);
+        Assert.Equal(0, session.Accounting.Delivered);
     }
 
     [Fact]
-    public void ApplyRefusalIsFailClosed()
+    public void ApplyRefusalIsFailClosedAndNeverCountsDelivered()
     {
         var path = SocketPath();
         using var server = new UnixTestServer(path, 1,
             (_, _) => Receipt(DirectReceiptStatus.Delivered, 0));
-        var bridge = new TestBridge("combat") { RefuseApply = true };
+        var bridge = new TestBridge("combat") { RefuseCommit = true };
         using var transport = new DirectBinaryTransport(path);
         using var writer = new P1v3WireWriter();
         using var session = new DirectHostSession(bridge, transport, writer,
             DefVocab.Standard());
         var error = Assert.Throws<DirectHostSessionException>(() => session.Step());
         Assert.Equal("apply_refused", error.Code);
-        Assert.Equal(1, bridge.ApplyCount);
-        Assert.Equal(0, bridge.AppliedAction);
+        Assert.Equal(1, bridge.CommitCount);
+        Assert.Equal(-1, bridge.AppliedAction);
+        Assert.Null(bridge.LastCommitted);
+        Assert.Equal(0, session.Accounting.Delivered);
+        Assert.False(session.Faulted);
+    }
+
+    [Fact]
+    public void SnapshotChangeMidFlightRefusesTheCommit()
+    {
+        var path = SocketPath();
+        var bridge = new TestBridge("combat");
+        using var server = new UnixTestServer(path, 1, (_, _) =>
+        {
+            bridge.AdvanceSnapshot();
+            return Receipt(DirectReceiptStatus.Delivered, 0);
+        });
+        using var transport = new DirectBinaryTransport(path);
+        using var writer = new P1v3WireWriter();
+        using var session = new DirectHostSession(bridge, transport, writer,
+            DefVocab.Standard());
+        var error = Assert.Throws<DirectHostSessionException>(() => session.Step());
+        Assert.Equal("stale_snapshot", error.Code);
+        Assert.Equal(0, bridge.CommitCount);
+        Assert.Equal(0, session.Accounting.Delivered);
+        Assert.Equal(1, session.Accounting.Requests);
+        Assert.False(session.Faulted);
+    }
+
+    [Fact]
+    public void ControlTokenChangeMidFlightRefusesTheCommit()
+    {
+        var path = SocketPath();
+        var bridge = new TestBridge("combat");
+        using var server = new UnixTestServer(path, 1, (_, _) =>
+        {
+            bridge.AdvanceControlToken();
+            return Receipt(DirectReceiptStatus.Delivered, 0);
+        });
+        using var transport = new DirectBinaryTransport(path);
+        using var writer = new P1v3WireWriter();
+        using var session = new DirectHostSession(bridge, transport, writer,
+            DefVocab.Standard());
+        var error = Assert.Throws<DirectHostSessionException>(() => session.Step());
+        Assert.Equal("stale_snapshot", error.Code);
+        Assert.Equal(0, bridge.CommitCount);
+        Assert.Equal(0, session.Accounting.Delivered);
+        Assert.Equal(1, session.Accounting.Requests);
+        Assert.False(session.Faulted);
+    }
+
+    [Fact]
+    public void RewardOneToManyBindsTheExactLoweredNativeOp()
+    {
+        var path = SocketPath();
+        using var server = new UnixTestServer(path, 1,
+            (_, _) => Receipt(DirectReceiptStatus.Delivered, 1));
+        var bridge = new TestBridge("reward");
+        using var transport = new DirectBinaryTransport(path);
+        using var writer = new P1v3WireWriter();
+        using var session = new DirectHostSession(bridge, transport, writer,
+            DefVocab.Standard());
+        _ = session.Step();
+
+        Assert.Equal(3, bridge.LastBindings.Count);
+        var first = bridge.LastBindings[0];
+        var second = bridge.LastBindings[1];
+        var skip = bridge.LastBindings[2];
+        Assert.Equal("reward.take_card", first.ActionKind);
+        Assert.Equal("reward.take_card", second.ActionKind);
+        Assert.Equal("reward.skip", skip.ActionKind);
+        Assert.Equal(NativeActionOpcode.TakeReward, first.NativeOp.Opcode);
+        Assert.Equal(NativeActionOpcode.TakeReward, second.NativeOp.Opcode);
+        Assert.Equal(NativeActionOpcode.SkipReward, skip.NativeOp.Opcode);
+        Assert.Equal(first.NativeOp.Handle, second.NativeOp.Handle);
+        Assert.Equal(first.NativeOp.Handle, skip.NativeOp.Handle);
+        Assert.Equal(0, first.NativeOp.SplitOrdinal);
+        Assert.Equal(1, second.NativeOp.SplitOrdinal);
+        Assert.Equal(2, skip.NativeOp.SplitOrdinal);
+        Assert.NotEqual(first.NativeOp, second.NativeOp);
+        Assert.NotEqual(second.NativeOp, skip.NativeOp);
+        Assert.Single(first.NativeOp.TargetDrafts);
+        Assert.Single(second.NativeOp.TargetDrafts);
+        Assert.Empty(skip.NativeOp.TargetDrafts);
+        Assert.NotEqual(first.NativeOp.TargetDrafts[0], second.NativeOp.TargetDrafts[0]);
+        Assert.Equal(first.NativeOp.SubjectDraft, second.NativeOp.SubjectDraft);
+
+        var committed = Assert.IsType<LoweredActionBinding>(bridge.LastCommitted);
+        Assert.Same(second, committed);
+        Assert.Equal((ushort)1, committed.ActionIndex);
+        Assert.Equal(NativeActionOpcode.TakeReward, committed.NativeOp.Opcode);
+        Assert.Equal(1, committed.NativeOp.SplitOrdinal);
+        Assert.Equal(committed.NativeOp.TargetDrafts[0],
+            committed.Operands[1].EntityIdx);
+        Assert.Equal(OperandRole.Card, committed.Operands[1].Role);
+        Assert.Equal(OperandRole.Reward, committed.Operands[0].Role);
+        Assert.Equal(1, bridge.CommitCount);
+        Assert.Equal(1, session.Accounting.Delivered);
+    }
+
+    [Fact]
+    public void SessionRequiresAFrozenVocabulary()
+    {
+        var path = SocketPath();
+        using var transport = new DirectBinaryTransport(path);
+        using var writer = new P1v3WireWriter();
+        var error = Assert.Throws<ArgumentException>(() =>
+            new DirectHostSession(new TestBridge("combat"), transport, writer,
+                new DefVocab()));
+        Assert.Contains("frozen", error.Message);
+    }
+
+    [Fact]
+    public void MismatchedFrameVocabTokenIsRejectedBeforeExchange()
+    {
+        // No server is needed: the token check must fail before the transport
+        // ever connects.  A listening zero-request stub would leave Accept
+        // blocked and make the test host teardown nondeterministic.
+        var path = SocketPath();
+        var bridge = new TestBridge("combat") { TamperVocabVersion = true };
+        using var transport = new DirectBinaryTransport(path);
+        using var writer = new P1v3WireWriter();
+        using var session = new DirectHostSession(bridge, transport, writer,
+            DefVocab.Standard());
+        var error = Assert.Throws<DirectHostSessionException>(() => session.Step());
+        Assert.Equal("vocab_token", error.Code);
+        Assert.Equal(0, transport.RequestCount);
+        Assert.Equal(0, session.Accounting.Requests);
+        Assert.Equal(0, session.Accounting.Delivered);
     }
 }

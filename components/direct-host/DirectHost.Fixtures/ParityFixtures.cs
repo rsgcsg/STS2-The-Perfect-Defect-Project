@@ -30,7 +30,7 @@ public static class ParityFixtures
     public static readonly string[] Names =
     {
         "combat", "draw", "draw_mutated", "shop", "event", "select", "map",
-        "unknown", "preview5", "reward",
+        "unknown", "preview5", "reward", "ref_remap",
     };
 
     private const ulong SnapshotId = 0x51A7_0000_0000_0001UL;
@@ -53,6 +53,7 @@ public static class ParityFixtures
             "unknown" => "unknown card definition and unknown action kind keep text",
             "preview5" => "one multi-target action with five uncapped preview rows",
             "reward" => "one reward.take lowered to two take_card alternatives plus skip",
+            "ref_remap" => "two objects swap draft order; extension REF follows the target",
             _ => throw new ArgumentException($"unknown fixture {name}", nameof(name)),
         };
         var frame = CreateFrame(name, out var builder);
@@ -74,10 +75,11 @@ public static class ParityFixtures
 
     public static P1v3Frame CreateFrame(string name, out P1v3FrameBuilder builder)
     {
-        builder = new P1v3FrameBuilder();
+        var vocab = DefVocab.Standard();
+        builder = new P1v3FrameBuilder { VocabVersion = vocab.VersionToken };
         try
         {
-            Populate(name, builder, DefVocab.Standard());
+            Populate(name, builder, vocab);
             return builder.Build();
         }
         catch
@@ -87,8 +89,11 @@ public static class ParityFixtures
         }
     }
 
-    public static void Populate(string name, P1v3FrameBuilder builder, DefVocab vocab)
+    public static void Populate(string name, P1v3FrameBuilder builder, DefVocab vocab,
+        ulong snapshotId = SnapshotId, ulong controlToken = ControlToken)
     {
+        builder.SnapshotId = snapshotId;
+        builder.ControlToken = controlToken;
         switch (name)
         {
             case "combat":
@@ -125,6 +130,9 @@ public static class ParityFixtures
                 break;
             case "reward":
                 BuildReward(builder, vocab);
+                break;
+            case "ref_remap":
+                BuildRefRemap(builder, vocab);
                 break;
             default:
                 throw new ArgumentException($"unknown fixture {name}", nameof(name));
@@ -556,11 +564,54 @@ public static class ParityFixtures
         });
     }
 
+    private static void BuildRefRemap(P1v3FrameBuilder builder, DefVocab vocab)
+    {
+        // Insertion order is the reverse of canonical public-key order.  Both
+        // objects therefore swap positions during Build(); the extension below
+        // is attached to the first-inserted object but references the second.
+        var owner = builder.AddEntity(EntityKind.Other, 2UL, "ref-owner");
+        builder.AddObject(new ObjectRow
+        {
+            EntityIdx = (ushort)owner,
+            PublicKey = 2UL,
+            NameRef = (uint)builder.Texts.Add("Ref Owner"),
+            TextRef = (uint)builder.Texts.Add("owner object"),
+        });
+        var target = builder.AddEntity(EntityKind.Other, 1UL, "ref-target");
+        builder.AddObject(new ObjectRow
+        {
+            EntityIdx = (ushort)target,
+            PublicKey = 1UL,
+            NameRef = (uint)builder.Texts.Add("Ref Target"),
+            TextRef = (uint)builder.Texts.Add("target object"),
+        });
+        builder.AddExtension(new ExtensionRow
+        {
+            FieldId = 0,
+            FieldRef = (uint)builder.Texts.Add("$.object.ref_target"),
+            // Python's extension owner convention: 0 = none, otherwise
+            // entity_idx + 1.  The REF payload itself is a raw entity index.
+            OwnerEntityIdx = (ushort)(owner + 1),
+            DType = ExtensionDType.Ref,
+            Value = (ulong)target,
+            TextRef = 0,
+        });
+        AddScene(builder, SceneFamily.Other, "object_reference", "{\"swap\":true}");
+        AddRun(builder, vocab, act: 1, floor: 5, ascension: 0, bosses: 1);
+        Lower(builder, vocab, new NativeCatalog
+        {
+            Entries = new[]
+            {
+                new NativeCatalogEntry { Kind = "shop.leave", Label = "Leave" },
+            },
+        });
+    }
+
     // -- table helpers ---------------------------------------------------
 
     private static void Lower(P1v3FrameBuilder builder, DefVocab vocab, NativeCatalog catalog)
     {
-        var binding = new ActionBinding(SnapshotId, ControlToken);
+        var binding = new ActionBinding(builder.SnapshotId, builder.ControlToken);
         new P1ActionLowering(vocab).Lower(builder, catalog, binding, binding);
     }
 

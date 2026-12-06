@@ -7,4 +7,9 @@
     <IsPackable>false</IsPackable>
     <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
   </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../fixtures/p1v3_vocab_v1.json"
+                      Link="P1v3Vocab.json"
+                      LogicalName="DirectHost.Core.P1v3Vocab.json" />
+  </ItemGroup>
 </Project>
