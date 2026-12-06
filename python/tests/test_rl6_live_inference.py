@@ -1146,13 +1146,33 @@ def test_csharp_rows_loopback_into_live_runtime(
                 row = wire.unpack_wire_row(frame, vocabulary=frozen_vocabulary)
                 assert 0 <= receipt.action_index < row.actions.count, name
                 assert receipt.receipt_id > 0
+                ack = client.send_commit_ack(
+                    CommitAckPayload(
+                        receipt_id=receipt.receipt_id,
+                        commit_status=DirectReceiptStatus.Delivered,
+                        terminal=True,
+                        outcome_class=49,
+                        ascension=0,
+                        combat=(name == "combat"),
+                        reward=1.0,
+                        hp_target=40.0,
+                        episode_id=1000 + index,
+                        step_index=0,
+                    ),
+                    next_snapshot_id=index + 101,
+                    control_token=1000 + index,
+                )
+                assert ack.status is DirectReceiptStatus.Delivered, name
+                assert ack.receipt_id == receipt.receipt_id
     finally:
         stop.set()
         thread.join(30.0)
         runtime.close()
     assert not thread.is_alive()
     assert failure == []
-    assert server_report["requests"] == len(SCENARIOS)
+    assert server_report["decisions"] == len(SCENARIOS)
+    assert server_report["commit_acks"] == len(SCENARIOS)
+    assert server_report["requests"] == 2 * len(SCENARIOS)
     stats = runtime.stats()
     assert stats["rows"] == len(SCENARIOS)
     assert stats["wire_bytes"] == sum(len(frames[name]) for name in SCENARIOS)

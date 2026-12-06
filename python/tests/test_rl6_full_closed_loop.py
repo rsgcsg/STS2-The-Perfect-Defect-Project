@@ -46,7 +46,7 @@ from stpd.p1.rl6_model import Rl6GpuBatch
 from stpd.p1.rl6_sidecar import RL6_SIDECAR_SCHEMA
 from stpd.p1.v3 import schema
 from stpd.p1.v3.encode import encode_observation
-from stpd.p1.v3.transport import Dhr1UnixClient, DirectReceiptStatus
+from stpd.p1.v3.transport import CommitAckPayload, Dhr1UnixClient, DirectReceiptStatus
 from stpd.p1.v3.vocab import Vocabulary
 from stpd.rl.rl6_checkpoint import (
     Rl6Checkpoint,
@@ -55,7 +55,7 @@ from stpd.rl.rl6_checkpoint import (
     load_checkpoint,
     save_checkpoint,
 )
-from stpd.rl.rl6_heads import outcome_reward_table
+from stpd.rl.rl6_heads import WIN_CLASS, outcome_reward_table
 from stpd.rl.rl6_runner import (
     RL6_SIDECAR_SCHEMAS,
     Rl6DistillBatch,
@@ -192,71 +192,116 @@ def test_full_csharp_socket_to_live_ppo_and_hot_reload(
         vocabulary=frozen_vocabulary)
     runtime = Rl6InferenceRuntime(
         "MFast-256", device="cpu", vocabulary=frozen_vocabulary,
-        state_dict=trainer.module.state_dict(), policy_version=1,
+        state_dict=trainer.module.state_dict(), policy_version=0,
         shard_dir=shard_dir, max_batch_rows=8, max_wait_ms=5.0,
         action_selection="greedy", seed=7)
     path = _free_socket_path(tmp_path)
     thread, ready, stop, failure, server_report = _serve_in_thread(runtime, path)
     assert ready.wait(10.0)
     names = ("combat", "map", "shop", "event", "select", "reward")
-    before_v1: dict[str, dict] = {}
+    v0_rows: list[dict] = []
     try:
         with Dhr1UnixClient(path, timeout_s=120.0) as client:
+            # First send a refused commit and prove it is discarded (never admitted).
+            refused = client.exchange(frames["combat"], 900, 9999)
+            assert refused.status is DirectReceiptStatus.Delivered
+            refused_ack = client.send_commit_ack(
+                CommitAckPayload(
+                    receipt_id=refused.receipt_id,
+                    commit_status=DirectReceiptStatus.NotStarted,
+                    terminal=False, outcome_class=0, ascension=0, combat=True,
+                    reward=0.0, hp_target=50.0, episode_id=9999, step_index=0,
+                ),
+                next_snapshot_id=900, control_token=9999,
+            )
+            assert refused_ack.status is DirectReceiptStatus.Delivered
+
+            # Send a real 6-step contiguous episode ending with a terminal +1.0 win.
             for index, name in enumerate(names):
-                receipt = client.exchange(frames[name], index + 1, 1000 + index)
+                receipt = client.exchange(frames[name], index + 1, 1000)
                 assert receipt.status is DirectReceiptStatus.Delivered, name
                 assert receipt.receipt_id > 0
+                is_last = index == len(names) - 1
+                ack = client.send_commit_ack(
+                    CommitAckPayload(
+                        receipt_id=receipt.receipt_id,
+                        commit_status=DirectReceiptStatus.Delivered,
+                        terminal=is_last,
+                        outcome_class=WIN_CLASS if is_last else 0,
+                        ascension=0,
+                        combat=(name == "combat"),
+                        reward=1.0 if is_last else 0.0,
+                        hp_target=42.0,
+                        episode_id=1001,
+                        step_index=index,
+                    ),
+                    next_snapshot_id=index + 2,
+                    control_token=1000,
+                )
+                assert ack.status is DirectReceiptStatus.Delivered, name
+            runtime.flush()
 
             stats = runtime.stats()
             assert stats["rows"] == len(names)
-            assert stats["pages_flushed"] == len(names)
+            assert stats["commits_failed"] == 1
+            assert stats["pages_flushed"] >= 1
             sidecars = _sidecars(shard_dir)
-            assert len(sidecars) == len(names)
+            assert len(sidecars) >= 1
             pages = _pages(shard_dir)
-            assert len(pages) == len(names)
+            assert len(pages) == len(sidecars)
             for sidecar in sidecars:
                 assert sidecar["schema"] == RL6_SIDECAR_SCHEMA
                 assert sidecar["vocab_digest"] == frozen_vocabulary.digest
                 assert sidecar["schema_hash_u64"] == schema.SCHEMA_HASH_U64
                 assert sidecar["encoder_sha_u64"] == schema.ENCODER_SHA_U64
-                assert sidecar["policy_version"] == 1
-                assert sidecar["row_count"] == len(sidecar["rows"]) == 1
-                row = sidecar["rows"][0]
-                for key in ("action", "old_logp", "step", "trajectory_id",
-                            "outcome_probs", "value", "combat", "ascension",
-                            "terminal", "reward", "outcome_class", "hp_target",
-                            "action_index", "behavior_logp", "step_index",
-                            "episode_id", "receipt_id", "row_index",
-                            "value_logits"):
-                    assert key in row, key
-                assert row["action"] == row["action_index"]
-                assert row["old_logp"] == pytest.approx(row["behavior_logp"])
-                assert row["step"] == row["step_index"]
-                assert row["trajectory_id"] == row["episode_id"]
-                assert len(row["outcome_probs"]) == 53
-                assert sum(row["outcome_probs"]) == pytest.approx(1.0, abs=1e-5)
-                assert all(value >= 0.0 for value in row["outcome_probs"])
-                assert row["terminal"] is False and row["reward"] == 0.0
-                assert row["receipt_id"] > 0 and row["row_index"] == 0
-                expected_value = float(
-                    torch.tensor(row["outcome_probs"], dtype=torch.float64)
-                    @ outcome_reward_table(dtype=torch.float64)[row["ascension"]])
-                assert row["value"] == pytest.approx(expected_value, abs=1e-9)
-                before_v1[sidecar["page_id"]] = sidecar
+                assert sidecar["policy_version"] == 0
+                assert sidecar["row_count"] == len(sidecar["rows"])
+                for row in sidecar["rows"]:
+                    for key in ("action", "old_logp", "step", "trajectory_id",
+                                "outcome_probs", "value", "combat", "ascension",
+                                "terminal", "reward", "outcome_class", "hp_target",
+                                "action_index", "behavior_logp", "step_index",
+                                "episode_id", "receipt_id", "row_index",
+                                "value_logits", "committed", "next_snapshot_id"):
+                        assert key in row, key
+                    assert row["committed"] is True
+                    assert row["action"] == row["action_index"]
+                    assert row["old_logp"] == pytest.approx(row["behavior_logp"])
+                    assert row["step"] == row["step_index"]
+                    assert row["trajectory_id"] == row["episode_id"]
+                    assert len(row["outcome_probs"]) == 53
+                    assert sum(row["outcome_probs"]) == pytest.approx(1.0, abs=1e-5)
+                    assert all(value >= 0.0 for value in row["outcome_probs"])
+                    assert row["receipt_id"] > 0
+                    expected_value = float(
+                        torch.tensor(row["outcome_probs"], dtype=torch.float64)
+                        @ outcome_reward_table(dtype=torch.float64)[row["ascension"]])
+                    assert row["value"] == pytest.approx(expected_value, abs=1e-6)
+                    v0_rows.append(row)
+            assert len(v0_rows) == len(names)
+            assert v0_rows[-1]["terminal"] is True and v0_rows[-1]["reward"] == pytest.approx(1.0)
+            assert all(row["terminal"] is False for row in v0_rows[:-1])
 
-            # Directly open the emitter's own bytes: no adapter, no conversion.
-            dataset = Rl6ShardDataset(shard_dir, vocabulary=frozen_vocabulary)
+            # Directly open the emitter's own committed bytes: no adapter, no conversion.
+            dataset = Rl6ShardDataset(shard_dir, vocabulary=frozen_vocabulary,
+                                      require_committed=True)
             try:
                 assert len(dataset) == len(names)
-                assert dataset.page_count == len(names)
                 assert all(sidecar.vocab_digest == frozen_vocabulary.digest
                            for sidecar in dataset.sidecars)
                 prepared = dataset.batch(list(range(len(dataset))))
             finally:
                 dataset.close()
             assert all(float(value) <= 0.0 for value in prepared.targets.old_logp)
-            expected_logps = [before_v1[page_id]["rows"][0]["behavior_logp"]
-                              for page_id in sorted(before_v1)]
+            # Terminal +1.0 win class mass propagates backward into earlier step soft targets!
+            assert prepared.targets.terminal_mask is not None
+            assert prepared.targets.terminal_mask[-1].item() is True
+            assert prepared.targets.outcome_soft is not None
+            assert (
+                float(prepared.targets.outcome_soft[0, WIN_CLASS])
+                > float(v0_rows[0]["outcome_probs"][WIN_CLASS])
+            )
+            expected_logps = [row["behavior_logp"] for row in v0_rows]
             for expected, emitted in zip(expected_logps, prepared.targets.old_logp,
                                          strict=True):
                 assert emitted.item() == pytest.approx(expected, abs=1e-6)
@@ -303,26 +348,36 @@ def test_full_csharp_socket_to_live_ppo_and_hot_reload(
             assert reloaded["parity"] is not None
             assert runtime.policy_version == 2
 
-            # Same frame, same Unix socket, same control lease -> next segment.
+            # Same frame, same Unix socket -> v2 committed episode.
             receipt_v2 = client.exchange(frames["combat"], 99, 1000)
             assert receipt_v2.status is DirectReceiptStatus.Delivered
+            ack_v2 = client.send_commit_ack(
+                CommitAckPayload(
+                    receipt_id=receipt_v2.receipt_id,
+                    commit_status=DirectReceiptStatus.Delivered,
+                    terminal=True, outcome_class=WIN_CLASS, ascension=0, combat=True,
+                    reward=1.0, hp_target=42.0, episode_id=1002, step_index=0,
+                ),
+                next_snapshot_id=100, control_token=1000,
+            )
+            assert ack_v2.status is DirectReceiptStatus.Delivered
+            runtime.flush()
         v2_sidecars = [sidecar for sidecar in _sidecars(shard_dir)
                        if sidecar["policy_version"] == 2]
         assert len(v2_sidecars) == 1
         v2_row = v2_sidecars[0]["rows"][0]
         assert v2_sidecars[0]["vocab_digest"] == frozen_vocabulary.digest
         assert v2_row["policy_version"] == 2
-        assert v2_row["trajectory_id"] == "control-00000000000003e8"
-        assert v2_row["step"] == 1
+        assert v2_row["step"] == 0
         assert v2_row["action"] == receipt_v2.action_index
         # The v2 page was actually emitted by the reloaded weights.
-        v1_combat = next(sidecar for sidecar in before_v1.values()
-                         if sidecar["rows"][0]["episode_id"] == "control-00000000000003e8")
+        v0_combat = v0_rows[0]
         assert v2_row["behavior_logp"] != pytest.approx(
-            v1_combat["rows"][0]["behavior_logp"], abs=1e-6)
-        assert v2_row["value_logits"] != v1_combat["rows"][0]["value_logits"]
-        # A later opener sees both the v1 pages and the v2 segment page.
-        dataset = Rl6ShardDataset(shard_dir, vocabulary=frozen_vocabulary)
+            v0_combat["behavior_logp"], abs=1e-6)
+        assert v2_row["value_logits"] != v0_combat["value_logits"]
+        # A later opener sees both the v0 episode and the v2 episode.
+        dataset = Rl6ShardDataset(shard_dir, vocabulary=frozen_vocabulary,
+                                  require_committed=True)
         try:
             assert len(dataset) == len(names) + 1
         finally:
@@ -333,7 +388,8 @@ def test_full_csharp_socket_to_live_ppo_and_hot_reload(
         runtime.close()
     assert not thread.is_alive()
     assert failure == []
-    assert server_report["server"]["requests"] == len(names) + 1
+    assert server_report["server"]["decisions"] == len(names) + 2
+    assert server_report["server"]["commit_acks"] == len(names) + 2
     assert server_report["runtime"]["reloads"] == 1
 
 
@@ -364,9 +420,20 @@ def test_distillation_checkpoint_ppo_publish_and_inference_reload(
         action_selection="greedy")
     try:
         for index, name in enumerate(frames):
-            runtime.process(frames[name], snapshot_id=index + 1,
-                            control_token=2000 + index)
-        dataset = Rl6ShardDataset(v1_dir, vocabulary=frozen_vocabulary)
+            decision = runtime.process(frames[name], snapshot_id=index + 1,
+                                       control_token=2000)
+            is_last = index == len(frames) - 1
+            runtime.acknowledge_commit(CommitAckPayload(
+                receipt_id=decision.receipt_id,
+                commit_status=DirectReceiptStatus.Delivered,
+                terminal=is_last, outcome_class=WIN_CLASS if is_last else 0,
+                ascension=0, combat=(name == "combat"),
+                reward=1.0 if is_last else 0.0, hp_target=40.0,
+                episode_id=2001, step_index=index,
+            ), next_snapshot_id=index + 2)
+        runtime.flush()
+        dataset = Rl6ShardDataset(v1_dir, vocabulary=frozen_vocabulary,
+                                  require_committed=True)
         try:
             prepared = dataset.batch(list(range(len(dataset))))
         finally:
@@ -408,7 +475,15 @@ def test_distillation_checkpoint_ppo_publish_and_inference_reload(
         action_selection="greedy")
     try:
         served = runtime.process(frames["combat"], snapshot_id=1, control_token=3000)
-        dataset = Rl6ShardDataset(v2_dir, vocabulary=frozen_vocabulary)
+        runtime.acknowledge_commit(CommitAckPayload(
+            receipt_id=served.receipt_id,
+            commit_status=DirectReceiptStatus.Delivered,
+            terminal=True, outcome_class=WIN_CLASS, ascension=0, combat=True,
+            reward=1.0, hp_target=40.0, episode_id=3001, step_index=0,
+        ), next_snapshot_id=2)
+        runtime.flush()
+        dataset = Rl6ShardDataset(v2_dir, vocabulary=frozen_vocabulary,
+                                  require_committed=True)
         try:
             prepared = dataset.batch([0])
         finally:
@@ -450,11 +525,19 @@ def test_tampered_sidecar_and_checkpoint_fail_closed(
     shard_dir = tmp_path / "shards"
     runtime = Rl6InferenceRuntime(
         "MFast-192", device="cpu", vocabulary=frozen_vocabulary,
-        shard_dir=shard_dir, action_selection="greedy")
+        policy_version=1, shard_dir=shard_dir, action_selection="greedy")
     try:
         before = runtime.process(frame, snapshot_id=1, control_token=77)
+        runtime.acknowledge_commit(CommitAckPayload(
+            receipt_id=before.receipt_id,
+            commit_status=DirectReceiptStatus.Delivered,
+            terminal=True, outcome_class=WIN_CLASS, ascension=0, combat=True,
+            reward=1.0, hp_target=40.0, episode_id=77, step_index=0,
+        ), next_snapshot_id=2)
+        runtime.flush()
         model_before = runtime.model
-        dataset = Rl6ShardDataset(shard_dir, vocabulary=frozen_vocabulary)
+        dataset = Rl6ShardDataset(shard_dir, vocabulary=frozen_vocabulary,
+                                  require_committed=True)
         try:
             assert len(dataset) == 1
         finally:

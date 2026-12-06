@@ -81,6 +81,7 @@ from stpd.p1.v3.transport import (
     read_commit_ack,
 )
 from stpd.p1.v3.vocab import Vocabulary
+from stpd.rl.rl6_heads import outcome_reward_table
 
 from .rl6_forward import BucketSpec, CudaGraphBucketRunner, precision_scope
 from .rl6_model import Rl6GpuBatch, Rl6MFast, Rl6ModelConfig
@@ -985,8 +986,13 @@ class Rl6InferenceRuntime:
                 "the RL6 outcome contract")
         episode_id = (f"episode-{ack.episode_id:016x}" if ack.episode_id
                       else pending.episode_id)
-        step_index = ack.step_index if ack.step_index else pending.step_index
+        step_index = int(ack.step_index) if ack.episode_id else (
+            ack.step_index if ack.step_index else pending.step_index)
         draft = dict(pending.draft)
+        if int(ack.ascension) != int(draft.get("ascension", 0)) and draft.get("outcome_probs"):
+            probs_t = torch.tensor(draft["outcome_probs"], dtype=torch.float64)
+            draft["value"] = float(
+                probs_t @ outcome_reward_table(dtype=torch.float64)[int(ack.ascension)])
         draft.update({
             "terminal": ack.terminal,
             "reward": float(ack.reward),
