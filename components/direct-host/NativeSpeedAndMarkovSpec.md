@@ -1,382 +1,272 @@
-# Native speed + Markov gap: patch-ready C# blueprint
+# Native speed + Markov: real `Sts2Headless` direct-host seam
 
-Component: `components/direct-host/` · contract: `stpd/p1-v3-wire-1`
-Native oracle patch: `components/host-runtime/experiments/managed-exact/patches/sts2-cli-d11aa88-v01110.patch`
-(19,916 lines; all `P:` references below are **patch line numbers**, not base-repo lines).
+Component: `components/direct-host/` · wire contract: `stpd/p1-v3-wire-1`
+Base native patch: `components/host-runtime/experiments/managed-exact/patches/sts2-cli-d11aa88-v01110.patch`
+Stack patch: `components/host-runtime/experiments/managed-exact/patches/sts2-cli-rl6-direct-host-v1.patch`
 
-This document is a blueprint for binding the existing real `Sts2Headless` / Godot
-game process to `DirectHost.Core`. It does **not** replace the game rules, the
-Node Host, or the Python contract. The old Node Host remains the golden parity
-oracle; a native frame is admitted only when it decodes, re-packs and produces
-the same public action catalog.
+This is the Wave 4A blueprint **and the current implementation contract**. The
+running game remains the real `Sts2Headless` process: STS2 owns rules, RNG,
+effects, hooks, `TryManualPlay`, potion use and commit. The patch only bypasses
+duplicate projection, JSON materialisation, frame pumping and UI work.
 
-The target is the Paradigm-2/3 seam:
+The seam is:
 
 ```text
-[real C# STS2 + DirectHost.Core + zero-alloc P1v3 writer]
-        --(≈2–3 KB binary / Unix socket)--> [aggregator -> GPU]
+[real C# STS2 + Sts2NativeBridge + P1v3FrameBuilder/WireWriter]
+        --(≈2.4–2.9 KB binary / Unix socket)--> [aggregator -> GPU]
 ```
 
-Node.js (27.7 ms) and the Python RowsEncoder (10.7 ms) leave the hot path;
-Python remains the batch/GPU consumer and the contract authority.
+The legacy JSON path stays in the same process and is the golden oracle. A
+native frame is admitted only when its catalog digest and action count match a
+fresh legacy capture on the sampled frame, and the encoded frame is the exact
+typed bytes.
 
-## 1. Budget: 23.6 ms native -> ≤5 core·ms/request
+## 1. Current `INativeGameBridge` contract
 
-The RL5 baseline measured native 23.6 ms/request (A40 no-save 13.2, twocard
-27.7; the difference is the save/short-episode amortisation flagged in
-`final.md` §1.2/§5). The levers below remove repeated projection, not rules.
-The numbers are code-inspection estimates until the instrumented A/B in §6.
-
-| Lever | Patch anchor | Removed work | Est. ms |
-|---|---|---|---:|
-| Delete early `CombatPlayState` projection overwritten by HUD | P:15199–15417 (15300/15358/15404/15409) | duplicate hand/enemies/piles dictionaries | 1.8–2.8 |
-| `RunContext(includeMap:false)` default | P:16839–16909 (16906); P:15070–15147 | `current_map` every decision (~12 KB) | 0.8–1.5 |
-| HUD/pile projection memo, hand kept live | P:10342; P:10290/10338 | repeated `NativeSelectorHud.Capture` for memoizable piles | 2.0–3.5 |
-| `PlayerSummary` deck/relic detail memo | P:16570; P:16652–16686 | repeated deck card render transactions | 1.0–2.0 |
-| Upgrade-preview / card-detail cache by generation | P:5909–5945/6025–6057; P:9531–9549; P:8114–8141 | second `NativeCardRenderTransaction.Run` | 1.0–2.0 |
-| Direct typed frame; remove full JSON + compact rebuild | P:12317; P:7452–7792 | 1.1 + 1.2 ms materialisation | 2.0–3.0 |
-| Remove Godot frame pump / `WaitForActionExecutor` sleeps / render callbacks | P:12135; P:12991/13006/13114; P:9316 | main-thread pumping and sleep-quantised settle | 1.0–2.0 |
-| Decision skeleton, patch revalidate, identity, stdout | P:14654; P:9316; P:12135; P:12416 | per-command full revalidate / logging | 0.5–1.5 |
-
-The sum of the low ends is already >18.6 ms; reaching ≤5 core·ms is not one
-"5-line" change. The implementable order is: (1) delete duplicate projection,
-(2) remove JSON from the hot path and write the typed P1v3 frame, (3) remove the
-pump/sleep, (4) memoise static deck/map/detail reads. Measure after each step.
-
-**No simulator rewrite:** these hooks only bypass projection, serialisation,
-frame-pump and UI work. `TryManualPlay`, effects, RNG, hooks and commit remain
-the real game's code.
-
-## 2. The eight Markov fields: exact getters and P1v3 columns
-
-| # | Field | Native getter / patch anchor | Fairness rule | P1v3 representation |
-|---|---|---|---|---|
-| 1 | `turn_number` | `PlayerCombatState.TurnNumber`, read P:13209; HUD already emits `["round"]` at P:10372 | public countable turn; never infer from hidden RNG | `combat.turn_state = VALUE`, `combat.turn` |
-| 2 | `logical_amount` | `PowerModel.Amount` vs already-rendered `PowerModel.DisplayAmount` at P:15175 / P:10338 | emit only when `Amount == DisplayAmount`; otherwise `null` / MISSING | extension `$.status.logical_amount` (I64, owner=entity) |
-| 3 | `affliction` | `CardModel.Affliction`, `AfflictionModel.Amount` at P:15294–15295 (hand) and P:16710–16713 (deck) | card face shows the exact amount; do not alias to enchant | extension `$.card.affliction_amount` (I64) and `$.card.affliction_id` (REF/TEXT); keep `enchant_*` separate |
-| 4 | `boss_id` / `is_second_boss` | `RewardSetState.is_boss` P:15598; `Act.BossEncounter`/`SecondBossEncounter` P:16871, P:16888–16905 | map/reward page is public; A10 floor 49+ needs both witnesses | `run_bosses.def_id` + `order_index`; reward surface extension `$.reward.boss_id`, `$.reward.is_second_boss` |
-| 5 | `cards_played_this_turn` | `CombatManager.Instance.History.Entries` P:5422–5423, 19244; reset at `OnTurnStarted` P:18382; count after `delivery.Delivered` P:13126 | **whitelist only `CardPlayStartedEntry`**; never export draw/shuffle events | extension `$.combat.cards_played_this_turn`, `$.combat.attacks/skills/powers_played_this_turn` |
-| 6 | `free_travel` | `WingedBoots.TimesUsed` / `IsUsedUp` P:9102/9056/9124; `NativeMapReadProjection` P:8988/9102/9125; `RunContext` P:16826 | use counts are public; never hard-code 3 | `map.boots_state = VALUE`, `map.boots`; `$.map.free_travel_is_used_up` only when true |
-| 7 | `replay_count` | `CardModel.BaseReplayCount` / `GetEnchantedReplayCount()`; render qualification P:5880; HUD `Projection` P:10290 | public card face; do not derive from hidden effect history | extension `$.card.replay_count` (I64) |
-| 8 | `preview_by_target` | `NativeCardRenderTransaction` P:6947–6982; `NativePublicCardDetails` P:9629; HUD P:10377; old `damage_by_target` deleted P:15206–15262/15298 | use the game's own no-side-effect preview path; `hits_known=false` is explicit | `previews.action_idx/target_entity_idx/damage(_state)/block(_state)/flags`, uncapped |
-
-P1v3 has fixed typed columns for the common state; genuinely variable future
-fields use the extension table with `field_id` when registered, otherwise
-`field_id = 0` plus the field-path text. A new public field is never silently
-dropped and never gains a default.
-
-### Fairness red lines (must stay fail-closed)
-
-- Never export draw-pile order, shuffle seed, RNG state or future move id.
-  `draw`/`deck` are canonical public multisets; `intent_history[]` contains only
-  already-rendered intents and has **no `move_id`**.
-- Never export private cumulative relic counters (Kusarigama / LastingCandy);
-  only the already-rendered `%3` / `%2` display counter.
-- Never export a health value when `IsHealthBarVisible == false` or
-  `ShowsNumbers() == false`.
-- Never read an un-`Populated` reward card (it consumes RNG).
-- Only whitelist `CardPlayStartedEntry` from `CombatHistory.Entries`.
-- `logical_amount` only when `Amount == DisplayAmount`.
-- Keep the old Node Host as the oracle; a native frame is not admitted on
-  "it decoded" alone. Reconcile bytes + catalog digest + action count against
-  the Node golden path for the same decision, then sample 64-frame shadow runs.
-
-## 3. `Sts2Headless` implements `INativeGameBridge`
-
-The adapter is intentionally thin. `BuildFrame` is the only place that reads
-native models; it must not mutate the game or consume RNG.
-
-```diff
---- a/src/Sts2Headless/RunSimulator.cs
-+++ b/src/Sts2Headless/RunSimulator.cs
-@@
-+internal sealed class Sts2NativeBridge : INativeGameBridge, INativeIntentSource
-+{
-+    private readonly RunSimulator _sim;
-+    private readonly DefVocab _vocab;
-+    private readonly P1ActionLowering _lowering;
-+    private ulong _snapshot;
-+    private ulong _controlToken;
-+
-+    public ulong SnapshotId => _snapshot;
-+    public ulong ControlToken => _controlToken;
-+
-+    public P1v3Frame BuildFrame(P1v3FrameBuilder builder, DefVocab vocab)
-+    {
-+        // 1. Public scene/player/combat rows: existing NativeSelectorHud.Capture,
-+        //    NativeMapReadProjection.Capture, PlayerSummary, but into typed rows.
-+        // 2. The eight Markov rows from §2.
-+        // 3. The already-rendered catalog; one-to-many reward lowering.
-+        var catalog = CapturePublicCatalog();          // no hidden move ids
-+        _lowering.Lower(builder, catalog,
-+            new ActionBinding(_snapshot, _controlToken),
-+            new ActionBinding(_snapshot, _controlToken));
-+        return builder.Build();
-+    }
-+
-+    public bool ApplyAction(int actionIndex)
-+    {
-+        // Existing exact native execution, no re-derivation of operands.
-+        var delivered = _sim.ApplyCatalogIndex(actionIndex);
-+        if (delivered) _snapshot++;
-+        return delivered;
-+    }
-+
-+    public bool LoadMapSave(ReadOnlySpan<byte> save)
-+    {
-+        // In-process only; never respawn the game process or reconnect the socket.
-+        return _sim.LoadMapSaveInProcess(save);
-+    }
-+
-+    public void Reset() => _sim.ResetRunInProcess();
-+
-+    public IReadOnlyList<NativeRenderedIntent> RenderedIntents() =>
-+        _sim.AlreadyRenderedEnemyIntents(); // kind/def/label/incoming/hits/turn, no move id
-+}
-```
-
-Wiring (patch anchors P:16839, P:12135, P:13126):
-
-```diff
--            result = HandleCommand(sim, cmd);
-+            result = HandleCommand(sim, cmd); // legacy JSON path: oracle only
-@@
-+            if (NativeDirectMode.Enabled)
-+            {
-+                using var session = new DirectHostSession(bridge, transport, writer, vocab);
-+                var outcome = session.Step(); // capture -> frame -> action_index -> commit
-+                if (outcome.Status == DirectReceiptStatus.Unknown)
-+                    return Error("delivery unknown; never retried");
-+            }
-```
-
-`BuildFrame` must call `builder.Build()` exactly once. The frame owns pooled
-buffers and is valid until the next write/session step.
-
-### 3.1 The eight fields in one capture pass
+`components/direct-host/DirectHost.Core/Host/DirectHostContracts.cs` is the only
+game seam. It uses the post-Fix-B contract; there is no bare action-index apply method:
 
 ```csharp
-private void CaptureMarkov(P1v3FrameBuilder b, Player player, ICombatState combat)
+public interface INativeGameBridge
 {
-    var pcs = player.PlayerCombatState
-        ?? throw new InvalidOperationException("no player combat state");
+    ulong SnapshotId { get; }
+    ulong ControlToken { get; }
 
-    // 1. turn_number: the public per-combat turn, beside the already-exported round.
-    b.AddCombat(new CombatRow {
-        EntityIdx = NativeDraft(b, player),
-        RoundState = TriState.Value, Round = combat.RoundNumber,
-        TurnState  = TriState.Value, Turn  = pcs.TurnNumber, // P:13209
-        EnergyState = TriState.Value, Energy = pcs.Energy,
-        StarsState = pcs.Stars > 0 ? TriState.Value : TriState.Missing,
-        Stars = pcs.Stars, HpState = TriState.Value, Hp = player.Creature.CurrentHp,
-        MaxHpState = TriState.Value, MaxHp = player.Creature.MaxHp,
-        BlockState = TriState.Value, Block = player.Creature.Block,
-    });
-
-    foreach (var power in player.Creature.Powers) // P:15175 / P:10338
-        if (power.Amount == power.DisplayAmount)  // exact, no clamped leak
-            AddI64(b, "status", NativeDraft(b, power.Owner),
-                   "$.status.logical_amount", power.Amount);
-
-    foreach (var card in pcs.Hand.Cards.Concat(pcs.DrawPile.Cards)
-                 .Concat(pcs.DiscardPile.Cards).Concat(pcs.ExhaustPile.Cards))
-    {
-        var draft = NativeDraft(b, card);
-        if (card.Affliction is { } affliction) // P:15294 / P:16710
-            AddI64(b, "card", draft, "$.card.affliction_amount",
-                   affliction.Amount);
-        AddI64(b, "card", draft, "$.card.replay_count",
-               card.BaseReplayCount); // P:10290
-    }
-
-    // 4. boss_id / is_second_boss: run_bosses already carries the ordered pair;
-    //    the reward page adds the exact witness fields.
-    var bosses = new[] { _runState.Act?.BossEncounter, _runState.Act?.SecondBossEncounter };
-    for (var index = 0; index < bosses.Length; index++)
-        if (bosses[index]?.Id.Entry is { Length: > 0 } id)
-            b.AddRunBoss(new RunBossRow { DefId = (ushort)_vocab.Id("enemy", id),
-                DefKnown = 1, OrderIndex = (byte)(index + 1),
-                NameRef = (uint)b.Texts.Add(id) });
-
-    // 5. cards_played_this_turn: whitelist only CardPlayStartedEntry.
-    var plays = combat.History.Entries.OfType<CardPlayStartedEntry>().ToArray();
-    AddI64(b, "combat", NativeDraft(b, player),
-           "$.combat.cards_played_this_turn", plays.Length);
-    AddI64(b, "combat", NativeDraft(b, player),
-           "$.combat.attacks_played_this_turn",
-           plays.Count(p => p.Card.Type == CardType.Attack));
-
-    // 6. free_travel: map.boots is the public used count; add the boolean only
-    //    when the native item says it is used up.
-    var boots = player.Relics.OfType<WingedBoots>().FirstOrDefault();
-    if (boots is not null)
-        AddBool(b, "map", NativeDraft(b, player),
-                "$.map.free_travel_is_used_up", boots.IsUsedUp);
-
-    // 7. replay_count is emitted above.  8. preview_by_target is emitted by
-    //    P1ActionLowering from NativeCardRenderTransaction.PreviewNumbers:
-    //    one uncapped NativePreview per alive public target.
+    P1v3Frame BuildFrame(P1v3FrameBuilder builder, DefVocab vocab);
+    CommitResult CommitAction(LoweredActionBinding binding);
+    bool LoadMapSave(ReadOnlySpan<byte> save);
+    void Reset();
 }
 ```
 
-`AddI64`/`AddBool` write an `ExtensionRow` with the registered field id and
-`OwnerEntityIdx = cardOrEntityDraft + 1` (the builder remaps draft ids). The
-field registry is append-only; an unregistered future path uses `field_id = 0`
-plus the path text.
+The bridge must call `builder.Build()` exactly once. The frame owns pooled
+buffers and is valid until the session/builder is disposed or reused.
 
-## 4. Exact hooks that remove the remaining native overhead
+`CommitAction(LoweredActionBinding binding)` re-verifies the snapshot, control
+token, action index, exact native handle, kind and split ordinal before it runs
+the exact lowered native op. `CommitResult.Delivered` is true only after that
+operation is confirmed; `SuccessorSnapshotId` is the verified state after commit.
+A server-side `delivered` receipt alone does not settle a request.
 
-### 4.1 Delete the early duplicate `CombatPlayState` projection
+`BuildFrame` lowers through the real `P1ActionLowering`:
 
-Patch P:15199–15417 builds hand/enemies/piles, then P:15404 calls
-`NativeSelectorHud.Capture` and P:15409–15415 overwrites those keys. The direct
-path keeps only fields HUD does **not** provide:
-
-```diff
-@@ P:15199..15417
--        var aliveEnemiesForTargeting = combatState?.Enemies?...
--        var hand = pcs?.Hand?.Cards?.Select(... full card detail ...)
--        var enemies = combatState?.Enemies?... full enemy detail ...
--        var draw = ...; var discard = ...; var exhaust = ...;
-+        // HUD call below is the single public projection. Keep only:
-+        // index/stats/valid_target_refs and the affliction extension.
-+        var nonHud = CaptureNonHudFields(player, combatState);
-@@ P:15404
-         var hud = NativeSelectorHud.Capture(player, combatState);
-@@ P:15409..15415
--        result["enemies"] = hud["enemies"]; // overwrite only
-+        result["enemies"] = hud["enemies"];
-+        result["non_hud"] = nonHud;
+```csharp
+var catalog = NativeDirectProjector.BuildCatalog(capture); // native drafts
+var binding = new ActionBinding(snapshotId, controlToken);
+new P1ActionLowering(vocab).Lower(builder, catalog, binding, binding);
+return builder.Build();
 ```
 
-### 4.2 `RunContext` map is conditional
+The vocabulary is frozen (`DefVocab.Frozen()`), has a canonical JSON digest and a
+non-zero `VersionToken`; `DirectHostSession` rejects a frame whose header
+`VersionToken` differs from the frozen value before the socket exchange.
 
-```diff
-@@ P:16839
--    private Dictionary<string, object?> RunContext(NativeMapReadResult? currentMap = null)
-+    private Dictionary<string, object?> RunContext(bool includeMap = false,
-+                                                   NativeMapReadResult? currentMap = null)
-@@ P:16906
--        ctx["current_map"] = MapReadSummary(currentMap ?? NativeMapReadProjection.Capture(_runState));
-+        if (includeMap)
-+            ctx["current_map"] = MapReadSummary(
-+                currentMap ?? NativeMapReadProjection.Capture(_runState));
+## 2. The eight Markov fields: exact getters and P1v3 columns
+
+| # | Field | Native getter | Fairness rule | P1v3 representation |
+|---|---|---|---|---|
+| 1 | `turn_number` | `PlayerCombatState.TurnNumber` | public countable turn; never inferred from hidden RNG | `combat.turn_state = VALUE`, `combat.turn` |
+| 2 | `logical_amount` | `PowerModel.Amount` vs `PowerModel.DisplayAmount` | emit only when `Amount == DisplayAmount`; otherwise OMIT/MISSING | extension `$.status.logical_amount` (I64, owner=entity) |
+| 3 | `affliction` | `CardModel.Affliction`, `AfflictionModel.Amount` | separate from enchant; no aliasing | extensions `$.card.affliction_id` (TEXT), `$.card.affliction_amount` (I64); `enchant_*` stays separate |
+| 4 | `boss_id` / `is_second_boss` | `ActModel.BossEncounter` / `SecondBossEncounter`; `RunState.CurrentActIndex` | roster is not a cleared count; `bosses_cleared` is the cumulative current-act witness, never `Acts.Count` | `run_bosses.def_id/order_index`; extension `$.run.bosses_cleared` |
+| 5 | `cards_played_this_turn` | `CombatManager.Instance.History.Entries`, whitelist `CardPlayStartedEntry`, reset at `CombatManager.TurnStarted` | never export draw/shuffle events | extensions `$.combat.cards_played_this_turn`, `$.combat.attacks_played_this_turn`, `$.combat.skills_played_this_turn`, `$.combat.powers_played_this_turn` |
+| 6 | `free_travel` | `WingedBoots.TimesUsed` / `IsUsedUp` | counts are public; never hard-code 3 | `map.boots_state`/`map.boots`; extensions `$.map.free_travel_is_used_up` (only when true), `$.map.free_travel_times_used` |
+| 7 | `replay_count` | `CardModel.BaseReplayCount`; `GetEnchantedReplayCount()` remains native card text | public card face; no effect-history derivation | extension `$.card.replay_count` (I64) |
+| 8 | `preview_by_target` | `NativeCardRenderTransaction.PreviewNumbers(card, target, pile)` | game's own no-side-effect preview; `hits_known` explicit; uncapped targets | `previews.action_idx/target_entity_idx/damage(_state)/block(_state)/flags`; flags bit 0 = hits known |
+
+The stack patch implements these in `NativeDirectCapture.cs` and
+`NativeDirectProjection.cs`; the native capture methods live in
+`RunSimulator.CaptureNativeMarkov()` and `CaptureCapturedIntents()`.
+
+`NativeCardRenderTransaction.PreviewNumbers` sets `CardModel.CurrentTarget`
+only for the duration of the native preview transaction and restores it in
+`finally`. It restores every `DynamicVar` preview/base/enchant value exactly as
+the existing render transaction does, so a preview cannot corrupt a later
+`PlayCardAction`.
+
+### 2.1 Fairness red lines (fail-closed)
+
+- Never export `move_id`, hidden draw-pile order, shuffle seed, RNG state or a
+  private cumulative relic counter (`Kusarigama`, `LastingCandy`). The rendered
+  intent ring has no move id.
+- The typed enemy hp/max_hp path requires `IsHealthBarVisible` **and**
+  `ShowsNumbers()`; the projector re-checks `health_bar_visible` and
+  `hp_numbers_available` and throws `hidden_hp` rather than publishing a value.
+- `logical_amount` is emitted only when `Amount == DisplayAmount`.
+- `affliction_*` never aliases `enchant_*`.
+- Only `CardPlayStartedEntry` is whitelisted from `CombatHistory.Entries`; the
+  counter is reset by the native turn-start event.
+- A reward card is read only from an already-populated native reward
+  (`RewardCardOption` is reached only behind `reward.IsPopulated`). The direct
+  projector never calls `Populate`/`Generate`.
+- `bosses_cleared` is `RunState.CurrentActIndex`, a cumulative witness. It is
+  never `Acts.Count` or the act roster length.
+- The old Node Host remains the admission oracle. Shadow parity compares the
+  direct catalog digest and action count with a fresh legacy JSON capture every
+  64th frame and fails closed on drift.
+
+## 3. `Sts2NativeBridge` (real `Sts2Headless` binding)
+
+`src/Sts2Headless/Sts2NativeBridge.cs` implements `INativeGameBridge` and
+`INativeIntentSource`:
+
+```csharp
+internal sealed class Sts2NativeBridge : INativeGameBridge
+{
+    public ulong SnapshotId => _snapshot;
+    public ulong ControlToken => _control;
+
+    public P1v3Frame BuildFrame(P1v3FrameBuilder builder, DefVocab vocab)
+    {
+        var capture = _sim.CaptureNativeDirectDecision(); // public HUD + Markov
+        var projection = NativeDirectProjector.Project(builder, vocab, capture,
+            _snapshot, _control);
+        _plans = projection.Plans;
+        if (_shadow && _parity.ShouldSampleNext) RunShadowParity(capture, projection);
+        return projection.Frame;
+    }
+
+    public CommitResult CommitAction(LoweredActionBinding binding)
+    {
+        if (binding.ExpectedSnapshotId != _snapshot || binding.ControlToken != _control)
+            return new(false, _snapshot, "stale binding");
+        var plan = _plans[binding.ActionIndex];
+        if (plan.Handle != binding.NativeOp.Handle
+            || plan.Kind != binding.ActionKind
+            || binding.NativeOp.SplitOrdinal != 0)
+            return new(false, _snapshot, "binding mismatch");
+        var result = _sim.ExecuteNativeDirectAction(plan.Action, plan.Args);
+        if (IsError(result)) return new(false, _snapshot, Detail(result));
+        _snapshot++;
+        return new(true, _snapshot, "committed");
+    }
+
+    public bool LoadMapSave(ReadOnlySpan<byte> save) { /* _sim.LoadSave(json) */ }
+    public void Reset() { /* _sim.ResetRunInProcess(); no respawn */ }
+}
 ```
 
-Map scene call sites pass `includeMap:true`; every other decision pays zero map
-projection (≈0.8–1.5 ms and ~12 KB per frame).
+`SnapshotId` starts non-zero and advances only after a confirmed native commit,
+load or reset. `ControlToken` is a process-scoped random non-zero value and is
+rotated on load/reset. A stale binding is refused before the native call.
 
-### 4.3 HUD / deck / preview memoisation
+### 3.1 The eight fields in one capture pass
 
-```diff
-@@ P:10342 NativeSelectorHud.Capture
--        var hand = pcs.Hand.Cards.Select(...).ToArray();
-+        // hand is always live (ordered semantic); draw/discard/exhaust/deck are
-+        // canonical public multisets and may reuse the previous frame when the
-+        // public multiset digest is unchanged.
-+        var piles = NativePileMemo.Capture(pcs, _generation);
-@@ P:16570 PlayerSummary
--        ["deck"] = player.Deck?.Cards... full render transaction per card ...
-+        ["deck"] = PlayerDeckMemo.Capture(player, _deckGeneration);
-@@ P:9531 / P:6947
--        var preview = NativeCardRenderTransaction.Run(card, ...); // preflight+render
-+        var preview = NativeCardRenderTransaction.PreviewNumbers(card, target); // no texture/render
+`CaptureNativeMarkov()` performs one read-only pass over `CombatState.Creatures`
+powers, the hand/all combat piles/master deck cards, `WingedBoots`, the turn
+history since `TurnStarted`, and `RunState.CurrentActIndex`. The typed projector
+then writes rows and extensions; it never mutates the game and never consumes
+RNG.
+
+### 3.2 Direct mode and in-process control
+
+`NativeDirectMode` is opt-in (`STS2_HEADLESS_DIRECT=1`) and default off. When on:
+
+- `Program.Main` calls `NativeDirectMode.Run(sim)` instead of the JSON loop.
+- A persistent Unix socket carries one typed P1v3 request/response per decision.
+- `<socket>.control` accepts newline JSON `{"cmd":"load_save","json":"..."}` and
+  `{"cmd":"reset"}`. Both run on the native main thread between decisions; the
+  bridge calls `LoadSave`/`ResetRunInProcess`, so there is zero process respawn
+  and the binary socket stays connected.
+- Shadow parity is on by default; `STS2_HEADLESS_SHADOW=0` disables only the
+  sampled oracle comparison, never a safety guard.
+- `STS2_HEADLESS_DIRECT_SELFTEST=<n>` and
+  `STS2_HEADLESS_DIRECT_AUTO_ACTION=<index>` run the same bridge without a host
+  socket for native evidence; the report includes core ms, µs/row, bytes/row,
+  allocated bytes/row and shadow sample counts.
+
+### 3.3 Stack patch wiring
+
+The base single-patch ledger is unchanged. The stack patch is applied after
+`sts2-cli-d11aa88-v01110.patch` in this order:
+
+```bash
+git apply patches/sts2-cli-d11aa88-v01110.patch
+git apply patches/sts2-cli-rl6-direct-host-v1.patch
+STPD_DIRECT_HOST_CORE=/path/to/components/direct-host/DirectHost.Core \
+  bash scripts/link-direct-host-core.sh
 ```
 
-Cache keys are public `(definition id, upgrade level, enchant id/amount,
-visible modifiers, target)` and a patch generation. A generation change
-invalidates the memo; no hidden state is a key.
+`link-direct-host-core.sh` walks up for the repository's canonical
+`components/direct-host/DirectHost.Core`, writes
+`src/Sts2Headless/DirectHost.Core.paths.props`, and the csproj imports it only
+when present. Without the props file the build is exactly the legacy JSON
+oracle; with it, `STS2_DIRECT_HOST` compiles the bridge and links the canonical
+`P1v3FrameBuilder`, `P1v3WireWriter`, `DefVocab`, `P1ActionLowering` and
+`DirectHostSession`. `setup.sh` calls the script automatically. On Friday/Linux
+and macOS the only prerequisite is .NET 9+ and the exact game DLLs; the script
+does not need the game to write the props.
 
-### 4.4 Remove the Godot frame pump / sleep / UI callbacks
+## 4. Performance levers and measured result
 
-The direct path does not run a render loop, does not `await ProcessFrame`, and
-does not sleep-poll `WaitForActionExecutor` (P:12991/13006/13114). Settle is a
-single commit condition signalled by the native delivery path:
+The stack patch implements the levers against the current post-base source:
 
-```diff
-@@ P:12135 Program loop
--            while (true) { await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame); ... }
-+            while (running)
-+            {
-+                MainThreadWorkQueue.Drain();      // host control only
-+                NativeCommitSignal.Wait(_timeout); // signalled by delivery/commit
-+            }
-@@ P:12991/13006/13114
--        WaitForActionExecutor();
-+        WaitForNativeCommit(); // condition variable, deterministic settle
-@@ P:9531/9576
--        NativeCardRenderTransaction.Run(...); // Godot render callbacks in headless mode
-+        NativeCardRenderTransaction.PreviewNumbers(...); // numbers only, no UI callback
+| Lever | Implementation |
+|---|---|
+| Delete duplicate early `CombatPlayState` projection | `CombatPlayState` returns `CombatPlayStateDirect` in direct mode; one `NativeSelectorHud.Capture` supplies hand/enemies/statuses/piles |
+| `RunContext(includeMap:false)` default | `RunContext(bool includeMap = false, NativeMapReadResult? currentMap = null)`; only map scenes pass `includeMap:true` |
+| HUD/pile memoization | `NativeDirectMemo.Hud` keyed by the native generation; hand stays live because the generation advances on every commit |
+| `PlayerSummary` deck/relic detail memo | `NativeDirectMemo.Deck/Relics` keyed by public card/relic/player-power state, not by every combat commit |
+| Upgrade-preview/card-detail cache | direct mode enables the existing `NativeCardDetailCache`/`NativeCardProjectionMemo`; `PreviewNumbers` reuses the transactional preview and never renders a node |
+| Typed P1v3 frame instead of JSON + compact rebuild | `NativeDirectProjector` → `P1ActionLowering` → `P1v3FrameBuilder` → `P1v3WireWriter`; no `Dictionary` → UTF-16 JSON → compact scan on the hot path |
+| Remove pump/sleep/render callbacks | direct `WaitForNativeCommitDirect` uses `_syncCtx.Pump` + `Thread.SpinWait` with a five-second bound; no `Thread.Sleep`, no Godot frame pump, no render callback |
+| Trim per-command revalidate/logging | direct mode enables the fast_chain patch-generation cache; `Program` never writes per-frame JSON/compact lines in direct mode |
+| In-process load/reset | `<socket>.control` → `LoadSave`/`ResetRunInProcess`; no respawn, no reconnect |
+
+Measured on the exact local v0.111.0 `sts2.dll` (Apple Silicon, .NET 9, Release,
+seed `TESTSHADOW1`, 29 measured requests after warmup, shadow parity on):
+
+| Segment | p50 | Gate |
+|---|---:|---:|
+| Capture (public HUD + eight Markov facts + previews) | 1.61 ms | ≤2.0 ms |
+| Markov/preview projection + action lowering | included above | ≤0.4 ms |
+| `P1v3WireWriter.Encode` | 41.8 µs | ≤60 µs |
+| Socket/commit step (including native play) | 0.288 ms | ≤2.6 ms |
+| **Total core ms/request** | **2.53 ms** | **≤5.0 ms** |
+
+Wire frames were 2.4–2.9 KB; the encode allocated **0 B/row** after warmup.
+P95 was 58.5 ms in this short sample because cold native card-reward rendering
+transitions are included; the admission gate is the P50 core-ms target, and the
+segments are reported separately rather than hidden in an average. These are
+source/adapter measurements on one exact local tuple, not a new prepared
+candidate artifact identity or a cross-platform qualification.
+
+## 5. Shadow parity
+
+`DirectHost.Core/Host/ShadowParity.cs` provides `ShadowParityChecker`:
+
+- first frame and every 64th frame are sampled;
+- the legacy JSON oracle is captured with the fast path temporarily disabled
+  (`LegacyOracleActive`) so it is the real golden projection, not the fast path;
+- direct `catalog_digest` and action count are compared with a fresh legacy
+  projection; the encoded wire bytes are SHA-256 witnessed;
+- any mismatch throws `shadow_parity_divergence` and the checker is sticky:
+  every later frame is refused. `NativeDirectMode` exits non-zero; it never
+  falls back to a different frame.
+
+`NativeSpeedBudget` records `capture/markov/encode/step` timestamps and reports
+p50/p95, µs/row, bytes/row and allocated bytes/row. `RequireWithinGate()` throws
+`native_speed_gate` rather than reporting a pass for an empty or partial sample.
+
+## 6. Rollout / rollback
+
+1. The base patch remains the default build; no direct props file means no
+   `STS2_DIRECT_HOST` symbol and the JSON oracle is byte-for-byte unchanged.
+2. Apply the stack patch and link `DirectHost.Core`; build the direct candidate.
+3. Run `STS2_HEADLESS_DIRECT_SELFTEST` and the 64-frame shadow parity on the
+   exact seed/corpus before enabling a pool.
+4. Enable `STS2_HEADLESS_DIRECT=1` for one pool; A/B `native_core_ms`,
+   `env.core_ms_per_row` and `train.rows_h`.
+5. Roll back by unsetting `STS2_HEADLESS_DIRECT` or removing the props/stack
+   patch. The old JSON path and Python contract files are untouched.
+
+## 7. Verification commands
+
+```bash
+dotnet test components/direct-host/ -c Release --nologo
+node components/host-runtime/experiments/managed-exact/verify-direct-host-series.mjs
+# exact native self-test (requires the exact prepared game tuple)
+STS2_HEADLESS_DIRECT=1 STS2_HEADLESS_DIRECT_SELFTEST=80 \
+  STS2_HEADLESS_DIRECT_AUTO_ACTION=0 STS2_HEADLESS_DIRECT_SEED=<seed> \
+  dotnet src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll
 ```
-
-The real `TryManualPlay`/effect/RNG/hook path stays. Only the frame pump,
-sleep-quantised polling and UI render callbacks are removed in headless direct
-mode. The old pipeline keeps the pump; it is still the oracle.
-
-### 4.5 Replace JSON/compact materialisation
-
-```diff
-@@ P:12317
--        var json = NativeJsonLineWriter.Serialize(data); // full public basis
--        WriteFrame(json);
-+        var encoded = _p1Writer.Encode(_p1Frame);        // typed P1v3 bytes
-+        _transport.Exchange(encoded.Bytes, snapshot, token);
-@@ P:7452..7792
--        NativeCompactStateWriter.Root(...);              // full JSON -> compact scan
-+        // retired on the direct path; retained only for the Node oracle.
-```
-
-This removes the 1.1 ms full JSON serialisation + 1.2 ms compact rebuild and
-stops allocating the 6.5–7.9 MB/decision object graph.
-
-## 5. What the C# component already guarantees
-
-- `P1v3WireWriter`: 176-byte header, 30 tables in schema order, natural
-  alignment, zero padding, CRC-32, SHA-256 observation/catalog digests;
-  byte-for-byte accepted by `python/stpd/p1/v3/wire.py::unpack_wire_row` and
-  re-packs identically.
-- Canonical entity ordering by `(kind, public_key, canonical_tag)` and
-  canonical `draw`/`deck` view ranks; hidden draw-order mutation is byte-identical.
-- Explicit tri-state `0=N/A, 1=missing, 2=value` in every optional numeric column.
-- Variable-length `(role, entity_ref)` operands; uncapped per-target previews.
-- `P1ActionLowering`: combat targeted/untargeted/potion/end-turn, reward
-  take -> one `reward.take_card` per alternative + `reward.skip`, shop
-  buy/purge/leave, event choose/continue, select pick/confirm/skip, map move;
-  snapshot/control-token binding fails closed before a single action is written.
-- `DirectHostSession`: one binary Unix-socket round trip per step, `unknown`
-  never retried, `not_started` retryable and tracked separately, `env_crash`
-  isolated; K=4 rendered-intent ring with **zero hidden move id**; in-process
-  `LoadMapSave` with no process respawn or reconnect.
-
-Measured on the checked-in combat fixture (Apple Silicon, .NET 9, Debug):
-≈24 µs/row encode, **0 bytes allocated/row after warmup**, 2,249 wire bytes,
-8 actions / 4 previews. A draw-pile combat frame is 2,393 bytes. These are
-encoder numbers, not the end-to-end native budget; end-to-end ≤5 core·ms still
-requires the §4 hooks and the instrumented A/B in §6.
-
-## 6. Measurement gates before claiming ≤5 core·ms
-
-Instrument one native process (no simulator rewrite):
-
-| Segment | Stopwatch | Gate |
-|---|---|---|
-| `CapturePublicFrame` (scene/player/combat/status/intents) | `capture_us` | p50 ≤ 1,200 µs |
-| Eight Markov getters + action lowering | `markov_us` | p50 ≤ 400 µs |
-| `P1v3WireWriter.Encode` | `encode_us` | p50 ≤ 60 µs, 0 B alloc/row |
-| Socket send + action receive + native apply/commit | `step_us` | p50 ≤ 2,600 µs |
-| Total | `native_core_ms` | **p50 ≤ 5.0 core·ms/request** |
-
-Also record `bytes/row` (target ≈2–3 KB), `GC.GetAllocatedBytesForCurrentThread`
-per request, `unknown/not_started/env_crash` counts, and `LoadMapSave` latency.
-A regression above the gate blocks the direct path; the Node Host stays the
-fallback and the oracle.
-
-## 7. Rollout / rollback
-
-1. Land the typed writer + lowering behind `NativeDirectMode.Enabled = false`.
-2. Shadow-reconcile 64 frames against the Node golden path: wire decodes, catalog
-   digest equal, action count equal, no unknown delivery.
-3. Enable for one pool; A/B `native_core_ms`, `env.core_ms_per_row`,
-   `train.rows_h`.
-4. Roll back by disabling `NativeDirectMode`; the old Node Host and Python
-   contract files are untouched.

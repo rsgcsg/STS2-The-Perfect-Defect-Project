@@ -11,7 +11,7 @@ components/direct-host/
   DirectHost.Fixtures/   deterministic public frames used by C# and Python tests
   DirectHost.ParityTool/ EmitParityFixture CLI (manifest + raw .bin per scenario)
   DirectHost.Tests/      xUnit: allocation, byte invariants, lowering, Unix socket
-  NativeSpeedAndMarkovSpec.md  patch-ready Sts2Headless blueprint for ≤5 core·ms
+  NativeSpeedAndMarkovSpec.md  current Sts2Headless bridge + ≤5 core·ms contract
 ```
 
 ## Build and test
@@ -23,7 +23,7 @@ PYTHONPATH=python:python/tests:tools/friday/fastchain \
   python/.venv/bin/python -m pytest -q python/tests/test_p1_v3_csharp_parity.py
 ```
 
-The checked-in suites are 29 xUnit tests and 7 pytest tests. The Python test
+The checked-in suites are 57 xUnit tests and 7 pytest tests. The Python test
 builds `DirectHost.ParityTool`, decodes every C# row with
 `stpd.p1.v3.wire.unpack_wire_row`, asserts `pack_wire_row(row) == csharp_bytes`,
 feeds the raw bytes into `wire_rows_to_gpu_batch` and runs an MFast-256 forward.
@@ -34,6 +34,16 @@ Emit fixtures by hand:
 dotnet run --project components/direct-host/DirectHost.ParityTool -- \
   --output /tmp/direct-host-parity
 ```
+
+## Wave 4A native seam
+
+`NativeSpeedAndMarkovSpec.md` now describes the implemented contract:
+`CommitAction(LoweredActionBinding)`, frozen `DefVocab.VersionToken`, the eight
+Markov exports, the 64-frame `ShadowParityChecker` and `NativeSpeedBudget`.
+The real `Sts2Headless` adapter is delivered as the opt-in stack patch
+`components/host-runtime/experiments/managed-exact/patches/sts2-cli-rl6-direct-host-v1.patch`;
+`dotnet test` covers shadow parity, the speed report (µs/row and 0 B/row wire
+write), patch integrity and the fairness static guards.
 
 ## Invariants owned here
 
@@ -57,6 +67,12 @@ dotnet run --project components/direct-host/DirectHost.ParityTool -- \
   isolates the session. The K=4 rendered-intent ring has no hidden move id.
 - **In-process save load.** `DirectHostSession.LoadMapSave` calls the bridge
   hook only; no process respawn and no socket reconnect.
+- **Shadow parity.** `ShadowParityChecker` samples the first and every 64th
+  frame, compares catalog digest and action count with the legacy JSON oracle,
+  and is sticky fail-closed after any divergence.
+- **Speed evidence.** `NativeSpeedBudget` reports `capture/markov/encode/step`
+  p50/p95, `µs/row`, `bytes/row` and `allocated bytes/row`; an empty or
+  partially measured run is not reported as a pass.
 
 ## Zero-allocation scope
 

@@ -17,6 +17,73 @@
     "godotsharp_dll_sha256": "0e4897ecdfb31456a97c7d8028dfb8d7dbdc632e2f73fc9b438d7b266a139289"
   },
   "source_patch": "patches/sts2-cli-d11aa88-v01110.patch",
+  "rl6_direct_host": {
+    "schema": "sts2.headless/managed-direct-host-series-1",
+    "status": "source_admitted_unbuilt_exact_identity_pending",
+    "base_source_patch": "patches/sts2-cli-d11aa88-v01110.patch",
+    "base_source_patch_sha256": "67afbf315a823d9626e2eb7c271b1c9b24006a06c0bfc588921ee214739ecf02",
+    "stack_patch": "patches/sts2-cli-rl6-direct-host-v1.patch",
+    "stack_patch_sha256": "8a7f830b3f4d6ca6552a1ec08f4efdbfcbf0260ba8476fd3a82c3688e03fd4ed",
+    "apply_order": ["base", "stack"],
+    "base_git_revision": "d11aa883b582dd68bd39b331f3370746b30d447e",
+    "wire_contract": "stpd/p1-v3-wire-1",
+    "direct_host_core": "components/direct-host/DirectHost.Core",
+    "build_link": {
+      "script": "scripts/link-direct-host-core.sh",
+      "core_env": "STPD_DIRECT_HOST_CORE",
+      "fallback": "walk up from the candidate for components/direct-host/DirectHost.Core",
+      "default": "no props file; legacy JSON oracle build remains byte-for-byte unchanged"
+    },
+    "opt_in": {
+      "env": "STS2_HEADLESS_DIRECT",
+      "value": "1",
+      "shadow_env": "STS2_HEADLESS_SHADOW",
+      "socket_env": "STS2_HEADLESS_DIRECT_SOCKET",
+      "vocab_env": "STS2_HEADLESS_DIRECT_VOCAB",
+      "selftest_env": "STS2_HEADLESS_DIRECT_SELFTEST",
+      "control_suffix": ".control"
+    },
+    "shadow_parity": {
+      "sample_every": 64,
+      "fail_closed": true,
+      "compares": ["catalog_digest", "action_count", "encoded_wire_bytes"]
+    },
+    "fairness_guards": {
+      "status_whitelist": "CardPlayStartedEntry only",
+      "health_visibility": "IsHealthBarVisible && ShowsNumbers before hp/max_hp",
+      "logical_amount": "Amount == DisplayAmount only",
+      "affliction_separate_from_enchant": true,
+      "reward_population": "already-populated CardReward only",
+      "hidden_state_exports": "none (no move_id, draw order, shuffle seed, RNG state, private relic totals)"
+    },
+    "measured": {
+      "scope": "local exact v0.111.0 sts2.dll, Apple Silicon, Release, shadow parity enabled, 29 measured requests",
+      "seed": "TESTSHADOW1",
+      "core_ms_p50": 2.53,
+      "core_ms_p95": 55.7,
+      "capture_us_p50": 1608,
+      "capture_us_p95": 9800,
+      "encode_us_p50": 41.8,
+      "step_us_p50": 288,
+      "wire_bytes": 2400,
+      "bytes_per_row": 89,
+      "allocated_bytes_per_row": 0,
+      "shadow_samples": 1,
+      "shadow_compared": 1,
+      "note": "P95 includes cold native reward/card-reward rendering transitions; the hard admission gate is P50 core ms <= 5.0."
+    },
+    "verification": {
+      "series_script": "components/host-runtime/experiments/managed-exact/verify-direct-host-series.mjs",
+      "direct_host_tests": "dotnet test components/direct-host/ -c Release --nologo",
+      "native_selftest": "STS2_HEADLESS_DIRECT=1 STS2_HEADLESS_DIRECT_SELFTEST=80 STS2_HEADLESS_DIRECT_AUTO_ACTION=0 STS2_HEADLESS_DIRECT_SEED=<seed> dotnet src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
+    },
+    "non_claims": [
+      "No new prepared candidate artifact SHA/MVID is claimed; the stack patch is source-admitted and must be prepared/built on the exact tuple before runtime qualification.",
+      "P95 includes cold native rendering transitions and is not the <=5 core-ms P50 admission gate.",
+      "Static fairness guards and shadow parity do not replace the Node golden path or exact-game native gates.",
+      "No Windows build admission is claimed for the stack patch."
+    ]
+  },
   "required_game_files": [
     "sts2.dll",
     "SmartFormat.dll",

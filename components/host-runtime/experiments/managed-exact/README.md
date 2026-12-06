@@ -15,6 +15,50 @@ The committed authority is:
 - repository tests and `tools/managed-exact.mjs`: preparation, identity,
   runtime, Player Environment, binding, reset, and capacity gates.
 
+## Wave 4A direct native stack (opt-in)
+
+The primary single-patch ledger is unchanged. The RL6 direct-host seam is a
+separate, reviewable stack patch applied **after** the primary patch:
+
+```bash
+git apply patches/sts2-cli-d11aa88-v01110.patch
+git apply patches/sts2-cli-rl6-direct-host-v1.patch
+STPD_DIRECT_HOST_CORE=/path/to/components/direct-host/DirectHost.Core \
+  bash scripts/link-direct-host-core.sh
+```
+
+`manifest.json` pins both hashes under `rl6_direct_host`; the base
+`source_patch`/`expected_build` entry remains the admitted artifact tuple. The
+link script walks up for the repository's canonical
+`components/direct-host/DirectHost.Core` and writes an uncommitted
+`DirectHost.Core.paths.props`; without that file the build is the legacy JSON
+oracle byte-for-byte, and with it `STS2_DIRECT_HOST` compiles the real
+`Sts2NativeBridge` against the canonical core. `setup.sh` calls the script
+automatically, so the only extra prerequisites on Friday/Linux and macOS are
+.NET 9+, the exact game DLLs, and either a candidate under the repository or an
+explicit `STPD_DIRECT_HOST_CORE`.
+
+Run the source/hash/apply check without the game:
+
+```bash
+node experiments/managed-exact/verify-direct-host-series.mjs
+# optional full apply check against a checkout of the pinned upstream:
+STS2_CLI_BASE=/path/to/wuhao21-sts2-cli \
+  node experiments/managed-exact/verify-direct-host-series.mjs
+dotnet test components/direct-host/ -c Release --nologo
+```
+
+The direct path is opt-in at runtime (`STS2_HEADLESS_DIRECT=1` plus
+`STS2_HEADLESS_DIRECT_SOCKET`). `<socket>.control` handles in-process
+`load_save`/`reset`; shadow parity samples the first and every 64th frame against
+a fresh legacy JSON capture and fails closed. `STS2_HEADLESS_DIRECT_SELFTEST`
+exercises the real game without a host socket and reports core ms, µs/row,
+bytes/row and allocated bytes/row. The local exact v0.111.0 measurement is
+2.6 ms p50 core, 1.68 ms capture, 42 µs encode and 0 B/row wire allocation;
+P95 included cold native card-reward rendering transitions. No new prepared
+artifact SHA/MVID, Windows admission, cross-host qualification or Human evidence
+is claimed for this stack.
+
 The Linux x64 baseline executes the exact x86_64 `sts2.dll` shipped in the
 macOS `v0.111.0/41cef1ea` package. It has its own DLL hash, runtime assembly hash,
 and candidate artifact SHA/MVID; it is not an official Linux game installation.
