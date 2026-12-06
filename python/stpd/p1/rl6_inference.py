@@ -68,11 +68,13 @@ from stpd.p1.v3.vocab import Vocabulary
 
 from .rl6_forward import BucketSpec, CudaGraphBucketRunner
 from .rl6_model import Rl6GpuBatch, Rl6MFast, Rl6ModelConfig
+from .rl6_sidecar import RL6_SIDECAR_SCHEMA
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_VOCABULARY_PATH = (
     REPO_ROOT / "components" / "direct-host" / "fixtures" / "p1v3_vocab_v1.json")
-ROLLOUT_SCHEMA = "stpd/p1-rl6-rollout-1"
+# Backwards-compatible public name; the canonical value lives in one module.
+ROLLOUT_SCHEMA = RL6_SIDECAR_SCHEMA
 LOGPROB_TOLERANCE = 1e-4
 DEFAULT_MAX_BATCH_ROWS = 256
 DEFAULT_MAX_WAIT_MS = 2.0
@@ -119,6 +121,9 @@ class _PendingRow:
     control_token: int
     episode_id: str
     step_index: int
+    terminal: bool
+    reward: float
+    outcome_class: int | None
     future: Future[Rl6Decision]
 
 
@@ -388,6 +393,109 @@ class Rl6InferenceRuntime:
                 "parity": parity,
                 "graph_captures": runner.captures}
 
+    # -- published checkpoint hot reload --------------------------------
+    def _checkpoint_contract(self) -> Any:
+        """The exact contract a published RL6 checkpoint must satisfy."""
+        from stpd.rl.rl6_checkpoint import Rl6Contract, arch_for_config
+
+        return Rl6Contract(
+            model_arch=arch_for_config(self.config),
+            schema_hash_u64=schema.SCHEMA_HASH_U64,
+            encoder_sha_u64=self.encoder_sha_u64,
+            vocab_digest=self.vocabulary.digest)
+
+    def reload_from_checkpoint(self, checkpoint_path: str | os.PathLike[str], *,
+                               use_ema: bool = False) -> dict[str, Any]:
+        """Atomically hot-load one checkpoint, refusing any contract mismatch.
+
+        The checkpoint's ``model_arch`` / ``schema_hash_u64`` / ``encoder_sha_u64``
+        / ``vocab_digest`` are verified against this runtime *before* the version
+        comparison, so a tampered file never reaches the model.  A version that
+        does not advance the service is an idempotent no-op; a newer version goes
+        through :meth:`reload_weights` and its eager/bucketed parity gate.
+        """
+        if type(use_ema) is not bool:
+            raise ValueError("rl6_use_ema_must_be_boolean")
+        from stpd.rl.rl6_checkpoint import load_checkpoint
+
+        checkpoint = load_checkpoint(checkpoint_path,
+                                     expected=self._checkpoint_contract())
+        if checkpoint.policy_version <= self.policy_version:
+            return {"reloaded": False, "policy_version": self.policy_version}
+        previous = self.policy_version
+        state = checkpoint.ema_state if use_ema else checkpoint.model_state
+        report = self.reload_weights(state, checkpoint.policy_version)
+        parity = report.get("parity")
+        return {"reloaded": True,
+                "policy_version": report["policy_version"],
+                "previous_policy_version": previous,
+                "checkpoint_policy_version": checkpoint.policy_version,
+                "max_abs_logp_delta": (None if parity is None
+                                       else parity["max_abs_logp_delta"]),
+                "parity": parity,
+                "graph_captures": report.get("graph_captures", 0),
+                "checkpoint": os.fspath(checkpoint_path),
+                "use_ema": use_ema}
+
+    def reload_from_published(self, publish_dir: str | os.PathLike[str], *,
+                              use_ema: bool = False) -> dict[str, Any]:
+        """Poll one :class:`Rl6WeightPublisher` root and hot-load a newer version.
+
+        The cheap pointer read runs on every poll; the checkpoint payload is
+        decoded only when ``latest.json`` advances.  A missing publication is a
+        clean no-op so a service may start before the learner's first publish.
+        Any contract/tamper/parity failure propagates and leaves the serving
+        model untouched.
+        """
+        if type(use_ema) is not bool:
+            raise ValueError("rl6_use_ema_must_be_boolean")
+        from stpd.rl.rl6_checkpoint import (
+            Rl6CheckpointError,
+            Rl6WeightPublisher,
+        )
+
+        publisher = Rl6WeightPublisher(publish_dir)
+        latest = publisher.latest(verify=False)
+        if latest is None:
+            return {"reloaded": False, "policy_version": self.policy_version}
+        version = latest.get("policy_version")
+        if type(version) is not int or version < 0:
+            raise Rl6CheckpointError("rl6_invalid_policy_version", repr(version))
+        if version <= self.policy_version:
+            return {"reloaded": False, "policy_version": self.policy_version}
+        # The pointer is not trusted merely because its version advanced:
+        # re-verify the payload digest and the record's contract identity.
+        latest = publisher.latest()
+        if latest is None:
+            return {"reloaded": False, "policy_version": self.policy_version}
+        expected = self._checkpoint_contract()
+        if latest.get("model_arch") != expected.model_arch:
+            raise Rl6CheckpointError(
+                "rl6_checkpoint_model_arch_mismatch",
+                f"{latest.get('model_arch')!r} != {expected.model_arch!r}")
+        if latest.get("schema_hash_u64") != expected.schema_hash_u64:
+            raise Rl6CheckpointError(
+                "rl6_checkpoint_schema_hash_mismatch",
+                f"{latest.get('schema_hash_u64')!r} != {expected.schema_hash_u64}")
+        if latest.get("encoder_sha_u64") != expected.encoder_sha_u64:
+            raise Rl6CheckpointError(
+                "rl6_checkpoint_encoder_sha_mismatch",
+                f"{latest.get('encoder_sha_u64')!r} != {expected.encoder_sha_u64}")
+        if latest.get("vocab_digest") != expected.vocab_digest:
+            raise Rl6CheckpointError(
+                "rl6_checkpoint_vocab_digest_mismatch",
+                f"{latest.get('vocab_digest')!r} != {expected.vocab_digest}")
+        report = self.reload_from_checkpoint(
+            publisher.root / str(latest["checkpoint"]), use_ema=use_ema)
+        if report.get("checkpoint_policy_version") != version:
+            raise Rl6CheckpointError(
+                "rl6_latest_version_mismatch",
+                f"latest.json says {version}, checkpoint says "
+                f"{report.get('checkpoint_policy_version')}")
+        report["publish_dir"] = os.fspath(publish_dir)
+        return report
+
+
     # -- submission ------------------------------------------------------
     def _validate_frame_header(self, frame: bytes) -> tuple[Any, ...]:
         if not isinstance(frame, (bytes, bytearray, memoryview)):
@@ -438,9 +546,17 @@ class Rl6InferenceRuntime:
 
     def submit(self, frame: bytes | bytearray | memoryview, *, snapshot_id: int = 0,
                control_token: int = 0, episode_id: str | None = None,
-               step_index: int | None = None,
+               step_index: int | None = None, terminal: bool = False,
+               reward: float = 0.0, outcome_class: int | None = None,
                timeout_s: float | None = None) -> Future[Rl6Decision]:
-        """Queue one frame and return a future resolved by the batch worker."""
+        """Queue one frame and return a future resolved by the batch worker.
+
+        ``terminal=False`` / ``reward=0.0`` are the live default: a served
+        action is an intermediate step until an episode closer says otherwise.
+        A terminal row must name its explicit 53-class ``outcome_class``; a
+        non-terminal row may omit it and receives the first class legal at the
+        decoded public progress.
+        """
         if self._stopping.is_set() or self._closed:
             raise Rl6InferenceError("runtime_stopped", "runtime is closed", fatal=True)
         try:
@@ -454,6 +570,18 @@ class Rl6InferenceRuntime:
             raise Rl6InferenceError("control_token", "control token must be a uint64")
         if step_index is not None and (type(step_index) is not int or step_index < 0):
             raise Rl6InferenceError("step_index", "step index must be non-negative")
+        if type(terminal) is not bool:
+            raise Rl6InferenceError("terminal", "terminal must be a boolean")
+        if type(reward) not in (int, float) or not math.isfinite(float(reward)):
+            raise Rl6InferenceError("reward", "reward must be finite")
+        if outcome_class is not None and (type(outcome_class) is not int
+                                          or outcome_class < 0):
+            raise Rl6InferenceError(
+                "outcome_class", "outcome class must be a non-negative integer")
+        if terminal and outcome_class is None:
+            raise Rl6InferenceError(
+                "terminal_outcome_class",
+                "a terminal row must name its explicit outcome class")
         if episode_id is None:
             # DHR1 carries no game id.  The control token is the stable lease
             # label available on this wire; snapshot ids advance every step.
@@ -466,7 +594,8 @@ class Rl6InferenceRuntime:
             step = 0 if step_index is None else step_index
         raw = bytes(frame)
         future: Future[Rl6Decision] = Future()
-        item = _PendingRow(raw, snapshot_id, control_token, episode, step, future)
+        item = _PendingRow(raw, snapshot_id, control_token, episode, step,
+                           terminal, float(reward), outcome_class, future)
         wait_s = self.request_timeout_s if timeout_s is None else float(timeout_s)
         started = time.perf_counter()
         try:
@@ -486,11 +615,14 @@ class Rl6InferenceRuntime:
     def process(self, frame: bytes | bytearray | memoryview, *,
                 snapshot_id: int = 0, control_token: int = 0,
                 episode_id: str | None = None, step_index: int | None = None,
+                terminal: bool = False, reward: float = 0.0,
+                outcome_class: int | None = None,
                 timeout_s: float | None = None) -> Rl6Decision:
         """Blocking convenience wrapper around :meth:`submit`."""
         future = self.submit(frame, snapshot_id=snapshot_id, control_token=control_token,
                              episode_id=episode_id, step_index=step_index,
-                             timeout_s=timeout_s)
+                             terminal=terminal, reward=reward,
+                             outcome_class=outcome_class, timeout_s=timeout_s)
         try:
             return future.result(timeout=self.request_timeout_s if timeout_s is None
                                  else timeout_s)
@@ -653,20 +785,71 @@ class Rl6InferenceRuntime:
         hp = output.hp.detach().float().cpu()
         valid = batch.action_valid
         choices = self._choose(scores, valid, version)
+        # The forward already masks classes that the decoded public progress
+        # cannot reach with ``-inf``; softmax therefore yields exact zeros there.
+        outcome_probs = F.softmax(outcome, dim=-1)
+        # Imported lazily so the p1 serving path does not pull the research
+        # package at module import; the table is still the one frozen RL6 owner.
+        from stpd.rl.rl6_heads import outcome_reward_table
+
+        reward_table = outcome_reward_table(dtype=torch.float64)
+        # Receipt ids are allocated before the page so the sidecar row and the
+        # DHR1 response describe the same delivered action.
+        receipt_ids = self._next_receipts(len(decoded))
         drafts: list[dict[str, Any]] = []
         for index, ((item, row), (action, logp)) in enumerate(
                 zip(decoded, choices, strict=True)):
+            ascension = (int(batch.ascension[index])
+                         if batch.ascension is not None else 0)
+            legal = torch.isfinite(outcome[index])
+            if item.outcome_class is None:
+                if item.terminal:
+                    raise Rl6InferenceError(
+                        "terminal_outcome_class",
+                        "a terminal row must name its explicit outcome class")
+                outcome_class = int(legal.to(torch.int8).argmax())
+            else:
+                outcome_class = item.outcome_class
+                if outcome_class >= legal.shape[0] or not bool(legal[outcome_class]):
+                    raise Rl6InferenceError(
+                        "outcome_class_illegal",
+                        f"class {outcome_class} is not legal at ascension {ascension}")
+            probability_row = outcome_probs[index]
+            value = float(probability_row.double() @ reward_table[ascension])
+            probabilities = [float(value) for value in probability_row]
+            hp_target = float(hp[index])
+            combat = (int(row.scene.count) > 0
+                      and int(row.scene.family[0]) == int(schema.SceneFamily.COMBAT))
             drafts.append({
+                # Canonical 4C aliases.
+                "action": action,
+                "old_logp": logp,
+                "step": item.step_index,
+                "trajectory_id": item.episode_id,
+                "outcome_probs": probabilities,
+                "value": value,
+                "combat": combat,
+                "ascension": ascension,
+                "terminal": item.terminal,
+                "reward": item.reward,
+                "outcome_class": outcome_class,
+                "hp_target": hp_target,
+                # Live TD segments bootstrap from their own current outcome
+                # distribution; a terminal row has no successor boundary.
+                "boundary_probs": None if item.terminal else list(probabilities),
+                # Existing 4B fields stay present for operators and tests.
                 "action_index": action,
                 "behavior_logp": logp,
                 "value_logits": [None if not math.isfinite(float(value)) else float(value)
                                  for value in outcome[index]],
-                "hp": float(hp[index]),
+                "hp": hp_target,
                 "policy_version": version,
                 "snapshot_id": item.snapshot_id,
                 "control_token": item.control_token,
                 "episode_id": item.episode_id,
                 "step_index": item.step_index,
+                "receipt_id": receipt_ids[index],
+                "row_index": index,
                 "catalog_len": int(row.actions.count),
                 "frame_sha256": hashlib.sha256(item.frame).hexdigest(),
             })
@@ -675,7 +858,6 @@ class Rl6InferenceRuntime:
             self._stats["rows_forwarded"] += len(decoded)
             self._stats["forward_ms"] += forward_ms
         emission = self._emit_page([item.frame for item, _ in decoded], drafts, version)
-        receipt_ids = self._next_receipts(len(decoded))
         for index, ((item, _row), draft) in enumerate(zip(decoded, drafts, strict=True)):
             decision = Rl6Decision(
                 action_index=draft["action_index"],
@@ -777,6 +959,9 @@ class Rl6InferenceRuntime:
                 "page_id": page_id,
                 "page_file": page_path.name,
                 "page_sha256": page.page_sha256.hex(),
+                "vocab_digest": self.vocabulary.digest,
+                "schema_hash_u64": schema.SCHEMA_HASH_U64,
+                "encoder_sha_u64": self.encoder_sha_u64,
                 "row_count": len(frames),
                 "policy_version": policy_version,
                 "temperature": self.temperature,

@@ -19,6 +19,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import pickle
 import queue
@@ -353,6 +354,10 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-cuda-graph", action="store_true")
+    parser.add_argument("--publish-dir", default=None,
+                        help="optional Rl6WeightPublisher root; GPU 0 polls latest.json")
+    parser.add_argument("--poll-interval-s", type=float, default=2.0,
+                        help="seconds between published-weight polls (default: 2)")
     parser.add_argument("--report", default=None,
                         help="optional path for the JSON close-out report")
     return parser
@@ -364,10 +369,42 @@ def _load_rl6_state(path: str | None) -> Any:
     return torch.load(path, map_location="cpu", weights_only=True)
 
 
+def _poll_rl6_publications(runtime: Any, publish_dir: str, *,
+                           interval_s: float, stop: threading.Event,
+                           report: dict[str, Any]) -> None:
+    """Poll one publisher and hot-reload newer checkpoints without stopping serving.
+
+    A failed poll is recorded and retried on the next interval; the runtime's
+    own reload path is atomic and has already left the old model serving.  Only
+    a successful newer load advances ``policy_version``.
+    """
+    while not stop.is_set():
+        report["polls"] = int(report.get("polls", 0)) + 1
+        try:
+            outcome = runtime.reload_from_published(publish_dir)
+        except Exception as error:  # noqa: BLE001 - a bad publication must not kill serving
+            report["last_error"] = f"{type(error).__name__}:{str(error)[:512]}"
+            report["consecutive_errors"] = int(report.get("consecutive_errors", 0)) + 1
+        else:
+            report["last_error"] = None
+            report["consecutive_errors"] = 0
+            report["policy_version"] = int(outcome["policy_version"])
+            if outcome.get("reloaded"):
+                report["reloads"] = int(report.get("reloads", 0)) + 1
+                report["last_reload"] = outcome
+        if stop.wait(interval_s):
+            break
+
+
 def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     """Run an RL6 runtime on a ``DHR1`` Unix socket until SIGTERM/SIGINT."""
     from .rl6_inference import Rl6InferenceRuntime
     from .v3.transport import Dhr1UnixServer
+
+    publish_dir = getattr(arguments, "publish_dir", None)
+    interval_s = float(getattr(arguments, "poll_interval_s", 2.0))
+    if not math.isfinite(interval_s) or interval_s <= 0:
+        raise ValueError("rl6_poll_interval_must_be_positive")
 
     runtime = Rl6InferenceRuntime(
         arguments.model, device=arguments.device,
@@ -382,6 +419,27 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         action_selection="greedy" if arguments.greedy else "sample",
         temperature=arguments.temperature, seed=arguments.seed,
         max_frame_bytes=arguments.max_frame_bytes)
+    poll_stop = threading.Event()
+    poll_report: dict[str, Any] = {
+        "enabled": publish_dir is not None,
+        "publish_dir": (None if publish_dir is None
+                        else os.fspath(publish_dir)),
+        "interval_s": interval_s,
+        "polls": 0,
+        "reloads": 0,
+        "consecutive_errors": 0,
+        "policy_version": runtime.policy_version,
+        "last_error": None,
+    }
+    poll_thread: threading.Thread | None = None
+    if publish_dir is not None:
+        poll_thread = threading.Thread(
+            target=_poll_rl6_publications,
+            args=(runtime, publish_dir),
+            kwargs={"interval_s": interval_s, "stop": poll_stop,
+                    "report": poll_report},
+            daemon=True, name="rl6-publication-poll")
+        poll_thread.start()
     stopping = threading.Event()
     for name in (signal.SIGTERM, signal.SIGINT):
         with contextlib.suppress(ValueError):
@@ -403,9 +461,13 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     try:
         server_report = asyncio.run(run())
     finally:
+        poll_stop.set()
+        if poll_thread is not None:
+            poll_thread.join(timeout=60.0)
         runtime_report = runtime.close()
     return {"schema": "stpd/p1-rl6-dhr1-service-1", "role": "rl6_dhr1_inference_service",
-            "server": server_report, "runtime": runtime_report}
+            "server": server_report, "runtime": runtime_report,
+            "publication": poll_report}
 
 
 def main_rl6_dhr1(argv: list[str] | None = None) -> dict[str, Any]:

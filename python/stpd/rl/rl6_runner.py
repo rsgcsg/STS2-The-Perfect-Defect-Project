@@ -43,6 +43,7 @@ import copy
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,11 @@ from torch.nn.parallel import DistributedDataParallel
 
 from stpd.p1.rl6_forward import BucketSpec
 from stpd.p1.rl6_model import Rl6GpuBatch, Rl6MFast, Rl6ModelConfig, analytical_parameter_count
+from stpd.p1.rl6_sidecar import (
+    RL6_LEGACY_SIDECAR_SCHEMAS,
+    RL6_SIDECAR_SCHEMA,
+    RL6_SIDECAR_SCHEMAS,
+)
 from stpd.p1.v3 import schema
 from stpd.p1.v3.batch import (
     ColumnarWirePage,
@@ -88,8 +94,8 @@ from stpd.rl.rl6_trainer import (
 )
 
 RL6_RUN_SCHEMA = "stpd/rl6-live-run-1"
-RL6_SIDECAR_SCHEMA = "stpd/rl6-rollout-sidecar-1"
 RL6_FIXTURE_SCHEMA = "stpd/rl6-fixture-run-1"
+_HEX_DIGEST = re.compile(r"[0-9a-fA-F]{64}")
 
 # `MFast-256`: 1.437 GFLOP/row forward and 4.311 fwd+bwd, `MFast-192`: 0.832 /
 # 2.496, both at the canonical 128-scene / 64-action bucket.  The benchmark
@@ -258,9 +264,10 @@ class Rl6RolloutRow:
         natural_problem = pick("natural_problem", "problem_slice")
         row = cls(
             trajectory_id=cast(str, pick("trajectory_id", "episode_id", "trajectory")),
-            step=_integer(pick("step", "index"), "step", low=0),
-            action=_integer(pick("action"), "action", low=0),
-            old_logp=_finite(pick("old_logp", "policy_log_prob"), "old_logp"),
+            step=_integer(pick("step", "step_index", "index"), "step", low=0),
+            action=_integer(pick("action", "action_index"), "action", low=0),
+            old_logp=_finite(pick("old_logp", "behavior_logp", "policy_log_prob"),
+                             "old_logp"),
             reward=_finite(pick("reward", "rewards", default=0.0), "reward"),
             value=_finite(pick("value", "values", default=0.0), "value"),
             terminal=terminal,
@@ -293,28 +300,42 @@ class Rl6RolloutSidecar:
     vocab_digest: str
     policy_version: int
     rows: list[Rl6RolloutRow]
+    schema_hash_u64: int = schema.SCHEMA_HASH_U64
+    encoder_sha_u64: int = schema.ENCODER_SHA_U64
 
     @classmethod
     def from_json(cls, value: Any) -> Rl6RolloutSidecar:
-        if not isinstance(value, dict) or value.get("schema") != RL6_SIDECAR_SCHEMA:
+        if not isinstance(value, dict) or value.get("schema") not in RL6_SIDECAR_SCHEMAS:
             raise Rl6RunnerError("rl6_unsupported_sidecar_schema")
         page_id = value.get("page_id")
         digest = value.get("page_sha256")
         vocab = value.get("vocab_digest")
         if not isinstance(page_id, str) or not page_id:
             raise Rl6RunnerError("rl6_invalid_sidecar_page_id")
-        if not isinstance(digest, str) or len(digest) != 64:
+        if not isinstance(digest, str) or not _HEX_DIGEST.fullmatch(digest):
             raise Rl6RunnerError("rl6_invalid_sidecar_page_digest")
-        if not isinstance(vocab, str) or len(vocab) != 64:
+        if not isinstance(vocab, str) or not _HEX_DIGEST.fullmatch(vocab):
             raise Rl6RunnerError("rl6_invalid_sidecar_vocab_digest")
+        schema_hash = value.get("schema_hash_u64", schema.SCHEMA_HASH_U64)
+        encoder_sha = value.get("encoder_sha_u64", schema.ENCODER_SHA_U64)
+        if type(schema_hash) is not int or not 0 < schema_hash < 1 << 64:
+            raise Rl6RunnerError("rl6_invalid_sidecar_schema_hash")
+        if type(encoder_sha) is not int or not 0 < encoder_sha < 1 << 64:
+            raise Rl6RunnerError("rl6_invalid_sidecar_encoder_sha")
         policy_version = _integer(value.get("policy_version", 0), "policy_version", low=0)
         raw_rows = value.get("rows")
         if not isinstance(raw_rows, list) or not raw_rows:
             raise Rl6RunnerError("rl6_invalid_sidecar_rows")
+        row_count = value.get("row_count")
+        if row_count is not None and (
+                type(row_count) is not int or row_count != len(raw_rows)):
+            raise Rl6RunnerError("rl6_sidecar_row_count_mismatch", repr(row_count))
         rows = [Rl6RolloutRow.from_json(row, default_policy_version=policy_version)
                 for row in raw_rows]
-        sidecar = cls(page_id=page_id, page_sha256=digest.lower(), vocab_digest=vocab,
-                      policy_version=policy_version, rows=rows)
+        sidecar = cls(page_id=page_id, page_sha256=digest.lower(),
+                      vocab_digest=vocab.lower(), policy_version=policy_version,
+                      rows=rows, schema_hash_u64=schema_hash,
+                      encoder_sha_u64=encoder_sha)
         sidecar.validate()
         return sidecar
 
@@ -322,9 +343,12 @@ class Rl6RolloutSidecar:
         grouped: dict[str, list[Rl6RolloutRow]] = {}
         for row in self.rows:
             rows = grouped.setdefault(row.trajectory_id, [])
-            if row.step != len(rows):
-                raise Rl6RunnerError("rl6_non_contiguous_trajectory",
-                                     f"{row.trajectory_id}:{row.step}!={len(rows)}")
+            # A live page may be a contiguous *segment* of a lease: its first
+            # row can start at any step, but the segment itself cannot skip.
+            if rows and row.step != rows[0].step + len(rows):
+                raise Rl6RunnerError(
+                    "rl6_non_contiguous_trajectory",
+                    f"{row.trajectory_id}:{row.step}!={len(rows)}")
             rows.append(row)
         for trajectory, rows in grouped.items():
             terminals = [index for index, row in enumerate(rows) if row.terminal]
@@ -393,7 +417,10 @@ class Rl6RolloutSidecar:
             "page_id": self.page_id,
             "page_sha256": self.page_sha256,
             "vocab_digest": self.vocab_digest,
+            "schema_hash_u64": self.schema_hash_u64,
+            "encoder_sha_u64": self.encoder_sha_u64,
             "policy_version": self.policy_version,
+            "row_count": len(self.rows),
             "rows": [encode_row(row) for row in self.rows],
         }
 
@@ -623,7 +650,8 @@ class Rl6ShardDataset:
                  verify_pages: bool = True) -> None:
         if isinstance(page_paths, (str, os.PathLike)):
             single = Path(page_paths)
-            found = (sorted(single.glob("*.p1v3")) if single.is_dir() else [single])
+            found = (sorted({*single.glob("*.p1v3"), *single.glob("*.p1v3page")})
+                     if single.is_dir() else [single])
             paths = [Path(path) for path in found]
         else:
             paths = [Path(path) for path in page_paths]
@@ -670,13 +698,18 @@ class Rl6ShardDataset:
     def from_directory(cls, root: str | os.PathLike[str], **kwargs: Any
                        ) -> Rl6ShardDataset:
         directory = Path(root)
-        pages = sorted(path for path in directory.glob("*.p1v3") if path.is_file())
+        pages = sorted({*directory.glob("*.p1v3"), *directory.glob("*.p1v3page")})
+        pages = [path for path in pages if path.is_file()]
         if not pages:
             raise Rl6RunnerError("rl6_no_shards", str(directory))
         return cls(pages, **kwargs)
 
     def _admit_page(self, page: ColumnarWirePage, sidecar: Rl6RolloutSidecar, *,
                     verify: bool) -> None:
+        if sidecar.schema_hash_u64 != schema.SCHEMA_HASH_U64:
+            raise Rl6RunnerError("rl6_sidecar_schema_hash_mismatch", page.page_id)
+        if sidecar.encoder_sha_u64 != schema.ENCODER_SHA_U64:
+            raise Rl6RunnerError("rl6_sidecar_encoder_sha_mismatch", page.page_id)
         if page.page_id != sidecar.page_id:
             raise Rl6RunnerError("rl6_sidecar_page_id_mismatch", page.page_id)
         if page.page_sha256.hex() != sidecar.page_sha256:
@@ -2032,7 +2065,9 @@ __all__ = [
     "RL6_CANONICAL_SCENE_LEN",
     "RL6_MODEL_ARCHES",
     "RL6_RUN_SCHEMA",
+    "RL6_LEGACY_SIDECAR_SCHEMAS",
     "RL6_SIDECAR_SCHEMA",
+    "RL6_SIDECAR_SCHEMAS",
     "TEN_GIGABIT_BYTES_PER_S",
     "Rl6AdvantageConfig",
     "Rl6DatasetRow",
