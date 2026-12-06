@@ -72,6 +72,21 @@ GC_AUTOMATIC_FULL_OFF = 1_000_000_000
 VERIFY_THREADS = 4
 DATA_PARALLEL_KEYS = frozenset(("world", "backend", "timeout_seconds"))
 COMPILE_KEYS = frozenset(("cache_dir", "recompile_limit", "warmup", "size_guard"))
+# RL6 (`model_family = "rl6_mfast"`) is trained by `stpd.rl.rl6_runner`'s own
+# DDP loop.  This RL5 SGD child must fail closed on an RL6 init instead of
+# constructing an MStd from an architecture it cannot represent; the opt-in
+# dispatch itself lives in `segment_learner.SegmentLearner`.
+RL6_MODEL_FAMILY = "rl6_mfast"
+
+
+def rl6_dispatch_requested(init: dict[str, Any]) -> bool:
+    """True when an SGD init asks for the RL6 MFast family (never an RL5 default)."""
+    if init.get("rl6_mode") is True or init.get("model_family") == RL6_MODEL_FAMILY:
+        return True
+    spec = init.get("model")
+    return isinstance(spec, dict) and spec.get("family") == RL6_MODEL_FAMILY
+
+
 # Per-process bases from measurement where one exists (margin ~15-25%); override
 # with `dataplane.memory_budget` once a run measures better. The check refuses;
 # it never shrinks a limit.
@@ -407,7 +422,8 @@ def memory_budget(*, options: SgdOptions, device: str, model_bytes: int,
                       "(<= 1/4 of one dataset; prepared_bytes bounds two datasets)"))
     if options.async_snapshot:
         items.append(("sgd", "async_snapshot", 2 * model_bytes, "anonymous",
-                      "derived: at most one in-flight CPU snapshot 1x + encoded file 1x model bytes"))
+                      "derived: at most one in-flight CPU snapshot 1x + encoded file "
+                      "1x model bytes"))
     limit, limit_source = ((options.memory_limit_bytes, "profile_memory_limit_bytes")
                            if options.memory_limit_bytes is not None else _cgroup_limit())
     rows, counted = [], 0
@@ -462,7 +478,9 @@ class _StageConfig:
             "stream_reuse", "lean_tree", "verify_split", "step_probe", "gc_freeze",
             "gc_refreeze_objects", "async_snapshot",
         }
-        if not isinstance(value, dict) or not (set(value) <= allowed and allowed - {"async_snapshot"} <= set(value)):
+        required = allowed - {"async_snapshot"}
+        if not isinstance(value, dict) or not (
+                set(value) <= allowed and required <= set(value)):
             raise _ChildViolation("sgd_stage_options_changed")
         return cls(**value)
 
@@ -1348,6 +1366,8 @@ class _SgdWorker:
         self.torch = torch
         if init.get("schema") != INIT_SCHEMA:
             raise _ChildViolation("sgd_init_schema_changed")
+        if rl6_dispatch_requested(init):
+            raise _ChildViolation("sgd_rl6_mfast_requires_rl6_runner")
         torch.set_num_threads(init["threads"])
         if init["cpus"] is not None:
             if not hasattr(os, "sched_setaffinity"):

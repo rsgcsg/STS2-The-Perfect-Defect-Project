@@ -1,0 +1,98 @@
+# RL6 Friday profile: the 1i+2t (1 inference + 2 training cards) Roofline run.
+#
+# This profile reuses the cluster/ops knobs of rl5-fastchain.toml as its base and
+# adds the RL6-specific recipe under [rl6]; nothing here names a host, an IP, a
+# filesystem path or a credential.  Real site values (partitions, node types,
+# directories) stay in the separate site profile, exactly as for the RL5 chain
+# (see site.example.toml); per-run overrides use `--set name=value`.
+#
+# The hard target is the Roofline gate, not a row count: `target_roofline_pct =
+# 80.0` means the tightest hardware bound (Compute / HBM / 10GbE / Env CPU) must
+# reach 80% on the real cards.  `reference_rows_per_hour = 100_000_000` records
+# the historical 100M successful TD rows/h milestone as a reference baseline
+# only; a run that reaches 100M/h while the tightest bound is below 80% has not
+# finished, and `continue_past_80_if_high_roi = true` says Friday keeps pushing
+# while the next bottleneck still has high-ROI headroom.
+#
+# Two clean training entry points share this profile:
+#   1. white-paper from scratch: fresh MFast-256 / MFast-192 + the 53-class head;
+#   2. 5M-row short policy distillation: `rl6_distill_step` from teacher policy
+#      logits/actions, then a seamless handoff into the same E2-PPO loop.
+# Switch with `--set rl6.entry=distill_5m` (or the runner's --mode distill).
+schema = "spireagent/friday-fastchain-profile-1"
+base = "rl5-fastchain.toml"
+
+[knobs]
+# The RL6 score head is always strict FP32 (learner, EMA and inference service
+# read the same logits); the base leaves the #632 lever off.
+score_head_fp32 = { value = true, default = false, why = "RL6's frozen contract scores every action in strict FP32 (no BF16 common-offset rounding between learner, EMA and the inference service)", measured = "RL6 Wave 4C unit tests; not yet run on an A100 with this profile" }
+# RL6 publishes versioned checkpoints through the atomic publisher; the SGD
+# rank-0 snapshot must not stall the two-card step while weights are written.
+sgd_async_snapshot = { value = true, default = false, why = "RL6 snapshot_ms is measured in the step breakdown; the rank-0 snapshot write must not block the DDP gradient wait", measured = "RL5 local CPU/gloo tests (#525); pending Friday A/B" }
+
+[rl6]
+schema = "spireagent/friday-fastchain-rl6-profile-1"
+mode = "rl6_mfast"
+model_family = "rl6_mfast"
+layout = "1i+2t"
+inference_cards = 1
+training_cards = 2
+
+# --- the two A0 -> A10 race candidates -------------------------------------
+primary_model = "mfast_256"
+fallback_model = "mfast_192"
+
+# --- dense packed training --------------------------------------------------
+batch_rows = 16384
+microbatch_rows = 256
+dataset_steps = [8192, 16384, 32768]
+gradient_accumulation = true
+packed_microbatches = true
+strict_fp32_score_head = true
+
+# --- E2 on-policy PPO (Class-E2) -------------------------------------------
+entropy_normalization = "ln_k"
+entropy_coef = 0.01
+noncombat_log_barrier = 0.005
+clip = 0.20
+advantage_norm = "by_combat"
+combat_end_kappa = 0.5
+gae_lambda = 0.99
+ema_kl = 0.0
+learning_rate = 3.0e-4
+head_lr = 1.0e-3
+head_lr_decoupled = true
+cooling = "v2.1"
+outcome_classes = 53
+ascensions = "A0-A10"
+soft_td = true
+discrete_lambda_targets = true
+
+# --- B2 natural-problem replay weighting -----------------------------------
+replay_problem_weight = 2.0
+
+# --- entry point 1: white-paper from scratch -------------------------------
+white_paper_from_scratch = true
+
+# --- entry point 2: 5M-row short policy distillation warm-start ------------
+distillation_enabled = true
+distill_entry = "rl6_distill_step"
+distill_rows = 5_000_000
+distill_temperature = 3.0
+distill_decay_steps = 1000
+distill_handoff = "e2_ppo"
+
+# --- Friday hard target, reference baseline and Roofline constants ---------
+target_roofline_pct = 80.0
+reference_rows_per_hour = 100_000_000
+reference_is_baseline_only = true
+target_env_core_ms = 5.0
+env_cores = 304
+continue_past_80_if_high_roi = true
+a100_bf16_tflops = 312.0
+a100_hbm_bytes_per_second = 2.0e12
+ten_gigabit_bytes_per_second = 1.25e9
+# 1.437 / 4.311 GFLOP per row (MFast-256) and 0.832 / 2.496 (MFast-192) at the
+# canonical 128-scene / 64-action bucket; the benchmark re-derives these from
+# estimate_flops_per_row and reports any drift.
+flops_per_row = { mfast_256 = { fwd = 1.437, fwd_bwd = 4.311 }, mfast_192 = { fwd = 0.832, fwd_bwd = 2.496 } }

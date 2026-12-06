@@ -141,7 +141,6 @@ from .loss import (
     prepared_update,
     refuse_greedy_learning_rows,
     scheduled_learning_rates,
-    warmup_learning_rates,
     with_arm_sampling,
     with_noncombat,
     with_value_config,
@@ -188,6 +187,34 @@ MEMORY_SAMPLE_SECONDS = 5.0
 # fast_chain actor control (learner owns the receiving side; see `fast_source`).
 FAST_INSTANCE_ADMISSION = "fast_instance_admission"
 FAST_INSTANCE_EXCLUDED = "fast_instance_excluded"
+# RL6 (`model_family = "rl6_mfast"`) is a separate live loop: MFast pages in,
+# E2 PPO / distillation out, its own DDP and atomic publication.  The switch is
+# opt-in through the free-form dataplane dict (or a caller-set attribute), so an
+# RL5 recipe without it is byte-for-byte the old path.
+RL6_MODEL_FAMILY = "rl6_mfast"
+RL6_MODES = ("rl6", "rl6_mfast")
+
+
+def rl6_dispatch_requested(config: Any, dataplane: dict[str, Any] | None = None) -> bool:
+    """True when this run opted into the RL6 live loop; RL5 defaults are False.
+
+    ``dataplane["rl6"]`` is the canonical place (its ``mode`` /
+    ``model_family``), and a plain ``dataplane["rl6_mode"]`` /
+    ``dataplane["model_family"]`` or a config attribute of the same name is
+    accepted for tests and callers that build a config object themselves.
+    """
+    plane = dataplane or {}
+    rl6 = plane.get("rl6")
+    flag: Any = plane.get("rl6_mode", getattr(config, "rl6_mode", None))
+    family: Any = plane.get("model_family", getattr(config, "model_family", None))
+    if isinstance(rl6, dict):
+        flag = rl6.get("mode", flag)
+        family = rl6.get("model_family", family)
+    if flag is True or (isinstance(flag, str) and flag in RL6_MODES):
+        return True
+    if flag is not None and flag not in (False, "off", "rl5"):
+        raise BoundaryError("rl_learner", f"unsupported_rl6_mode:{flag!r}")
+    return family == RL6_MODEL_FAMILY
 
 
 def window_end_drop(window_end: str | None, leases: dict[str, Any], episodes: dict[str, Any],
@@ -745,6 +772,12 @@ class SegmentLearner:
     row_cell_cache: tuple[Any, ValueCells | None] | None  # (batch, cells): per dataset
     learn_mask_cache: tuple[Any, list[bool]] | None  # (batch, learning policy rows)
     def __init__(self, config: LearnerConfig, work: Path, io: SegmentLearnerIO) -> None:
+        # Opt-in RL6 dispatch happens before any RL5 state is built: no queue,
+        # no WAL, no SGD process.  The RL6 runner owns the model, DDP and CPs.
+        self.rl6_dispatch: Callable[..., dict[str, Any]] | None = None
+        if rl6_dispatch_requested(config, io.dataplane):
+            self._init_rl6_dispatch(config, work, io)
+            return
         if config.segments is None or config.anchor is not None or config.critic is not None:
             raise BoundaryError("rl_learner", "explicit_segment_config_without_legacy_objectives")
         if type(config.eval_only) is not bool or type(config.eval_use_ema) is not bool:
@@ -1038,7 +1071,8 @@ class SegmentLearner:
         # RL5-METHODS C: a declared recipe change applies only to a restore of exactly the
         # CP it names; any other restore (the new run's own automatic resume) stays exact.
         declaration = config.resume_recipe_changes
-        ema_extra = frozenset({"segments.lr_warmup_steps"}) if config.resume_from_ema else frozenset()
+        ema_extra = (frozenset({"segments.lr_warmup_steps"})
+                     if config.resume_from_ema else frozenset())
         if declaration is not None:
             recipe_changes.validate(declaration, extra_allowed=ema_extra)
             if not config.resume_checkpoint:
@@ -1445,11 +1479,12 @@ class SegmentLearner:
                    if self.resumed_from_ema else {}),
                 # restored: the CP's group lr (initialized on EMA warm-start with fresh Adam);
                 # base: this config's (lr, head_lr); applied: next optimizer step's lr.
-                "optimizer_lr": {("initialized" if self.resumed_from_ema else "restored"): self.restored_lr,
-                                 "base": [config.lr, settings.head_lr],
-                                 "applied": list(scheduled_learning_rates(
-                                     (config.lr, settings.head_lr), self.updates,
-                                     settings.lr_warmup_steps, **self._lr_schedule_kwargs()))}}
+                "optimizer_lr": {
+                    ("initialized" if self.resumed_from_ema else "restored"): self.restored_lr,
+                    "base": [config.lr, settings.head_lr],
+                    "applied": list(scheduled_learning_rates(
+                        (config.lr, settings.head_lr), self.updates,
+                        settings.lr_warmup_steps, **self._lr_schedule_kwargs()))}}
             self._event("checkpoint_restored", **{
                 ("restored_training_generation" if key == "training_generation" else key): value
                 for key, value in self.restored_checkpoint.items()})
@@ -1554,6 +1589,32 @@ class SegmentLearner:
             if self.shards is not None:
                 self.shards.kill()
             raise
+
+    def _init_rl6_dispatch(self, config: LearnerConfig, work: Path,
+                           io: SegmentLearnerIO) -> None:
+        """Keep only what the RL6 loop needs; refuse a half-configured dispatch."""
+        plane = io.dataplane or {}
+        rl6 = plane.get("rl6")
+        shard_root = rl6.get("shard_root") if isinstance(rl6, dict) else None
+        if not isinstance(shard_root, str) or not shard_root:
+            raise BoundaryError(
+                "rl_learner", "rl6_dispatch_requires_dataplane_rl6_shard_root")
+        if plane.get("sgd_process"):
+            raise BoundaryError("rl_learner", "rl6_dispatch_owns_its_own_ddp_loop")
+        self.config, self.work, self.io = config, work, io
+        self.rl6_configured = {
+            "model_family": RL6_MODEL_FAMILY,
+            "model_arch": rl6.get("model_arch", "mfast_256"),
+            "mode": rl6.get("entry", "ppo"),
+            "shard_root": shard_root,
+        }
+
+        def dispatch(*, initialize_only: bool = False) -> dict[str, Any]:
+            from stpd.rl.rl6_runner import run_learner
+
+            return run_learner(config, work, io, initialize_only=initialize_only)
+
+        self.rl6_dispatch = dispatch
 
     # `input_fenced` / `newlease_stopped` stay plain attributes for every reader
     # and writer; the setters only add one thing: a False -> True change is passed
@@ -4649,6 +4710,10 @@ class SegmentLearner:
 
     def run(self, *, initialize_only: bool = False,
             on_tick: Callable[[], None] | None = None) -> dict[str, Any]:
+        if self.rl6_dispatch is not None:
+            # RL6 writes its own learner-summary.json and publishes its own
+            # versioned checkpoints; the RL5 event journal is not used.
+            return self.rl6_dispatch(initialize_only=initialize_only)
         try:
             summary = self._run(initialize_only=initialize_only, on_tick=on_tick)
             self.exchange.publish_event("finished", **summary)
