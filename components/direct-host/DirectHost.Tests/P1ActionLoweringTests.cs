@@ -1,0 +1,232 @@
+using DirectHost.Core.Host;
+using DirectHost.Core.P1v3;
+using DirectHost.Fixtures;
+using Xunit;
+
+namespace DirectHost.Tests;
+
+public sealed class P1ActionLoweringTests
+{
+    private static readonly DefVocab Vocab = DefVocab.Standard();
+
+    private static string KindName(P1v3Frame frame, in ActionRow row) =>
+        row.KindKnown != 0
+            ? Vocab.Identifier("action", row.KindId) ?? "?"
+            : frame.Texts.Text((int)row.KindRef);
+
+    [Fact]
+    public void RewardTakeSplitsIntoAlternativesPlusSkip()
+    {
+        var frame = ParityFixtures.CreateFrame("reward", out var builder);
+        using (builder)
+        {
+            Assert.Equal(3, frame.Actions.Length);
+            Assert.Equal(new[] { "reward.take_card", "reward.take_card", "reward.skip" },
+                Enumerable.Range(0, frame.Actions.Length)
+                    .Select(index => KindName(frame, frame.Actions[index])).ToArray());
+            Assert.Equal(new ushort[] { 2, 2, 1 },
+                Enumerable.Range(0, frame.Actions.Length)
+                    .Select(index => frame.Actions[index].OperandCount).ToArray());
+            var operand = 0;
+            for (var action = 0; action < 2; action++)
+            {
+                Assert.Equal(OperandRole.Reward, frame.Operands[operand].Role);
+                operand++;
+                Assert.Equal(OperandRole.Card, frame.Operands[operand].Role);
+                operand++;
+            }
+            Assert.Equal(OperandRole.Reward, frame.Operands[operand].Role);
+            Assert.All(frame.Actions.ToArray(),
+                row => Assert.Equal(0, row.PreviewCount));
+        }
+    }
+
+    [Fact]
+    public void CombatPlayCardCoversTargetedUntargetedPotionAndEndTurn()
+    {
+        var frame = ParityFixtures.CreateFrame("combat", out var builder);
+        using (builder)
+        {
+            Assert.Equal(8, frame.Actions.Length);
+            var byKind = Enumerable.Range(0, frame.Actions.Length)
+                .GroupBy(index => KindName(frame, frame.Actions[index]))
+                .ToDictionary(group => group.Key, group => group.Count());
+            Assert.Equal(6, byKind["combat.play_card"]);
+            Assert.Equal(1, byKind["combat.use_potion"]);
+            Assert.Equal(1, byKind["combat.end_turn"]);
+            Assert.Equal(4, frame.Previews.Length);
+            var targeted = 0;
+            var untargeted = 0;
+            var operandCursor = 0;
+            for (var index = 0; index < frame.Actions.Length; index++)
+            {
+                var row = frame.Actions[index];
+                if (KindName(frame, row) == "combat.play_card")
+                {
+                    var roles = new List<OperandRole>();
+                    for (var offset = 0; offset < row.OperandCount; offset++)
+                    {
+                        roles.Add(frame.Operands[operandCursor + offset].Role);
+                    }
+                    if (roles.Contains(OperandRole.Target)) targeted++;
+                    else untargeted++;
+                }
+                operandCursor += row.OperandCount;
+            }
+            Assert.Equal(3, targeted);
+            Assert.Equal(3, untargeted);
+        }
+    }
+
+    [Fact]
+    public void MultiTargetPreviewActionKeepsEveryTarget()
+    {
+        var frame = ParityFixtures.CreateFrame("preview5", out var builder);
+        using (builder)
+        {
+            var index = Enumerable.Range(0, frame.Actions.Length)
+                .Single(candidate => frame.Actions[candidate].PreviewCount == 5);
+            var row = frame.Actions[index];
+            Assert.Equal(6, row.OperandCount);
+            var operandCursor = 0;
+            for (var prior = 0; prior < index; prior++)
+            {
+                operandCursor += frame.Actions[prior].OperandCount;
+            }
+            var targets = new List<ushort>();
+            for (var offset = 0; offset < row.OperandCount; offset++)
+            {
+                var operand = frame.Operands[operandCursor + offset];
+                if (operand.Role == OperandRole.Target)
+                {
+                    targets.Add(operand.EntityIdx);
+                }
+            }
+            Assert.Equal(5, targets.Count);
+            Assert.Equal(5, targets.Distinct().Count());
+            var previewCursor = 0;
+            for (var prior = 0; prior < index; prior++)
+            {
+                previewCursor += frame.Actions[prior].PreviewCount;
+            }
+            for (var offset = 0; offset < 5; offset++)
+            {
+                var preview = frame.Previews[previewCursor + offset];
+                Assert.Equal(index, preview.ActionIdx);
+                Assert.Equal(8f, preview.Damage);
+                Assert.Equal(TriState.Value, preview.DamageState);
+            }
+        }
+    }
+
+    [Fact]
+    public void ShopPurgeAndLeaveKeepVariableOperands()
+    {
+        var frame = ParityFixtures.CreateFrame("shop", out var builder);
+        using (builder)
+        {
+            var kinds = Enumerable.Range(0, frame.Actions.Length)
+                .Select(index => KindName(frame, frame.Actions[index])).ToArray();
+            Assert.Equal(new[] { "shop.buy", "shop.buy", "shop.purge", "shop.leave" },
+                kinds);
+            Assert.Equal(2, frame.Actions[0].OperandCount); // offer + visible card
+            Assert.Equal(1, frame.Actions[1].OperandCount);
+            Assert.Equal(1, frame.Actions[2].OperandCount);
+            Assert.Equal(0, frame.Actions[3].OperandCount);
+            Assert.Equal(OperandRole.Offer, frame.Operands[0].Role);
+            Assert.Equal(OperandRole.Card, frame.Operands[1].Role);
+        }
+    }
+
+    [Fact]
+    public void MapMoveUsesNodeOperands()
+    {
+        var frame = ParityFixtures.CreateFrame("map", out var builder);
+        using (builder)
+        {
+            Assert.Equal(2, frame.Actions.Length);
+            foreach (var row in frame.Actions)
+            {
+                Assert.Equal("map.move", KindName(frame, row));
+                Assert.Equal(1, row.OperandCount);
+            }
+            Assert.All(frame.Operands.ToArray(),
+                operand => Assert.Equal(OperandRole.Node, operand.Role));
+        }
+    }
+
+    [Fact]
+    public void UnknownActionKindKeepsTextFallbackAndMappedFalse()
+    {
+        var frame = ParityFixtures.CreateFrame("unknown", out var builder);
+        using (builder)
+        {
+            var unknown = Enumerable.Range(0, frame.Actions.Length)
+                .Select(index => frame.Actions[index])
+                .Single(row => row.KindKnown == 0);
+            Assert.Equal(0, unknown.KindId);
+            Assert.Equal(0, unknown.Mapped);
+            Assert.Equal("combat.future_action", frame.Texts.Text((int)unknown.KindRef));
+            Assert.True(unknown.LabelRef != 0);
+        }
+    }
+
+    [Fact]
+    public void SnapshotMismatchRefusesBeforeWritingAnyAction()
+    {
+        using var builder = new P1v3FrameBuilder();
+        var catalog = new NativeCatalog
+        {
+            Entries = new[]
+            {
+                new NativeCatalogEntry { Kind = "combat.end_turn", Label = "End Turn" },
+            },
+        };
+        var lowering = new P1ActionLowering(Vocab);
+        var error = Assert.Throws<P1ActionLoweringException>(() =>
+            lowering.Lower(builder, catalog, new ActionBinding(1, 2), new ActionBinding(9, 2)));
+        Assert.Equal("snapshot_mismatch", error.Code);
+        Assert.Equal(0, builder.ActionCount);
+    }
+
+    [Fact]
+    public void ControlTokenMismatchRefusesBeforeWritingAnyAction()
+    {
+        using var builder = new P1v3FrameBuilder();
+        var catalog = new NativeCatalog
+        {
+            Entries = new[]
+            {
+                new NativeCatalogEntry { Kind = "combat.end_turn", Label = "End Turn" },
+            },
+        };
+        var lowering = new P1ActionLowering(Vocab);
+        var error = Assert.Throws<P1ActionLoweringException>(() =>
+            lowering.Lower(builder, catalog, new ActionBinding(1, 2), new ActionBinding(1, 3)));
+        Assert.Equal("control_token_mismatch", error.Code);
+        Assert.Equal(0, builder.ActionCount);
+    }
+
+    [Fact]
+    public void NonFinitePreviewRefusesTheWholeCatalog()
+    {
+        using var builder = new P1v3FrameBuilder();
+        var catalog = new NativeCatalog
+        {
+            Entries = new[]
+            {
+                new NativeCatalogEntry
+                {
+                    Kind = "combat.play_card",
+                    Label = "Bad",
+                    Previews = new[] { new NativePreview(-1, TriState.Value,
+                        float.NaN, TriState.Missing, 0f, 0) },
+                },
+            },
+        };
+        var lowering = new P1ActionLowering(Vocab);
+        var error = Assert.Throws<P1ActionLoweringException>(() =>
+            lowering.Lower(builder, catalog, new ActionBinding(1, 2), new ActionBinding(1, 2)));
+        Assert.Equal("preview_non_finite", error.Code);
+    }
+}

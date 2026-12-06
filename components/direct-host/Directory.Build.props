@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <!-- The component must build inside the repository sandbox and in plain
+         CI without a shared Roslyn server holding output files. -->
+    <UseSharedCompilation>false</UseSharedCompilation>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+</Project>
