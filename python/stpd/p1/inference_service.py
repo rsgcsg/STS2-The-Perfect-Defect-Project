@@ -13,6 +13,7 @@ a score. A missing or retired mu is a typed error, never a substitute.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import copy
 import dataclasses
@@ -324,7 +325,105 @@ def serve(arguments: argparse.Namespace) -> dict[str, Any]:
     return copy.deepcopy(report)
 
 
+
+def rl6_dhr1_parser() -> argparse.ArgumentParser:
+    """CLI for the opt-in RL6 ``DHR1`` binary inference server (GPU 0 by default)."""
+    parser = argparse.ArgumentParser(
+        prog="inference_service rl6-dhr1",
+        description="RL6 DHR1 binary inference server: P1v3 frames in, actions out.")
+    parser.add_argument("--socket", required=True,
+                        help="Unix-domain socket path the C# DirectHost workers connect to")
+    parser.add_argument("--shard-dir", required=True,
+                        help="directory for immutable *.p1v3page + *.rollout.json shards")
+    parser.add_argument("--model", choices=("MFast-256", "MFast-192"),
+                        default="MFast-256")
+    parser.add_argument("--vocabulary", default=None,
+                        help="frozen P1v3 vocabulary JSON (defaults to the C# fixture)")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--weights", default=None,
+                        help="optional torch state_dict checkpoint for the chosen model")
+    parser.add_argument("--policy-version", type=int, default=1)
+    parser.add_argument("--max-batch-rows", type=int, default=256)
+    parser.add_argument("--max-wait-ms", type=float, default=2.0)
+    parser.add_argument("--queue-rows", type=int, default=None)
+    parser.add_argument("--max-frame-bytes", type=int, default=1 << 20)
+    parser.add_argument("--max-connections", type=int, default=256)
+    parser.add_argument("--greedy", action="store_true",
+                        help="argmax instead of the seeded categorical draw")
+    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--no-cuda-graph", action="store_true")
+    parser.add_argument("--report", default=None,
+                        help="optional path for the JSON close-out report")
+    return parser
+
+
+def _load_rl6_state(path: str | None) -> Any:
+    if path is None:
+        return None
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
+def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
+    """Run an RL6 runtime on a ``DHR1`` Unix socket until SIGTERM/SIGINT."""
+    from .rl6_inference import Rl6InferenceRuntime
+    from .v3.transport import Dhr1UnixServer
+
+    runtime = Rl6InferenceRuntime(
+        arguments.model, device=arguments.device,
+        vocabulary_path=arguments.vocabulary,
+        state_dict=_load_rl6_state(arguments.weights),
+        policy_version=arguments.policy_version,
+        max_batch_rows=arguments.max_batch_rows,
+        max_wait_ms=arguments.max_wait_ms,
+        queue_capacity=arguments.queue_rows,
+        use_cuda_graph=not arguments.no_cuda_graph,
+        shard_dir=arguments.shard_dir,
+        action_selection="greedy" if arguments.greedy else "sample",
+        temperature=arguments.temperature, seed=arguments.seed,
+        max_frame_bytes=arguments.max_frame_bytes)
+    stopping = threading.Event()
+    for name in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError):
+            signal.signal(name, lambda *_: stopping.set())
+
+    async def run() -> dict[str, int]:
+        server = Dhr1UnixServer(
+            arguments.socket, runtime.handle_request,
+            max_frame_bytes=arguments.max_frame_bytes,
+            max_connections=arguments.max_connections)
+        await server.start()
+        try:
+            while not stopping.is_set():
+                await asyncio.sleep(0.2)
+        finally:
+            report = await server.close()
+        return report
+
+    try:
+        server_report = asyncio.run(run())
+    finally:
+        runtime_report = runtime.close()
+    return {"schema": "stpd/p1-rl6-dhr1-service-1", "role": "rl6_dhr1_inference_service",
+            "server": server_report, "runtime": runtime_report}
+
+
+def main_rl6_dhr1(argv: list[str] | None = None) -> dict[str, Any]:
+    arguments = rl6_dhr1_parser().parse_args(argv)
+    report = serve_rl6_dhr1(arguments)
+    if arguments.report:
+        Path(arguments.report).write_bytes(json_bytes(report))
+    return report
+
+
 def main(argv: list[str] | None = None) -> None:
+    arguments_in = list(sys.argv[1:] if argv is None else argv)
+    if arguments_in[:1] == ["rl6-dhr1"]:
+        main_rl6_dhr1(arguments_in[1:])
+        return
+    if "--rl6-dhr1" in arguments_in:
+        main_rl6_dhr1([item for item in arguments_in if item != "--rl6-dhr1"])
+        return
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--learner-attachment", required=True)
     parser.add_argument("--rendezvous", required=True)

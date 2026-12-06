@@ -32,6 +32,7 @@ the same way; its games are never moved to another service.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -45,7 +46,7 @@ from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from multiprocessing.connection import Client
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from spireagent.json_boundary import BoundaryError
 
@@ -53,6 +54,9 @@ from .data import digest, json_bytes
 from .inference_service import V3_MAX_MESSAGE, V3_SCHEMA, pack_message, unpack_message
 from .local_inference import tcp_nodelay
 from .rows_encoder_pool import EncoderPool
+
+if TYPE_CHECKING:
+    from .rl6_inference import Rl6InferenceRuntime
 
 LINK_SCHEMA = "sts2.policy-runtime/fast-env-link-1"
 _DECISION_PREFIX = f'{{"schema":"{LINK_SCHEMA}","type":"decision","row_id":'.encode()
@@ -607,3 +611,88 @@ class NodeAggregator:
         if len(self._upstreams) > 1:
             report["service_rows"] = [upstream.sent_rows for upstream in self._upstreams]
         return report
+
+
+class Dhr1Aggregator:
+    """Opt-in RL6 bridge: ``DHR1`` Unix workers -> :class:`Rl6InferenceRuntime`.
+
+    The RL5 :class:`NodeAggregator` above keeps its JSON fast-env link and
+    ``rl-inference-4`` service path untouched.  This bridge is the binary
+    alternative for the RL6 data plane: a C# ``DirectHost`` worker writes one
+    framed P1v3 row, the runtime scores it and the same request gets a ``DHR1``
+    receipt back, with no JSON parse or re-encode on the hot path.
+
+    The runtime owns batching, CUDA graphs, weight reloads and shard emission;
+    this class only owns the listening socket and its lifetime.
+    """
+
+    def __init__(self, runtime: Rl6InferenceRuntime,
+                 socket_path: str | os.PathLike[str], *,
+                 max_frame_bytes: int | None = None,
+                 max_detail_bytes: int | None = None,
+                 max_connections: int = 256,
+                 run_handler_in_thread: bool = True) -> None:
+        from .v3.transport import (
+            MAX_DETAIL_BYTES,
+            MAX_FRAME_BYTES,
+            Dhr1UnixServer,
+        )
+
+        if not hasattr(runtime, "handle_request"):
+            raise TypeError("Dhr1Aggregator requires an Rl6InferenceRuntime")
+        self.runtime = runtime
+        self.socket_path = os.fspath(socket_path)
+        self._server = Dhr1UnixServer(
+            self.socket_path, runtime.handle_request,
+            max_frame_bytes=MAX_FRAME_BYTES if max_frame_bytes is None
+            else max_frame_bytes,
+            max_detail_bytes=MAX_DETAIL_BYTES if max_detail_bytes is None
+            else max_detail_bytes,
+            max_connections=max_connections,
+            run_handler_in_thread=run_handler_in_thread)
+
+    async def start(self) -> None:
+        await self._server.start()
+
+    async def serve_forever(self) -> None:
+        await self._server.serve_forever()
+
+    async def close(self) -> dict[str, Any]:
+        server = await self._server.close()
+        return {"server": server, "runtime": self.runtime.stats()}
+
+    def stats(self) -> dict[str, Any]:
+        return {"server": dict(self._server.stats),
+                "runtime": self.runtime.stats()}
+
+    async def __aenter__(self) -> Dhr1Aggregator:
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+
+def serve_dhr1_aggregator(runtime: Rl6InferenceRuntime,
+                          socket_path: str | os.PathLike[str], *,
+                          stop: threading.Event | None = None,
+                          poll_seconds: float = 0.2,
+                          max_connections: int = 256) -> dict[str, Any]:
+    """Run a :class:`Dhr1Aggregator` until ``stop`` is set (or Ctrl-C)."""
+    if poll_seconds <= 0:
+        raise ValueError("poll_seconds must be positive")
+
+    async def run() -> dict[str, Any]:
+        aggregator = Dhr1Aggregator(runtime, socket_path,
+                                    max_connections=max_connections)
+        await aggregator.start()
+        try:
+            while stop is None or not stop.is_set():
+                await asyncio.sleep(poll_seconds)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            pass
+        finally:
+            report = await aggregator.close()
+        return report
+
+    return asyncio.run(run())

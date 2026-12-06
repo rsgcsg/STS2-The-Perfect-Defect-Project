@@ -1,0 +1,717 @@
+"""Live RL6 ``DHR1`` binary inference tests.
+
+The suite is layered so a failure points at one boundary:
+
+* pure framing (byte offsets, statuses, corruption, truncation, bounds);
+* real Unix-socket stream/client/server round-trips;
+* the runtime (host validation, batching, immutable pages, hot reload);
+* a real C# ``DirectHost.ParityTool`` -> Python ``DHR1`` Unix loopback when a
+  .NET SDK is available.  No GPU is required: CUDA graphs are exercised by the
+  eager fallback on this host, while the runtime asserts the graph-eligible
+  forward path is entered with ``validate=False``.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import math
+import os
+import shutil
+import struct
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from itertools import count
+from pathlib import Path
+
+import pytest
+import torch
+from test_p1_v3_contract import (
+    combat_observation,
+    event_observation,
+    map_observation,
+    select_observation,
+    shop_observation,
+)
+
+from stpd.p1.fast_aggregator import Dhr1Aggregator
+from stpd.p1.inference_service import rl6_dhr1_parser
+from stpd.p1.rl6_inference import (
+    LOGPROB_TOLERANCE,
+    Rl6InferenceError,
+    Rl6InferenceRuntime,
+)
+from stpd.p1.rl6_model import Rl6MFast, Rl6ModelConfig
+from stpd.p1.v3 import schema, wire
+from stpd.p1.v3.batch import ColumnarWirePage, open_page, wire_rows_to_gpu_batch
+from stpd.p1.v3.encode import encode_observation
+from stpd.p1.v3.transport import (
+    MAGIC,
+    MAX_DETAIL_BYTES,
+    MAX_FRAME_BYTES,
+    REQUEST_HEADER,
+    REQUEST_HEADER_BYTES,
+    RESPONSE_HEADER,
+    RESPONSE_HEADER_BYTES,
+    AsyncDhr1UnixClient,
+    Dhr1ProtocolError,
+    Dhr1Receipt,
+    Dhr1UnixClient,
+    Dhr1UnixServer,
+    DirectReceiptStatus,
+    decode_request,
+    decode_request_header,
+    decode_response,
+    decode_response_header,
+    encode_request,
+    encode_response,
+    read_request,
+    read_response,
+    write_request,
+    write_response,
+)
+from stpd.p1.v3.vocab import Vocabulary
+from stpd.rl.rl6_heads import OUTCOME_CLASSES
+
+ROOT = Path(__file__).resolve().parents[2]
+DIRECT_HOST = ROOT / "components" / "direct-host"
+TOOL_PROJECT = DIRECT_HOST / "DirectHost.ParityTool" / "DirectHost.ParityTool.csproj"
+VOCAB_FILE = DIRECT_HOST / "fixtures" / "p1v3_vocab_v1.json"
+_SOCKET_SEQUENCE = count()
+SCENARIOS = (
+    "combat", "draw", "draw_mutated", "shop", "event", "select", "map",
+    "unknown", "preview5", "reward", "ref_remap",
+)
+
+
+# ---------------------------------------------------------------------------
+# fixtures / helpers
+
+
+@pytest.fixture(scope="module")
+def frozen_vocabulary() -> Vocabulary:
+    return Vocabulary.loads(VOCAB_FILE.read_bytes())
+
+
+@pytest.fixture(scope="module")
+def python_frames(frozen_vocabulary: Vocabulary) -> dict[str, bytes]:
+    observations = {
+        "combat": combat_observation(),
+        "shop": shop_observation(),
+        "event": event_observation(),
+        "select": select_observation(),
+        "map": map_observation(),
+    }
+    return {name: encode_observation(observation, vocabulary=frozen_vocabulary).wire
+            for name, observation in observations.items()}
+
+
+def _dotnet() -> str | None:
+    configured = os.environ.get("DOTNET")
+    if configured:
+        return configured if Path(configured).exists() or shutil.which(configured) else None
+    found = shutil.which("dotnet")
+    if found:
+        return found
+    homebrew = Path("/opt/homebrew/bin/dotnet")
+    return str(homebrew) if homebrew.is_file() else None
+
+
+def _run(command: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
+    environment = dict(os.environ)
+    environment.update({"DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
+                        "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1"})
+    result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
+                            text=True, timeout=timeout)
+    if result.returncode != 0:
+        raise AssertionError(
+            f"{' '.join(command)} failed ({result.returncode})\n"
+            f"stdout:\n{result.stdout[-4000:]}\nstderr:\n{result.stderr[-4000:]}")
+    return result
+
+
+@pytest.fixture(scope="module")
+def csharp_frames(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, bytes], dict]:
+    """Real C#-emitted P1v3 rows, or skip when no .NET SDK is installed."""
+    dotnet = _dotnet()
+    if dotnet is None:
+        pytest.skip("dotnet SDK is unavailable for the C# DHR1 loopback")
+    output = tmp_path_factory.mktemp("direct-host-dhr1")
+    binaries = output / "bin"
+    data = output / "data"
+    _run([dotnet, "build", str(TOOL_PROJECT), "-c", "Release", "--nologo", "-v:q",
+          "--output", str(binaries), "-p:NuGetAudit=false"], timeout=240)
+    _run([dotnet, str(binaries / "EmitParityFixture.dll"), "--output", str(data)],
+         timeout=120)
+    manifest = json.loads((data / "manifest.json").read_text(encoding="utf-8"))
+    frames = {entry["name"]: (data / entry["file"]).read_bytes()
+              for entry in manifest["scenarios"]}
+    assert tuple(frames) == SCENARIOS
+    return frames, manifest
+
+
+def _sidecars(directory: Path) -> list[dict]:
+    return [json.loads(path.read_bytes())
+            for path in sorted(directory.glob("*.rollout.json"))]
+
+
+def _pages(directory: Path) -> list[Path]:
+    return sorted(directory.glob("*.p1v3page"))
+
+
+def _runtime(tmp_path: Path, *, model: str = "MFast-192",
+             **options: object) -> Rl6InferenceRuntime:
+    defaults: dict[str, object] = {
+        "device": "cpu",
+        "vocabulary_path": VOCAB_FILE,
+        "shard_dir": tmp_path / "shards",
+        "max_batch_rows": 8,
+        "max_wait_ms": 5.0,
+    }
+    defaults.update(options)
+    return Rl6InferenceRuntime(model, **defaults)  # type: ignore[arg-type]
+
+
+def _recompute_logp(runtime: Rl6InferenceRuntime, frame: bytes, action: int) -> float:
+    batch = wire_rows_to_gpu_batch([frame], config=runtime.config,
+                                   vocabulary=runtime.vocabulary, validate=True)
+    batch = batch.to(runtime.device)
+    with torch.no_grad():
+        output = runtime.model(batch, validate=False)
+    logp = torch.log_softmax(output.scores.float() / runtime.temperature, dim=-1)
+    return float(logp[0, action])
+
+
+def _free_socket_path(_tmp_path: Path) -> Path:
+    # AF_UNIX paths are limited to 104 bytes on macOS; pytest's tmp_path can be
+    # longer than that, so use a short /tmp name unique to this process.
+    base = Path("/tmp") if Path("/tmp").is_dir() else _tmp_path
+    return base / f"dhr1-{os.getpid()}-{next(_SOCKET_SEQUENCE)}.sock"
+
+
+# ---------------------------------------------------------------------------
+# framing
+
+
+def test_csharp_transport_constants_match_python_codec() -> None:
+    source = (DIRECT_HOST / "DirectHost.Core" / "Host" /
+              "DirectBinaryTransport.cs").read_text(encoding="utf-8")
+    assert 'public static ReadOnlySpan<byte> Magic => "DHR1"u8;' in source
+    assert "public const ushort Version = 1;" in source
+    assert "public const int RequestHeaderBytes = 32;" in source
+    assert "public const int ResponseHeaderBytes = 24;" in source
+    for line in ("Delivered = 1", "NotStarted = 2", "Unknown = 3", "EnvCrash = 4"):
+        assert line in source
+    assert (REQUEST_HEADER_BYTES, RESPONSE_HEADER_BYTES) == (32, 24)
+
+
+def test_request_header_layout_matches_direct_binary_protocol() -> None:
+    frame = b"\x10\x20\x30\x40"
+    snapshot_id = 0x1122334455667788
+    control_token = 0x99AABBCCDDEEFF00
+    encoded = encode_request(frame, snapshot_id, control_token)
+    assert len(encoded) == REQUEST_HEADER_BYTES + len(frame) == 36
+    assert encoded[:4] == MAGIC == b"DHR1"
+    assert struct.unpack_from("<H", encoded, 4)[0] == 1
+    assert struct.unpack_from("<H", encoded, 6)[0] == 0
+    assert struct.unpack_from("<I", encoded, 8)[0] == len(frame)
+    assert struct.unpack_from("<Q", encoded, 12)[0] == snapshot_id
+    assert struct.unpack_from("<Q", encoded, 20)[0] == control_token
+    assert struct.unpack_from("<I", encoded, 28)[0] == 0
+    assert encoded[REQUEST_HEADER_BYTES:] == frame
+    request = decode_request(encoded)
+    assert request.snapshot_id == snapshot_id
+    assert request.control_token == control_token
+    assert bytes(request.frame) == frame
+    assert REQUEST_HEADER.size == REQUEST_HEADER_BYTES == 32
+
+
+def test_response_header_layout_statuses_and_detail() -> None:
+    assert RESPONSE_HEADER.size == RESPONSE_HEADER_BYTES == 24
+    for status in DirectReceiptStatus:
+        detail = "résumé" if status == DirectReceiptStatus.Delivered else ""
+        encoded = encode_response(status, 3, 0xDEADBEEF, detail)
+        assert encoded[:4] == MAGIC
+        assert struct.unpack_from("<H", encoded, 4)[0] == 1
+        assert encoded[6] == int(status)
+        assert encoded[7] == 0
+        assert struct.unpack_from("<H", encoded, 8)[0] == 3
+        assert struct.unpack_from("<H", encoded, 10)[0] == 0
+        assert struct.unpack_from("<Q", encoded, 12)[0] == 0xDEADBEEF
+        assert struct.unpack_from("<I", encoded, 20)[0] == len(detail.encode())
+        receipt = decode_response(encoded)
+        assert receipt.status is status
+        assert receipt.action_index == 3
+        assert receipt.receipt_id == 0xDEADBEEF
+        assert receipt.detail == detail
+        assert receipt.is_retryable is (status == DirectReceiptStatus.NotStarted)
+
+
+def test_bad_magic_version_status_and_reserved_are_rejected() -> None:
+    encoded = encode_request(b"frame", 1, 2)
+    for offset, replacement, code in (
+            (0, b"BAD!", "dhr1_magic"),
+            (4, struct.pack("<H", 2), "dhr1_version"),
+            (28, struct.pack("<I", 1), "dhr1_reserved")):
+        corrupted = bytearray(encoded)
+        corrupted[offset:offset + len(replacement)] = replacement
+        with pytest.raises(Dhr1ProtocolError, match=code):
+            decode_request(corrupted)
+    response = bytearray(encode_response(DirectReceiptStatus.Delivered, 0, 9))
+    response[6] = 9
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_status"):
+        decode_response(response)
+    response = bytearray(encode_response(DirectReceiptStatus.Delivered, 0, 9))
+    response[7] = 1
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_reserved"):
+        decode_response(response)
+
+
+def test_empty_oversized_and_truncated_frames_fail_closed() -> None:
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_empty_frame"):
+        encode_request(b"", 0, 0)
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_frame_oversized"):
+        encode_request(b"x" * (MAX_FRAME_BYTES + 1), 0, 0)
+    oversized_header = REQUEST_HEADER.pack(MAGIC, 1, 0, MAX_FRAME_BYTES + 1, 0, 0, 0)
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_frame_oversized"):
+        decode_request_header(oversized_header)
+    encoded = encode_request(b"frame", 4, 5)
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_truncated"):
+        read_request(io.BytesIO(encoded[:20]))
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_truncated"):
+        read_request(io.BytesIO(encoded[:-1]))
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_length"):
+        decode_request(encoded[:-1])
+
+
+def test_oversized_and_truncated_detail_fail_closed() -> None:
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_detail_oversized"):
+        encode_response(DirectReceiptStatus.Delivered, 0, 0, "x" * (MAX_DETAIL_BYTES + 1))
+    header = RESPONSE_HEADER.pack(MAGIC, 1, 1, 0, 0, 0, 1, MAX_DETAIL_BYTES + 1)
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_detail_oversized"):
+        decode_response_header(header)
+    response = encode_response(DirectReceiptStatus.NotStarted, 0, 1, "reason")
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_truncated"):
+        read_response(io.BytesIO(response[:-1]))
+    bad_utf8 = RESPONSE_HEADER.pack(MAGIC, 1, 1, 0, 0, 0, 1, 1) + b"\xff"
+    with pytest.raises(Dhr1ProtocolError, match="dhr1_detail_utf8"):
+        decode_response(bad_utf8)
+
+
+def test_sync_stream_roundtrip() -> None:
+    request_stream = io.BytesIO()
+    written = write_request(request_stream, b"\x01\x02", 7, 8)
+    assert written == REQUEST_HEADER_BYTES + 2
+    request_stream.seek(0)
+    request = read_request(request_stream)
+    assert request is not None
+    assert request.snapshot_id == 7 and bytes(request.frame) == b"\x01\x02"
+    assert read_request(request_stream) is None
+    response_stream = io.BytesIO()
+    write_response(response_stream, DirectReceiptStatus.Delivered, 1, 2, "ok")
+    response_stream.seek(0)
+    receipt = read_response(response_stream)
+    assert receipt.status is DirectReceiptStatus.Delivered
+    assert (receipt.action_index, receipt.receipt_id, receipt.detail) == (1, 2, "ok")
+
+
+def test_unix_server_client_and_async_helpers(tmp_path: Path) -> None:
+    path = _free_socket_path(tmp_path)
+    seen: list[tuple[int, int]] = []
+
+    def handler(request: object) -> Dhr1Receipt:
+        assert request.snapshot_id == 11 and request.control_token == 12  # type: ignore[attr-defined]
+        seen.append((request.snapshot_id, request.control_token))  # type: ignore[attr-defined]
+        return Dhr1Receipt(DirectReceiptStatus.Delivered, 2, 99, "")
+
+    async def scenario() -> None:
+        async with Dhr1UnixServer(path, handler):
+            def exchange() -> Dhr1Receipt:
+                with Dhr1UnixClient(path) as client:
+                    return client.exchange(b"row", 11, 12)
+
+            receipt = await asyncio.to_thread(exchange)
+            assert receipt.status is DirectReceiptStatus.Delivered
+            assert (receipt.action_index, receipt.receipt_id) == (2, 99)
+            async with AsyncDhr1UnixClient(path) as client:
+                receipt = await client.exchange(b"row", 11, 12)
+                assert receipt.status is DirectReceiptStatus.Delivered
+                assert client.request_count == 1
+
+    asyncio.run(scenario())
+    assert seen == [(11, 12), (11, 12)]
+
+
+def test_server_protocol_error_is_a_framed_envcrash(tmp_path: Path) -> None:
+    path = _free_socket_path(tmp_path)
+
+    async def scenario() -> None:
+        async with Dhr1UnixServer(path, lambda request: Dhr1Receipt(
+                DirectReceiptStatus.Delivered, 0, 0)):
+            reader, writer = await asyncio.open_unix_connection(str(path))
+            writer.write(b"BAD!" + b"\x00" * (REQUEST_HEADER_BYTES - 4))
+            await writer.drain()
+            header = await reader.readexactly(RESPONSE_HEADER_BYTES)
+            status, _action, _receipt, detail_len = decode_response_header(header)
+            assert status is DirectReceiptStatus.EnvCrash
+            detail = await reader.readexactly(detail_len)
+            assert b"dhr1_magic" in detail
+            writer.close()
+            await writer.wait_closed()
+
+    asyncio.run(scenario())
+
+
+def test_server_handler_failure_is_a_framed_envcrash(tmp_path: Path) -> None:
+    path = _free_socket_path(tmp_path)
+
+    def handler(_request: object) -> Dhr1Receipt:
+        raise RuntimeError("boom")
+
+    async def scenario() -> None:
+        async with Dhr1UnixServer(path, handler):
+            def exchange() -> Dhr1Receipt:
+                with Dhr1UnixClient(path) as client:
+                    return client.exchange(b"row", 1, 2)
+
+            receipt = await asyncio.to_thread(exchange)
+            assert receipt.status is DirectReceiptStatus.EnvCrash
+            assert "handler_failed" in receipt.detail
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# runtime
+
+
+def test_runtime_scores_python_frames_and_emits_pages(
+        tmp_path: Path, frozen_vocabulary: Vocabulary,
+        python_frames: dict[str, bytes]) -> None:
+    runtime = _runtime(tmp_path, max_batch_rows=4, max_wait_ms=5.0)
+    try:
+        decisions = []
+        for index, (name, frame) in enumerate(
+                [("combat", python_frames["combat"]), ("shop", python_frames["shop"])]):
+            decision = runtime.process(frame, snapshot_id=index + 1,
+                                       control_token=100 + index,
+                                       episode_id=f"episode-{name}", step_index=index)
+            decisions.append((name, frame, decision))
+            row = wire.unpack_wire_row(frame, vocabulary=frozen_vocabulary)
+            assert 0 <= decision.action_index < row.actions.count
+            assert decision.catalog_len == row.actions.count
+            assert decision.policy_version == 1
+            assert decision.snapshot_id == index + 1
+            assert decision.control_token == 100 + index
+            assert decision.episode_id == f"episode-{name}"
+            assert decision.step_index == index
+            assert decision.receipt_id > 0
+            assert math.isfinite(decision.behavior_logp) and decision.behavior_logp <= 0
+            assert len(decision.value_logits) == OUTCOME_CLASSES
+            assert decision.page_path is not None and decision.sidecar_path is not None
+        stats = runtime.stats()
+        assert stats["requests"] == 2
+        assert stats["rows"] == 2
+        assert stats["batches"] == 2
+        assert stats["pages_flushed"] == 2
+        assert stats["wire_bytes"] == sum(len(frame) for _, frame, _ in decisions)
+        shards = tmp_path / "shards"
+        sidecars = {record["page_id"]: record for record in _sidecars(shards)}
+        assert len(sidecars) == 2
+        for _name, frame, decision in decisions:
+            sidecar = sidecars[decision.page_id]
+            assert sidecar["row_count"] == 1
+            assert sidecar["policy_version"] == 1
+            row = sidecar["rows"][0]
+            for key in ("action_index", "behavior_logp", "value_logits",
+                        "policy_version", "snapshot_id", "control_token",
+                        "episode_id", "step_index"):
+                assert key in row
+            assert row["action_index"] == decision.action_index
+            assert row["behavior_logp"] == pytest.approx(decision.behavior_logp)
+            assert row["frame_sha256"] == hashlib.sha256(frame).hexdigest()
+            page = open_page(decision.page_path, full=True)
+            try:
+                assert isinstance(page, ColumnarWirePage)
+                assert page.row_count == 1
+                assert bytes(page.row(0)) == frame
+                assert page.page_sha256.hex() == sidecar["page_sha256"]
+                assert page.page_id == decision.page_id
+            finally:
+                page.close()
+            assert _recompute_logp(runtime, frame, decision.action_index) == pytest.approx(
+                decision.behavior_logp, abs=1e-5)
+        assert not list(shards.glob("*.tmp-*"))
+    finally:
+        runtime.close()
+
+
+def test_vocabulary_encoder_and_schema_mismatch_fail_closed(
+        tmp_path: Path, python_frames: dict[str, bytes]) -> None:
+    runtime = _runtime(tmp_path, max_batch_rows=4)
+    frame = python_frames["combat"]
+    try:
+        cases = []
+        vocabulary_tamper = bytearray(frame)
+        struct.pack_into("<Q", vocabulary_tamper, 28,
+                         runtime.vocabulary.version_token + 1)
+        cases.append((bytes(vocabulary_tamper), "wire_vocabulary"))
+        encoder_tamper = bytearray(frame)
+        struct.pack_into("<Q", encoder_tamper, 20, runtime.encoder_sha_u64 + 1)
+        cases.append((bytes(encoder_tamper), "wire_encoder_sha"))
+        schema_tamper = bytearray(frame)
+        struct.pack_into("<Q", schema_tamper, 12, schema.SCHEMA_HASH_U64 + 1)
+        cases.append((bytes(schema_tamper), "wire_schema_hash"))
+        corrupt = bytearray(frame)
+        corrupt[-1] ^= 0xFF
+        cases.append((bytes(corrupt), "wire_crc"))
+        for bad_frame, code in cases:
+            with pytest.raises(Rl6InferenceError) as raised:
+                runtime.process(bad_frame)
+            assert raised.value.code == code
+            receipt = runtime.handle_request(
+                _request_for(bad_frame, snapshot_id=1, control_token=2))
+            assert receipt.status is DirectReceiptStatus.NotStarted
+            assert receipt.action_index == 0
+            assert code in receipt.detail
+        assert runtime.stats()["rows"] == 0
+        assert runtime.stats()["rows_refused"] >= len(cases)
+        assert _sidecars(tmp_path / "shards") == []
+    finally:
+        runtime.close()
+
+
+def _request_for(frame: bytes, *, snapshot_id: int, control_token: int) -> object:
+    from stpd.p1.v3.transport import decode_request, encode_request
+
+    return decode_request(encode_request(frame, snapshot_id, control_token))
+
+
+def test_runtime_requires_strict_fp32_scores(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="strict_fp32"):
+        Rl6InferenceRuntime(
+            Rl6ModelConfig.mfast_192(strict_fp32_scores=False), device="cpu",
+            vocabulary_path=VOCAB_FILE, shard_dir=tmp_path / "shards")
+
+
+def test_queue_is_bounded_and_rejects_overflow(tmp_path: Path,
+                                               python_frames: dict[str, bytes]) -> None:
+    runtime = _runtime(tmp_path, start=False, queue_capacity=2, max_batch_rows=2,
+                       request_timeout_s=0.01)
+    try:
+        runtime.submit(python_frames["combat"], snapshot_id=1)
+        runtime.submit(python_frames["shop"], snapshot_id=2)
+        with pytest.raises(Rl6InferenceError, match="queue_full"):
+            runtime.submit(python_frames["map"], snapshot_id=3)
+        assert runtime.stats()["queue_depth"] == 2
+    finally:
+        runtime.close()
+
+
+def test_bounded_queue_batches_many_rows(tmp_path: Path,
+                                         python_frames: dict[str, bytes]) -> None:
+    runtime = _runtime(tmp_path, max_batch_rows=8, max_wait_ms=50.0,
+                       queue_capacity=4)
+    frames = [python_frames[name] for name in
+              ("combat", "shop", "event", "select", "map")] * 2
+    try:
+        with ThreadPoolExecutor(max_workers=len(frames)) as pool:
+            decisions = list(pool.map(
+                lambda item: runtime.process(item[1], snapshot_id=item[0] + 1,
+                                             control_token=item[0] + 500),
+                enumerate(frames)))
+        assert len(decisions) == len(frames)
+        stats = runtime.stats()
+        assert stats["rows"] == len(frames)
+        assert stats["max_queue_depth"] <= stats["queue_capacity"] == 4
+        assert stats["batches"] >= 1 and stats["batches"] < len(frames)
+        assert stats["avg_batch_size"] > 1.0
+        assert stats["queue_depth"] == 0
+        assert stats["pages_flushed"] == stats["batches"]
+    finally:
+        runtime.close()
+
+
+def test_live_weight_reload_bumps_version_changes_logits_and_checks_parity(
+        tmp_path: Path, python_frames: dict[str, bytes]) -> None:
+    runtime = _runtime(tmp_path, action_selection="greedy")
+    frame = python_frames["combat"]
+    try:
+        before = runtime.process(frame, snapshot_id=1, control_token=2,
+                                 episode_id="ep", step_index=0)
+        torch.manual_seed(1234)
+        replacement = Rl6MFast(runtime.config)
+        state = {key: value.detach().clone()
+                 for key, value in replacement.state_dict().items()}
+        # The heads' final layer is zero-initialized by design; give it a
+        # non-zero final layer so a reload visibly changes the value logits too.
+        for key in state:
+            if key.endswith("outcome_hp.outcome.mlp.4.weight") or key.endswith(
+                    "outcome_hp.outcome.mlp.4.bias"):
+                state[key] = torch.randn_like(state[key]) * 0.05
+        report = runtime.reload_weights(state, policy_version=2)
+        assert report["policy_version"] == 2
+        assert report["parity"] is not None
+        assert report["parity"]["max_abs_logp_delta"] <= LOGPROB_TOLERANCE
+        assert runtime.policy_version == 2
+        after = runtime.process(frame, snapshot_id=1, control_token=2,
+                                episode_id="ep", step_index=1)
+        assert after.policy_version == 2
+        assert abs(before.behavior_logp - after.behavior_logp) > 1e-6
+        assert before.value_logits != after.value_logits
+        sidecar = json.loads(Path(after.sidecar_path).read_bytes())
+        assert sidecar["policy_version"] == 2
+        assert sidecar["rows"][0]["policy_version"] == 2
+        assert sidecar["rows"][0]["behavior_logp"] == pytest.approx(
+            after.behavior_logp)
+        with pytest.raises(Rl6InferenceError, match="reload_policy_version"):
+            runtime.reload_weights(state, policy_version=2)
+        # The pre-reload shard remains immutable and readable.
+        old_page = open_page(before.page_path, full=True)
+        try:
+            assert bytes(old_page.row(0)) == frame
+        finally:
+            old_page.close()
+    finally:
+        runtime.close()
+
+
+def test_forward_runs_validate_false_and_skips_host_sync(
+        tmp_path: Path, python_frames: dict[str, bytes]) -> None:
+    runtime = _runtime(tmp_path, max_batch_rows=2)
+    seen: list[object] = []
+    original_forward = runtime.model.forward
+
+    def forward(batch: object, **kwargs: object) -> object:
+        seen.append(kwargs.get("validate"))
+        return original_forward(batch, **kwargs)  # type: ignore[arg-type]
+
+    runtime.model.forward = forward  # type: ignore[method-assign]
+    try:
+        runtime.process(python_frames["combat"], snapshot_id=1, control_token=2)
+        assert seen and all(value is False for value in seen)
+    finally:
+        runtime.close()
+
+
+def test_dhr1_aggregator_bridges_worker_to_runtime(
+        tmp_path: Path, python_frames: dict[str, bytes]) -> None:
+    runtime = _runtime(tmp_path, max_batch_rows=2)
+    path = _free_socket_path(tmp_path)
+
+    async def scenario() -> None:
+        aggregator = Dhr1Aggregator(runtime, path)
+        await aggregator.start()
+        try:
+            def exchange() -> Dhr1Receipt:
+                with Dhr1UnixClient(path) as client:
+                    return client.exchange(python_frames["map"], 21, 22)
+
+            receipt = await asyncio.to_thread(exchange)
+            assert receipt.status is DirectReceiptStatus.Delivered
+            assert aggregator.stats()["runtime"]["rows"] == 1
+        finally:
+            report = await aggregator.close()
+        assert report["server"]["requests"] == 1
+
+    asyncio.run(scenario())
+    runtime.close()
+
+
+def test_dhr1_cli_defaults_to_gpu_zero_and_requires_shards() -> None:
+    namespace = rl6_dhr1_parser().parse_args(
+        ["--socket", "/tmp/dhr1.sock", "--shard-dir", "/tmp/dhr1-shards"])
+    assert namespace.device == "cuda:0"
+    assert namespace.model == "MFast-256"
+    assert namespace.max_batch_rows == 256
+    with pytest.raises(SystemExit):
+        rl6_dhr1_parser().parse_args(["--socket", "/tmp/dhr1.sock"])
+
+
+# ---------------------------------------------------------------------------
+# real C# producer -> Python DHR1 Unix loopback
+
+
+def test_csharp_rows_loopback_into_live_runtime(
+        tmp_path: Path, frozen_vocabulary: Vocabulary,
+        csharp_frames: tuple[dict[str, bytes], dict]) -> None:
+    frames, manifest = csharp_frames
+    assert manifest["encoder_sha_u64"] == schema.ENCODER_SHA_U64
+    assert manifest["schema_hash_u64"] == schema.SCHEMA_HASH_U64
+    assert manifest["vocab_version"] == frozen_vocabulary.version_token
+    runtime = Rl6InferenceRuntime(
+        "MFast-256", device="cpu", vocabulary=frozen_vocabulary,
+        shard_dir=tmp_path / "shards", max_batch_rows=8, max_wait_ms=5.0,
+        action_selection="greedy")
+    path = _free_socket_path(tmp_path)
+    ready = threading.Event()
+    stop = threading.Event()
+    server_report: dict[str, int] = {}
+    failure: list[BaseException] = []
+
+    async def serve() -> None:
+        server = Dhr1UnixServer(path, runtime.handle_request)
+        await server.start()
+        ready.set()
+        try:
+            while not stop.is_set():
+                await asyncio.sleep(0.02)
+        finally:
+            server_report.update(await server.close())
+
+    def thread_main() -> None:
+        try:
+            asyncio.run(serve())
+        except BaseException as error:  # noqa: BLE001 - delivered to the test
+            failure.append(error)
+
+    thread = threading.Thread(target=thread_main, name="dhr1-loopback")
+    thread.start()
+    assert ready.wait(10.0)
+    try:
+        with Dhr1UnixClient(path, timeout_s=60.0) as client:
+            for index, name in enumerate(SCENARIOS):
+                frame = frames[name]
+                receipt = client.exchange(frame, index + 1, 1000 + index)
+                assert receipt.status is DirectReceiptStatus.Delivered, name
+                row = wire.unpack_wire_row(frame, vocabulary=frozen_vocabulary)
+                assert 0 <= receipt.action_index < row.actions.count, name
+                assert receipt.receipt_id > 0
+    finally:
+        stop.set()
+        thread.join(30.0)
+        runtime.close()
+    assert not thread.is_alive()
+    assert failure == []
+    assert server_report["requests"] == len(SCENARIOS)
+    stats = runtime.stats()
+    assert stats["rows"] == len(SCENARIOS)
+    assert stats["wire_bytes"] == sum(len(frames[name]) for name in SCENARIOS)
+    assert stats["pages_flushed"] == len(SCENARIOS)
+    shards = tmp_path / "shards"
+    sidecars = _sidecars(shards)
+    assert len(sidecars) == len(SCENARIOS)
+    pages = _pages(shards)
+    assert len(pages) == len(SCENARIOS)
+    frame_by_sha = {hashlib.sha256(frame).hexdigest(): frame
+                    for frame in frames.values()}
+    seen_snapshots: set[int] = set()
+    for sidecar in sidecars:
+        assert sidecar["policy_version"] == 1
+        assert sidecar["row_count"] == len(sidecar["rows"]) == 1
+        row = sidecar["rows"][0]
+        assert row["frame_sha256"] in frame_by_sha
+        assert row["policy_version"] == 1
+        assert row["action_index"] >= 0
+        assert math.isfinite(row["behavior_logp"]) and row["behavior_logp"] <= 0
+        assert len(row["value_logits"]) == OUTCOME_CLASSES
+        seen_snapshots.add(row["snapshot_id"])
+        page = open_page(shards / sidecar["page_file"], full=True)
+        try:
+            assert bytes(page.row(0)) == frame_by_sha[row["frame_sha256"]]
+            assert page.page_sha256.hex() == sidecar["page_sha256"]
+        finally:
+            page.close()
+    assert seen_snapshots == set(range(1, len(SCENARIOS) + 1))

@@ -1,0 +1,700 @@
+"""Byte-exact ``DHR1`` binary transport for the live RL6 data plane.
+
+The wire contract is owned by
+``components/direct-host/DirectHost.Core/Host/DirectBinaryTransport.cs``:
+a request is a 32-byte header followed by exactly one ``stpd/p1-v3-wire-1``
+row, and a response is a 24-byte header followed by optional UTF-8 detail.
+
+::
+
+    request  = magic | version | flags | frame_len | snapshot_id |
+               control_token | reserved | frame
+    response = magic | version | status | reserved | action_index |
+               reserved | receipt_id | detail_len | detail
+
+Every integer is little-endian.  The Python codec below is deliberately
+independent of the P1v3 row codec: it only frames bytes, so a C# host worker
+and a Python aggregator can share the same socket without a JSON step.
+
+``read_request``/``write_response`` and their ``asyncio`` counterparts accept
+any binary stream, so the same bytes run over a Unix-domain socket or TCP.
+:class:`Dhr1UnixServer` and :class:`Dhr1UnixClient` are the lightweight
+Unix-domain defaults used by the live inference service.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import os
+import socket
+import struct
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import IntEnum
+from pathlib import Path
+from typing import Any
+
+MAGIC = b"DHR1"
+VERSION = 1
+REQUEST_HEADER_BYTES = 32
+RESPONSE_HEADER_BYTES = 24
+MAX_FRAME_BYTES = 1 << 20
+MAX_DETAIL_BYTES = 1 << 20
+
+REQUEST_HEADER = struct.Struct("<4sHHIQQI")
+RESPONSE_HEADER = struct.Struct("<4sHBBHHQI")
+
+_READ_CHUNK = 256 * 1024
+
+
+class DirectReceiptStatus(IntEnum):
+    """The C# ``DirectReceiptStatus`` enum, byte for byte."""
+
+    Delivered = 1
+    NotStarted = 2
+    Unknown = 3
+    EnvCrash = 4
+
+
+class Dhr1ProtocolError(ValueError):
+    """Fail-closed framing violation; no partial frame is ever returned."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+@dataclass(frozen=True)
+class Dhr1RequestHeader:
+    flags: int
+    frame_len: int
+    snapshot_id: int
+    control_token: int
+
+
+@dataclass(frozen=True)
+class Dhr1Request:
+    header: Dhr1RequestHeader
+    frame: memoryview
+
+    @property
+    def snapshot_id(self) -> int:
+        return self.header.snapshot_id
+
+    @property
+    def control_token(self) -> int:
+        return self.header.control_token
+
+
+@dataclass(frozen=True)
+class Dhr1Receipt:
+    status: DirectReceiptStatus
+    action_index: int
+    receipt_id: int
+    detail: str = ""
+
+    @property
+    def is_retryable(self) -> bool:
+        return self.status == DirectReceiptStatus.NotStarted
+
+
+def _as_status(status: DirectReceiptStatus | int) -> DirectReceiptStatus:
+    try:
+        value = DirectReceiptStatus(status)
+    except ValueError as error:
+        raise Dhr1ProtocolError("dhr1_status", f"unknown receipt status {status!r}") from error
+    return value
+
+
+def _check_detail(detail: str, max_detail_bytes: int) -> bytes:
+    if not isinstance(detail, str):
+        raise TypeError("DHR1 detail must be a string")
+    payload = detail.encode("utf-8")
+    if len(payload) > max_detail_bytes:
+        raise Dhr1ProtocolError(
+            "dhr1_detail_oversized",
+            f"detail is {len(payload)} bytes, limit is {max_detail_bytes}")
+    return payload
+
+
+def encode_request(frame: bytes | bytearray | memoryview, snapshot_id: int,
+                   control_token: int, *, flags: int = 0,
+                   max_frame_bytes: int = MAX_FRAME_BYTES) -> bytes:
+    """Encode one request header plus the exact P1v3 row bytes."""
+    raw = bytes(frame)
+    if not raw:
+        raise Dhr1ProtocolError("dhr1_empty_frame", "a request frame is required")
+    if len(raw) > max_frame_bytes:
+        raise Dhr1ProtocolError(
+            "dhr1_frame_oversized",
+            f"frame is {len(raw)} bytes, limit is {max_frame_bytes}")
+    if type(snapshot_id) is not int or not 0 <= snapshot_id < 1 << 64:
+        raise Dhr1ProtocolError("dhr1_snapshot_id", "snapshot id must be a uint64")
+    if type(control_token) is not int or not 0 <= control_token < 1 << 64:
+        raise Dhr1ProtocolError("dhr1_control_token", "control token must be a uint64")
+    if type(flags) is not int or not 0 <= flags < 1 << 16:
+        raise Dhr1ProtocolError("dhr1_flags", "flags must be a uint16")
+    header = REQUEST_HEADER.pack(MAGIC, VERSION, flags, len(raw), snapshot_id,
+                                 control_token, 0)
+    return header + raw
+
+
+def decode_request_header(header: bytes | bytearray | memoryview, *,
+                          max_frame_bytes: int = MAX_FRAME_BYTES) -> Dhr1RequestHeader:
+    if len(header) != REQUEST_HEADER_BYTES:
+        raise Dhr1ProtocolError(
+            "dhr1_truncated",
+            f"request header needs {REQUEST_HEADER_BYTES} bytes, got {len(header)}")
+    magic, version, flags, frame_len, snapshot_id, control_token, reserved = (
+        REQUEST_HEADER.unpack(bytes(header)))
+    if magic != MAGIC:
+        raise Dhr1ProtocolError("dhr1_magic", "not a DHR1 request")
+    if version != VERSION:
+        raise Dhr1ProtocolError("dhr1_version", f"unsupported request version {version}")
+    if reserved != 0:
+        raise Dhr1ProtocolError("dhr1_reserved", "request reserved field must be zero")
+    if frame_len == 0:
+        raise Dhr1ProtocolError("dhr1_empty_frame", "frame length must be positive")
+    if frame_len > max_frame_bytes:
+        raise Dhr1ProtocolError(
+            "dhr1_frame_oversized",
+            f"frame is {frame_len} bytes, limit is {max_frame_bytes}")
+    return Dhr1RequestHeader(flags=flags, frame_len=frame_len, snapshot_id=snapshot_id,
+                             control_token=control_token)
+
+
+def decode_request(data: bytes | bytearray | memoryview, *,
+                   max_frame_bytes: int = MAX_FRAME_BYTES) -> Dhr1Request:
+    """Decode one complete request from an in-memory buffer."""
+    raw = bytes(data)
+    header = decode_request_header(raw[:REQUEST_HEADER_BYTES],
+                                   max_frame_bytes=max_frame_bytes)
+    if len(raw) != REQUEST_HEADER_BYTES + header.frame_len:
+        raise Dhr1ProtocolError(
+            "dhr1_length",
+            f"request is {len(raw)} bytes, header says "
+            f"{REQUEST_HEADER_BYTES + header.frame_len}")
+    return Dhr1Request(header=header,
+                       frame=memoryview(raw[REQUEST_HEADER_BYTES:]).toreadonly())
+
+
+def encode_response(status: DirectReceiptStatus | int, action_index: int, receipt_id: int,
+                    detail: str = "", *,
+                    max_detail_bytes: int = MAX_DETAIL_BYTES) -> bytes:
+    """Encode one response header plus optional UTF-8 detail bytes."""
+    receipt_status = _as_status(status)
+    if type(action_index) is not int or not 0 <= action_index < 1 << 16:
+        raise Dhr1ProtocolError("dhr1_action_index", "action index must be a uint16")
+    if type(receipt_id) is not int or not 0 <= receipt_id < 1 << 64:
+        raise Dhr1ProtocolError("dhr1_receipt_id", "receipt id must be a uint64")
+    payload = _check_detail(detail, max_detail_bytes)
+    header = RESPONSE_HEADER.pack(MAGIC, VERSION, int(receipt_status), 0, action_index, 0,
+                                  receipt_id, len(payload))
+    return header + payload
+
+
+def decode_response_header(header: bytes | bytearray | memoryview, *,
+                           max_detail_bytes: int = MAX_DETAIL_BYTES,
+                           ) -> tuple[DirectReceiptStatus, int, int, int]:
+    """Return ``(status, action_index, receipt_id, detail_len)``."""
+    if len(header) != RESPONSE_HEADER_BYTES:
+        raise Dhr1ProtocolError(
+            "dhr1_truncated",
+            f"response header needs {RESPONSE_HEADER_BYTES} bytes, got {len(header)}")
+    magic, version, status_byte, reserved, action_index, reserved2, receipt_id, detail_len = (
+        RESPONSE_HEADER.unpack(bytes(header)))
+    if magic != MAGIC:
+        raise Dhr1ProtocolError("dhr1_magic", "not a DHR1 response")
+    if version != VERSION:
+        raise Dhr1ProtocolError("dhr1_version", f"unsupported response version {version}")
+    if reserved != 0 or reserved2 != 0:
+        raise Dhr1ProtocolError("dhr1_reserved", "response reserved fields must be zero")
+    status = _as_status(status_byte)
+    if detail_len > max_detail_bytes:
+        raise Dhr1ProtocolError(
+            "dhr1_detail_oversized",
+            f"detail is {detail_len} bytes, limit is {max_detail_bytes}")
+    return status, action_index, receipt_id, detail_len
+
+
+def decode_response(data: bytes | bytearray | memoryview, *,
+                    max_detail_bytes: int = MAX_DETAIL_BYTES) -> Dhr1Receipt:
+    """Decode one complete response from an in-memory buffer."""
+    raw = bytes(data)
+    status, action_index, receipt_id, detail_len = decode_response_header(
+        raw[:RESPONSE_HEADER_BYTES], max_detail_bytes=max_detail_bytes)
+    if len(raw) != RESPONSE_HEADER_BYTES + detail_len:
+        raise Dhr1ProtocolError(
+            "dhr1_length",
+            f"response is {len(raw)} bytes, header says "
+            f"{RESPONSE_HEADER_BYTES + detail_len}")
+    try:
+        detail = raw[RESPONSE_HEADER_BYTES:].decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise Dhr1ProtocolError("dhr1_detail_utf8", "detail is not UTF-8") from error
+    return Dhr1Receipt(status=status, action_index=action_index, receipt_id=receipt_id,
+                       detail=detail)
+
+
+# ---------------------------------------------------------------------------
+# synchronous streams
+
+
+def _read_exact(stream: Any, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise Dhr1ProtocolError(
+                "dhr1_truncated",
+                f"stream ended with {remaining} of {size} bytes still required")
+        chunks.append(bytes(chunk))
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_exact_or_eof(stream: Any, size: int) -> bytes | None:
+    first = stream.read(size)
+    if not first:
+        return None
+    chunks = [bytes(first)]
+    remaining = size - len(first)
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise Dhr1ProtocolError(
+                "dhr1_truncated",
+                f"stream ended with {remaining} of {size} header bytes still required")
+        chunks.append(bytes(chunk))
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def read_request(stream: Any, *,
+                 max_frame_bytes: int = MAX_FRAME_BYTES) -> Dhr1Request | None:
+    """Read one request; ``None`` on a clean EOF at a request boundary."""
+    header_bytes = _read_exact_or_eof(stream, REQUEST_HEADER_BYTES)
+    if header_bytes is None:
+        return None
+    header = decode_request_header(header_bytes, max_frame_bytes=max_frame_bytes)
+    frame = _read_exact(stream, header.frame_len)
+    return Dhr1Request(header=header, frame=memoryview(frame).toreadonly())
+
+
+def write_request(stream: Any, frame: bytes | bytearray | memoryview, snapshot_id: int,
+                  control_token: int, *, flags: int = 0,
+                  max_frame_bytes: int = MAX_FRAME_BYTES) -> int:
+    payload = encode_request(frame, snapshot_id, control_token, flags=flags,
+                             max_frame_bytes=max_frame_bytes)
+    stream.write(payload)
+    flush = getattr(stream, "flush", None)
+    if flush is not None:
+        flush()
+    return len(payload)
+
+
+def read_response(stream: Any, *,
+                  max_detail_bytes: int = MAX_DETAIL_BYTES) -> Dhr1Receipt:
+    header_bytes = _read_exact(stream, RESPONSE_HEADER_BYTES)
+    status, action_index, receipt_id, detail_len = decode_response_header(
+        header_bytes, max_detail_bytes=max_detail_bytes)
+    detail = ""
+    if detail_len:
+        try:
+            detail = _read_exact(stream, detail_len).decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise Dhr1ProtocolError("dhr1_detail_utf8", "detail is not UTF-8") from error
+    return Dhr1Receipt(status=status, action_index=action_index, receipt_id=receipt_id,
+                       detail=detail)
+
+
+def write_response(stream: Any, status: DirectReceiptStatus | int, action_index: int,
+                   receipt_id: int, detail: str = "", *,
+                   max_detail_bytes: int = MAX_DETAIL_BYTES) -> int:
+    payload = encode_response(status, action_index, receipt_id, detail,
+                              max_detail_bytes=max_detail_bytes)
+    stream.write(payload)
+    flush = getattr(stream, "flush", None)
+    if flush is not None:
+        flush()
+    return len(payload)
+
+
+# ---------------------------------------------------------------------------
+# asyncio streams
+
+
+async def async_read_request(reader: asyncio.StreamReader, *,
+                             max_frame_bytes: int = MAX_FRAME_BYTES
+                             ) -> Dhr1Request | None:
+    """Read one request from an ``asyncio`` stream; ``None`` on a clean EOF."""
+    try:
+        header_bytes = await reader.readexactly(REQUEST_HEADER_BYTES)
+    except asyncio.IncompleteReadError as error:
+        if not error.partial:
+            return None
+        raise Dhr1ProtocolError(
+            "dhr1_truncated",
+            f"stream ended with {len(error.partial)} of "
+            f"{REQUEST_HEADER_BYTES} header bytes") from error
+    header = decode_request_header(header_bytes, max_frame_bytes=max_frame_bytes)
+    try:
+        frame = await reader.readexactly(header.frame_len)
+    except asyncio.IncompleteReadError as error:
+        raise Dhr1ProtocolError(
+            "dhr1_truncated",
+            f"stream ended with {len(error.partial)} of {header.frame_len} frame "
+            "bytes") from error
+    return Dhr1Request(header=header, frame=memoryview(frame).toreadonly())
+
+
+async def async_write_request(writer: asyncio.StreamWriter,
+                              frame: bytes | bytearray | memoryview, snapshot_id: int,
+                              control_token: int, *, flags: int = 0,
+                              max_frame_bytes: int = MAX_FRAME_BYTES) -> int:
+    payload = encode_request(frame, snapshot_id, control_token, flags=flags,
+                             max_frame_bytes=max_frame_bytes)
+    writer.write(payload)
+    await writer.drain()
+    return len(payload)
+
+
+async def async_read_response(reader: asyncio.StreamReader, *,
+                              max_detail_bytes: int = MAX_DETAIL_BYTES
+                              ) -> Dhr1Receipt:
+    try:
+        header_bytes = await reader.readexactly(RESPONSE_HEADER_BYTES)
+    except asyncio.IncompleteReadError as error:
+        raise Dhr1ProtocolError(
+            "dhr1_truncated",
+            f"stream ended with {len(error.partial)} of "
+            f"{RESPONSE_HEADER_BYTES} response header bytes") from error
+    status, action_index, receipt_id, detail_len = decode_response_header(
+        header_bytes, max_detail_bytes=max_detail_bytes)
+    detail = ""
+    if detail_len:
+        try:
+            detail_bytes = await reader.readexactly(detail_len)
+        except asyncio.IncompleteReadError as error:
+            raise Dhr1ProtocolError(
+                "dhr1_truncated",
+                f"stream ended with {len(error.partial)} of {detail_len} detail "
+                "bytes") from error
+        try:
+            detail = detail_bytes.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise Dhr1ProtocolError("dhr1_detail_utf8", "detail is not UTF-8") from error
+    return Dhr1Receipt(status=status, action_index=action_index, receipt_id=receipt_id,
+                       detail=detail)
+
+
+async def async_write_response(writer: asyncio.StreamWriter,
+                               status: DirectReceiptStatus | int, action_index: int,
+                               receipt_id: int, detail: str = "", *,
+                               max_detail_bytes: int = MAX_DETAIL_BYTES) -> int:
+    payload = encode_response(status, action_index, receipt_id, detail,
+                              max_detail_bytes=max_detail_bytes)
+    writer.write(payload)
+    await writer.drain()
+    return len(payload)
+
+
+# ---------------------------------------------------------------------------
+# Unix-domain server / client
+
+
+Dhr1Handler = Callable[[Dhr1Request], Dhr1Receipt | Awaitable[Dhr1Receipt]]
+
+
+class Dhr1UnixServer:
+    """A small Unix-socket DHR1 server.
+
+    ``handler`` receives one validated :class:`Dhr1Request` and returns a
+    :class:`Dhr1Receipt` (or an awaitable of one).  A synchronous handler such
+    as ``Rl6InferenceRuntime.handle_request`` runs in the default executor by
+    default, so one slow inference call never blocks other connections.
+    """
+
+    def __init__(self, socket_path: str | os.PathLike[str], handler: Dhr1Handler, *,
+                 max_frame_bytes: int = MAX_FRAME_BYTES,
+                 max_detail_bytes: int = MAX_DETAIL_BYTES,
+                 max_connections: int = 256, backlog: int = 128,
+                 run_handler_in_thread: bool = True) -> None:
+        if not isinstance(handler, Callable):  # type: ignore[arg-type]
+            raise TypeError("DHR1 server handler must be callable")
+        if type(max_connections) is not int or max_connections <= 0:
+            raise ValueError("DHR1 max_connections must be positive")
+        self.socket_path = Path(socket_path)
+        self.handler = handler
+        self.max_frame_bytes = max_frame_bytes
+        self.max_detail_bytes = max_detail_bytes
+        self.max_connections = max_connections
+        self.backlog = backlog
+        self.run_handler_in_thread = bool(run_handler_in_thread)
+        self.stats: dict[str, int] = {"requests": 0, "protocol_errors": 0,
+                                      "handler_errors": 0, "connections": 0}
+        self._server: asyncio.AbstractServer | None = None
+        self._connections: set[asyncio.Task[Any]] = set()
+        self._semaphore = asyncio.Semaphore(max_connections)
+        self._closed = False
+        self._started = False
+
+    async def start(self) -> None:
+        if self._server is not None:
+            return
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            if self.socket_path.exists():
+                self.socket_path.unlink()
+        self._server = await asyncio.start_unix_server(
+            self._client, path=str(self.socket_path), backlog=self.backlog)
+        self._closed = False
+        self._started = True
+
+    async def serve_forever(self) -> None:
+        if self._server is None:
+            raise RuntimeError("DHR1 server is not started")
+        await self._server.serve_forever()
+
+    async def _client(self, reader: asyncio.StreamReader,
+                      writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._connections.add(task)
+        self.stats["connections"] += 1
+        try:
+            async with self._semaphore:
+                while not self._closed:
+                    try:
+                        request = await async_read_request(
+                            reader, max_frame_bytes=self.max_frame_bytes)
+                    except Dhr1ProtocolError as error:
+                        self.stats["protocol_errors"] += 1
+                        await self._reply(writer, DirectReceiptStatus.EnvCrash, 0, 0,
+                                          f"{error.code}: {error.detail}".strip(": "))
+                        return
+                    if request is None:
+                        return
+                    self.stats["requests"] += 1
+                    try:
+                        receipt = await self._call_handler(request)
+                    except Exception as error:  # noqa: BLE001 - fail closed per request
+                        self.stats["handler_errors"] += 1
+                        await self._reply(
+                            writer, DirectReceiptStatus.EnvCrash, 0, 0,
+                            f"handler_failed:{type(error).__name__}:{str(error)[:512]}")
+                        return
+                    await self._reply(writer, receipt.status, receipt.action_index,
+                                      receipt.receipt_id, receipt.detail)
+        except (ConnectionError, OSError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            if task is not None:
+                self._connections.discard(task)
+            writer.close()
+            with contextlib.suppress(ConnectionError, OSError):
+                await writer.wait_closed()
+
+    async def _call_handler(self, request: Dhr1Request) -> Dhr1Receipt:
+        if inspect.iscoroutinefunction(self.handler):
+            result = await self.handler(request)  # type: ignore[misc]
+        elif self.run_handler_in_thread:
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(None, self.handler, request)
+        else:
+            result = self.handler(request)
+        if inspect.isawaitable(result):
+            result = await result
+        if not isinstance(result, Dhr1Receipt):
+            raise TypeError("DHR1 handler must return a Dhr1Receipt")
+        return result
+
+    async def _reply(self, writer: asyncio.StreamWriter, status: DirectReceiptStatus | int,
+                     action_index: int, receipt_id: int, detail: str) -> None:
+        # A diagnostic detail must never make the reply itself unframeable.
+        safe = detail[:4096]
+        try:
+            await async_write_response(writer, status, action_index, receipt_id, safe,
+                                       max_detail_bytes=self.max_detail_bytes)
+        except Dhr1ProtocolError:
+            await async_write_response(writer, status, action_index, receipt_id, "",
+                                       max_detail_bytes=self.max_detail_bytes)
+
+    async def close(self) -> dict[str, int]:
+        if self._closed:
+            return dict(self.stats)
+        self._closed = True
+        server = self._server
+        if server is not None:
+            server.close()
+            await server.wait_closed()
+        for task in list(self._connections):
+            task.cancel()
+        if self._connections:
+            await asyncio.gather(*self._connections, return_exceptions=True)
+        if self._started and self.socket_path.exists():
+            with contextlib.suppress(OSError):
+                self.socket_path.unlink()
+        self._started = False
+        self._server = None
+        return dict(self.stats)
+
+    async def __aenter__(self) -> Dhr1UnixServer:
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+
+
+class Dhr1UnixClient:
+    """Synchronous Unix-socket DHR1 client, matching ``DirectBinaryTransport``."""
+
+    def __init__(self, socket_path: str | os.PathLike[str], *,
+                 timeout_s: float = 5.0, max_frame_bytes: int = MAX_FRAME_BYTES,
+                 max_detail_bytes: int = MAX_DETAIL_BYTES) -> None:
+        if timeout_s <= 0:
+            raise ValueError("DHR1 client timeout must be positive")
+        self.socket_path = Path(socket_path)
+        self.timeout_s = float(timeout_s)
+        self.max_frame_bytes = max_frame_bytes
+        self.max_detail_bytes = max_detail_bytes
+        self._socket: socket.socket | None = None
+        self._reader: Any = None
+        self.request_count = 0
+
+    def connect(self) -> None:
+        if self._socket is not None:
+            return
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout_s)
+        try:
+            sock.connect(str(self.socket_path))
+        except BaseException:
+            sock.close()
+            raise
+        self._socket = sock
+        self._reader = sock.makefile("rb", buffering=0)
+
+    def exchange(self, frame: bytes | bytearray | memoryview, snapshot_id: int,
+                 control_token: int, *, flags: int = 0) -> Dhr1Receipt:
+        if not frame:
+            raise Dhr1ProtocolError("dhr1_empty_frame", "a request frame is required")
+        self.connect()
+        assert self._socket is not None and self._reader is not None
+        payload = encode_request(frame, snapshot_id, control_token, flags=flags,
+                                 max_frame_bytes=self.max_frame_bytes)
+        self._socket.sendall(payload)
+        try:
+            receipt = read_response(self._reader, max_detail_bytes=self.max_detail_bytes)
+        except Dhr1ProtocolError:
+            self.close()
+            raise
+        self.request_count += 1
+        return receipt
+
+    def close(self) -> None:
+        reader, sock = self._reader, self._socket
+        self._reader, self._socket = None, None
+        if reader is not None:
+            reader.close()
+        if sock is not None:
+            sock.close()
+
+    def __enter__(self) -> Dhr1UnixClient:
+        self.connect()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+class AsyncDhr1UnixClient:
+    """``asyncio`` Unix-socket client for callers already in an event loop."""
+
+    def __init__(self, socket_path: str | os.PathLike[str], *,
+                 max_frame_bytes: int = MAX_FRAME_BYTES,
+                 max_detail_bytes: int = MAX_DETAIL_BYTES) -> None:
+        self.socket_path = Path(socket_path)
+        self.max_frame_bytes = max_frame_bytes
+        self.max_detail_bytes = max_detail_bytes
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self.request_count = 0
+
+    async def connect(self) -> None:
+        if self._writer is not None:
+            return
+        self._reader, self._writer = await asyncio.open_unix_connection(
+            str(self.socket_path))
+
+    async def exchange(self, frame: bytes | bytearray | memoryview, snapshot_id: int,
+                       control_token: int, *, flags: int = 0) -> Dhr1Receipt:
+        if not frame:
+            raise Dhr1ProtocolError("dhr1_empty_frame", "a request frame is required")
+        await self.connect()
+        assert self._reader is not None and self._writer is not None
+        await async_write_request(self._writer, frame, snapshot_id, control_token,
+                                  flags=flags, max_frame_bytes=self.max_frame_bytes)
+        try:
+            receipt = await async_read_response(self._reader,
+                                                max_detail_bytes=self.max_detail_bytes)
+        except Dhr1ProtocolError:
+            await self.close()
+            raise
+        self.request_count += 1
+        return receipt
+
+    async def close(self) -> None:
+        writer = self._writer
+        self._reader, self._writer = None, None
+        if writer is not None:
+            writer.close()
+            with contextlib.suppress(ConnectionError, OSError):
+                await writer.wait_closed()
+
+    async def __aenter__(self) -> AsyncDhr1UnixClient:
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+
+__all__ = [
+    "MAGIC",
+    "MAX_DETAIL_BYTES",
+    "MAX_FRAME_BYTES",
+    "REQUEST_HEADER",
+    "REQUEST_HEADER_BYTES",
+    "RESPONSE_HEADER",
+    "RESPONSE_HEADER_BYTES",
+    "VERSION",
+    "AsyncDhr1UnixClient",
+    "Dhr1Handler",
+    "Dhr1ProtocolError",
+    "Dhr1Receipt",
+    "Dhr1Request",
+    "Dhr1RequestHeader",
+    "Dhr1UnixClient",
+    "Dhr1UnixServer",
+    "DirectReceiptStatus",
+    "async_read_request",
+    "async_read_response",
+    "async_write_request",
+    "async_write_response",
+    "decode_request",
+    "decode_request_header",
+    "decode_response",
+    "decode_response_header",
+    "encode_request",
+    "encode_response",
+    "read_request",
+    "read_response",
+    "write_request",
+    "write_response",
+]
