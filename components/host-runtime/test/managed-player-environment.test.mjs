@@ -1703,6 +1703,84 @@ test("MAJOR 4 public intent history: stable combat lifecycle, per enemy and publ
   assert.equal(JSON.stringify([...history.values()]).includes("hidden-"), false);
 });
 
+test("MAJOR 4 public intent history: combat_play -> reward_completion -> combat_play ends the epoch", () => {
+  const move = (label) => ({ type: "Attack", label, title: "Attack", description: `${label}.`, move_id: `hidden-${label}` });
+  const labels = (snapshot) => snapshot.interaction.content.context.enemies[0].intent_history?.map((intent) => intent.label) ?? [];
+  const tracker = new PublicIntentHistory();
+
+  const first = combatState();
+  first.round = 1;
+  first.enemies[0].intents = [move("A1")];
+  let snapshot = projectManagedCandidateDecision({ state: first, ...projectionIdentity, intentHistory: tracker }).snapshot;
+  assert.deepEqual(labels(snapshot), ["A1"]);
+  assert.equal(tracker.combatEpoch, 1);
+
+  // The real reward-completion projection is a non-combat surface: it must end the active
+  // combat epoch even though the floor and player do not change.
+  const reward = combatState();
+  reward.decision = "combat_rewards_complete";
+  reward.room_ref = "native-room";
+  reward.is_boss = false;
+  const rewardSnapshot = projectManagedCandidateDecision({ state: reward, ...projectionIdentity, intentHistory: tracker }).snapshot;
+  assert.equal(rewardSnapshot.interaction.content.surface.kind, "reward_completion");
+  assert.equal(JSON.stringify(rewardSnapshot).includes("A1"), false);
+  assert.equal(tracker.combatEpoch, 2);
+
+  // The next combat is on the same floor and its published round does not regress (it is still
+  // 2 > 1), yet it starts with a clean history rather than inheriting the previous fight's A1.
+  const second = combatState();
+  second.round = 2;
+  second.enemies[0].intents = [move("A2")];
+  snapshot = projectManagedCandidateDecision({ state: second, ...projectionIdentity, intentHistory: tracker }).snapshot;
+  assert.deepEqual(labels(snapshot), ["A2"]);
+  assert.equal(tracker.combatEpoch, 3);
+  assert.equal(JSON.stringify(snapshot).includes("hidden-"), false);
+});
+
+test("MAJOR 4 public intent history: the same combat_id across a floor or act change resets", () => {
+  const move = (label) => ({ type: "Attack", label, title: "Attack", description: `${label}.` });
+  const labels = (snapshot) => snapshot.interaction.content.context.enemies[0].intent_history?.map((intent) => intent.label) ?? [];
+  const tracker = new PublicIntentHistory();
+
+  const first = combatState();
+  first.combat_id = 77;
+  first.round = 1;
+  first.enemies[0].intents = [move("F2")];
+  let snapshot = projectManagedCandidateDecision({ state: first, ...projectionIdentity, intentHistory: tracker }).snapshot;
+  assert.deepEqual(labels(snapshot), ["F2"]);
+  assert.equal(tracker.combatEpoch, 1);
+
+  // A same-round re-read of the same combat identity keeps the ring (not a new epoch).
+  snapshot = projectManagedCandidateDecision({ state: { ...first }, ...projectionIdentity, intentHistory: tracker }).snapshot;
+  assert.deepEqual(labels(snapshot), ["F2"]);
+  assert.equal(tracker.combatEpoch, 1);
+
+  // The native reuses combat_id 77 on a different floor. (act, floor, combat_id) is the
+  // identity, so the changed floor starts a clean epoch despite the equal combat_id.
+  const nextFloor = combatState();
+  nextFloor.combat_id = 77;
+  nextFloor.context.floor = 9;
+  nextFloor.context.total_floor = 9;
+  nextFloor.round = 2;
+  nextFloor.enemies[0].intents = [move("F9")];
+  snapshot = projectManagedCandidateDecision({ state: nextFloor, ...projectionIdentity, intentHistory: tracker }).snapshot;
+  assert.deepEqual(labels(snapshot), ["F9"]);
+  assert.equal(tracker.combatEpoch, 2);
+
+  // A different act (still combat_id 77) also resets, even when the floor number goes back.
+  const nextAct = combatState();
+  nextAct.combat_id = 77;
+  nextAct.context.act = 2;
+  nextAct.context.act_index = 1;
+  nextAct.context.floor = 1;
+  nextAct.context.total_floor = 1;
+  nextAct.round = 1;
+  nextAct.enemies[0].intents = [move("A2F1")];
+  snapshot = projectManagedCandidateDecision({ state: nextAct, ...projectionIdentity, intentHistory: tracker }).snapshot;
+  assert.deepEqual(labels(snapshot), ["A2F1"]);
+  assert.equal(tracker.combatEpoch, 3);
+});
+
 test("Wave 2B public intent history is opt-in on the session and off by default", async () => {
   const native = () => {
     const state = combatState();

@@ -42,6 +42,28 @@ public sealed class P1ActionLoweringTests
     }
 
     [Fact]
+    public void ExplicitRewardTakeOpcodeNeverBleedsIntoSynthesizedSkip()
+    {
+        var frame = ParityFixtures.CreateFrame("reward_explicit_opcode", out var builder);
+        using (builder)
+        {
+            Assert.Equal(3, frame.LoweredActions.Count);
+            Assert.Equal(new[] { "reward.take_card", "reward.take_card", "reward.skip" },
+                frame.LoweredActions.Select(binding => binding.ActionKind).ToArray());
+            // The explicit parent opcode names the native take action, but the synthesized
+            // sibling reward.skip is a distinct native action and keeps the skip opcode.
+            Assert.All(frame.LoweredActions.Take(2),
+                binding => Assert.Equal(NativeActionOpcode.TakeReward, binding.NativeOp.Opcode));
+            Assert.Equal(NativeActionOpcode.SkipReward, frame.LoweredActions[2].NativeOp.Opcode);
+            // Every split still carries the entry's handle and the ordered split ordinal.
+            Assert.All(frame.LoweredActions,
+                binding => Assert.Equal(frame.LoweredActions[0].NativeOp.Handle, binding.NativeOp.Handle));
+            Assert.Equal(new[] { 0, 1, 2 },
+                frame.LoweredActions.Select(binding => binding.NativeOp.SplitOrdinal).ToArray());
+        }
+    }
+
+    [Fact]
     public void CombatPlayCardCoversTargetedUntargetedPotionAndEndTurn()
     {
         var frame = ParityFixtures.CreateFrame("combat", out var builder);

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { markParsedLine, parsedFromLine } from "./line-provenance.mjs";
 
 /**
  * Host consumer of managed-native-compact-1 (contracts/managed-native/README.md).
@@ -35,6 +36,7 @@ export class CompactStateDivergence extends Error {
 function diverge(reason, detail) { throw new CompactStateDivergence(reason, detail); }
 
 const plain = (value) => value != null && typeof value === "object" && !Array.isArray(value);
+const isJsonSpace = (code) => code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
 const isPlaceholder = (value) => plain(value) && typeof value.$obj === "string" && Object.keys(value).length === 1;
 const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 const nonNegative = (value) => Number.isSafeInteger(value) && value >= 0;
@@ -99,38 +101,55 @@ function skeletonTextStart(line) {
 /**
  * Reuses a top-level pile member (draw_pile/discard_pile/exhaust_pile, or the combat_piles
  * array) whose emitted text equals the previous frame's: the frozen subtree that frame
- * produced is kept instead of rebuilding and re-freezing the whole inline pile. The native
- * writer always emits the decision's piles at the root, so Object.keys is the lookup. The
- * candidate text is located by the top-level member walk only (depth 0/1): the decision also
- * carries nested `combat_piles` keys, and the first textual occurrence is then not the member
- * this frame's root names. The candidate slice is compared with the parsed root value before
- * its bytes stand for (and can later restore) a frozen subtree. The unchanged comparison is then
- * one bounded slice compared as a flat string (V8 compares the bytes in C++), and the value is
- * only sliced again when it changed. A changed pile keeps its parsed object and is recorded in
- * `pending` under its member name, so the shared walk stores the frozen result for the next
- * frame. Without a raw line (or when the line does not carry this root value) the value's JSON
- * text is compared instead. The returned JSON is identical either way.
+ * produced is kept instead of rebuilding and re-freezing the whole inline pile.
+ *
+ * Two exact keys are possible:
+ *  - A frame proven to be `JSON.parse(line)` (the streaming process or `acceptLine`) can use
+ *    the depth-1 member text: a depth-1 slice of the source line is by construction the value
+ *    the parsed root carries, so a cache hit is one string comparison and no value walk. The
+ *    member's start is found at depth 1 only, so a nested same-name key can never stand for
+ *    the root member.
+ *  - Any other `(frame, line)` pair may be stale or poisoned, so the line is not trusted for
+ *    piles at all: the parsed root value's own JSON text is the key. A mutated parsed value
+ *    therefore always produces a different key (and a different frozen subtree); a raw slice
+ *    that disagrees with the parsed value can never be restored.
+ *
+ * The changed pile keeps its parsed object in `pending`, so the shared walk stores the frozen
+ * result under its member name for the next frame. The returned JSON is identical either way.
  */
-function reuseSkeletonPiles(skeleton, line, cache, pending, next) {
+function reuseSkeletonPiles(skeleton, line, cache, pending, next, trustedLine) {
   let out = null;
   const keys = Object.keys(skeleton).filter(key => PILE_MEMBER.test(key)
     && skeleton[key] !== null && typeof skeleton[key] === "object");
   if (keys.length === 0) return skeleton;
-  const skeletonStart = skeletonTextStart(line);
-  // members() skips every nested container whole, so only a depth-1 member can be found here.
-  const topLevel = skeletonStart < 0 ? null
-    : new Map(members(line, skeletonStart).map(([key, start, end]) => [key, [start, end]]));
+  const skeletonStart = trustedLine ? skeletonTextStart(line) : -1;
+  // With a proven line the top-level member starts are located from the parsed skeleton's
+  // own key order and serialized prefix, so a depth-1 position is known without rescanning
+  // the (possibly large) pile value. A writer that formats differently falls back to the
+  // depth-1 textual walk below; both are exact, the prefix path is the fast one.
+  const trustedStarts = skeletonStart < 0 ? null : canonicalPileStarts(skeleton, line, skeletonStart);
   for (const key of keys) {
     const value = skeleton[key];
     const previous = cache.get(key);
-    const member = topLevel?.get(key);
     let text = null;
-    // The slice may stand for this frozen subtree only when it is exactly the parsed root value.
-    if (member !== undefined && sameJsonText(line, member[0], member[1], value)) {
-      text = line.slice(member[0], member[1]);
-    } else {
-      text = JSON.stringify(value);
+    if (trustedStarts !== null) {
+      let start = trustedStarts.get(key);
+      if (start === undefined) start = topLevelMemberStart(line, skeletonStart, key);
+      if (start >= 0) {
+        // Provenance makes the depth-1 slice exactly this parsed root member; the previous
+        // frozen subtree can be kept on the flat text equality alone.
+        if (previous !== undefined
+            && line.slice(start, start + previous.text.length) === previous.text
+            && memberSeparatorAt(line, start + previous.text.length)) {
+          text = previous.text;
+        } else {
+          text = line.slice(start, skipValue(line, start));
+        }
+      }
     }
+    // A caller-supplied line has no provenance: compare the canonical text of the parsed
+    // value, never the raw bytes that may belong to a different value.
+    if (text === null) text = JSON.stringify(value);
     if (previous !== undefined && previous.text === text) {
       next.set(key, previous);
       if (out === null) out = { ...skeleton };
@@ -144,59 +163,73 @@ function reuseSkeletonPiles(skeleton, line, cache, pending, next) {
   return out ?? skeleton;
 }
 
-/** True when the JSON value text[start..end) is exactly `value`: the same object keys in the
- * same order, the same array length and the same scalar values. JSON.parse output is compared
- * directly, so writer spacing and escapes do not matter and no candidate object is allocated. */
-function sameJsonText(text, start, end, value) {
-  const parsed = compareJson(text, skipWhitespace(text, start), value);
-  return parsed !== null && skipWhitespace(text, parsed) === end;
+/** Depth-1 value starts for the pile members of a line proven to be `JSON.parse(line)`.
+ * The skeleton keys are exactly the emitted order; each member start is the serialized prefix
+ * of the preceding members plus its own key. A mismatch (a differently formatted writer) yields
+ * no entry and the caller uses the textual depth walk instead. */
+function canonicalPileStarts(skeleton, line, skeletonStart) {
+  const keys = Object.keys(skeleton);
+  const starts = new Map();
+  let prefix = "{";
+  let first = true;
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index];
+    const value = skeleton[key];
+    const keyText = JSON.stringify(key) + ":";
+    const pile = PILE_MEMBER.test(key) && value !== null && typeof value === "object";
+    const before = (first ? "" : ",") + keyText;
+    if (pile) {
+      const at = skeletonStart + prefix.length + before.length;
+      if (line.startsWith(prefix + before, skeletonStart)) starts.set(key, at);
+      // Later members only need an exact prefix when another pile follows. Otherwise stop:
+      // serializing the pile we just located would defeat the point.
+      const laterPile = keys.slice(index + 1).some((later) => PILE_MEMBER.test(later)
+        && skeleton[later] !== null && typeof skeleton[later] === "object");
+      if (!laterPile) break;
+      const end = skipValue(line, at);
+      prefix = line.slice(skeletonStart, end);
+      first = false;
+      continue;
+    }
+    prefix += before + JSON.stringify(value);
+    first = false;
+  }
+  return starts;
 }
 
-/** The end of the JSON value at text[index] when it equals `value`, else null. */
-function compareJson(text, index, value) {
-  const i = skipWhitespace(text, index);
-  const code = text.charCodeAt(i);
-  if (code === 0x7b) {
-    if (!plain(value)) return null;
-    const keys = Object.keys(value);
-    let at = skipWhitespace(text, i + 1), seen = 0;
-    if (text.charCodeAt(at) === 0x7d) return seen === keys.length ? at + 1 : null;
-    for (;;) {
-      if (text.charCodeAt(at) !== 0x22) return null;
-      const keyEnd = skipString(text, at);
-      const key = JSON.parse(text.slice(at, keyEnd));
-      at = skipWhitespace(text, keyEnd);
-      if (text.charCodeAt(at) !== 0x3a || seen >= keys.length || keys[seen] !== key) return null;
-      const next = compareJson(text, at + 1, value[key]);
-      if (next === null) return null;
-      seen += 1;
-      at = skipWhitespace(text, next);
-      const separator = text.charCodeAt(at);
-      if (separator === 0x2c) { at = skipWhitespace(text, at + 1); continue; }
-      if (separator === 0x7d) return seen === keys.length ? at + 1 : null;
-      return null;
-    }
+/** The first depth-1 `"key":` member of the skeleton object at `skeletonStart`, or -1.
+ * Occurrences inside nested containers or strings are skipped by the depth/string walk. */
+function topLevelMemberStart(line, skeletonStart, key) {
+  const marker = `"${key}":`;
+  let at = line.indexOf(marker, skeletonStart);
+  while (at >= 0) {
+    if (isTopLevelMemberAt(line, skeletonStart, at)) return skipWhitespace(line, at + marker.length);
+    at = line.indexOf(marker, at + marker.length);
   }
-  if (code === 0x5b) {
-    if (!Array.isArray(value)) return null;
-    let at = skipWhitespace(text, i + 1), seen = 0;
-    if (text.charCodeAt(at) === 0x5d) return seen === value.length ? at + 1 : null;
-    for (;;) {
-      if (seen >= value.length) return null;
-      const next = compareJson(text, at, value[seen]);
-      if (next === null) return null;
-      seen += 1;
-      at = skipWhitespace(text, next);
-      const separator = text.charCodeAt(at);
-      if (separator === 0x2c) { at = skipWhitespace(text, at + 1); continue; }
-      if (separator === 0x5d) return seen === value.length ? at + 1 : null;
-      return null;
-    }
+  return -1;
+}
+
+function isTopLevelMemberAt(line, skeletonStart, keyAt) {
+  let depth = 0;
+  let i = skeletonStart;
+  while (i < keyAt) {
+    const code = line.charCodeAt(i);
+    if (code === 0x22) { i = skipString(line, i); continue; }
+    if (code === 0x7b || code === 0x5b) depth += 1;
+    else if (code === 0x7d || code === 0x5d) depth -= 1;
+    i += 1;
   }
-  const end = skipValue(text, i);
-  let parsed;
-  try { parsed = JSON.parse(text.slice(i, end)); } catch { return null; }
-  return parsed === value ? end : null;
+  if (depth !== 1) return false;
+  let previous = keyAt - 1;
+  while (previous >= skeletonStart && isJsonSpace(line.charCodeAt(previous))) previous -= 1;
+  const code = line.charCodeAt(previous);
+  return code === 0x7b || code === 0x2c;
+}
+
+function memberSeparatorAt(line, index) {
+  const at = skipWhitespace(line, index);
+  const code = line.charCodeAt(at);
+  return code === 0x2c || code === 0x7d;
 }
 
 // --- raw-byte slicing (sampled path) --------------------------------------------
@@ -376,6 +409,7 @@ export class CompactStateReconstructor {
   #interval;
   #table = new Map();       // key -> body (parsed, never mutated)
   #digests = new Map();     // key -> carried digest
+  #root = null;             // cached objectsRoot of #digests (invalidated on every map change)
   #children = new Map();    // key -> placeholder keys directly inside the body
   #held = null;
   #anchor = 0;
@@ -427,6 +461,22 @@ export class CompactStateReconstructor {
     }
   }
 
+  /** Parse one compact frame line and accept it with exact line provenance.  This is the
+   * streaming path: the depth-1 pile slice is guaranteed to be the parsed root value, so an
+   * unchanged pile is reused on one flat text comparison (no per-card walk). */
+  acceptLine(line, { sampled = false } = {}) {
+    if (typeof line !== "string") throw new TypeError("acceptLine requires the raw frame line.");
+    if (this.#failed != null) throw this.#failed;
+    let frame;
+    try {
+      frame = markParsedLine(JSON.parse(line), line);
+    } catch {
+      this.#failed = new CompactStateDivergence("schema_invalid", "raw_line_parse");
+      throw this.#failed;
+    }
+    return this.accept(frame, { line, sampled });
+  }
+
   #accept(frame, line, sampled) {
     if (!plain(frame) || frame.type !== "compact_state") diverge("not_compact_frame");
     if (sampled) {
@@ -443,6 +493,7 @@ export class CompactStateReconstructor {
       if (frame.seq !== 0) diverge("full_seq_nonzero");
       if (!validStart(frame.start)) diverge("start_invalid");
       this.#table = new Map(); this.#digests = new Map(); this.#children = new Map();
+      this.#root = null;
       this.#instance = frame.episode_instance; this.#anchor = frame.seq; this.#start = { ...frame.start };
     } else if (kind !== "delta" && kind !== "reconcile") {
       diverge("schema_invalid", "frame_kind");
@@ -472,7 +523,7 @@ export class CompactStateReconstructor {
       // Rule 5 is an iff: a key is upserted exactly when its digest changed.
       for (const [key] of upserts) if (this.#digests.get(key) === frame.object_digests[key]) diverge("noop_upsert", key);
       // The Host forgets a removed key; an object that comes back must be upserted again.
-      for (const key of frame.removed) { this.#table.delete(key); this.#digests.delete(key); this.#children.delete(key); }
+      for (const key of frame.removed) { this.#table.delete(key); this.#digests.delete(key); this.#children.delete(key); this.#root = null; }
       for (const [key, body] of upserts) this.#put(key, body, frame.object_digests[key]);
     } else if (kind === "reconcile") {
       if (!Array.isArray(frame.removed) || !Array.isArray(frame.upserted)) diverge("schema_invalid", "reconcile_lists");
@@ -490,6 +541,7 @@ export class CompactStateReconstructor {
       for (const key of digestKeys)
         if (!upserted.has(key) && (removed.has(key) || !this.#digests.has(key))) diverge("reconcile_mismatch", `new:${key}`);
       this.#table = new Map(); this.#digests = new Map(); this.#children = new Map();
+      this.#root = null;
       for (const [key, body] of upserts) this.#put(key, body, frame.object_digests[key]);
       this.#anchor = frame.seq;
     } else {
@@ -503,13 +555,17 @@ export class CompactStateReconstructor {
       if (kind === "full" || kind === "reconcile") this.#piles = new Map();
       this.#nextPiles = new Map();
       this.#pendingPiles = new WeakMap();
-      skeleton = reuseSkeletonPiles(skeleton, line, this.#piles, this.#pendingPiles, this.#nextPiles);
+      // Only our own JSON.parse(line) makes the depth-1 member slice exact; an arbitrary
+      // (frame, line) pair is compared through the parsed value's canonical text instead.
+      const trustedLine = typeof line === "string" && parsedFromLine(frame, line);
+      skeleton = reuseSkeletonPiles(skeleton, line, this.#piles, this.#pendingPiles, this.#nextPiles, trustedLine);
     }
     checkPiles(skeleton);
     // Stored bodies are immutable; each was pile-checked when it was upserted.
     for (const [, body] of upserts) checkPiles(body);
     this.#reachableOrDiverge(skeleton);
-    if (objectsRoot(this.#digests) !== frame.objects_root_sha256) diverge("root_mismatch");
+    const root = this.#root ?? (this.#root = objectsRoot(this.#digests));
+    if (root !== frame.objects_root_sha256) diverge("root_mismatch");
     this.#held = frame.seq;
     this.#frames += 1;
     if (!this.#share) return this.#inline(skeleton);
@@ -571,6 +627,7 @@ export class CompactStateReconstructor {
     this.#table.set(key, body);
     this.#digests.set(key, digest);
     this.#children.set(key, placeholders(body));
+    this.#root = null;
   }
 
   #reachableOrDiverge(skeleton) {

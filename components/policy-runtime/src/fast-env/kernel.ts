@@ -148,24 +148,122 @@ const RECEIPT_VERBS = new Set(["activate", "select", "deselect", "confirm", "can
   "target", "use", "end_turn", "skip", "open", "close"]);
 const RECEIPT_ATTRIBUTION_TEXT = ["runtime_instance_id", "client_session_id", "client_instance_id",
   "product_id", "product_name", "product_version", "controller_lease_id"] as const;
+/** The strict receipt schema's exact key sets (zod `.strict()` at each level). */
+const RECEIPT_KEYS = new Set(["protocol_version", "schema", "request_id", "delivery", "action",
+  "reason_code", "detail", "retry", "successor", "attribution"]);
+const RECEIPT_ACTION_KEYS = new Set(["bound_action_id", "verb", "subject_referent_id", "arguments"]);
+const RECEIPT_ARGUMENT_KEYS = new Set(["role", "referent_id"]);
+const RECEIPT_ATTRIBUTION_KEYS = new Set([...RECEIPT_ATTRIBUTION_TEXT, "controller_generation"]);
+/** The successor snapshot shell: every required top-level key and the fixed strict members.
+ * The sampled 1/64 strict decode remains the full nested walk (persistent body, referent
+ * properties/Read content); the shell rejects a missing or unknown member on every step. */
+const SNAPSHOT_SHELL_KEYS = new Set(["protocol_version", "schema", "snapshot_id", "sequence",
+  "observed_at", "status", "persistent", "interaction", "referents", "bound_actions", "reads",
+  "completeness", "session", "information_policy"]);
+const SNAPSHOT_STATUS = new Set(["interactive", "visible_unsupported", "settling", "observed"]);
+const SNAPSHOT_BOUND_STATUS = new Set(["complete", "truncated", "unavailable"]);
+const SNAPSHOT_COMPLETENESS = new Set(["complete", "partial", "visible_unmapped", "unknown"]);
+const hasOnlyKeys = (value: Record<string, any>, allowed: Set<string>): boolean =>
+  Object.keys(value).every(key => allowed.has(key));
+const nonEmptyText = (value: unknown): boolean => typeof value === "string" && value.length > 0;
+const positiveInt = (value: unknown): boolean => Number.isSafeInteger(value) && (value as number) > 0;
+const nonNegativeInt = (value: unknown): boolean => Number.isSafeInteger(value) && (value as number) >= 0;
+/** The strict snapshot's small fixed sub-objects; arrays stay sampled (their nested shape is the
+ * depth the 1/64 zod decode owns). */
+function lightSuccessorShell(value: unknown): boolean {
+  if (value === null) return true;
+  if (!isObj(value) || !hasOnlyKeys(value, SNAPSHOT_SHELL_KEYS)) return false;
+  if (value.protocol_version !== SUPPORTED_PLAYER_ENVIRONMENT_PROTOCOL
+      || value.schema !== "sts2.player-environment/snapshot-1"
+      || !nonEmptyText(value.snapshot_id) || !positiveInt(value.sequence)
+      || !nonEmptyText(value.observed_at) || !SNAPSHOT_STATUS.has(value.status)
+      || !Array.isArray(value.referents) || !Array.isArray(value.reads)) return false;
+  const persistent = value.persistent;
+  if (persistent !== null) {
+    if (!isObj(persistent) || Object.keys(persistent).length !== 2
+        || persistent.content_schema !== "sts2.player-environment/persistent/run-player-1"
+        || !isObj(persistent.content)) return false;
+    const content = persistent.content;
+    if (content.scope !== "active_single_player_run" || !isObj(content.run)
+        || !isObj(content.player) || !isObj(content.completeness)) return false;
+    const run = content.run;
+    if (!positiveInt(run.act) || !nonEmptyText(run.act_definition_id)
+        || !nonNegativeInt(run.floor) || !nonNegativeInt(run.ascension)
+        || !Array.isArray(run.bosses) || !Array.isArray(run.modifiers)) return false;
+    const player = content.player;
+    if (!nonEmptyText(player.entity_id) || !nonEmptyText(player.character_definition_id)
+        || typeof player.hp !== "number" || typeof player.max_hp !== "number"
+        || !nonNegativeInt(player.gold) || !Array.isArray(player.relics)
+        || !Array.isArray(player.potions) || !nonNegativeInt(player.max_potion_slots)) return false;
+    if (!nonEmptyText(content.completeness.player_visible_semantics)
+        || !Array.isArray(content.completeness.sources)
+        || !Array.isArray(content.completeness.missing)) return false;
+  }
+  const interaction = value.interaction;
+  if (!isObj(interaction) || Object.keys(interaction).some(key => ![
+        "interaction_id", "kind", "stage", "prompt", "content_schema", "content", "capabilities"].includes(key))
+      || !nonEmptyText(interaction.interaction_id) || !nonEmptyText(interaction.kind)
+      || !nonEmptyText(interaction.stage) || !nonEmptyText(interaction.content_schema)
+      || (interaction.prompt != null && typeof interaction.prompt !== "string")
+      || !isObj(interaction.content) || Object.keys(interaction.content).length !== 2
+      || !isObj(interaction.content.surface) || !nonEmptyText(interaction.content.surface.kind)
+      || !isObj(interaction.content.context) || !nonEmptyText(interaction.content.context.kind)
+      || !Array.isArray(interaction.capabilities)
+      || !interaction.capabilities.every((capability: any) => isObj(capability)
+        && Object.keys(capability).every(key => ["verb", "subject_role", "arguments", "availability_basis"].includes(key))
+        && RECEIPT_VERBS.has(capability.verb)
+        && (capability.subject_role == null || nonEmptyText(capability.subject_role))
+        && capability.availability_basis === "current_native_interaction"
+        && Array.isArray(capability.arguments)
+        && capability.arguments.every((argument: any) => isObj(argument)
+          && Object.keys(argument).length === 2 && Object.hasOwn(argument, "role")
+          && Object.hasOwn(argument, "required") && nonEmptyText(argument.role)
+          && typeof argument.required === "boolean"))) return false;
+  const bound = value.bound_actions;
+  if (!isObj(bound) || Object.keys(bound).some(key => ![
+        "schema", "status", "materialized_count", "total_count", "limit", "ordering_semantics", "actions"].includes(key))
+      || bound.schema !== "sts2.player-environment/bound-actions-1"
+      || !SNAPSHOT_BOUND_STATUS.has(bound.status)
+      || !nonNegativeInt(bound.materialized_count) || !nonNegativeInt(bound.total_count)
+      || !positiveInt(bound.limit) || !nonEmptyText(bound.ordering_semantics)
+      || !Array.isArray(bound.actions)) return false;
+  const completeness = value.completeness;
+  if (!isObj(completeness) || Object.keys(completeness).some(key => ![
+        "status", "visible_information", "interaction_discovery", "missing", "hidden_by_policy"].includes(key))
+      || !SNAPSHOT_COMPLETENESS.has(completeness.status)
+      || !nonEmptyText(completeness.visible_information)
+      || !nonEmptyText(completeness.interaction_discovery)
+      || !Array.isArray(completeness.missing) || !Array.isArray(completeness.hidden_by_policy)) return false;
+  const session = value.session;
+  if (!isObj(session) || Object.keys(session).length !== 2
+      || !nonEmptyText(session.runtime_instance_id)
+      || !nonEmptyText(session.environment_fingerprint)) return false;
+  const policy = value.information_policy;
+  return isObj(policy) && Object.keys(policy).length === 4
+    && nonEmptyText(policy.id) && nonEmptyText(policy.scope)
+    && policy.includes_hidden_information === false
+    && nonEmptyText(policy.unknown_field_behavior);
+}
 /** Every delivery, retry and successor shape/type invariant the fast path can check without the
  * full zod walk, enforced on every step; a malformed receipt ends the game unknown exactly as a
  * failed strict decode does. The 1/64 sample stays the extra full-zod (successor snapshot) check. */
 export function lightReceipt(raw: unknown): ReceiptView {
   const fail = (): never => { throw new Error("receipt_shape"); };
-  if (!isObj(raw)) return fail();
+  if (!isObj(raw) || !hasOnlyKeys(raw, RECEIPT_KEYS)) return fail();
   if (raw.protocol_version !== SUPPORTED_PLAYER_ENVIRONMENT_PROTOCOL
       || raw.schema !== "sts2.player-environment/receipt-1") return fail();
   if (typeof raw.request_id !== "string" || raw.request_id.length === 0) return fail();
   if (raw.delivery !== "delivered" && raw.delivery !== "not_delivered" && raw.delivery !== "unknown") return fail();
   const action = raw.action;
-  if (!isObj(action) || typeof action.bound_action_id !== "string" || typeof action.verb !== "string"
+  if (!isObj(action) || !hasOnlyKeys(action, RECEIPT_ACTION_KEYS)
+      || typeof action.bound_action_id !== "string" || typeof action.verb !== "string"
       || !RECEIPT_VERBS.has(action.verb)) return fail();
   const subject = action.subject_referent_id;
   if (subject != null && (typeof subject !== "string" || subject.length === 0)) return fail();
   if (!Array.isArray(action.arguments)) return fail();
   for (const argument of action.arguments) {
-    if (!isObj(argument) || typeof argument.role !== "string" || argument.role.length === 0
+    if (!isObj(argument) || !hasOnlyKeys(argument, RECEIPT_ARGUMENT_KEYS)
+        || typeof argument.role !== "string" || argument.role.length === 0
         || typeof argument.referent_id !== "string" || argument.referent_id.length === 0) return fail();
   }
   if (raw.reason_code != null && typeof raw.reason_code !== "string") return fail();
@@ -176,12 +274,15 @@ export function lightReceipt(raw: unknown): ReceiptView {
       || Object.keys(retry).length !== 2 || !Object.hasOwn(retry, "allowed")
       || !Object.hasOwn(retry, "reason")) return fail();
   if (raw.delivery === "unknown" && retry.allowed) return fail();
-  // successor is required and null or a snapshot object (the full shape stays the sampled check).
-  if (!Object.hasOwn(raw, "successor") || (raw.successor !== null && !isObj(raw.successor))) return fail();
+  // successor is required: null or a complete snapshot shell. An empty object, an
+  // unknown member or a missing required successor field is exactly what strict zod
+  // rejects, so the light path must refuse it too (a delivered step has no successor
+  // semantics to trust).
+  if (!Object.hasOwn(raw, "successor") || !lightSuccessorShell(raw.successor)) return fail();
   if (raw.attribution != null) {
     const attribution = raw.attribution;
-    if (!isObj(attribution) || Object.keys(attribution).length !== RECEIPT_ATTRIBUTION_TEXT.length + 1
-        || !RECEIPT_ATTRIBUTION_TEXT.every(key => typeof attribution[key] === "string" && attribution[key].length > 0)
+    if (!isObj(attribution) || !hasOnlyKeys(attribution, RECEIPT_ATTRIBUTION_KEYS)
+        || !RECEIPT_ATTRIBUTION_TEXT.every(key => nonEmptyText(attribution[key]))
         || !Number.isSafeInteger(attribution.controller_generation)
         || attribution.controller_generation <= 0) return fail();
   }

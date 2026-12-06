@@ -364,26 +364,51 @@ test("Wave 2B: an unchanged inline pile is one frozen subtree across 1000 frames
     lines.push(w.frame(kind, skeleton(value), body,
       { ...(kind === "reconcile" ? { upserted: ["native-1#hand"] } : {}), ...(kind === "full" ? { start: { kind: "new_run" } } : {}) }));
   }
-  const run = (shareUnchanged, reusePiles = true) => {
+  const run = (shareUnchanged, reusePiles = true, trusted = false) => {
     const consumer = new CompactStateReconstructor({ shareUnchanged, reusePiles });
-    return lines.map(line => consumer.accept(JSON.parse(line), { line, sampled: false }));
+    return lines.map(line => trusted
+      ? consumer.acceptLine(line, { sampled: false })
+      : consumer.accept(JSON.parse(line), { line, sampled: false }));
   };
-  const off = run(false), on = run(true), noReuse = run(true, false);
+  const off = run(false), on = run(true), noReuse = run(true, false), trusted = run(true, true, true);
   for (let seq = 0; seq < lines.length; seq += 1) {
     assert.equal(JSON.stringify(on[seq]), JSON.stringify(off[seq]), `seq ${seq}`);
     assert.equal(JSON.stringify(noReuse[seq]), JSON.stringify(off[seq]), `no-reuse seq ${seq}`);
+    // The streaming path (acceptLine) is the same reconstruction: the depth-1 slice is
+    // exact only because the line was parsed by this consumer.
+    assert.equal(JSON.stringify(trusted[seq]), JSON.stringify(off[seq]), `trusted seq ${seq}`);
   }
   // The pile's exact text is unchanged on 6 of every 7 frames: the previous frozen subtree is reused.
   // A reconcile re-anchors its table (the reconstruction may rebuild), so its own identity is not asserted.
   for (let seq = 1; seq < lines.length; seq += 1) {
     if (seq % 64 === 0) continue;
-    if (seq % 7 === 0) { assert.notEqual(on[seq].draw_pile, on[seq - 1].draw_pile); continue; }
+    if (seq % 7 === 0) {
+      assert.notEqual(on[seq].draw_pile, on[seq - 1].draw_pile);
+      assert.notEqual(trusted[seq].draw_pile, trusted[seq - 1].draw_pile);
+      continue;
+    }
     assert.equal(on[seq].draw_pile, on[seq - 1].draw_pile, `seq ${seq}`);
+    assert.equal(trusted[seq].draw_pile, trusted[seq - 1].draw_pile, `trusted seq ${seq}`);
     assert.ok(Object.isFrozen(on[seq].draw_pile));
     // Without the reuse option every frame rebuilds its own frozen pile, byte for byte equal.
     assert.notEqual(noReuse[seq].draw_pile, noReuse[seq - 1].draw_pile, `no-reuse seq ${seq}`);
   }
   assert.throws(() => new CompactStateReconstructor({ reusePiles: "yes" }), /reusePiles/u);
+});
+
+test("MAJOR B: acceptLine rejects malformed raw input and keeps provenance private", () => {
+  assert.throws(() => new CompactStateReconstructor().acceptLine(7), /raw frame line/u);
+  assert.throws(() => new CompactStateReconstructor().acceptLine("{"), error =>
+    error instanceof CompactStateDivergence && error.reason === "schema_invalid");
+  // A caller-supplied parsed frame never gains provenance by passing a string line.
+  const w = writer();
+  const line = w.frame("full", { draw_pile: [{ cards: [] }] }, {});
+  const consumer = new CompactStateReconstructor({ shareUnchanged: true });
+  consumer.accept(JSON.parse(line), { line, sampled: false });
+  // The next identical line sent through acceptLine is the streaming path and reconstructs
+  // the same bytes; its provenance belongs only to the frame it parsed itself.
+  const state = consumer.acceptLine(w.frame("delta", { draw_pile: [{ cards: [] }] }, {}), { sampled: false });
+  assert.deepEqual(state.draw_pile, [{ cards: [] }]);
 });
 
 test("MAJOR 2: a nested combat_piles member is never reused for the top-level member", () => {
@@ -408,6 +433,26 @@ test("MAJOR 2: a nested combat_piles member is never reused for the top-level me
   assert.notEqual(on[1].combat_piles, on[0].combat_piles);
 });
 
+test("MAJOR B: a trusted line locates the depth-1 pile before a nested same-name key", () => {
+  const w = writer();
+  const oldPile = [{ pile: "draw", ordering_semantics: "unordered_multiset", cards: [{ id: "OLD" }] }];
+  const newPile = [{ pile: "draw", ordering_semantics: "unordered_multiset", cards: [{ id: "NEW" }] }];
+  const lines = [
+    w.frame("full", { combat_piles: oldPile }, {}),
+    w.frame("delta", { nested: { combat_piles: oldPile }, combat_piles: newPile }, {}),
+    w.frame("delta", { nested: { combat_piles: oldPile }, combat_piles: newPile }, {})
+  ];
+  const consumer = new CompactStateReconstructor({ shareUnchanged: true });
+  const states = lines.map(line => consumer.acceptLine(line, { sampled: false }));
+  assert.deepEqual(states[1].combat_piles, newPile);
+  assert.deepEqual(states[1].nested.combat_piles, oldPile);
+  assert.notEqual(states[1].combat_piles, states[0].combat_piles);
+  // The top-level pile is unchanged on line 2, so the trusted path keeps the same frozen
+  // subtree; the nested copy never stands in for it.
+  assert.equal(states[2].combat_piles, states[1].combat_piles);
+  assert.deepEqual(states[2].nested.combat_piles, oldPile);
+});
+
 test("MAJOR 2: a root slice that does not parse to the parsed top-level value is never reused", () => {
   const w = writer();
   const oldPile = [{ pile: "draw", ordering_semantics: "unordered_multiset", cards: [{ id: "OLD" }] }];
@@ -416,10 +461,12 @@ test("MAJOR 2: a root slice that does not parse to the parsed top-level value is
   const lines = [
     w.frame("full", { combat_piles: oldPile }, {}),
     w.frame("delta", { combat_piles: second }, {}), // its raw root says "second"...
-    w.frame("delta", { combat_piles: second }, {}) // ...and the next raw root is unchanged
+    w.frame("delta", { combat_piles: second }, {}), // ...and the next raw root is unchanged
+    w.frame("delta", { combat_piles: second }, {}) // ...and a poisoned parsed value reuses that root text
   ];
   const frames = lines.map(line => JSON.parse(line));
   frames[1].skeleton.combat_piles = first; // ...but the parsed root value says "first".
+  frames[3].skeleton.combat_piles = first; // same raw root text, mutated parsed value: no stale reuse.
   const run = (shareUnchanged, reusePiles = true) => {
     const consumer = new CompactStateReconstructor({ shareUnchanged, reusePiles });
     return frames.map((frame, index) => consumer.accept(frame, { line: lines[index], sampled: false }));
@@ -430,8 +477,10 @@ test("MAJOR 2: a root slice that does not parse to the parsed top-level value is
   // The frozen value always belongs to the parsed top-level value, never to the raw slice.
   assert.deepEqual(on[1].combat_piles, first);
   assert.deepEqual(on[2].combat_piles, second);
+  assert.deepEqual(on[3].combat_piles, first);
   assert.notEqual(on[1].combat_piles, on[0].combat_piles);
   assert.notEqual(on[2].combat_piles, on[1].combat_piles);
+  assert.notEqual(on[3].combat_piles, on[2].combat_piles);
 });
 
 test("a reconcile whose body changed under an unchanged digest: sharing on gives the same output as off (review S1 of #437)", () => {

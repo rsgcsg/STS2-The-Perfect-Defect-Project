@@ -131,6 +131,9 @@ public static class ParityFixtures
             case "reward":
                 BuildReward(builder, vocab);
                 break;
+            case "reward_explicit_opcode":
+                BuildReward(builder, vocab, NativeActionOpcode.TakeReward);
+                break;
             case "ref_remap":
                 BuildRefRemap(builder, vocab);
                 break;
@@ -541,7 +544,8 @@ public static class ParityFixtures
         });
     }
 
-    private static void BuildReward(P1v3FrameBuilder builder, DefVocab vocab)
+    private static void BuildReward(P1v3FrameBuilder builder, DefVocab vocab,
+        NativeActionOpcode nativeOpcode = NativeActionOpcode.Unknown)
     {
         var reward = AddObject(builder, vocab, "reward-owner", "Card Reward");
         var first = AddCard(builder, vocab, "BASH", "Bash", "Deal 8 damage.", 2, 8);
@@ -559,6 +563,7 @@ public static class ParityFixtures
                 {
                     Kind = "reward.take", Label = "Take a card", SubjectDraft = reward,
                     TargetDrafts = new[] { first, second },
+                    NativeOpcode = nativeOpcode,
                 },
             },
         });

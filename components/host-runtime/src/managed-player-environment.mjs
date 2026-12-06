@@ -755,16 +755,16 @@ const sameVisibleIntent = (left, right) => PUBLIC_INTENT_FIELDS.every((field) =>
 
 /** Wave 2B: a bounded ring of the last K rendered public intents per enemy, per combat. It sees
  * only `visibleIntent` output (the labels the player was shown), so no native move identity can
- * enter it. The combat lifecycle is the stable public combat identity: a published `combat_id`
- * when the native sends one, else the run act/floor plus an epoch that moves only when combat
- * starts or ends and when the floor changes. The live enemy list is never part of it, so a
- * death, summon or reorder inside one combat cannot erase a surviving enemy's ring.
+ * enter it. The combat lifecycle identity is (act, floor, published `combat_id`, epoch): any
+ * non-combat projection ends the epoch, and a different act/floor or combat id always starts a
+ * new one even when the native reuses the same combat_id. The live enemy list is never part of
+ * it, so a death, summon or reorder inside one combat cannot erase a surviving enemy's ring.
  * Intents are recorded per (enemy entity, published round or turn): re-reading one turn replaces
  * that turn's slot only when the render changed (never double counted), while an identical
  * intent on the next turn is a new record for that turn. */
 export const PUBLIC_INTENT_HISTORY_LIMIT = 4;
 export class PublicIntentHistory {
-  #epoch = 0;           // moves only when combat starts/ends or the run floor changes
+  #epoch = 0;           // moves on every combat enter/leave (part of the identity)
   #base = null;         // [act, floor, player] of the current act/floor lifecycle
   #combatId = null;     // published combat identity, once one is seen
   #turn = null;         // highest published round/turn seen in this lifecycle
@@ -826,7 +826,9 @@ export class PublicIntentHistory {
     ]);
     const identityChanged = this.#combatId !== null && combatId !== null && combatId !== this.#combatId;
     const turnedBack = this.#turn !== null && turn !== null && turn < this.#turn;
-    const actFloorChanged = this.#combatId === null && combatId === null && base !== this.#base;
+    // Act/floor is part of the combat identity even when the native keeps publishing the same
+    // combat_id: a new floor (or act) is a new combat epoch and must empty the intent rings.
+    const actFloorChanged = this.#base !== null && base !== this.#base;
     if (!this.#inCombat || identityChanged || turnedBack || actFloorChanged) {
       this.#enter(base, combatId, turn);
     } else {
@@ -1293,7 +1295,14 @@ function projectNativeSelectorHud(state, ctx, baseCards, intentHistory = null) {
   return { complete, context };
 }
 
+/** Decisions that can carry the live combat HUD. Every other surface is a combat boundary:
+ * projecting a reward/map/event/shop/rest/treasure page must end the active combat epoch so a
+ * later combat on the same floor (even with a reused native combat_id) starts empty. */
+const COMBAT_PROJECTION_DECISIONS = new Set(["combat_play", "native_hand_select", "native_card_select"]);
+
 function currentSurface(state, ctx, intentHistory = null) {
+  if (intentHistory !== null && !COMBAT_PROJECTION_DECISIONS.has(state.decision))
+    intentHistory.observeCombat(null, null, null);
   const commonContext = {
     kind: "run",
     run: plainObject(state.context) ? {

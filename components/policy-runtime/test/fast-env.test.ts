@@ -965,10 +965,33 @@ describe("fast-env failure paths", () => {
   });
 
   it("MAJOR 3 receipt fast path: retry and successor are delivery-critical on every step", () => {
+    const successor = () => ({
+      protocol_version: "1.0.0", schema: "sts2.player-environment/snapshot-1", snapshot_id: "snapshot-1",
+      sequence: 1, observed_at: "2026-12-06T00:00:00Z", status: "observed", persistent: null,
+      interaction: { interaction_id: "interaction-1", kind: "event", stage: "ready",
+        content_schema: "sts2.player-environment/surface/event-1",
+        content: { surface: { kind: "event" }, context: { kind: "event" } }, capabilities: [] },
+      referents: [],
+      bound_actions: { schema: "sts2.player-environment/bound-actions-1", status: "unavailable",
+        materialized_count: 0, total_count: 0, limit: 1, ordering_semantics: "none", actions: [] },
+      reads: [],
+      completeness: { status: "complete", visible_information: "public", interaction_discovery: "native",
+        missing: [], hidden_by_policy: [] },
+      session: { runtime_instance_id: "runtime-1", environment_fingerprint: "fingerprint-1" },
+      information_policy: { id: "public", scope: "visible", includes_hidden_information: false,
+        unknown_field_behavior: "refuse" }
+    });
     const valid = { protocol_version: "1.0.0", schema: "sts2.player-environment/receipt-1", request_id: "request-1",
       delivery: "delivered", action: { bound_action_id: "bound-1", verb: "play", subject_referent_id: null, arguments: [] },
-      reason_code: null, detail: null, retry: { allowed: false, reason: "never_automatic" }, successor: null };
+      reason_code: null, detail: null, retry: { allowed: false, reason: "never_automatic" }, successor: successor(),
+      attribution: { runtime_instance_id: "runtime-1", client_session_id: "session-1", client_instance_id: "client-1",
+        product_id: "product", product_name: "Product", product_version: "1", controller_lease_id: "lease-1",
+        controller_generation: 1 } };
+    // The strict decoder accepts this exact receipt: the light and strict paths agree on the base.
+    expect(() => decodePublicSourceReceipt(valid)).not.toThrow();
     expect(lightReceipt(valid)).toBe(valid);
+    expect(decodePublicSourceReceipt({ ...valid, successor: null })).toBeTruthy();
+    expect(lightReceipt({ ...valid, successor: null })).toEqual({ ...valid, successor: null });
     const rejected: Array<[string, (value: any) => unknown]> = [
       ["retry_missing", (value: any) => { const { retry: _retry, ...rest } = value; return rest; }],
       ["retry_not_an_object", (value: any) => ({ ...value, retry: "never" })],
@@ -977,17 +1000,39 @@ describe("fast-env failure paths", () => {
       ["successor_missing", (value: any) => { const { successor: _successor, ...rest } = value; return rest; }],
       ["successor_string", (value: any) => ({ ...value, successor: "not-a-snapshot" })],
       ["successor_array", (value: any) => ({ ...value, successor: [] })],
+      ["successor_empty_object", (value: any) => ({ ...value, successor: {} })],
+      ["successor_extra_key", (value: any) => ({ ...value, successor: { ...value.successor, extra: true } })],
+      ["successor_missing_snapshot_id", (value: any) => { const { snapshot_id: _id, ...rest } = value.successor; return { ...value, successor: rest }; }],
+      ["successor_zero_sequence", (value: any) => ({ ...value, successor: { ...value.successor, sequence: 0 } })],
+      ["successor_bad_status", (value: any) => ({ ...value, successor: { ...value.successor, status: "unknown" } })],
+      ["successor_session_missing_field", (value: any) => ({ ...value, successor: { ...value.successor,
+        session: { runtime_instance_id: "runtime-1" } } })],
+      ["successor_interaction_extra_key", (value: any) => ({ ...value, successor: { ...value.successor,
+        interaction: { ...value.successor.interaction, extra: true } } })],
       ["unknown_delivery_retry_allowed", (value: any) => ({ ...value, delivery: "unknown", retry: { allowed: true, reason: "retry" } })],
       ["action_bad_verb", (value: any) => ({ ...value, action: { ...value.action, verb: "not_a_native_verb" } })],
+      ["action_extra_key", (value: any) => ({ ...value, action: { ...value.action, extra: true } })],
+      ["action_argument_extra_key", (value: any) => ({ ...value, action: { ...value.action,
+        arguments: [{ role: "target", referent_id: "ref-1", extra: true }] } })],
+      ["receipt_extra_key", (value: any) => ({ ...value, extra: true })],
+      ["attribution_extra_key", (value: any) => ({ ...value, attribution: { ...value.attribution, extra: true } })],
       ["reason_code_bad_type", (value: any) => ({ ...value, reason_code: 7 })]
     ];
-    for (const [name, mutate] of rejected) expect(() => lightReceipt(mutate(valid)), name).toThrow("receipt_shape");
+    for (const [name, mutate] of rejected) {
+      const malformed = mutate(valid);
+      expect(() => lightReceipt(malformed), name).toThrow("receipt_shape");
+      // Every malformed receipt the light path refuses is also refused by the strict zod decode.
+      expect(() => decodePublicSourceReceipt(malformed), name).toThrow();
+    }
   });
 
   it("MAJOR 3 receipt fast path: a non-sampled step rejects missing retry or string successor exactly like the strict decode", async () => {
     const mutations: Array<[string, (value: any) => any]> = [
       ["missing retry", (value: any) => { const { retry: _retry, ...rest } = value; return rest; }],
-      ["string successor", (value: any) => ({ ...value, successor: "not-a-snapshot" })]
+      ["string successor", (value: any) => ({ ...value, successor: "not-a-snapshot" })],
+      ["empty delivered successor", (value: any) => ({ ...value, successor: {} })],
+      ["extra action field", (value: any) => ({ ...value, action: { ...value.action, extra: true } })],
+      ["extra receipt field", (value: any) => ({ ...value, extra: true })]
     ];
     for (const [name, mutate] of mutations) {
       const outcomes: any[] = [];

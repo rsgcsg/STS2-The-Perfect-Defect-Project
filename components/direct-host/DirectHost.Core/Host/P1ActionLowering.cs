@@ -331,7 +331,13 @@ public sealed class P1ActionLowering
             });
         }
 
+        // An explicit native opcode names the catalog entry's own native action.  A
+        // one-to-many lowering may synthesize a distinct sibling kind (reward.take ->
+        // reward.skip); that sibling must derive its opcode from its own kind and can
+        // never inherit the parent's explicit opcode.  Normalized spellings of the
+        // entry's own kind (potion.use -> combat.use_potion) remain the primary action.
         var opcode = entry.NativeOpcode != NativeActionOpcode.Unknown
+            && IsPrimaryKind(entry.Kind, kind)
             ? entry.NativeOpcode
             : OpcodeFor(kind);
         var handle = entry.NativeHandle != 0
@@ -342,6 +348,20 @@ public sealed class P1ActionLowering
         builder.AddLoweredAction(new LoweredActionBinding((ushort)actionIndex, nativeOp,
             _snapshotId, _controlToken, kind, bindingOperands));
     }
+
+    /// <summary>True when <paramref name="kind"/> is the entry's own action kind (or its
+    /// normalized P1 spelling), never a synthesized sibling alternative.</summary>
+    private static bool IsPrimaryKind(string entryKind, string kind) =>
+        string.Equals(entryKind, kind, StringComparison.Ordinal)
+        || entryKind switch
+        {
+            "potion.use" => kind == "combat.use_potion",
+            "reward.take" => kind == "reward.take_card",
+            "selector.select" => kind == "select.pick",
+            "selector.finish" => kind == "select.confirm",
+            "map.choose" => kind == "map.move",
+            _ => false,
+        };
 
     private static NativeActionOpcode OpcodeFor(string kind) => kind switch
     {

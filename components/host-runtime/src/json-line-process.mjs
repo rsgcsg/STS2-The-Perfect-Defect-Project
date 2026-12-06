@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import readline from "node:readline";
+import { markParsedLine } from "./line-provenance.mjs";
 
 function errorText(error) {
   return error instanceof Error ? error.message : String(error);
@@ -122,6 +123,9 @@ export class JsonLineProcess {
     let parsed;
     try {
       parsed = JSON.parse(line);
+      // The frame and this exact line share one origin; compact pile reuse may slice the
+      // line without re-walking the parsed member.
+      markParsedLine(parsed, line);
     } catch {
       this.#recordDiagnostic("stdout", line);
       return;
