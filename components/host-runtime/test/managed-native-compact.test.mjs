@@ -386,6 +386,54 @@ test("Wave 2B: an unchanged inline pile is one frozen subtree across 1000 frames
   assert.throws(() => new CompactStateReconstructor({ reusePiles: "yes" }), /reusePiles/u);
 });
 
+test("MAJOR 2: a nested combat_piles member is never reused for the top-level member", () => {
+  const w = writer();
+  const oldPile = [{ pile: "draw", ordering_semantics: "unordered_multiset", cards: [{ id: "OLD" }] }];
+  const newPile = [{ pile: "draw", ordering_semantics: "unordered_multiset", cards: [{ id: "NEW" }] }];
+  // The native decision has both a nested and a top-level combat_piles; the nested one comes
+  // first in the emitted bytes and is byte-identical to the previous frame's root pile.
+  const lines = [
+    w.frame("full", { combat_piles: oldPile }, {}),
+    w.frame("delta", { nested: { combat_piles: oldPile }, combat_piles: newPile }, {})
+  ];
+  const run = (shareUnchanged, reusePiles = true) => {
+    const consumer = new CompactStateReconstructor({ shareUnchanged, reusePiles });
+    return lines.map(line => consumer.accept(JSON.parse(line), { line, sampled: false }));
+  };
+  const off = run(false), on = run(true), noReuse = run(true, false);
+  assert.equal(JSON.stringify(on), JSON.stringify(off));
+  assert.equal(JSON.stringify(on), JSON.stringify(noReuse));
+  assert.deepEqual(on[1].combat_piles, newPile);
+  assert.deepEqual(on[1].nested.combat_piles, oldPile);
+  assert.notEqual(on[1].combat_piles, on[0].combat_piles);
+});
+
+test("MAJOR 2: a root slice that does not parse to the parsed top-level value is never reused", () => {
+  const w = writer();
+  const oldPile = [{ pile: "draw", ordering_semantics: "unordered_multiset", cards: [{ id: "OLD" }] }];
+  const first = [{ pile: "draw", ordering_semantics: "unordered_multiset", cards: [{ id: "FIRST" }] }];
+  const second = [{ pile: "draw", ordering_semantics: "unordered_multiset", cards: [{ id: "SECOND" }] }];
+  const lines = [
+    w.frame("full", { combat_piles: oldPile }, {}),
+    w.frame("delta", { combat_piles: second }, {}), // its raw root says "second"...
+    w.frame("delta", { combat_piles: second }, {}) // ...and the next raw root is unchanged
+  ];
+  const frames = lines.map(line => JSON.parse(line));
+  frames[1].skeleton.combat_piles = first; // ...but the parsed root value says "first".
+  const run = (shareUnchanged, reusePiles = true) => {
+    const consumer = new CompactStateReconstructor({ shareUnchanged, reusePiles });
+    return frames.map((frame, index) => consumer.accept(frame, { line: lines[index], sampled: false }));
+  };
+  const off = run(false), on = run(true), noReuse = run(true, false);
+  assert.equal(JSON.stringify(on), JSON.stringify(off));
+  assert.equal(JSON.stringify(on), JSON.stringify(noReuse));
+  // The frozen value always belongs to the parsed top-level value, never to the raw slice.
+  assert.deepEqual(on[1].combat_piles, first);
+  assert.deepEqual(on[2].combat_piles, second);
+  assert.notEqual(on[1].combat_piles, on[0].combat_piles);
+  assert.notEqual(on[2].combat_piles, on[1].combat_piles);
+});
+
 test("a reconcile whose body changed under an unchanged digest: sharing on gives the same output as off (review S1 of #437)", () => {
   const w = writer();
   const skeleton = { hand: [{ $obj: "native-1#hand" }] };

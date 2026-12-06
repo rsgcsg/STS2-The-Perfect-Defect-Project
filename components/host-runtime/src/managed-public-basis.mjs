@@ -41,9 +41,12 @@ export function captureManagedPublicBasis(session, { generationId, gameContinuit
   }
   // R4 (env35) + Wave 2B: the fast chain (fullCheck=false) writes the immutable text only when some
   // consumer reads it (the sampled full check, or a diagnostic); unsampled captures keep the basis
-  // alone. One thunk writes it once; the handle's two accessors read the same string.
-  const serialized = lazyText(() => JSON.stringify(basis));
-  const value = { capture: lazilyMeasuredHandle(handle, serialized), basis };
+  // alone. One thunk writes it once; the handle's two accessors read the same string. The thunk and
+  // the returned basis share one deep-frozen object, so mutating the returned basis before the first
+  // read cannot change the captured bytes either.
+  const captured = deepFreeze(basis);
+  const serialized = lazyText(() => JSON.stringify(captured));
+  const value = { capture: lazilyMeasuredHandle(handle, serialized), basis: captured };
   Object.defineProperty(value, 'serializedObservation', { enumerable: true, configurable: false, get: () => serialized() });
   return value;
 }

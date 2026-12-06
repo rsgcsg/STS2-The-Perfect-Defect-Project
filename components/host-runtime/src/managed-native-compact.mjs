@@ -100,48 +100,37 @@ function skeletonTextStart(line) {
  * Reuses a top-level pile member (draw_pile/discard_pile/exhaust_pile, or the combat_piles
  * array) whose emitted text equals the previous frame's: the frozen subtree that frame
  * produced is kept instead of rebuilding and re-freezing the whole inline pile. The native
- * writer always emits the decision's piles at the root, so Object.keys is the lookup; the
- * unchanged comparison is one bounded slice compared as a flat string (V8 compares the bytes in
- * C++), and the value is only sliced again when it changed. A changed pile keeps its
- * parsed object and is recorded in `pending` under its member name, so the shared walk stores
- * the frozen result for the next frame. Without a raw line the value's JSON text is compared
- * instead. The returned JSON is identical either way.
+ * writer always emits the decision's piles at the root, so Object.keys is the lookup. The
+ * candidate text is located by the top-level member walk only (depth 0/1): the decision also
+ * carries nested `combat_piles` keys, and the first textual occurrence is then not the member
+ * this frame's root names. The candidate slice is compared with the parsed root value before
+ * its bytes stand for (and can later restore) a frozen subtree. The unchanged comparison is then
+ * one bounded slice compared as a flat string (V8 compares the bytes in C++), and the value is
+ * only sliced again when it changed. A changed pile keeps its parsed object and is recorded in
+ * `pending` under its member name, so the shared walk stores the frozen result for the next
+ * frame. Without a raw line (or when the line does not carry this root value) the value's JSON
+ * text is compared instead. The returned JSON is identical either way.
  */
 function reuseSkeletonPiles(skeleton, line, cache, pending, next) {
   let out = null;
+  const keys = Object.keys(skeleton).filter(key => PILE_MEMBER.test(key)
+    && skeleton[key] !== null && typeof skeleton[key] === "object");
+  if (keys.length === 0) return skeleton;
   const skeletonStart = skeletonTextStart(line);
-  for (const key of Object.keys(skeleton)) {
-    if (!PILE_MEMBER.test(key)) continue;
+  // members() skips every nested container whole, so only a depth-1 member can be found here.
+  const topLevel = skeletonStart < 0 ? null
+    : new Map(members(line, skeletonStart).map(([key, start, end]) => [key, [start, end]]));
+  for (const key of keys) {
     const value = skeleton[key];
-    if (value === null || typeof value !== "object") continue;
     const previous = cache.get(key);
-    let start = -1;
-    if (previous !== undefined && skeletonStart >= 0) {
-      const marker = `"${key}":`;
-      const at = line.indexOf(marker, skeletonStart);
-      if (at >= 0) start = skipWhitespace(line, at + marker.length);
+    const member = topLevel?.get(key);
+    let text = null;
+    // The slice may stand for this frozen subtree only when it is exactly the parsed root value.
+    if (member !== undefined && sameJsonText(line, member[0], member[1], value)) {
+      text = line.slice(member[0], member[1]);
+    } else {
+      text = JSON.stringify(value);
     }
-    if (previous !== undefined && start >= 0
-        && line.slice(start, start + previous.text.length) === previous.text) {
-      // A complete JSON value of the same bytes must be followed by the member separator: the
-      // same text is the same value (a longer value could not start with a complete one).
-      const after = skipWhitespace(line, start + previous.text.length);
-      const code = line.charCodeAt(after);
-      if (code === 0x2c || code === 0x7d) {
-        next.set(key, previous);
-        if (out === null) out = { ...skeleton };
-        out[key] = previous.value;
-        continue;
-      }
-    }
-    if (start >= 0) {
-      const end = skipValue(line, start);
-      pending.set(value, key);
-      // The frozen value is filled in by #shared once it has built and frozen this pile.
-      next.set(key, { text: line.slice(start, end), value: null });
-      continue;
-    }
-    const text = JSON.stringify(value);
     if (previous !== undefined && previous.text === text) {
       next.set(key, previous);
       if (out === null) out = { ...skeleton };
@@ -149,9 +138,65 @@ function reuseSkeletonPiles(skeleton, line, cache, pending, next) {
       continue;
     }
     pending.set(value, key);
+    // The frozen value is filled in by #shared once it has built and frozen this pile.
     next.set(key, { text, value: null });
   }
   return out ?? skeleton;
+}
+
+/** True when the JSON value text[start..end) is exactly `value`: the same object keys in the
+ * same order, the same array length and the same scalar values. JSON.parse output is compared
+ * directly, so writer spacing and escapes do not matter and no candidate object is allocated. */
+function sameJsonText(text, start, end, value) {
+  const parsed = compareJson(text, skipWhitespace(text, start), value);
+  return parsed !== null && skipWhitespace(text, parsed) === end;
+}
+
+/** The end of the JSON value at text[index] when it equals `value`, else null. */
+function compareJson(text, index, value) {
+  const i = skipWhitespace(text, index);
+  const code = text.charCodeAt(i);
+  if (code === 0x7b) {
+    if (!plain(value)) return null;
+    const keys = Object.keys(value);
+    let at = skipWhitespace(text, i + 1), seen = 0;
+    if (text.charCodeAt(at) === 0x7d) return seen === keys.length ? at + 1 : null;
+    for (;;) {
+      if (text.charCodeAt(at) !== 0x22) return null;
+      const keyEnd = skipString(text, at);
+      const key = JSON.parse(text.slice(at, keyEnd));
+      at = skipWhitespace(text, keyEnd);
+      if (text.charCodeAt(at) !== 0x3a || seen >= keys.length || keys[seen] !== key) return null;
+      const next = compareJson(text, at + 1, value[key]);
+      if (next === null) return null;
+      seen += 1;
+      at = skipWhitespace(text, next);
+      const separator = text.charCodeAt(at);
+      if (separator === 0x2c) { at = skipWhitespace(text, at + 1); continue; }
+      if (separator === 0x7d) return seen === keys.length ? at + 1 : null;
+      return null;
+    }
+  }
+  if (code === 0x5b) {
+    if (!Array.isArray(value)) return null;
+    let at = skipWhitespace(text, i + 1), seen = 0;
+    if (text.charCodeAt(at) === 0x5d) return seen === value.length ? at + 1 : null;
+    for (;;) {
+      if (seen >= value.length) return null;
+      const next = compareJson(text, at, value[seen]);
+      if (next === null) return null;
+      seen += 1;
+      at = skipWhitespace(text, next);
+      const separator = text.charCodeAt(at);
+      if (separator === 0x2c) { at = skipWhitespace(text, at + 1); continue; }
+      if (separator === 0x5d) return seen === value.length ? at + 1 : null;
+      return null;
+    }
+  }
+  const end = skipValue(text, i);
+  let parsed;
+  try { parsed = JSON.parse(text.slice(i, end)); } catch { return null; }
+  return parsed === value ? end : null;
 }
 
 // --- raw-byte slicing (sampled path) --------------------------------------------

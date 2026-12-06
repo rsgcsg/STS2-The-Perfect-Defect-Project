@@ -755,44 +755,119 @@ const sameVisibleIntent = (left, right) => PUBLIC_INTENT_FIELDS.every((field) =>
 
 /** Wave 2B: a bounded ring of the last K rendered public intents per enemy, per combat. It sees
  * only `visibleIntent` output (the labels the player was shown), so no native move identity can
- * enter it; consecutive identical renders collapse so one hold turn does not evict the history. */
+ * enter it. The combat lifecycle is the stable public combat identity: a published `combat_id`
+ * when the native sends one, else the run act/floor plus an epoch that moves only when combat
+ * starts or ends and when the floor changes. The live enemy list is never part of it, so a
+ * death, summon or reorder inside one combat cannot erase a surviving enemy's ring.
+ * Intents are recorded per (enemy entity, published round or turn): re-reading one turn replaces
+ * that turn's slot only when the render changed (never double counted), while an identical
+ * intent on the next turn is a new record for that turn. */
 export const PUBLIC_INTENT_HISTORY_LIMIT = 4;
 export class PublicIntentHistory {
-  #combat = null;
-  #byEnemy = new Map();
+  #epoch = 0;           // moves only when combat starts/ends or the run floor changes
+  #base = null;         // [act, floor, player] of the current act/floor lifecycle
+  #combatId = null;     // published combat identity, once one is seen
+  #turn = null;         // highest published round/turn seen in this lifecycle
+  #inCombat = false;
+  #byEnemy = new Map(); // native enemy ref -> { entries: [{ turn, intent }] }
 
-  reset() { this.#combat = null; this.#byEnemy.clear(); }
+  reset() {
+    this.#epoch = 0; this.#base = null; this.#combatId = null;
+    this.#turn = null; this.#inCombat = false; this.#byEnemy.clear();
+  }
 
-  /** The combat identity: act/floor/player plus the public enemy set. A different value starts a
-   * new combat and empties the rings; no hidden encounter or move id is consulted. */
-  #combatKey(state, context, enemies) {
-    return JSON.stringify([
-      state?.context?.act_index ?? state?.context?.act ?? null,
-      state?.context?.floor ?? state?.context?.total_floor ?? null,
-      state?.player?.native_ref ?? context?.player_ref ?? null,
-      enemies.map((enemy) => enemy?.combat_id ?? enemy?.native_ref ?? null)
-    ]);
+  /** How many combat lifecycles this instance has observed; it moves only when combat starts or
+   * ends and when the run floor changes, never when an enemy dies, is summoned or reorders. */
+  get combatEpoch() { return this.#epoch; }
+
+  /** The published combat identity, when the native sends one. Never derived from the enemy list. */
+  #publishedCombatId(state, context) {
+    for (const value of [state?.combat_id, context?.combat_id, state?.combat_context?.combat_id, state?.context?.combat_id]) {
+      if (Number.isSafeInteger(value) && value >= 0) return value;
+      if (typeof value === "string" && value.length > 0) return value;
+    }
+    return null;
+  }
+
+  /** The published turn: the exact turn when the native sends one, else the combat round. */
+  #publishedTurn(state, context) {
+    for (const value of [context?.turn_number, state?.turn_number, context?.round, state?.round])
+      if (Number.isSafeInteger(value) && value >= 0) return value;
+    return null;
+  }
+
+  #enter(base, combatId, turn) {
+    this.#epoch += 1;
+    this.#byEnemy.clear();
+    this.#inCombat = true;
+    this.#base = base;
+    this.#combatId = combatId;
+    this.#turn = turn;
+  }
+
+  #leaveCombat() {
+    if (!this.#inCombat) return;
+    this.#epoch += 1;
+    this.#base = null; this.#combatId = null; this.#turn = null;
+    this.#inCombat = false;
+    this.#byEnemy.clear();
   }
 
   /** Records this frame's rendered intents and returns Map<native enemy ref, readonly intent list>
    * for the enemies that already have at least one rendered intent. Null means "no combat". */
   observeCombat(state, context, enemies) {
-    if (!plainObject(context) || !Array.isArray(enemies)) return null;
-    const key = this.#combatKey(state, context, enemies);
-    if (key !== this.#combat) { this.#combat = key; this.#byEnemy.clear(); }
+    if (!plainObject(context) || !Array.isArray(enemies)) { this.#leaveCombat(); return null; }
+    const combatId = this.#publishedCombatId(state, context);
+    const turn = this.#publishedTurn(state, context);
+    const base = JSON.stringify([
+      state?.context?.act_index ?? state?.context?.act ?? context?.act_index ?? context?.act ?? null,
+      state?.context?.floor ?? state?.context?.total_floor ?? context?.floor ?? context?.total_floor ?? null,
+      state?.player?.native_ref ?? context?.player_ref ?? context?.player?.native_ref ?? null
+    ]);
+    const identityChanged = this.#combatId !== null && combatId !== null && combatId !== this.#combatId;
+    const turnedBack = this.#turn !== null && turn !== null && turn < this.#turn;
+    const actFloorChanged = this.#combatId === null && combatId === null && base !== this.#base;
+    if (!this.#inCombat || identityChanged || turnedBack || actFloorChanged) {
+      this.#enter(base, combatId, turn);
+    } else {
+      if (this.#combatId === null && combatId !== null) this.#combatId = combatId;
+      if (turn !== null) this.#turn = Math.max(this.#turn ?? turn, turn);
+    }
+    const turnKey = turn === null ? null : String(turn);
     const out = new Map();
     for (const enemy of enemies) {
       if (typeof enemy?.native_ref !== "string") continue;
-      let list = this.#byEnemy.get(enemy.native_ref);
-      if (list === undefined) { list = []; this.#byEnemy.set(enemy.native_ref, list); }
-      for (const intent of (Array.isArray(enemy.intents) ? enemy.intents : []).map(visibleIntent)) {
-        if (list.length > 0 && sameVisibleIntent(list[list.length - 1], intent)) continue;
-        list.push(Object.freeze(intent));
-        if (list.length > PUBLIC_INTENT_HISTORY_LIMIT) list.splice(0, list.length - PUBLIC_INTENT_HISTORY_LIMIT);
-      }
-      if (list.length > 0) out.set(enemy.native_ref, list.slice());
+      const intents = (Array.isArray(enemy.intents) ? enemy.intents : []).map(visibleIntent);
+      if (intents.length > 0) this.#record(enemy.native_ref, turnKey, intents);
+      const entry = this.#byEnemy.get(enemy.native_ref);
+      if (entry !== undefined && entry.entries.length > 0)
+        out.set(enemy.native_ref, entry.entries.map((item) => item.intent));
     }
     return out;
+  }
+
+  /** One published turn is one slot: a repeated read replaces it only when the render changed, so a
+   * duplicate read is never counted twice and unchanged renders keep their frozen objects. */
+  #record(nativeRef, turn, intents) {
+    let entry = this.#byEnemy.get(nativeRef);
+    if (entry === undefined) { entry = { entries: [] }; this.#byEnemy.set(nativeRef, entry); }
+    if (turn === null) {
+      for (const intent of intents) {
+        const last = entry.entries.at(-1);
+        if (last !== undefined && last.turn === null && sameVisibleIntent(last.intent, intent)) continue;
+        entry.entries.push({ turn: null, intent: Object.freeze(intent) });
+      }
+    } else {
+      const kept = entry.entries.filter((item) => item.turn === turn);
+      const same = kept.length === intents.length
+        && intents.every((intent, index) => sameVisibleIntent(kept[index].intent, intent));
+      if (!same) {
+        entry.entries = entry.entries.filter((item) => item.turn !== turn);
+        for (const intent of intents) entry.entries.push({ turn, intent: Object.freeze(intent) });
+      }
+    }
+    if (entry.entries.length > PUBLIC_INTENT_HISTORY_LIMIT)
+      entry.entries.splice(0, entry.entries.length - PUBLIC_INTENT_HISTORY_LIMIT);
   }
 }
 
@@ -1190,7 +1265,9 @@ function projectNativeSelectorHud(state, ctx, baseCards, intentHistory = null) {
       && Array.isArray(enemy.intents) && enemy.intents.every((intent) =>
         ["type", "title", "description"].every((key) => nativeSelectorText(intent?.[key]))
         && (intent.label === "" || nativeSelectorText(intent.label))));
-  const histories = hud === null ? null : intentHistory?.observeCombat(state, hud, hud.enemies) ?? null;
+  // A null hud is a non-combat projection: it ends the current combat lifecycle (a later combat
+  // on the same floor must start a new one).
+  const histories = intentHistory?.observeCombat(state, hud ?? null, hud?.enemies ?? null) ?? null;
   const turnNumber = Number.isSafeInteger(hud?.turn_number) ? hud.turn_number
     : Number.isSafeInteger(state.turn_number) ? state.turn_number : null;
   const context = complete ? {

@@ -1597,7 +1597,7 @@ test("Wave 2B Markov passthroughs are additive: native public fields appear, leg
   });
 });
 
-test("Wave 2B public intent history: last four rendered intents per enemy, reset on combat change, no move id", () => {
+test("Wave 2B public intent history: last four rendered intents per enemy, no move id", () => {
   const moves = [
     { type: "Attack", label: "Attack for 6", title: "Attack", description: "Deal 6 damage.", move_id: "hidden-1" },
     { type: "Attack", label: "Attack for 9", title: "Attack", description: "Deal 9 damage.", move_id: "hidden-2" },
@@ -1623,21 +1623,84 @@ test("Wave 2B public intent history: last four rendered intents per enemy, reset
   assert.equal(JSON.stringify(snapshot).includes("hidden-"), false);
   assert.equal(JSON.stringify(snapshot).includes("move_id"), false);
 
-  // The same rendered intent on the next frame does not evict the ring.
+  // The same rendered intent on the next turn is a new record for that turn; the bounded ring
+  // evicts only its oldest entry.
   const same = combatState();
   same.round = moves.length + 1;
   same.enemies[0].intents = [moves.at(-1)];
   const sameSnapshot = projectManagedCandidateDecision({ state: same, ...projectionIdentity, intentHistory: tracker }).snapshot;
   assert.deepEqual(sameSnapshot.interaction.content.context.enemies[0].intent_history.map((intent) => intent.label),
-    history.map((intent) => intent.label));
+    ["Gain 2 Strength", "Apply 2 Weak", "Attack for 12", "Attack for 12"]);
+  assert.equal(JSON.stringify(sameSnapshot).includes("hidden-"), false);
+  assert.equal(JSON.stringify(sameSnapshot).includes("move_id"), false);
+});
 
-  // A different public enemy set is a different combat: its ring starts empty and only holds this frame.
-  const nextCombat = combatState();
-  nextCombat.enemies = [{ ...nextCombat.enemies[0], native_ref: "native-999", combat_id: 999 }];
-  nextCombat.enemies[0].intents = [moves[0]];
-  const resetSnapshot = projectManagedCandidateDecision({ state: nextCombat, ...projectionIdentity, intentHistory: tracker }).snapshot;
-  assert.deepEqual(resetSnapshot.interaction.content.context.enemies[0].intent_history.map((intent) => intent.label),
-    ["Attack for 6"]);
+test("MAJOR 4 public intent history: stable combat lifecycle, per enemy and published turn", () => {
+  const move = (label) => ({ type: "Attack", label, title: "Attack", description: `${label}.`, move_id: `hidden-${label}` });
+  const enemy = (ref, label, combatId = 1) => ({ native_ref: ref, combat_id: combatId,
+    intents: label == null ? [] : [move(label)] });
+  const labels = (history, ref) => history?.get(ref)?.map((intent) => intent.label) ?? [];
+  const tracker = new PublicIntentHistory();
+  const state = combatState();
+  state.round = 1;
+
+  // Two enemies in one combat.
+  let history = tracker.observeCombat(state, state, [enemy("native-301", "A1"), enemy("native-302", "B1")]);
+  assert.deepEqual(labels(history, "native-301"), ["A1"]);
+  assert.deepEqual(labels(history, "native-302"), ["B1"]);
+  assert.equal(tracker.combatEpoch, 1);
+
+  // B dies: A keeps its history (the old key included the live enemy list and dropped it).
+  state.round = 2;
+  history = tracker.observeCombat(state, state, [enemy("native-301", "A2")]);
+  assert.deepEqual(labels(history, "native-301"), ["A1", "A2"]);
+  assert.equal(history.has("native-302"), false);
+  assert.equal(tracker.combatEpoch, 1);
+
+  // Summon: the newcomer gets its own ring; the survivor is untouched.
+  state.round = 3;
+  history = tracker.observeCombat(state, state, [enemy("native-301", "A3"), enemy("native-303", "C1")]);
+  assert.deepEqual(labels(history, "native-301"), ["A1", "A2", "A3"]);
+  assert.deepEqual(labels(history, "native-303"), ["C1"]);
+  assert.equal(tracker.combatEpoch, 1);
+
+  // Reorder: each ring follows its enemy entity, not its slot in the live list.
+  state.round = 4;
+  history = tracker.observeCombat(state, state, [enemy("native-303", "C2"), enemy("native-301", "A4")]);
+  assert.deepEqual(labels(history, "native-301"), ["A1", "A2", "A3", "A4"]);
+  assert.deepEqual(labels(history, "native-303"), ["C1", "C2"]);
+  assert.equal(tracker.combatEpoch, 1);
+
+  // A duplicate read of the same published turn is not counted twice.
+  history = tracker.observeCombat(state, state, [enemy("native-303", "C2"), enemy("native-301", "A4")]);
+  assert.deepEqual(labels(history, "native-301"), ["A1", "A2", "A3", "A4"]);
+  assert.deepEqual(labels(history, "native-303"), ["C1", "C2"]);
+  history = tracker.observeCombat(state, state, [enemy("native-301", "A4")]);
+  assert.deepEqual(labels(history, "native-301"), ["A1", "A2", "A3", "A4"]);
+  assert.equal(history.has("native-303"), false);
+
+  // Identical intent on the next turn: one new record for that turn, oldest entry evicted.
+  state.round = 5;
+  history = tracker.observeCombat(state, state, [enemy("native-301", "A4")]);
+  assert.deepEqual(labels(history, "native-301"), ["A2", "A3", "A4", "A4"]);
+
+  // Leaving and re-entering combat on the same floor starts a new lifecycle.
+  assert.equal(tracker.observeCombat(state, null, null), null);
+  assert.equal(tracker.combatEpoch, 2);
+  state.round = 1;
+  history = tracker.observeCombat(state, state, [enemy("native-301", "A1")]);
+  assert.deepEqual(labels(history, "native-301"), ["A1"]);
+  assert.equal(tracker.combatEpoch, 3);
+
+  // Changing the floor also starts a new lifecycle.
+  state.round = 2;
+  tracker.observeCombat(state, state, [enemy("native-301", "A2")]);
+  state.context.floor = 3;
+  state.round = 1;
+  history = tracker.observeCombat(state, state, [enemy("native-301", "A3")]);
+  assert.deepEqual(labels(history, "native-301"), ["A3"]);
+  assert.equal(tracker.combatEpoch, 4);
+  assert.equal(JSON.stringify([...history.values()]).includes("hidden-"), false);
 });
 
 test("Wave 2B public intent history is opt-in on the session and off by default", async () => {

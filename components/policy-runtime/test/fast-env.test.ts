@@ -23,6 +23,7 @@ import { FAST_ENV_COMMAND_SCHEMA, FAST_ENV_LINK_SCHEMA, GREEDY_TEMPERATURE, TEMP
   parseLinkReply, parseSampling, type FastEnvConfig } from "../src/fast-env/contracts.js";
 import { HostSlotNative, SampledCheckFailure, SaveMapFailure, captureSampleOffset, fastGameInstanceId, captureSampleSchedule, type NativeEpisode,
   type SaveMapResult, type SlotNative, type SlotNativeFactory } from "../src/fast-env/host.js";
+import { lightReceipt } from "../src/fast-env/kernel.js";
 
 /** Equal subtrees become one deep-frozen object, kept across steps (what the E5 Host hands over). */
 function internFrozen(value: unknown, table: Map<string, object>): unknown {
@@ -960,6 +961,49 @@ describe("fast-env failure paths", () => {
       const closed = await h.next(event => event.event === "closed");
       expect(closed).toMatchObject({ reason: "unknown", native: "replaced" });
       expect(closed.detail).toMatch(detail);
+    }
+  });
+
+  it("MAJOR 3 receipt fast path: retry and successor are delivery-critical on every step", () => {
+    const valid = { protocol_version: "1.0.0", schema: "sts2.player-environment/receipt-1", request_id: "request-1",
+      delivery: "delivered", action: { bound_action_id: "bound-1", verb: "play", subject_referent_id: null, arguments: [] },
+      reason_code: null, detail: null, retry: { allowed: false, reason: "never_automatic" }, successor: null };
+    expect(lightReceipt(valid)).toBe(valid);
+    const rejected: Array<[string, (value: any) => unknown]> = [
+      ["retry_missing", (value: any) => { const { retry: _retry, ...rest } = value; return rest; }],
+      ["retry_not_an_object", (value: any) => ({ ...value, retry: "never" })],
+      ["retry_missing_allowed", (value: any) => ({ ...value, retry: { reason: "never" } })],
+      ["retry_extra_key", (value: any) => ({ ...value, retry: { ...value.retry, extra: true } })],
+      ["successor_missing", (value: any) => { const { successor: _successor, ...rest } = value; return rest; }],
+      ["successor_string", (value: any) => ({ ...value, successor: "not-a-snapshot" })],
+      ["successor_array", (value: any) => ({ ...value, successor: [] })],
+      ["unknown_delivery_retry_allowed", (value: any) => ({ ...value, delivery: "unknown", retry: { allowed: true, reason: "retry" } })],
+      ["action_bad_verb", (value: any) => ({ ...value, action: { ...value.action, verb: "not_a_native_verb" } })],
+      ["reason_code_bad_type", (value: any) => ({ ...value, reason_code: 7 })]
+    ];
+    for (const [name, mutate] of rejected) expect(() => lightReceipt(mutate(valid)), name).toThrow("receipt_shape");
+  });
+
+  it("MAJOR 3 receipt fast path: a non-sampled step rejects missing retry or string successor exactly like the strict decode", async () => {
+    const mutations: Array<[string, (value: any) => any]> = [
+      ["missing retry", (value: any) => { const { retry: _retry, ...rest } = value; return rest; }],
+      ["string successor", (value: any) => ({ ...value, successor: "not-a-snapshot" })]
+    ];
+    for (const [name, mutate] of mutations) {
+      const outcomes: any[] = [];
+      // Step 1 is the always-strict first receipt; step 2 is the light path (not sampled).
+      for (const step of [1, 2] as const) {
+        const h = await harness({ hooks: () => ({ terminalAfter: 4,
+          receipt: (receipt: any, index: number) => index === step ? mutate(playerReceipt(receipt)) : playerReceipt(receipt) }) });
+        h.open(0);
+        const closed: any = await h.next(event => event.event === "closed");
+        outcomes.push(closed);
+        expect(closed, `${name} step ${step}`).toMatchObject({ reason: "unknown", native: "replaced" });
+        expect(closed.detail, `${name} step ${step}`).toMatch(/^delivery_unknown:receipt_unreadable:/u);
+      }
+      expect(outcomes[1].reason, name).toBe(outcomes[0].reason);
+      expect(outcomes[1].native, name).toBe(outcomes[0].native);
+      expect(outcomes[1].detail.split(":")[0], name).toBe(outcomes[0].detail.split(":")[0]);
     }
   });
 

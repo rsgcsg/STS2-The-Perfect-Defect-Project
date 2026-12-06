@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { decodePublicSourceReceipt, type FullPublicBasis } from "@rsgcsg/sts2-connector-client";
+import { decodePublicSourceReceipt, SUPPORTED_PLAYER_ENVIRONMENT_PROTOCOL, type FullPublicBasis } from "@rsgcsg/sts2-connector-client";
 import { createSession, reduce, ReduceStrictSampleFailure, modelView, applyCommitment, resolveFollowBasis, P1G_LIMITS,
   type P1SessionState } from "@rsgcsg/sts2-connector-client/p1-global";
 import { canonicalJson } from "../evidence.js";
@@ -139,24 +139,52 @@ export interface ReceiptView {
   action: { bound_action_id: string; verb: string; subject_referent_id?: string | null;
     arguments: { role: string; referent_id: string }[] };
   reason_code?: string | null;
+  /** Delivery-critical in the receipt contract even though this kernel only digests them. */
+  retry: { allowed: boolean; reason: string };
+  successor: unknown;
 }
 const RECEIPT_STRICT_INTERVAL = 64;
-/** The fields above, checked by hand; a malformed receipt ends the game unknown exactly as a failed
- * strict decode does. Everything else (detail, retry, successor, attribution) is only digested. */
+const RECEIPT_VERBS = new Set(["activate", "select", "deselect", "confirm", "cancel", "play",
+  "target", "use", "end_turn", "skip", "open", "close"]);
+const RECEIPT_ATTRIBUTION_TEXT = ["runtime_instance_id", "client_session_id", "client_instance_id",
+  "product_id", "product_name", "product_version", "controller_lease_id"] as const;
+/** Every delivery, retry and successor shape/type invariant the fast path can check without the
+ * full zod walk, enforced on every step; a malformed receipt ends the game unknown exactly as a
+ * failed strict decode does. The 1/64 sample stays the extra full-zod (successor snapshot) check. */
 export function lightReceipt(raw: unknown): ReceiptView {
   const fail = (): never => { throw new Error("receipt_shape"); };
   if (!isObj(raw)) return fail();
+  if (raw.protocol_version !== SUPPORTED_PLAYER_ENVIRONMENT_PROTOCOL
+      || raw.schema !== "sts2.player-environment/receipt-1") return fail();
   if (typeof raw.request_id !== "string" || raw.request_id.length === 0) return fail();
   if (raw.delivery !== "delivered" && raw.delivery !== "not_delivered" && raw.delivery !== "unknown") return fail();
   const action = raw.action;
-  if (!isObj(action) || typeof action.bound_action_id !== "string" || typeof action.verb !== "string") return fail();
+  if (!isObj(action) || typeof action.bound_action_id !== "string" || typeof action.verb !== "string"
+      || !RECEIPT_VERBS.has(action.verb)) return fail();
   const subject = action.subject_referent_id;
-  if (subject != null && typeof subject !== "string") return fail();
+  if (subject != null && (typeof subject !== "string" || subject.length === 0)) return fail();
   if (!Array.isArray(action.arguments)) return fail();
   for (const argument of action.arguments) {
-    if (!isObj(argument) || typeof argument.role !== "string" || typeof argument.referent_id !== "string") return fail();
+    if (!isObj(argument) || typeof argument.role !== "string" || argument.role.length === 0
+        || typeof argument.referent_id !== "string" || argument.referent_id.length === 0) return fail();
   }
   if (raw.reason_code != null && typeof raw.reason_code !== "string") return fail();
+  if (raw.detail != null && typeof raw.detail !== "string") return fail();
+  // retry is required and exact; unknown delivery must never permit a retry.
+  const retry = raw.retry;
+  if (!isObj(retry) || typeof retry.allowed !== "boolean" || typeof retry.reason !== "string"
+      || Object.keys(retry).length !== 2 || !Object.hasOwn(retry, "allowed")
+      || !Object.hasOwn(retry, "reason")) return fail();
+  if (raw.delivery === "unknown" && retry.allowed) return fail();
+  // successor is required and null or a snapshot object (the full shape stays the sampled check).
+  if (!Object.hasOwn(raw, "successor") || (raw.successor !== null && !isObj(raw.successor))) return fail();
+  if (raw.attribution != null) {
+    const attribution = raw.attribution;
+    if (!isObj(attribution) || Object.keys(attribution).length !== RECEIPT_ATTRIBUTION_TEXT.length + 1
+        || !RECEIPT_ATTRIBUTION_TEXT.every(key => typeof attribution[key] === "string" && attribution[key].length > 0)
+        || !Number.isSafeInteger(attribution.controller_generation)
+        || attribution.controller_generation <= 0) return fail();
+  }
   return raw as unknown as ReceiptView;
 }
 /** The same action binding the old canonical comparison accepted: fields, in order, exactly once. */
@@ -583,7 +611,8 @@ class GameRun {
         // The strict SDK decode (a zod deep parse of the whole receipt, successor snapshot included)
         // runs on the fixed sample only: the first receipt of the episode, every 64th receipt and model
         // row, every non-ok receipt, public-basis receipts, every R7 game and while the E4 memo runs.
-        // Elsewhere the light field check above is the same fail-fast gate for the fields read here.
+        // Elsewhere lightReceipt enforces every delivery/retry/successor invariant on that step; the
+        // sample is only the extra depth (the successor snapshot's full shape).
         const index = this.#receipts;
         this.#receipts += 1;
         const nonOk = isObj(raw) && (raw.delivery !== "delivered" || raw.reason_code != null);

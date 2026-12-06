@@ -646,3 +646,22 @@ test("R4 lazy capture handle: the fast capture's total_bytes and sha256 are the 
   assert.equal(wide.capture.sha256, sha(wide.serializedObservation));
   await act(target, snapshot);
 });
+
+test("MINOR: the lazy fast capture holds an immutable basis, so a mutation cannot change the captured bytes", async () => {
+  const target = session(fakeNative(), { sampleRate: 0, shareUnchanged: true });
+  await target.mount({ seed: "SEED" });
+  const fast = captureManagedPublicBasis(target, { generationId: "g", gameContinuityId: "c", ordinal: 1, fullCheck: false });
+  // The bytes the lazy getter will write, measured before its first read.
+  const expected = JSON.stringify(fast.basis);
+  assert.equal(typeof Object.getOwnPropertyDescriptor(fast, "serializedObservation").get, "function");
+  assert.ok(Object.isFrozen(fast.basis));
+  assert.ok(Object.isFrozen(fast.basis.snapshot));
+  assert.ok(Object.isFrozen(fast.basis.reads));
+  // ESM is strict: every attempted mutation of the returned basis throws instead of rewriting the capture.
+  assert.throws(() => { fast.basis.capture_status = "partial"; }, TypeError);
+  assert.throws(() => { fast.basis.reads.push({ read_id: "x", kind: "k", response: null, error: "e" }); }, TypeError);
+  assert.throws(() => { fast.basis.snapshot.status = "settled"; }, TypeError);
+  assert.equal(fast.serializedObservation, expected);
+  assert.equal(fast.capture.total_bytes, Buffer.byteLength(expected, "utf8"));
+  assert.equal(fast.capture.sha256, sha(expected));
+});
