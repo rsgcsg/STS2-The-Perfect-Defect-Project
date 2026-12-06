@@ -1,0 +1,324 @@
+"""RL6 microbatch packing and bucketed CUDA-graph replay.
+
+`pack_token_budget_microbatches` replaces the old 32-row, padded-attention-area
+microbatcher with clean shape buckets: up to 256 rows per microbatch, a scene
+token budget of 32k by default, and an exact-length fallback for long-tail rows
+so a row is never truncated. `CudaGraphBucketRunner` captures and replays
+static-shape graphs on CUDA for common buckets with pre-allocated buffers and
+falls back transparently to eager on CPU, while gradients are enabled, for
+dynamic long-tail shapes or when unknown-definition text makes shapes data
+dependent. `check_zero_lag_logp_parity` is the same-weight gate over the full
+valid action set.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from .rl6_model import Rl6ForwardOutput, Rl6GpuBatch, Rl6MFast
+
+
+@dataclass(frozen=True)
+class BucketSpec:
+    """Common scene/action buckets plus the dynamic exact-length fallback."""
+
+    scene: tuple[int, ...] = (128, 192, 256)
+    action: tuple[int, ...] = (32, 64)
+
+    def __post_init__(self) -> None:
+        if not self.scene or not self.action:
+            raise ValueError("rl6_empty_bucket_spec")
+        for values in (self.scene, self.action):
+            if any(type(value) is not int or value <= 0 for value in values):
+                raise ValueError("rl6_invalid_bucket")
+            if tuple(sorted(set(values))) != values:
+                raise ValueError("rl6_bucket_spec_must_be_sorted_and_unique")
+
+    @classmethod
+    def common(cls) -> BucketSpec:
+        return cls()
+
+    def scene_bucket(self, length: int) -> int:
+        """Smallest common bucket >= length; exact length beyond the last bucket."""
+        if type(length) is not int or length <= 0:
+            raise ValueError("rl6_invalid_scene_length")
+        for bucket in self.scene:
+            if length <= bucket:
+                return bucket
+        return length
+
+    def action_bucket(self, length: int) -> int:
+        """Smallest common bucket >= length; exact length beyond the last bucket."""
+        if type(length) is not int or length <= 0:
+            raise ValueError("rl6_invalid_action_length")
+        for bucket in self.action:
+            if length <= bucket:
+                return bucket
+        return length
+
+    def bucket_for(self, scene_len: int, action_len: int) -> tuple[int, int]:
+        return self.scene_bucket(scene_len), self.action_bucket(action_len)
+
+    def graphable(self, scene_len: int, action_len: int) -> bool:
+        """True exactly for the static common buckets a graph may be captured for."""
+        return scene_len in self.scene and action_len in self.action
+
+
+@dataclass(frozen=True)
+class Rl6RowShape:
+    """The two lengths the packer needs; the dense batch owns everything else."""
+
+    scene_len: int
+    action_len: int
+
+    def __post_init__(self) -> None:
+        if type(self.scene_len) is not int or self.scene_len <= 0:
+            raise ValueError("rl6_invalid_scene_length")
+        if type(self.action_len) is not int or self.action_len <= 0:
+            raise ValueError("rl6_invalid_action_length")
+
+
+def row_shape(row: Any) -> Rl6RowShape:
+    """Accept `Rl6RowShape`, a mapping, or an object with `scene_len`/`action_len`."""
+    if isinstance(row, Rl6RowShape):
+        return row
+    if isinstance(row, Mapping):
+        return Rl6RowShape(int(row["scene_len"]), int(row["action_len"]))
+    if hasattr(row, "scene_len") and hasattr(row, "action_len"):
+        return Rl6RowShape(int(row.scene_len), int(row.action_len))
+    raise TypeError("rl6_row_has_no_scene_len_and_action_len")
+
+
+@dataclass(frozen=True)
+class Rl6Microbatch:
+    """One static-shape forward group: row indices and its padded bucket shape."""
+
+    row_indices: tuple[int, ...]
+    scene_bucket: int
+    action_bucket: int
+
+    @property
+    def rows(self) -> int:
+        return len(self.row_indices)
+
+    @property
+    def scene_tokens(self) -> int:
+        """Padded scene tokens (the budget unit: scene attention dominates)."""
+        return self.rows * self.scene_bucket
+
+    @property
+    def action_tokens(self) -> int:
+        return self.rows * self.action_bucket
+
+    @property
+    def padded_tokens(self) -> int:
+        return self.scene_tokens + self.action_tokens
+
+
+def pack_token_budget_microbatches(
+        rows: Sequence[Any], token_budget: int = 32768, max_rows: int = 256,
+        buckets: BucketSpec | None = None) -> list[Rl6Microbatch]:
+    """Group rows by bucket, then greedily cap by scene-token budget and row count.
+
+    Rows of different buckets never share a microbatch (a graph needs one static
+    shape). A row whose padded scene length exceeds `token_budget` still gets its
+    own microbatch with its exact length: the budget is a packing target, not a
+    truncation rule. The action bucket travels with the group and does not count
+    against the scene-token budget.
+    """
+    if type(token_budget) is not int or token_budget <= 0:
+        raise ValueError("rl6_invalid_token_budget")
+    if type(max_rows) is not int or max_rows <= 0:
+        raise ValueError("rl6_invalid_max_rows")
+    spec = buckets or BucketSpec.common()
+    if not isinstance(spec, BucketSpec):
+        raise TypeError("rl6_invalid_bucket_spec")
+    groups: dict[tuple[int, int], list[int]] = {}
+    for index, row in enumerate(rows):
+        shape = row_shape(row)
+        scene, action = spec.bucket_for(shape.scene_len, shape.action_len)
+        groups.setdefault((scene, action), []).append(index)
+    microbatches: list[Rl6Microbatch] = []
+    for (scene, action), indices in sorted(groups.items()):
+        current: list[int] = []
+        for index in indices:
+            if current and (len(current) >= max_rows
+                            or len(current) * scene + scene > token_budget):
+                microbatches.append(Rl6Microbatch(tuple(current), scene, action))
+                current = []
+            current.append(index)
+        if current:
+            microbatches.append(Rl6Microbatch(tuple(current), scene, action))
+    covered = [index for batch in microbatches for index in batch.row_indices]
+    if sorted(covered) != list(range(len(rows))):
+        raise RuntimeError("rl6_packer_row_coverage")
+    for batch in microbatches:
+        if batch.rows > max_rows or (batch.scene_tokens > token_budget and batch.rows > 1):
+            raise RuntimeError("rl6_packer_budget_violation")
+    return microbatches
+
+
+class CudaGraphBucketRunner:
+    """Static-shape CUDA graphs for common buckets, eager everywhere else.
+
+    Capture is only attempted on CUDA, in eval mode, without gradients and
+    without the data-dependent text fallback. The static batch buffers are
+    written in place before every replay; outputs are cloned by default so a
+    caller cannot observe them mutate under a later replay.
+    """
+
+    def __init__(self, model: Rl6MFast, buckets: BucketSpec | None = None, *,
+                 device: torch.device | str | None = None, enabled: bool = True,
+                 max_graphs: int = 64) -> None:
+        if not isinstance(model, Rl6MFast):
+            raise TypeError("rl6_graph_runner_requires_mfast_model")
+        if type(max_graphs) is not int or max_graphs <= 0:
+            raise ValueError("rl6_invalid_max_graphs")
+        self.model = model
+        self.buckets = buckets or BucketSpec.common()
+        if not isinstance(self.buckets, BucketSpec):
+            raise TypeError("rl6_invalid_bucket_spec")
+        if device is None:
+            device = next(model.parameters()).device
+        self.device = torch.device(device)
+        self.enabled = bool(enabled)
+        self.max_graphs = max_graphs
+        self.graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
+        self._static_batches: dict[tuple[int, int, int], Rl6GpuBatch] = {}
+        self._static_outputs: dict[tuple[int, int, int], Rl6ForwardOutput] = {}
+        self.captures = 0
+        self.replays = 0
+        self.eager_fallbacks = 0
+        self.capture_failures = 0
+
+    def graph_key(self, batch: Rl6GpuBatch) -> tuple[int, int, int] | None:
+        """The capture key, or None when this batch must fall back to eager."""
+        if not self.enabled or self.device.type != "cuda":
+            return None
+        if batch.entity_kind.device.type != "cuda":
+            return None
+        if self.model.training or torch.is_grad_enabled():
+            return None
+        if batch.text_ids is not None:
+            return None
+        scene, action = batch.scene_len, batch.action_len
+        if not self.buckets.graphable(scene, action):
+            return None
+        return (scene, action, batch.batch_size)
+
+    def _copy_batch(self, source: Rl6GpuBatch, target: Rl6GpuBatch) -> None:
+        for name, value in source.__dict__.items():
+            destination = getattr(target, name)
+            if value is None or destination is None:
+                if value is not destination:
+                    raise ValueError(f"rl6_static_batch_field_mismatch:{name}")
+                continue
+            if destination.shape != value.shape:
+                raise ValueError(f"rl6_static_batch_shape_mismatch:{name}")
+            destination.copy_(value)
+
+    def capture(self, batch: Rl6GpuBatch) -> tuple[int, int, int]:
+        """Capture one static shape; raises when the batch is not graphable."""
+        key = self.graph_key(batch)
+        if key is None:
+            raise ValueError("rl6_batch_not_graphable")
+        if key in self.graphs:
+            return key
+        if len(self.graphs) >= self.max_graphs:
+            raise RuntimeError("rl6_graph_budget_exhausted")
+        static = replace(batch, **{
+            name: (None if value is None else value.detach().clone())
+            for name, value in batch.__dict__.items()})
+        graph = torch.cuda.CUDAGraph()
+        warmup_stream = torch.cuda.Stream(device=self.device)
+        warmup_stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.no_grad(), torch.cuda.stream(warmup_stream):
+            self.model(static, validate=False)
+        torch.cuda.current_stream(self.device).wait_stream(warmup_stream)
+        with torch.no_grad(), torch.cuda.graph(graph):
+            output = self.model(static, validate=False)
+        self.graphs[key] = graph
+        self._static_batches[key] = static
+        self._static_outputs[key] = output
+        self.captures += 1
+        return key
+
+    def run(self, batch: Rl6GpuBatch, *, value_config: Tensor | None = None,
+            validate: bool = False, clone: bool = True) -> Rl6ForwardOutput:
+        """Replay a captured graph, or run the model eagerly when not graphable."""
+        if value_config is not None:
+            self.eager_fallbacks += 1
+            eager: Rl6ForwardOutput = self.model(
+                batch, value_config=value_config, validate=validate)
+            return eager
+        key = self.graph_key(batch)
+        if key is None:
+            self.eager_fallbacks += 1
+            eager = self.model(batch, validate=validate)
+            return eager
+        if key not in self.graphs:
+            try:
+                self.capture(batch)
+            except (RuntimeError, ValueError):
+                self.capture_failures += 1
+                self.eager_fallbacks += 1
+                eager = self.model(batch, validate=validate)
+                return eager
+        self._copy_batch(batch, self._static_batches[key])
+        self.graphs[key].replay()
+        self.replays += 1
+        output = self._static_outputs[key]
+        if not clone:
+            return output
+        return Rl6ForwardOutput(
+            scores=output.scores.clone(), outcome_logits=output.outcome_logits.clone(),
+            hp=output.hp.clone(), pooled=output.pooled.clone())
+
+
+def check_zero_lag_logp_parity(model_a: nn.Module, model_b: nn.Module,
+                               batch: Rl6GpuBatch, *, tol: float = 1e-4) -> dict[str, Any]:
+    """Same-weight gate: full valid-action logp delta and greedy agreement.
+
+    Both models run in eval mode without gradients. Every valid (row, action)
+    entry participates in `max |logp_a - logp_b|`; the greedy choice must agree
+    on every row that has at least one legal action. Raises when the gate fails.
+    """
+    if not 0 < tol < 1:
+        raise ValueError("rl6_invalid_logp_tolerance")
+    if batch.action_valid.ndim != 2:
+        raise ValueError("rl6_parity_action_shape")
+    training = (model_a.training, model_b.training)
+    model_a.eval()
+    model_b.eval()
+    try:
+        with torch.no_grad():
+            first = model_a(batch, validate=False)
+            second = model_b(batch, validate=False)
+    finally:
+        model_a.train(training[0])
+        model_b.train(training[1])
+    valid = batch.action_valid
+    if first.scores.shape != valid.shape or second.scores.shape != valid.shape:
+        raise ValueError("rl6_parity_action_shape")
+    if not bool(valid.any(1).all()):
+        raise ValueError("rl6_parity_row_without_legal_actions")
+    logp_a = F.log_softmax(first.scores, dim=-1)
+    logp_b = F.log_softmax(second.scores, dim=-1)
+    if not bool(torch.isfinite(logp_a[valid]).all()) or not bool(
+            torch.isfinite(logp_b[valid]).all()):
+        raise ValueError("rl6_zero_lag_logp_not_finite")
+    delta = (logp_a - logp_b).abs().masked_fill(~valid, 0.0)
+    maximum = float(delta.max()) if bool(valid.any()) else 0.0
+    greedy_a = first.scores.masked_fill(~valid, -torch.inf).argmax(-1)
+    greedy_b = second.scores.masked_fill(~valid, -torch.inf).argmax(-1)
+    agreement = float((greedy_a == greedy_b).float().mean())
+    if maximum > tol or agreement < 1.0:
+        raise ValueError(
+            f"rl6_zero_lag_logp_parity:{maximum:.3e}:{agreement:.4f}")
+    return {"max_abs_logp_delta": maximum, "greedy_agreement": agreement,
+            "rows": int(valid.shape[0]), "valid_actions": int(valid.sum())}
