@@ -2006,7 +2006,15 @@ class Rl6LiveTrainer:
         """Validate teacher supervision against each row's own catalog."""
         rows = [dataset.rows[index] for index in chunk]
         catalogs = [dataset.catalog(index) for index in chunk]
-        supplied = teacher(rows, batch)
+        try:
+            supplied = teacher(rows, batch)
+        except TypeError as two_argument_error:
+            # Compatibility with an older one-argument teacher callable; the
+            # catalog/length validation below still binds its tensor to rows.
+            try:
+                supplied = teacher(batch)  # type: ignore[call-arg]
+            except TypeError:
+                raise two_argument_error from None
         action_len = batch.action_len
         if isinstance(supplied, Tensor):
             probabilities = supplied.detach().float().to("cpu")
@@ -2162,7 +2170,9 @@ def build_fixture_page(rows: int, *, ascension: int = 10, floor: int = 5,
     """Pack ``rows`` real encoded wire rows into one immutable page."""
     if type(rows) is not int or rows <= 0:
         raise Rl6RunnerError("rl6_invalid_fixture_rows", repr(rows))
-    vocab = vocabulary or fixture_vocabulary(ascension=ascension, floor=floor)
+    # Default to the frozen production vocabulary; an explicit vocabulary (for a
+    # stripped test fixture) is still honoured.
+    vocab = vocabulary or _load_vocabulary(None)
     encoded = encode_observation(
         synthetic_decision_observation(ascension=ascension, floor=floor), vocabulary=vocab)
     page = ColumnarWirePage.build([encoded.wire] * rows, page_id=page_id)

@@ -41,6 +41,7 @@ import contextlib
 import json
 import math
 import os
+import shutil
 import statistics
 import sys
 import tempfile
@@ -451,11 +452,16 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     snapshot_started = time.perf_counter()
     checkpoint = trainer.snapshot()
     snapshot_ms = (time.perf_counter() - snapshot_started) * 1000.0
-    publisher = Rl6WeightPublisher(
-        Path(tempfile.mkdtemp(prefix="rl6-bench-publish-")), keep_recent=2)
+    publish_root = Path(tempfile.mkdtemp(prefix="rl6-bench-publish-"))
+    publisher = Rl6WeightPublisher(publish_root, keep_recent=2)
     publish_started = time.perf_counter()
-    publisher.publish(checkpoint)
-    publish_ms = (time.perf_counter() - publish_started) * 1000.0
+    try:
+        publisher.publish(checkpoint)
+        publish_ms = (time.perf_counter() - publish_started) * 1000.0
+    finally:
+        # A checkpoint is ~100MB; the publish probe is measured and then freed so
+        # repeated benchmark/test runs cannot fill the host temp volume.
+        shutil.rmtree(publish_root, ignore_errors=True)
     model_bytes = int(analytical_parameter_count(trainer.model_config)) * 2
     scene_len = prepared.batch.scene_len
     action_len = prepared.batch.action_len
@@ -486,6 +492,7 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "update_ms": _mean([float(entry["update_ms"]) for entry in history]),
         "wall_ms": _mean(wall_ms[1:]),
     }
+    dataset.close()
     return {
         "gate": "ddp" if world_size > 1 else "train",
         "device": device_name,
@@ -733,6 +740,7 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         "evidence_kind": evidence_kind,
         "verdict": verdict,
         "admission": {
+            "evidence_kind": evidence_kind,
             "admitted": admitted,
             "required": list(required),
             "missing": missing,
