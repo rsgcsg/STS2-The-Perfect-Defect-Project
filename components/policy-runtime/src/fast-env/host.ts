@@ -295,10 +295,14 @@ export class HostSlotNative implements SlotNative {
       expected_runtime_instance_id: this.runtimeInstanceId, expected_game_continuity_id: this.#continuity }, CLIENT);
     if (result?.type !== "capture_result") throw new Error("fast_env_capture_response_type");
     const full = result.full as FullPublicBasis;
+    // The fast chain's serialized text is a lazy enumerable getter (Wave 2B): reading it here would
+    // write it on every step, so only its presence is checked; the sampled checks read it.
+    const serialized = Object.getOwnPropertyDescriptor(full, "serializedObservation");
     if (full.capture.game_continuity_id !== this.#continuity
         || full.capture.session.runtime_instance_id !== this.runtimeInstanceId
         || full.capture.source_snapshot_id !== full.basis.snapshot.snapshot_id
-        || typeof full.serializedObservation !== "string") throw new Error("fast_env_capture_world_drift");
+        || !(typeof serialized?.get === "function" || typeof full.serializedObservation === "string"))
+      throw new Error("fast_env_capture_world_drift");
     const ordinal = this.#captures++;
     if (!this.#sampled(ordinal)) return full;
     this.#fullChecks += 1;

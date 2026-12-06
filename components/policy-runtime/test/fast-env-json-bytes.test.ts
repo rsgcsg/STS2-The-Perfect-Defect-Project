@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson } from "../src/evidence.js";
 import { globalDigest } from "../src/global-transport.js";
-import { CanonicalTextMemo, CanonicalTextMemoDivergence, canonicalJsonFast, globalDigestFast, jsonWithPySha256, pyJsonBytes, pyJsonSha256 } from "../src/fast-env/json-bytes.js";
+import { CanonicalTextMemo, CanonicalTextMemoDivergence, canonicalJsonFast, globalDigestFast, jsonTextUnitsBound, jsonWithPySha256, pyJsonBytes, pyJsonSha256 } from "../src/fast-env/json-bytes.js";
 import { captureOverCapacity } from "../src/fast-env/kernel.js";
 import { createSession, isDeepFrozen, modelView, reduce } from "@rsgcsg/sts2-connector-client/p1-global";
 
@@ -294,6 +294,31 @@ describe("fast-env R5 jsonWithPySha256", () => {
   });
 });
 
+describe("fast-env Wave 2B lazy text bound", () => {
+  const random = (seed: number) => { let state = seed >>> 0;
+    return () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state / 2 ** 32; }; };
+  const leaves = ["", "x", "café 中 😀", "\u0001control", 0, -0, 1.5, NaN, Infinity, true, false, null];
+  const tree = (next: () => number, depth: number): unknown => {
+    const roll = next();
+    if (depth <= 0 || roll < 0.35) return leaves[Math.floor(next() * leaves.length)];
+    if (roll < 0.65) return Array.from({ length: Math.floor(next() * 5) }, () => tree(next, depth - 1));
+    return Object.fromEntries(["b", "a", "z_y", "é", "", "10"].slice(0, Math.floor(next() * 5))
+      .map((key) => [key, tree(next, depth - 1)]));
+  };
+  it("is never below JSON.stringify(value).length (or refuses the value as Infinity)", () => {
+    for (let sample = 0; sample < 200; sample += 1) {
+      const value = tree(random(sample), 5);
+      const bound = jsonTextUnitsBound(value);
+      expect(Number.isFinite(bound) ? bound >= JSON.stringify(value).length : bound).toBe(true);
+    }
+  });
+  it("takes the exact path for a value JSON.stringify could change through toJSON", () => {
+    expect(jsonTextUnitsBound({ toJSON: () => "own" })).toBe(Infinity);
+    expect(jsonTextUnitsBound({ a: undefined, b: () => 1 })).toBe(JSON.stringify({ a: undefined, b: () => 1 }).length + 0);
+    expect(jsonTextUnitsBound(new Date(0))).toBe(Infinity);
+  });
+});
+
 describe("fast-env R4 capacity bound", () => {
   const handle = (text: string, counted: { reads: number }) => ({
     serializedObservation: text,
@@ -308,5 +333,17 @@ describe("fast-env R4 capacity bound", () => {
         expect(counted.reads).toBe(text.length * 3 > max ? 1 : 0);
       }
     }
+  });
+  it("a lazy fast capture is bounded from the basis: the text is never written for the verdict", () => {
+    let textReads = 0;
+    const full = () => {
+      const value = { basis: { cards: [{ name: "Strike", description: "Deal 6 damage." }] },
+        get serializedObservation() { textReads += 1; return JSON.stringify(value.basis); },
+        capture: { get total_bytes() { return 1_000_000; } } as never };
+      return value;
+    };
+    expect(captureOverCapacity(full(), 8 * 1024 * 1024)).toBe(false);
+    expect(captureOverCapacity(full(), 10)).toBe(true);
+    expect(textReads).toBe(0);
   });
 });

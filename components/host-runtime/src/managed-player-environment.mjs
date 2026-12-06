@@ -95,14 +95,14 @@ function createProjectionContext({
   if (!["crypto", "sequence"].includes(identityMode)) {
     throw new TypeError("Managed projection identityMode must be crypto or sequence.");
   }
-  // The private raw-state digest is only carried in bindings. Under the E5 memo
-  // (frozen inputs) it is computed on first read, from the same bytes.
+  // The private raw-state digest is only carried in bindings and the projection's own
+  // accessor. It is computed on first read, from the same bytes, and never eagerly: the
+  // fast chain reads it only for the sampled memo check (Wave 2B).
   let rawStateShaValue, rawStateShaDone = false;
   const rawStateSha = () => {
     if (!rawStateShaDone) { rawStateShaValue = identityMode === "crypto" ? digest(state) : null; rawStateShaDone = true; }
     return rawStateShaValue;
   };
-  if (activeMemo === null) rawStateSha();
   // This is the existing profile's projection version, not a P1 semantic
   // occurrence. Private state (including hidden order/RNG) never enters it.
   const snapshotId = `managed_${runtimeInstanceId}_s${sequence}`;
@@ -368,6 +368,14 @@ function buildPersistentVisibleState(state, entityId) {
             name: boss.name ?? null,
             order: boss.order
           })),
+          // Wave 2B: WingedBoots' public use count (no hard-coded 3), omitted when the native
+          // does not send the fact.
+          ...(plainObject(run.free_travel)
+            && (Number.isSafeInteger(run.free_travel.times_used) || typeof run.free_travel.is_used_up === "boolean")
+            ? { free_travel: {
+              ...(Number.isSafeInteger(run.free_travel.times_used) ? { times_used: run.free_travel.times_used } : {}),
+              ...(typeof run.free_travel.is_used_up === "boolean" ? { is_used_up: run.free_travel.is_used_up } : {})
+            } } : {}),
           modifiers: modifiers.map(modifier => ({
             definition_id: definitionId(modifier.id ?? modifier.name),
             name: modifier.name ?? null,
@@ -682,6 +690,16 @@ function buildVisibleCombatCard(card, entityId, depth) {
         observation_source: "card_hover_semantics"
       }
     }),
+    // Wave 2B: the native already renders the affliction (id/title/exact amount) on hand and
+    // deck cards; legacy cards without one omit the field, so their bytes are unchanged.
+    ...(card?.affliction == null ? {} : {
+      affliction: {
+        id: definitionId(card.affliction_id ?? card.affliction),
+        name: card.affliction,
+        amount: Number.isSafeInteger(card.affliction_amount) ? card.affliction_amount : 0
+      }
+    }),
+    ...(Number.isSafeInteger(card?.replay_count) ? { replay_count: card.replay_count } : {}),
     target_type: card?.target_type ?? null,
     can_play: card?.can_play ?? null,
     ...(card?.unplayable_reason == null ? {} : { unplayable_reason: card.unplayable_reason }),
@@ -707,7 +725,10 @@ function visibleStatus(status) {
     name: status?.name ?? null,
     amount: status?.amount ?? 0,
     type: status?.type ?? "Unknown",
-    description: visibleText(status?.description)
+    description: visibleText(status?.description),
+    // Wave 2B: the native sends the exact stack only when it equals the displayed amount; a
+    // different display value (clamps, animations) stays out and the field is omitted.
+    ...(status?.logical_amount == null ? {} : { logical_amount: status.logical_amount })
   };
 }
 
@@ -718,6 +739,89 @@ function visibleIntent(intent) {
     title: visibleText(intent?.title),
     description: visibleText(intent?.description)
   };
+}
+
+/** Wave 2B: the native's public per-turn play counters, each omitted when the native does not send it. */
+const COMBAT_TURN_COUNTERS = ["cards_played_this_turn", "attacks_played_this_turn", "skills_played_this_turn", "powers_played_this_turn"];
+function combatTurnCounters(source) {
+  return Object.fromEntries(COMBAT_TURN_COUNTERS
+    .filter((key) => Number.isSafeInteger(source?.[key]))
+    .map((key) => [key, source[key]]));
+}
+
+/** The rendered public intent fields only: no move id, no future transition, no hidden state. */
+const PUBLIC_INTENT_FIELDS = ["type", "label", "title", "description"];
+const sameVisibleIntent = (left, right) => PUBLIC_INTENT_FIELDS.every((field) => left[field] === right[field]);
+
+/** Wave 2B: a bounded ring of the last K rendered public intents per enemy, per combat. It sees
+ * only `visibleIntent` output (the labels the player was shown), so no native move identity can
+ * enter it; consecutive identical renders collapse so one hold turn does not evict the history. */
+export const PUBLIC_INTENT_HISTORY_LIMIT = 4;
+export class PublicIntentHistory {
+  #combat = null;
+  #byEnemy = new Map();
+
+  reset() { this.#combat = null; this.#byEnemy.clear(); }
+
+  /** The combat identity: act/floor/player plus the public enemy set. A different value starts a
+   * new combat and empties the rings; no hidden encounter or move id is consulted. */
+  #combatKey(state, context, enemies) {
+    return JSON.stringify([
+      state?.context?.act_index ?? state?.context?.act ?? null,
+      state?.context?.floor ?? state?.context?.total_floor ?? null,
+      state?.player?.native_ref ?? context?.player_ref ?? null,
+      enemies.map((enemy) => enemy?.combat_id ?? enemy?.native_ref ?? null)
+    ]);
+  }
+
+  /** Records this frame's rendered intents and returns Map<native enemy ref, readonly intent list>
+   * for the enemies that already have at least one rendered intent. Null means "no combat". */
+  observeCombat(state, context, enemies) {
+    if (!plainObject(context) || !Array.isArray(enemies)) return null;
+    const key = this.#combatKey(state, context, enemies);
+    if (key !== this.#combat) { this.#combat = key; this.#byEnemy.clear(); }
+    const out = new Map();
+    for (const enemy of enemies) {
+      if (typeof enemy?.native_ref !== "string") continue;
+      let list = this.#byEnemy.get(enemy.native_ref);
+      if (list === undefined) { list = []; this.#byEnemy.set(enemy.native_ref, list); }
+      for (const intent of (Array.isArray(enemy.intents) ? enemy.intents : []).map(visibleIntent)) {
+        if (list.length > 0 && sameVisibleIntent(list[list.length - 1], intent)) continue;
+        list.push(Object.freeze(intent));
+        if (list.length > PUBLIC_INTENT_HISTORY_LIMIT) list.splice(0, list.length - PUBLIC_INTENT_HISTORY_LIMIT);
+      }
+      if (list.length > 0) out.set(enemy.native_ref, list.slice());
+    }
+    return out;
+  }
+}
+
+/** Wave 2B: a native public per-target preview (damage/block/hits) for a card. Kept out of the
+ * output unless the native sent rows and every target resolves to a current public enemy: a
+ * partial preview is not a prediction. */
+function visiblePreviewByTarget(value, targetEntityId) {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const rows = [];
+  for (const row of value) {
+    if (!plainObject(row)) return null;
+    const nativeRef = [row.target_ref, row.target, row.enemy_ref].find((item) => typeof item === "string");
+    const target = nativeRef == null ? null : targetEntityId(nativeRef);
+    if (typeof target !== "string" || target.length === 0) return null;
+    rows.push({
+      target_entity_id: target,
+      ...(Number.isFinite(row.damage) ? { damage: row.damage } : {}),
+      ...(Number.isFinite(row.block) ? { block: row.block } : {}),
+      ...(Number.isFinite(row.hits) ? { hits: row.hits } : {}),
+      hits_known: row.hits_known === true
+    });
+  }
+  return rows;
+}
+
+/** A hand card plus the native per-target preview, when the native sent one. */
+function withPreviewByTarget(card, raw, targetEntityId) {
+  const preview = visiblePreviewByTarget(raw?.preview_by_target, targetEntityId);
+  return preview === null ? card : { ...card, preview_by_target: preview };
 }
 
 function visibleHealth(creature) {
@@ -1054,7 +1158,7 @@ function publicNativeSelectorCard(card, id, ctx, depth = 0) { return ({
       });
 }
 
-function projectNativeSelectorHud(state, ctx, baseCards) {
+function projectNativeSelectorHud(state, ctx, baseCards, intentHistory = null) {
   const hud = state.combat_context;
   const statusComplete = (values) => Array.isArray(values) && values.every((value) =>
     nativeSelectorText(value?.id) && nativeSelectorText(value?.name) && nativeSelectorText(value?.description) && Number.isFinite(value?.amount));
@@ -1086,9 +1190,14 @@ function projectNativeSelectorHud(state, ctx, baseCards) {
       && Array.isArray(enemy.intents) && enemy.intents.every((intent) =>
         ["type", "title", "description"].every((key) => nativeSelectorText(intent?.[key]))
         && (intent.label === "" || nativeSelectorText(intent.label))));
+  const histories = hud === null ? null : intentHistory?.observeCombat(state, hud, hud.enemies) ?? null;
+  const turnNumber = Number.isSafeInteger(hud?.turn_number) ? hud.turn_number
+    : Number.isSafeInteger(state.turn_number) ? state.turn_number : null;
   const context = complete ? {
         kind: "combat", encounter_type: hud.encounter_type, is_play_phase: hud.is_play_phase,
         round: hud.round, turn_owner: hud.turn_owner,
+        ...(turnNumber === null ? {} : { turn_number: turnNumber }),
+        ...combatTurnCounters(state), ...combatTurnCounters(hud),
         player: { player_entity_id: ctx.entityId("player", hud.player_ref),
           hand: hud.hand.map((card) => baseCards
             ? visibleCardBase(card, ctx.entityId("card", card.native_ref)) : publicNativeSelectorCard(card, ctx.entityId("card", card.native_ref), ctx)),
@@ -1101,12 +1210,13 @@ function projectNativeSelectorHud(state, ctx, baseCards) {
           companions: hud.companions.map((pet) => visibleCompanion(pet, ctx)) },
         enemies: hud.enemies.map((enemy) => ({ entity_id: ctx.entityId("enemy", enemy.native_ref),
           definition_id: definitionId(enemy.id), name: visibleText(enemy.name), combat_id: enemy.combat_id, ...visibleHealth(enemy),
-          statuses: enemy.statuses.map(visibleStatus), intents: enemy.intents.map(visibleIntent) }))
+          statuses: enemy.statuses.map(visibleStatus), intents: enemy.intents.map(visibleIntent),
+          ...(histories?.get(enemy.native_ref)?.length ? { intent_history: histories.get(enemy.native_ref) } : {}) }))
       } : null;
   return { complete, context };
 }
 
-function currentSurface(state, ctx) {
+function currentSurface(state, ctx, intentHistory = null) {
   const commonContext = {
     kind: "run",
     run: plainObject(state.context) ? {
@@ -1628,7 +1738,10 @@ function currentSurface(state, ctx) {
         surface: {
           kind: "reward_completion",
           stage: "ready",
-          is_boss: state.is_boss === true
+          is_boss: state.is_boss === true,
+          // Wave 2B: the public boss identity (A10's second boss included) when the native sends it.
+          ...(typeof state.boss_id === "string" && state.boss_id.length > 0 ? { boss_id: definitionId(state.boss_id) } : {}),
+          ...(typeof state.is_second_boss === "boolean" ? { is_second_boss: state.is_second_boss } : {})
         },
         context: { ...commonContext, kind: "reward" },
         complete: typeof state.room_ref === "string",
@@ -1918,7 +2031,7 @@ function currentSurface(state, ctx) {
       const selected = Array.isArray(state.selected_refs) ? state.selected_refs : [];
       const refs = cards.map(card => card?.native_ref);
       const upgrade = state.selection_mode === "upgrade_select";
-      const { complete: hudComplete, context } = projectNativeSelectorHud(state, ctx, true);
+      const { complete: hudComplete, context } = projectNativeSelectorHud(state, ctx, true, intentHistory);
       const complete = state.native_hand_complete === true && Array.isArray(state.native_hand_missing)
         && state.native_hand_missing.length === 0 && nativeSelectorText(state.selector_ref)
         && nativeSelectorText(state.prompt) && state.stage === "ready"
@@ -1988,7 +2101,7 @@ function currentSurface(state, ctx) {
       const runChoice = choose && state.selector_domain === "run" && hud === null && state.combat_piles === null;
       const text = nativeSelectorText;
       const cardComplete = nativeSelectorCardComplete;
-      const { complete: hudComplete, context: publicHud } = projectNativeSelectorHud(state, ctx, choose || plainObject(state.selector_public));
+      const { complete: hudComplete, context: publicHud } = projectNativeSelectorHud(state, ctx, choose || plainObject(state.selector_public), intentHistory);
       const exact = (choose || combat) && state.native_selector_complete === true
         && Array.isArray(state.native_selector_missing) && state.native_selector_missing.length === 0
         && text(state.selector_ref) && text(state.prompt) && state.stage === "choosing" && state.cancelable === false
@@ -2097,6 +2210,7 @@ function currentSurface(state, ctx) {
       const rawHand = state.hand ?? [];
       const rawEnemies = state.enemies ?? [];
       const rawPotions = state.player?.potions ?? [];
+      const histories = intentHistory?.observeCombat(state, state, rawEnemies) ?? null;
       const identityComplete = typeof state.player?.native_ref === "string"
         && [...rawHand, ...rawEnemies, ...rawPotions].every((item) =>
           typeof item?.native_ref === "string" && item.native_ref.length > 0);
@@ -2136,7 +2250,8 @@ function currentSurface(state, ctx) {
           name: enemy.name ?? null,
           ...visibleHealth(enemy),
           statuses: (enemy.statuses ?? []).map(visibleStatus),
-          intents: (enemy.intents ?? []).map(visibleIntent)
+          intents: (enemy.intents ?? []).map(visibleIntent),
+          ...(histories?.get(enemy.native_ref)?.length ? { intent_history: histories.get(enemy.native_ref) } : {})
         };
         return {
           raw: enemy,
@@ -2155,7 +2270,9 @@ function currentSurface(state, ctx) {
       ]));
       const handEntries = rawHand.map((card, index) => {
         const entityId = ctx.entityId("card", card.native_ref);
-        const visibleCard = visibleCardBase(card, entityId);
+        // Wave 2B: the native's public per-target preview (omitted when it sent none).
+        const visibleCard = withPreviewByTarget(visibleCardBase(card, entityId), card,
+          (nativeRef) => enemyReferentByNative.get(nativeRef)?.referent_id ?? null);
         const playable = card.can_play === true;
         const validTargets = (card.valid_target_refs ?? [])
           .map((nativeRef) => enemyReferentByNative.get(nativeRef)?.referent_id)
@@ -2366,6 +2483,8 @@ function currentSurface(state, ctx) {
           kind: "combat",
           encounter_type: state.encounter_type,
           round: state.round,
+          ...(Number.isSafeInteger(state.turn_number) ? { turn_number: state.turn_number } : {}),
+          ...combatTurnCounters(state),
           turn_owner: state.turn_owner,
           is_play_phase: state.is_play_phase,
           player: playerContext,
@@ -2605,6 +2724,18 @@ function deckCardDetailReads(ctx, state, deckRead) {
   });
 }
 
+/** Wave 2B: with compact sharing a frozen pile card object repeats across steps; its rendered
+ * pile view and draw sort text are kept by raw identity. Only a frozen raw card is cached, so a
+ * mutable legacy state never reads a stale view. */
+const pileCardViews = new WeakMap();
+function pileCardView(raw, withSort) {
+  if (!Object.isFrozen(raw)) return null;
+  let view = pileCardViews.get(raw);
+  if (view === undefined) { view = { base: visibleCardBase(raw, null), sort: undefined }; pileCardViews.set(raw, view); }
+  if (withSort && view.sort === undefined) view.sort = JSON.stringify(canonicalValue(visibleCombatCard(raw, null)));
+  return view;
+}
+
 function combatPilesRead(ctx, state) {
   if (!Array.isArray(state.combat_piles)) return null;
   const { snapshotId, id: makeId } = ctx;
@@ -2630,8 +2761,11 @@ function combatPilesRead(ctx, state) {
         // A stable tie between equal visible values carries no hidden identity:
         // equal occurrences receive separate public slots, without deduplication.
         // The canonical sort text is computed once per card (same order as comparing it per pair).
-        const cards = (zone.cards ?? []).map((raw) => ({ raw, visible: visibleCardBase(raw, null),
-          sort: zone.pile === "draw" ? JSON.stringify(canonicalValue(visibleCombatCard(raw, null))) : null }));
+        const cards = (zone.cards ?? []).map((raw) => {
+          const cached = pileCardView(raw, zone.pile === "draw");
+          return { raw, visible: cached?.base ?? visibleCardBase(raw, null),
+            sort: zone.pile === "draw" ? cached?.sort ?? JSON.stringify(canonicalValue(visibleCombatCard(raw, null))) : null };
+        });
         if (zone.pile === "draw") {
           cards.sort((left, right) => left.sort < right.sort ? -1 : left.sort > right.sort ? 1 : 0);
         }
@@ -2673,7 +2807,8 @@ function handCardDetailReads(ctx, state) {
   if (!Array.isArray(hand)) return [];
   const owner = ctx.entityId("player", playerRef);
   return hand.map(raw => {
-    const card = visibleCardBase(raw, ctx.entityId("card", raw.native_ref));
+    const card = withPreviewByTarget(visibleCardBase(raw, ctx.entityId("card", raw.native_ref)), raw,
+      (nativeRef) => ctx.existingEntityId("enemy", nativeRef));
     if (!ctx.hasReferent(card.entity_id))
       ctx.referent({ role: "card", id: card.entity_id, label: card.name, properties: card });
     return publicCardDetailRead(ctx, Object.fromEntries(Object.entries(card).filter(([, value]) => value !== null)),
@@ -2703,7 +2838,8 @@ function projectDecision({
   sequence,
   identityMode = "crypto",
   validateSdk = true,
-  publicEntityAliases = new Map()
+  publicEntityAliases = new Map(),
+  intentHistory = null
 }) {
   if (!plainObject(state) || state.type !== "decision") {
     throw new TypeError("Managed Player Environment projection requires a raw decision state.");
@@ -2717,13 +2853,16 @@ function projectDecision({
   if (!Number.isSafeInteger(sequence) || sequence < 1) {
     throw new TypeError("Managed Player Environment projection requires a positive sequence.");
   }
+  if (intentHistory !== null && typeof intentHistory?.observeCombat !== "function") {
+    throw new TypeError("intentHistory must be a PublicIntentHistory or null.");
+  }
 
   const totalStarted = performance.now();
   let stageStarted = totalStarted;
   const ctx = createProjectionContext({ state, runtimeInstanceId, sequence, identityMode, publicEntityAliases });
   const contextMs = performance.now() - stageStarted;
   stageStarted = performance.now();
-  const surface = currentSurface(state, ctx);
+  const surface = currentSurface(state, ctx, intentHistory);
   // Same noncombat decision boundary as the Reference public-basis producer.
   // The native DTO already supplies exact belt refs and discard eligibility.
   if (["event_option", "event_dialogue", "map_navigation", "rest_site", "shop_room", "shop_inventory",
@@ -2884,7 +3023,11 @@ function validateCompactOutput(value) {
   // Design C: unchanged subtrees stay the same frozen object between steps.
   const shareUnchanged = value.shareUnchanged ?? false;
   if (typeof shareUnchanged !== "boolean") throw new TypeError("compactOutput.shareUnchanged must be a boolean.");
-  return Object.freeze({ reconcileInterval, sampleRate, shareUnchanged });
+  // Wave 2B: unchanged inline piles keep the previous frozen subtree. Kept out of the getter unless
+  // named, so a compactOutput built before this option keeps exactly its old shape.
+  const reusePiles = value.reusePiles;
+  if (reusePiles !== undefined && typeof reusePiles !== "boolean") throw new TypeError("compactOutput.reusePiles must be a boolean.");
+  return Object.freeze({ reconcileInterval, sampleRate, shareUnchanged, ...(reusePiles === undefined ? {} : { reusePiles }) });
 }
 
 function validateManagedAscension(ascension) {
@@ -2965,6 +3108,8 @@ export class ManagedPlayerEnvironmentSession {
   #compactInstances = new Set();
   #compactLineTap = null;
   #memo = null;
+  /** Opt-in (publicIntentHistory): the rendered-public intent rings of the current combat. */
+  #intentHistory = null;
 
   constructor({
     process,
@@ -2976,7 +3121,8 @@ export class ManagedPlayerEnvironmentSession {
     identityMode = "crypto",
     validateSdk = true,
     compactOutput = null,
-    projectionMemo = null
+    projectionMemo = null,
+    publicIntentHistory = false
   }) {
     if (process == null || typeof process.request !== "function") {
       throw new TypeError("ManagedPlayerEnvironmentSession requires a JSON-line process.");
@@ -2991,6 +3137,8 @@ export class ManagedPlayerEnvironmentSession {
     this.#identityMode = identityMode;
     this.#validateSdk = validateSdk;
     this.#compact = validateCompactOutput(compactOutput);
+    if (typeof publicIntentHistory !== "boolean") throw new TypeError("publicIntentHistory must be a boolean.");
+    this.#intentHistory = publicIntentHistory ? new PublicIntentHistory() : null;
     const memo = validateProjectionMemo(projectionMemo, this.#compact);
     this.#memo = memo === null ? null : new ProjectionMemo(memo);
   }
@@ -3071,6 +3219,7 @@ export class ManagedPlayerEnvironmentSession {
       this.#ledger.clear();
       this.#publicEntityAliases.clear();
       this.#memo?.reset();
+      this.#intentHistory?.reset();
       const snapshot = await this.#setState(state, timeoutMs);
       // The run the native started must be at the requested level: the learner labels
       // and values the game with this session's ascension (never a default).
@@ -3105,6 +3254,7 @@ export class ManagedPlayerEnvironmentSession {
     this.#ledger.clear();
     this.#publicEntityAliases.clear();
     this.#memo?.reset();
+    this.#intentHistory?.reset();
     try {
       const state = await this.#nativeState({ cmd: "load_save", path, lang: this.#language }, timeoutMs,
         { startsInstance: "from_save" });
@@ -3443,7 +3593,7 @@ export class ManagedPlayerEnvironmentSession {
       // before any of its content has been read.
       this.#compactInstance = {
         reconstructor: new CompactStateReconstructor({ reconcileInterval: this.#compact.reconcileInterval,
-          shareUnchanged: this.#compact.shareUnchanged }),
+          shareUnchanged: this.#compact.shareUnchanged, reusePiles: this.#compact.reusePiles !== false }),
         sampled: compactSampleSchedule({ rate: this.#compact.sampleRate, all: this.#compactCheckAll })
       };
     } else if (startsInstance) {
@@ -3486,7 +3636,8 @@ export class ManagedPlayerEnvironmentSession {
       environmentFingerprint: this.#environmentFingerprint,
       sequence: this.#sequence,
       identityMode: this.#identityMode,
-      validateSdk: this.#validateSdk
+      validateSdk: this.#validateSdk,
+      intentHistory: this.#intentHistory
     };
     // A due memo check projects the same state fresh, on copies of the alias tables
     // taken before the memoized run, and compares the public bytes.
@@ -3559,7 +3710,8 @@ export async function startManagedPlayerEnvironmentSession({
   projectionMemo = null,
   fastChain = false,
   deckMemo = false,
-  hudMemo = false
+  hudMemo = false,
+  publicIntentHistory = false
 }) {
   validateManagedAscension(ascension);
   compactOutput = validateCompactOutput(compactOutput);
@@ -3593,7 +3745,8 @@ export async function startManagedPlayerEnvironmentSession({
       identityMode,
       validateSdk,
       compactOutput,
-      projectionMemo
+      projectionMemo,
+      publicIntentHistory
     }),
     runtime,
     environmentFingerprint

@@ -50,8 +50,11 @@ function byteOrder(left, right) {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-/** Table placeholders reachable directly from a value (not through other bodies). */
+/** Table placeholders reachable directly from a value (not through other bodies).
+ * A frozen subtree was checked when it was built (the reused pile objects never carry a
+ * placeholder: a pile container is never tabled), so it is skipped by identity. */
 function placeholders(value, found = []) {
+  if (Object.isFrozen(value)) return found;
   if (Array.isArray(value)) {
     for (const item of value) placeholders(item, found);
   } else if (plain(value)) {
@@ -67,8 +70,11 @@ function validStart(start) {
   return start.kind === "from_save" && Object.keys(start).length === 2 && typeof start.save_sha256 === "string" && SHA.test(start.save_sha256);
 }
 
-/** Fair piles carry no instance: no table placeholder inside any pile container. */
+/** Fair piles carry no instance: no table placeholder inside any pile container.
+ * A frozen pile subtree is the previous frame's checked value, kept by raw identity, so
+ * it is already verified and is skipped (Wave 2B). */
 function checkPiles(value, inPile = false) {
+  if (Object.isFrozen(value)) return;
   if (Array.isArray(value)) {
     for (const item of value) checkPiles(item, inPile);
   } else if (plain(value)) {
@@ -76,6 +82,76 @@ function checkPiles(value, inPile = false) {
     const pile = inPile || Object.hasOwn(value, "ordering_semantics");
     for (const key in value) checkPiles(value[key], pile || PILES.has(key));
   }
+}
+
+// --- unchanged pile reuse (shareUnchanged path) ---------------------------------
+
+/** Pile member names are the writer's inline names: anything naming a pile, draw, discard or exhaust. */
+const PILE_MEMBER = /(?:pile|draw|discard|exhaust)/u;
+
+/** Where the skeleton value starts in one frame line (compact or spaced JSON). */
+function skeletonTextStart(line) {
+  if (typeof line !== "string") return -1;
+  const at = line.indexOf('"skeleton":');
+  return at < 0 ? -1 : skipWhitespace(line, at + '"skeleton":'.length);
+}
+
+/**
+ * Reuses a top-level pile member (draw_pile/discard_pile/exhaust_pile, or the combat_piles
+ * array) whose emitted text equals the previous frame's: the frozen subtree that frame
+ * produced is kept instead of rebuilding and re-freezing the whole inline pile. The native
+ * writer always emits the decision's piles at the root, so Object.keys is the lookup; the
+ * unchanged comparison is one bounded slice compared as a flat string (V8 compares the bytes in
+ * C++), and the value is only sliced again when it changed. A changed pile keeps its
+ * parsed object and is recorded in `pending` under its member name, so the shared walk stores
+ * the frozen result for the next frame. Without a raw line the value's JSON text is compared
+ * instead. The returned JSON is identical either way.
+ */
+function reuseSkeletonPiles(skeleton, line, cache, pending, next) {
+  let out = null;
+  const skeletonStart = skeletonTextStart(line);
+  for (const key of Object.keys(skeleton)) {
+    if (!PILE_MEMBER.test(key)) continue;
+    const value = skeleton[key];
+    if (value === null || typeof value !== "object") continue;
+    const previous = cache.get(key);
+    let start = -1;
+    if (previous !== undefined && skeletonStart >= 0) {
+      const marker = `"${key}":`;
+      const at = line.indexOf(marker, skeletonStart);
+      if (at >= 0) start = skipWhitespace(line, at + marker.length);
+    }
+    if (previous !== undefined && start >= 0
+        && line.slice(start, start + previous.text.length) === previous.text) {
+      // A complete JSON value of the same bytes must be followed by the member separator: the
+      // same text is the same value (a longer value could not start with a complete one).
+      const after = skipWhitespace(line, start + previous.text.length);
+      const code = line.charCodeAt(after);
+      if (code === 0x2c || code === 0x7d) {
+        next.set(key, previous);
+        if (out === null) out = { ...skeleton };
+        out[key] = previous.value;
+        continue;
+      }
+    }
+    if (start >= 0) {
+      const end = skipValue(line, start);
+      pending.set(value, key);
+      // The frozen value is filled in by #shared once it has built and frozen this pile.
+      next.set(key, { text: line.slice(start, end), value: null });
+      continue;
+    }
+    const text = JSON.stringify(value);
+    if (previous !== undefined && previous.text === text) {
+      next.set(key, previous);
+      if (out === null) out = { ...skeleton };
+      out[key] = previous.value;
+      continue;
+    }
+    pending.set(value, key);
+    next.set(key, { text, value: null });
+  }
+  return out ?? skeleton;
 }
 
 // --- raw-byte slicing (sampled path) --------------------------------------------
@@ -263,8 +339,16 @@ export class CompactStateReconstructor {
   #failed = null;
   #frames = 0;
   #share;
+  /** shareUnchanged: unchanged inline piles keep the previous frame's frozen subtree (Wave 2B). */
+  #reuse;
   /** shareUnchanged: key -> { digest, value } of the last frame's frozen inlined objects. */
   #inlined = new Map();
+  /** shareUnchanged: top-level pile member -> { text, value } of the last frame (Wave 2B). */
+  #piles = new Map();
+  /** shareUnchanged, inside accept(): this frame's parsed pile value -> its member name. */
+  #pendingPiles = null;
+  /** shareUnchanged, inside accept(): this frame's pile member -> { text, value }. */
+  #nextPiles = null;
 
   /**
    * shareUnchanged (design C): the returned state is deep-frozen, and an object whose
@@ -272,12 +356,14 @@ export class CompactStateReconstructor {
    * the previous state, so consumers can cache by identity. Off: a fresh mutable copy
    * every frame (the old behaviour). Both give the same JSON.
    */
-  constructor({ reconcileInterval = DEFAULT_RECONCILE_INTERVAL, shareUnchanged = false } = {}) {
+  constructor({ reconcileInterval = DEFAULT_RECONCILE_INTERVAL, shareUnchanged = false, reusePiles = true } = {}) {
     if (!Number.isSafeInteger(reconcileInterval) || reconcileInterval < 1 || reconcileInterval > 1024)
       throw new TypeError("reconcileInterval must be an integer in 1..1024.");
     if (typeof shareUnchanged !== "boolean") throw new TypeError("shareUnchanged must be a boolean.");
+    if (typeof reusePiles !== "boolean") throw new TypeError("reusePiles must be a boolean.");
     this.#interval = reconcileInterval;
     this.#share = shareUnchanged;
+    this.#reuse = reusePiles;
   }
 
   get episodeInstance() { return this.#instance; }
@@ -365,22 +451,34 @@ export class CompactStateReconstructor {
       for (const [key, body] of upserts) this.#put(key, body, frame.object_digests[key]);
     }
 
-    checkPiles(frame.skeleton);
+    // shareUnchanged only: an unchanged pile's exact skeleton text reuses the frozen subtree of
+    // the previous frame (no rebuild, no re-freeze, no re-walk below).
+    let skeleton = frame.skeleton;
+    if (this.#share && this.#reuse) {
+      if (kind === "full" || kind === "reconcile") this.#piles = new Map();
+      this.#nextPiles = new Map();
+      this.#pendingPiles = new WeakMap();
+      skeleton = reuseSkeletonPiles(skeleton, line, this.#piles, this.#pendingPiles, this.#nextPiles);
+    }
+    checkPiles(skeleton);
     // Stored bodies are immutable; each was pile-checked when it was upserted.
     for (const [, body] of upserts) checkPiles(body);
-    this.#reachableOrDiverge(frame.skeleton);
+    this.#reachableOrDiverge(skeleton);
     if (objectsRoot(this.#digests) !== frame.objects_root_sha256) diverge("root_mismatch");
     this.#held = frame.seq;
     this.#frames += 1;
-    if (!this.#share) return this.#inline(frame.skeleton);
+    if (!this.#share) return this.#inline(skeleton);
     // A reconcile re-anchors on the bodies it carries: nothing is shared across it, so an
     // unsampled reconcile whose body changed under an unchanged digest gives the same
     // output with sharing on as off (review S1 of #437).
     if (kind === "full" || kind === "reconcile") this.#inlined = new Map();
     const current = new Map();
-    const state = this.#shared(frame.skeleton, current);
+    const state = this.#shared(skeleton, current);
     // Every held key is reachable (checked above), so this drops exactly the removed ones.
     this.#inlined = current;
+    this.#piles = new Map([...(this.#nextPiles ?? new Map())].filter(([, entry]) => entry.value !== null));
+    this.#pendingPiles = null;
+    this.#nextPiles = null;
     return state;
   }
 
@@ -400,12 +498,28 @@ export class CompactStateReconstructor {
   }
 
   #shared(value, current) {
-    if (Array.isArray(value)) return Object.freeze(value.map(item => this.#shared(item, current)));
+    // A reused pile is the previous frame's frozen (already checked) subtree, kept by raw text.
+    if (Object.isFrozen(value)) return value;
+    if (Array.isArray(value)) {
+      const frozen = Object.freeze(value.map(item => this.#shared(item, current)));
+      this.#recordPile(value, frozen);
+      return frozen;
+    }
     if (!plain(value)) return value;
     if (isPlaceholder(value)) return this.#sharedKey(value.$obj, current);
     const out = {};
     for (const key in value) out[key] = this.#shared(value[key], current);
-    return Object.freeze(out);
+    const frozen = Object.freeze(out);
+    this.#recordPile(value, frozen);
+    return frozen;
+  }
+
+  /** The frozen result of this frame's parsed pile value becomes next frame's reusable subtree. */
+  #recordPile(input, frozen) {
+    const key = this.#pendingPiles?.get(input);
+    if (key === undefined) return;
+    const entry = this.#nextPiles?.get(key);
+    if (entry != null) entry.value = frozen;
   }
 
   #put(key, body, digest) {

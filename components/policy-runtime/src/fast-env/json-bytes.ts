@@ -357,3 +357,63 @@ const keyOrders = new Map<string, { keys: string[]; order: string[] }>();
 export function globalDigestFast(value: unknown): string {
   return createHash("sha256").update(canonicalJsonFast(value)).digest("hex");
 }
+
+/**
+ * An upper bound of `JSON.stringify(value).length` in UTF-16 code units, without writing the
+ * text. Each string unit is at most 6 units of JSON text (`\u00XX`), a finite number at most 25,
+ * true/false/null at most 5, a key at most its own escaped text plus `":"`, and every member has
+ * a separator. Values JSON.stringify could treat specially (a toJSON, a non-plain prototype, a
+ * bigint) return Infinity so the caller measures the exact text instead: this function never
+ * under-estimates the length of a plain JSON tree.
+ */
+export function jsonTextUnitsBound(value: unknown): number {
+  const bound = textUnitsBound(value, 0);
+  // An ordinary JSON tree's bound is a safe integer far below Infinity (depth is capped to keep
+  // the recursion bounded: a deeper tree takes the exact path).
+  return bound;
+}
+
+const MAX_BOUND_DEPTH = 256;
+const NOT_TEXT = Number.POSITIVE_INFINITY;
+
+function textUnitsBound(value: unknown, depth: number): number {
+  if (depth > MAX_BOUND_DEPTH) return NOT_TEXT;
+  switch (typeof value) {
+    case "string": return 2 + 6 * value.length;
+    case "number": return 25;
+    case "boolean": return 5;
+    case "undefined": case "function": case "symbol": return 4; // only reached in an array slot
+    case "bigint": return NOT_TEXT;
+    case "object": break;
+    default: return NOT_TEXT;
+  }
+  if (value === null) return 4;
+  const record = value as Record<string, unknown>;
+  if (typeof (record as { toJSON?: unknown }).toJSON === "function") return NOT_TEXT;
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) return NOT_TEXT;
+    if (value.length === 0) return 2;
+    let total = 2 + (value.length - 1);
+    for (let index = 0; index < value.length; index += 1) {
+      const item = value[index];
+      if (item === undefined || typeof item === "function" || typeof item === "symbol") total += 4;
+      else total += textUnitsBound(item, depth + 1);
+      if (!Number.isFinite(total)) return NOT_TEXT;
+    }
+    return total;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return NOT_TEXT;
+  const keys = Object.keys(record);
+  if (keys.length === 0) return 2;
+  let total = 2, members = 0;
+  for (const key of keys) {
+    const item = record[key];
+    if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
+    if (members > 0) total += 1; // the member separator
+    members += 1;
+    total += 2 + 6 * key.length + 1 + textUnitsBound(item, depth + 1); // key text + colon
+    if (!Number.isFinite(total)) return NOT_TEXT;
+  }
+  return members === 0 ? 2 : total;
+}

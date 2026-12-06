@@ -10,7 +10,7 @@ import { supportsProfileValue, type AgentManifest } from "../agent-session-contr
 import { ResponseBinding } from "./binding.js";
 import type { CloseReason, FastEnvCommand, FastEnvConfig, OutcomeReason, PublicFacts, SavePoints } from "./contracts.js";
 import { FAST_ENV_LINK_SCHEMA } from "./contracts.js";
-import { CanonicalTextMemoDivergence, globalDigestFast, jsonWithPySha256, pyJsonSha256, type CanonicalTextMemo } from "./json-bytes.js";
+import { CanonicalTextMemoDivergence, globalDigestFast, jsonTextUnitsBound, jsonWithPySha256, pyJsonSha256, type CanonicalTextMemo } from "./json-bytes.js";
 import type { ColdStartGate } from "./cold-start.js";
 import type { DecisionLinkPort } from "./link.js";
 import type { FastEvidenceSink, FastGameEvidence, FastGameMeta, FastStepRecord } from "./evidence-sink.js";
@@ -33,6 +33,9 @@ export interface KernelStats {
    * counted apart from the other budget ends. */
   forced_chain_limit: number;
   capture_ms: number; reduce_ms: number; input_ms: number; link_wait_ms: number; step_ms: number; receipt_ms: number;
+  /** Receipt decoding: light field checks on ordinary steps, the strict SDK decode on the sampled ones (the first
+   * receipt of an episode, every 64th receipt and model row, every non-ok receipt and every R7 game). */
+  receipt_fast: number; receipt_strict: number;
   /** Native cold starts and their wait for the node-wide gate. */
   cold_starts: number; cold_start_wait_ms: number;
   /** E4: memo divergences of this process (each one is fatal for the whole process). */
@@ -45,7 +48,8 @@ export interface KernelStats {
 }
 export const emptyStats = (): KernelStats => ({ games: 0, decisions: 0, forced: 0, native_steps: 0, settle_waits: 0, full_checks: 0,
   combat_end_unattributed: 0, compact_divergences: 0, projection_memo_divergences: 0, forced_chain_limit: 0,
-  capture_ms: 0, reduce_ms: 0, input_ms: 0, link_wait_ms: 0, step_ms: 0, receipt_ms: 0, cold_starts: 0, cold_start_wait_ms: 0,
+  capture_ms: 0, reduce_ms: 0, input_ms: 0, link_wait_ms: 0, step_ms: 0, receipt_ms: 0, receipt_fast: 0, receipt_strict: 0,
+  cold_starts: 0, cold_start_wait_ms: 0,
   memo_divergences: 0, projection_memo: { hits: 0, misses: 0, checks: 0 }, saves: { written: 0, refused: 0, failed: 0, unknown: 0, ms: 0 } });
 
 /** What every slot of one environment process shares. */
@@ -115,11 +119,56 @@ const sha256 = (text: string) => createHash("sha256").update(text, "utf8").diges
  * `full.capture.total_bytes > max`, the same verdict without measuring the bytes when the
  * text cannot reach the limit: total_bytes is the UTF-8 length of serializedObservation and
  * UTF-8 spends at most 3 bytes per UTF-16 code unit (a surrogate pair: 4 bytes for 2 units).
- * The fast-chain Host measures total_bytes only when it is read (R4).
+ * The fast-chain Host measures total_bytes only when it is read (R4) and, since the lazy
+ * basis, only writes the text when it is read: `serializedObservation` is a getter there, so
+ * its upper bound comes from the basis instead of the string (Wave 2B).
  */
-export function captureOverCapacity(full: Pick<FullPublicBasis, "capture" | "serializedObservation">, max: number): boolean {
+export function captureOverCapacity(full: Pick<FullPublicBasis, "capture" | "serializedObservation">
+  & { basis?: unknown }, max: number): boolean {
+  const lazy = Object.getOwnPropertyDescriptor(full, "serializedObservation")?.get;
+  if (typeof lazy === "function" && full.basis !== undefined) {
+    return jsonTextUnitsBound(full.basis) * 3 > max && full.capture.total_bytes > max;
+  }
   return full.serializedObservation.length * 3 > max && full.capture.total_bytes > max;
 }
+/** Receipt shapes: the kernel reads only these fields from a receipt; the strict SDK decode (with its
+ * full successor snapshot) runs on the sampled cadence below, never on every step (Wave 2B). */
+export interface ReceiptView {
+  request_id: string;
+  delivery: "delivered" | "not_delivered" | "unknown";
+  action: { bound_action_id: string; verb: string; subject_referent_id?: string | null;
+    arguments: { role: string; referent_id: string }[] };
+  reason_code?: string | null;
+}
+const RECEIPT_STRICT_INTERVAL = 64;
+/** The fields above, checked by hand; a malformed receipt ends the game unknown exactly as a failed
+ * strict decode does. Everything else (detail, retry, successor, attribution) is only digested. */
+export function lightReceipt(raw: unknown): ReceiptView {
+  const fail = (): never => { throw new Error("receipt_shape"); };
+  if (!isObj(raw)) return fail();
+  if (typeof raw.request_id !== "string" || raw.request_id.length === 0) return fail();
+  if (raw.delivery !== "delivered" && raw.delivery !== "not_delivered" && raw.delivery !== "unknown") return fail();
+  const action = raw.action;
+  if (!isObj(action) || typeof action.bound_action_id !== "string" || typeof action.verb !== "string") return fail();
+  const subject = action.subject_referent_id;
+  if (subject != null && typeof subject !== "string") return fail();
+  if (!Array.isArray(action.arguments)) return fail();
+  for (const argument of action.arguments) {
+    if (!isObj(argument) || typeof argument.role !== "string" || typeof argument.referent_id !== "string") return fail();
+  }
+  if (raw.reason_code != null && typeof raw.reason_code !== "string") return fail();
+  return raw as unknown as ReceiptView;
+}
+/** The same action binding the old canonical comparison accepted: fields, in order, exactly once. */
+function sameReceiptAction(actual: ReceiptView["action"], expected: { bound_action_id: string; verb: string;
+  subject_referent_id: string | null; arguments: { role: string; referent_id: string }[] }): boolean {
+  return actual.bound_action_id === expected.bound_action_id && actual.verb === expected.verb
+    && (actual.subject_referent_id ?? null) === expected.subject_referent_id
+    && actual.arguments.length === expected.arguments.length
+    && actual.arguments.every((argument, index) => argument.role === expected.arguments[index]!.role
+      && argument.referent_id === expected.arguments[index]!.referent_id);
+}
+
 /** One line of an original error for a close detail (never parsed, never retried on). */
 const errorText = (error: unknown) => (error instanceof Error ? `${error.name}:${error.message}` : String(error)).replace(/\s+/gu, " ").slice(0, 240);
 const isObj = (value: unknown): value is Record<string, any> => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -178,10 +227,13 @@ class GameRun {
   /** Save points of this game: floors already tried (one attempt each) and the mu of the last scored row. */
   #saveTried = new Set<number>();
   #lastMu: string | null = null;
+  /** Receipts of this episode, for the strict decode cadence. */
+  #receipts = 0;
 
   constructor(private readonly ctx: KernelContext, private readonly slot: SlotKernel, private readonly native: SlotNative,
               readonly gameInstanceId: string, private readonly evidence: FastGameEvidence,
-              private readonly gameRef: string, private readonly savePoints: SavePoints | null) {
+              private readonly gameRef: string, private readonly savePoints: SavePoints | null,
+              private readonly r7 = false) {
     this.state = createSession(`fast-${randomUUID()}`, "managed", ctx.manifest.input.global!.revision);
     const progress = ctx.config.no_progress;
     this.#noProgress = progress ? new GlobalNoProgressWindow({ windowDecisions: progress.window_decisions, maxRepeats: progress.max_repeats }) : null;
@@ -526,13 +578,26 @@ class GameRun {
       }
       const receiptStarted = performance.now();
       stats.step_ms += receiptStarted - stepStarted;
-      let decoded;
+      let decoded: ReceiptView;
       try {
-        decoded = decodePublicSourceReceipt(raw).data;
-        const expected = { bound_action_id: bound.bound_action_id, verb: bound.verb, subject_referent_id: bound.subject_referent_id ?? null, arguments: bound.arguments };
-        const actual = { ...decoded.action, subject_referent_id: decoded.action.subject_referent_id ?? null };
-        const matches = decoded.delivery === "not_delivered" ? actual.bound_action_id === expected.bound_action_id
-          : canonicalJson(expected) === canonicalJson(actual);
+        // The strict SDK decode (a zod deep parse of the whole receipt, successor snapshot included)
+        // runs on the fixed sample only: the first receipt of the episode, every 64th receipt and model
+        // row, every non-ok receipt, public-basis receipts, every R7 game and while the E4 memo runs.
+        // Elsewhere the light field check above is the same fail-fast gate for the fields read here.
+        const index = this.#receipts;
+        this.#receipts += 1;
+        const nonOk = isObj(raw) && (raw.delivery !== "delivered" || raw.reason_code != null);
+        const strict = this.r7 || this.ctx.receiptCanonical !== null || index === 0
+          || index % RECEIPT_STRICT_INTERVAL === 0
+          || (row !== null && row.stepIndex % RECEIPT_STRICT_INTERVAL === 0)
+          || nonOk || (isObj(raw) && Object.hasOwn(raw, "input_profile"));
+        if (strict) { stats.receipt_strict += 1; decoded = decodePublicSourceReceipt(raw).data; }
+        else { stats.receipt_fast += 1; decoded = lightReceipt(raw); }
+        const expected = { bound_action_id: bound.bound_action_id as string, verb: bound.verb as string,
+          subject_referent_id: (bound.subject_referent_id ?? null) as string | null,
+          arguments: bound.arguments as { role: string; referent_id: string }[] };
+        const matches = decoded.delivery === "not_delivered" ? decoded.action.bound_action_id === expected.bound_action_id
+          : sameReceiptAction(decoded.action, expected);
         if (decoded.request_id !== requestId || !matches) throw new Error("receipt_binding");
       } catch (error) {
         stats.receipt_ms += performance.now() - receiptStarted;
@@ -724,7 +789,7 @@ export class SlotKernel {
       seed: command.seed, start: openStart, r7: command.r7, retain_originals: command.retain_originals, native_lines: true });
     // Always attached: compact off, the native's divergence report (#433 S3) is still an original.
     native.attachLines(line => evidence.nativeLine(line));
-    const game = new GameRun(ctx, this, native, gameInstanceId, evidence, command.game_ref, command.save_points);
+    const game = new GameRun(ctx, this, native, gameInstanceId, evidence, command.game_ref, command.save_points, command.r7);
     this.#game = game;
     let reason: CloseReason, detail: string, terminal: { result: "victory" | "defeat" } | null = null, replace = false;
     // Any evidence failure of this game: its `closed` event says so, so the manager never counts or trains on it.

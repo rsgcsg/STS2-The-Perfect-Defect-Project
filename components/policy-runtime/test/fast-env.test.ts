@@ -58,6 +58,8 @@ interface NativeHooks {
   taintReason?: () => string | null;
   /** reason_code on the receipt of a native step. */
   receiptReasonCode?: (step: number) => string | null;
+  /** Replaces the receipt of a native step before it is handed to the kernel (Wave 2B receiver tests). */
+  receipt?: (receipt: unknown, step: number) => unknown;
   /** On this native step the native writes its own divergence report (#433 S3, compact on or off);
    * the Host's receipt is then delivered + compact_state_divergence. */
   divergenceReportOn?: number;
@@ -191,7 +193,8 @@ class FakeNative implements SlotNative {
     }
     this.#line(`{"frame":"delta","seq":${step}}`);
     const reasonCode = this.hooks.receiptReasonCode?.(step);
-    const value = reasonCode === undefined ? receipt : { ...receipt, reason_code: reasonCode };
+    const rawReceipt = reasonCode === undefined ? receipt : { ...receipt, reason_code: reasonCode };
+    const value = this.hooks.receipt === undefined ? rawReceipt : this.hooks.receipt(rawReceipt, step);
     return this.hooks.internReceipts ? internFrozen(value, this.#interned) : value;
   }
   #interned = new Map<string, object>();
@@ -903,6 +906,63 @@ describe("fast-env failure paths", () => {
     } finally { spy.mockRestore(); }
   });
 
+  /** The managed fast chain's own receipt: a player receipt (no public-basis input_profile), so the
+   * kernel's light path can be exercised without the reference transport's public-basis wrapper. */
+  const playerReceipt = (receipt: any) => {
+    if (receipt === null || typeof receipt !== "object") return receipt;
+    const { input_profile: _profile, successor, ...rest } = receipt;
+    const stripped = successor === null || successor === undefined ? successor
+      : Object.fromEntries(Object.entries(successor).filter(([key]) => key !== "input_profile"));
+    return { ...rest, successor: stripped };
+  };
+
+  it("Wave 2B receipt fast path: light fields on ordinary receipts, the strict decode on the sampled ones, same digest", async () => {
+    const receipts: any[] = [];
+    const h = await harness({ hooks: () => ({ terminalAfter: 4,
+      receipt: (receipt: any) => { const stripped = playerReceipt(receipt); receipts.push(stripped); return stripped; } }) });
+    h.open(0);
+    const closed = await h.next(event => event.event === "closed");
+    expect(closed).toMatchObject({ reason: "terminal", native_steps: 4 });
+    h.send({ cmd: "status" });
+    const counters = (await h.next(event => event.event === "status")).counters;
+    // The first receipt of the episode is strict; the other three are light field checks.
+    expect(counters.receipt_checks).toEqual({ fast: 3, strict: 1 });
+    // Per-stage Node ms stay exposed (T3-0) with the receipt sampling counters next to them.
+    expect(counters.sync_ms).toMatchObject({ capture: expect.any(Number), reduce: expect.any(Number),
+      input: expect.any(Number), step: expect.any(Number), receipt: expect.any(Number) });
+    // A light digest is the strict decode's digest: the receipt text did not change under the fast path.
+    const digests = new Set(receipts.map(receipt => globalDigest(decodePublicSourceReceipt(receipt).data)));
+    const outcomes = linkOf(h.linkMessages, "step_outcome", closed.game_instance_id);
+    expect(outcomes.length).toBeGreaterThan(0);
+    for (const outcome of outcomes) expect(digests.has(outcome.receipt_sha256)).toBe(true);
+  });
+
+  it("Wave 2B receipt fast path: an R7 game strictly decodes every receipt", async () => {
+    const h = await harness({ hooks: () => ({ terminalAfter: 3, receipt: playerReceipt }) });
+    h.open(0, { r7: true });
+    const closed = await h.next(event => event.event === "closed");
+    expect(closed).toMatchObject({ reason: "terminal", native_steps: 3 });
+    h.send({ cmd: "status" });
+    expect((await h.next(event => event.event === "status")).counters.receipt_checks).toEqual({ fast: 0, strict: 3 });
+  });
+
+  it("Wave 2B receipt fast path: a malformed receipt still ends the step unknown (sampled and light fail-fast)", async () => {
+    for (const [step, mode, detail] of [[1, "strict", /receipt_unreadable/u], [2, "light", /receipt_unreadable/u]] as const) {
+      const h = await harness({ hooks: () => ({ terminalAfter: 4,
+        receipt: (receipt: any, index: number) => {
+          const value = playerReceipt(receipt);
+          if (index !== step) return value;
+          return mode === "strict"
+            ? { ...value, action: { ...value.action, verb: "not_a_native_verb" } }
+            : { ...value, action: { ...value.action, arguments: "not-an-array" } };
+        } }) });
+      h.open(0);
+      const closed = await h.next(event => event.event === "closed");
+      expect(closed).toMatchObject({ reason: "unknown", native: "replaced" });
+      expect(closed.detail).toMatch(detail);
+    }
+  });
+
   it("memo config: off unless named, interval 1..1024, unknown keys (and the removed E6 reduce) refused", () => {
     const raw = (memo: unknown) => ({ schema: "sts2.policy-runtime/fast-env-config-1", env_process_id: "e", slots: 1,
       host: { package: "p", candidate_directory: "c", game_directory: null, character: "Defect", language: "en", ascension: 0, request_timeout_ms: 30000 },
@@ -1361,6 +1421,37 @@ describe("HostSlotNative", () => {
     expect(requests.filter(request => request.command === "step").at(-1).control_epoch).toBe(7);
     epoch = null;
     await expect(native.reset({ seed: "s", initialProgress: null, r7: false })).rejects.toThrow(/fast_env_claim_result_drift/u);
+  });
+
+  it("capture accepts the fast chain's lazy serialized text without writing it on an unsampled step", async () => {
+    let textReads = 0;
+    const basis = { schema: "sts2.player-environment/public-basis-1", revision: "1", capture_status: "complete",
+      snapshot: { snapshot_id: "snap-1" }, reads: [], missing: [] };
+    const full = {
+      capture: { game_continuity_id: "continuity-1", session: { runtime_instance_id: "runtime-1" }, source_snapshot_id: "snap-1" },
+      basis,
+      get serializedObservation() { textReads += 1; return JSON.stringify(basis); }
+    };
+    const driver: any = {
+      async handle(request: any) {
+        if (request.command === "capture") return { type: "capture_result", full };
+        if (request.command === "claim_control") return { type: "claim_control_result", control_token: "t", control_epoch: "e" };
+        return { type: `${request.command}_result` };
+      },
+      status: () => ({ game_continuity_id: "continuity-1", episode_available: true }),
+      async shutdown() {}
+    };
+    const started: any = { session: { episodeInstance: "episode-1", episodeStart: { kind: "new_run" } }, runtime: { adapterRuntimeInstanceId: "runtime-1" } };
+    const native = new HostSlotNative(started, driver, 0);
+    await native.reset({ seed: "s", initialProgress: null, r7: false });
+    // The first capture of an episode is always fully checked (and this synthetic basis is refused).
+    let failure: unknown = null;
+    try { await native.capture(); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(SampledCheckFailure);
+    const sampledReads = textReads;
+    // An unsampled capture returns the lazy object and never writes its text.
+    expect(await native.capture()).toBe(full);
+    expect(textReads).toBe(sampledReads);
   });
 
   it("saveMap: releases control, saves as manager, claims again; a pre-write refusal keeps the game; a Host failure does not", async () => {

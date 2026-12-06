@@ -349,6 +349,43 @@ test("shareUnchanged across the 64-frame reconcile: same bytes as off, unchanged
   divergence(() => reconstruct(overdue, { sampled: false }), "reconcile_overdue");
 });
 
+test("Wave 2B: an unchanged inline pile is one frozen subtree across 1000 frames and the bytes never move", () => {
+  const w = writer();
+  const pile = (index, size = 20) => ({ ordering_semantics: "unordered_multiset",
+    cards: Array.from({ length: size }, (_, cardIndex) => ({ id: `CARD_${cardIndex}`, title: `Card ${cardIndex}`,
+      cost: 1, description: `card ${cardIndex} of pile ${index}` })) });
+  const skeleton = (value) => ({ hand: [{ $obj: "native-1#hand" }], draw_pile: value });
+  const lines = [];
+  let value = pile(0);
+  for (let seq = 0; seq < 1000; seq += 1) {
+    if (seq % 7 === 0) value = pile(seq);
+    const kind = seq === 0 ? "full" : seq % 64 === 0 ? "reconcile" : "delta";
+    const body = { "native-1#hand": card("native-1", `Strike ${seq}`) };
+    lines.push(w.frame(kind, skeleton(value), body,
+      { ...(kind === "reconcile" ? { upserted: ["native-1#hand"] } : {}), ...(kind === "full" ? { start: { kind: "new_run" } } : {}) }));
+  }
+  const run = (shareUnchanged, reusePiles = true) => {
+    const consumer = new CompactStateReconstructor({ shareUnchanged, reusePiles });
+    return lines.map(line => consumer.accept(JSON.parse(line), { line, sampled: false }));
+  };
+  const off = run(false), on = run(true), noReuse = run(true, false);
+  for (let seq = 0; seq < lines.length; seq += 1) {
+    assert.equal(JSON.stringify(on[seq]), JSON.stringify(off[seq]), `seq ${seq}`);
+    assert.equal(JSON.stringify(noReuse[seq]), JSON.stringify(off[seq]), `no-reuse seq ${seq}`);
+  }
+  // The pile's exact text is unchanged on 6 of every 7 frames: the previous frozen subtree is reused.
+  // A reconcile re-anchors its table (the reconstruction may rebuild), so its own identity is not asserted.
+  for (let seq = 1; seq < lines.length; seq += 1) {
+    if (seq % 64 === 0) continue;
+    if (seq % 7 === 0) { assert.notEqual(on[seq].draw_pile, on[seq - 1].draw_pile); continue; }
+    assert.equal(on[seq].draw_pile, on[seq - 1].draw_pile, `seq ${seq}`);
+    assert.ok(Object.isFrozen(on[seq].draw_pile));
+    // Without the reuse option every frame rebuilds its own frozen pile, byte for byte equal.
+    assert.notEqual(noReuse[seq].draw_pile, noReuse[seq - 1].draw_pile, `no-reuse seq ${seq}`);
+  }
+  assert.throws(() => new CompactStateReconstructor({ reusePiles: "yes" }), /reusePiles/u);
+});
+
 test("a reconcile whose body changed under an unchanged digest: sharing on gives the same output as off (review S1 of #437)", () => {
   const w = writer();
   const skeleton = { hand: [{ $obj: "native-1#hand" }] };

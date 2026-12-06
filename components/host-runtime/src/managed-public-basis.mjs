@@ -28,16 +28,30 @@ export function captureManagedPublicBasis(session, { generationId, gameContinuit
   const basis = (fullCheck ? decodePublicBasis : checkPublicBasisLight)({ schema: PUBLIC_BASIS_SCHEMA, revision: settled ? '3' : '1', capture_scope: PUBLIC_BASIS_SCOPE,
     capture_status: missing.length ? 'partial' : 'complete', snapshot, reads, missing,
     ...(settled ? { settled_relic_counters: settled } : {}) });
-  // Hashing the string hashes its UTF-8 bytes: same digest and length without a Buffer copy.
-  const serializedObservation = JSON.stringify(basis);
   const now = Date.now();
   const handle = { schema: 'sts2.player-environment/public-basis-handle-1', read_profile: PUBLIC_BASIS_READ_PROFILE,
     input_profile: PUBLIC_BASIS_PROFILE, capture_id: `capture-${randomUUID()}`, source_snapshot_id: snapshot.snapshot_id,
     session: snapshot.session, generation_id: generationId, game_continuity_id: gameContinuityId,
     captured_at: new Date(now).toISOString(), expires_at: new Date(now + 30_000).toISOString(),
     total_bytes: 0, sha256: '', first_cursor: 'inline', capture_ordinal: ordinal };
-  return { capture: fullCheck ? measuredHandle(handle, serializedObservation) : lazilyMeasuredHandle(handle, serializedObservation),
-    basis, serializedObservation };
+  if (fullCheck) {
+    // Hashing the string hashes its UTF-8 bytes: same digest and length without a Buffer copy.
+    const serializedObservation = JSON.stringify(basis);
+    return { capture: measuredHandle(handle, serializedObservation), basis, serializedObservation };
+  }
+  // R4 (env35) + Wave 2B: the fast chain (fullCheck=false) writes the immutable text only when some
+  // consumer reads it (the sampled full check, or a diagnostic); unsampled captures keep the basis
+  // alone. One thunk writes it once; the handle's two accessors read the same string.
+  const serialized = lazyText(() => JSON.stringify(basis));
+  const value = { capture: lazilyMeasuredHandle(handle, serialized), basis };
+  Object.defineProperty(value, 'serializedObservation', { enumerable: true, configurable: false, get: () => serialized() });
+  return value;
+}
+
+/** A memoized text producer: the value is written by the first read and kept by the closure. */
+function lazyText(build) {
+  let text = null;
+  return () => text ??= build();
 }
 
 const byteCount = (serialized) => Buffer.byteLength(serialized);
@@ -57,8 +71,8 @@ function measuredHandle(handle, serialized) {
 function lazilyMeasuredHandle(handle, serialized) {
   let totalBytes = null, sha256 = null;
   Object.defineProperty(handle, 'total_bytes', { enumerable: true, configurable: false,
-    get: () => totalBytes ??= byteCount(serialized) });
+    get: () => totalBytes ??= byteCount(serialized()) });
   Object.defineProperty(handle, 'sha256', { enumerable: true, configurable: false,
-    get: () => sha256 ??= digest(serialized) });
+    get: () => sha256 ??= digest(serialized()) });
   return handle;
 }

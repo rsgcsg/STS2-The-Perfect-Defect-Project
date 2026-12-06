@@ -10,11 +10,13 @@ import {
 } from "@rsgcsg/sts2-connector-client";
 import {
   ManagedPlayerEnvironmentSession,
+  PublicIntentHistory,
   projectManagedCandidateDecision
 } from "../src/managed-player-environment.mjs";
 import { chooseManagedPlayerEnvironmentAction } from "../src/managed-player-environment-probe.mjs";
 import { chooseManagedCandidateAction } from "../src/managed-candidate.mjs";
 import { captureManagedPublicBasis } from "../src/managed-public-basis.mjs";
+import { combatState } from "./fixtures/managed-fair-combat.mjs";
 
 const projectionIdentity = {
   runtimeInstanceId: "managed-runtime-test",
@@ -1534,4 +1536,126 @@ test("manager A10 setup reaches the native initializer while defaults remain A0"
   }
   for (const ascension of [-1, 11, 1.5, "10", NaN])
     assert.throws(() => new ManagedPlayerEnvironmentSession({ process: { request() {} }, ascension }), /managed_ascension_invalid/u);
+});
+
+test("Wave 2B Markov passthroughs are additive: native public fields appear, legacy bytes never move", () => {
+  const legacy = projectManagedCandidateDecision({ state: combatState(), ...projectionIdentity });
+  const legacyContext = legacy.snapshot.interaction.content.context;
+  assert.equal(legacy.snapshot.completeness.status, "complete");
+  assert.equal(Object.hasOwn(legacyContext, "turn_number"), false);
+  assert.equal(Object.hasOwn(legacyContext.player.statuses[0] ?? {}, "logical_amount"), false);
+  assert.equal(Object.hasOwn(legacyContext.player.hand[0], "affliction"), false);
+  assert.equal(Object.hasOwn(legacyContext.player.hand[0], "preview_by_target"), false);
+  assert.equal(JSON.stringify(legacy.snapshot).includes("intent_history"), false);
+
+  const state = combatState();
+  state.turn_number = 2;
+  state.cards_played_this_turn = 3;
+  state.attacks_played_this_turn = 2;
+  state.skills_played_this_turn = 1;
+  state.powers_played_this_turn = 0;
+  state.context.free_travel = { times_used: 2, is_used_up: false };
+  state.player_statuses = [{ id: "POWER.STRENGTH", name: "Strength", amount: 2, logical_amount: 2,
+    type: "Buff", description: "Strength." }];
+  state.hand[0].affliction = "Blight";
+  state.hand[0].affliction_amount = 3;
+  state.hand[0].replay_count = 2;
+  state.hand[0].preview_by_target = [{ target_ref: "native-301", damage: 9, block: 0, hits: 2, hits_known: true }];
+  const projection = projectManagedCandidateDecision({ state, ...projectionIdentity });
+  assert.equal(projection.snapshot.completeness.status, "complete");
+  const context = projection.snapshot.interaction.content.context;
+  assert.equal(context.turn_number, 2);
+  assert.deepEqual(Object.fromEntries(["cards_played_this_turn", "attacks_played_this_turn",
+    "skills_played_this_turn", "powers_played_this_turn"].map((key) => [key, context[key]])), {
+    cards_played_this_turn: 3, attacks_played_this_turn: 2, skills_played_this_turn: 1, powers_played_this_turn: 0
+  });
+  assert.equal(context.player.statuses[0].logical_amount, 2);
+  const hand = context.player.hand.find((card) => card.definition_id === "STRIKE");
+  assert.deepEqual(hand.affliction, { id: "BLIGHT", name: "Blight", amount: 3 });
+  assert.equal(hand.replay_count, 2);
+  assert.deepEqual(hand.preview_by_target, [{ target_entity_id: context.enemies[0].entity_id, damage: 9, block: 0,
+    hits: 2, hits_known: true }]);
+  assert.deepEqual(projection.snapshot.persistent.content.run.free_travel, { times_used: 2, is_used_up: false });
+  assert.equal(JSON.stringify(projection.snapshot).includes("native-301"), false);
+  assert.equal(JSON.stringify(projection.snapshot).includes("move_id"), false);
+
+  // The optional exact stack is omitted when the native's display value differs (null).
+  state.player_statuses[0].logical_amount = null;
+  const hidden = projectManagedCandidateDecision({ state, ...projectionIdentity });
+  assert.equal(Object.hasOwn(hidden.snapshot.interaction.content.context.player.statuses[0], "logical_amount"), false);
+
+  // A10 boss witness on the reward completion.
+  const reward = combatState();
+  reward.decision = "combat_rewards_complete";
+  reward.room_ref = "native-room";
+  reward.is_boss = true;
+  reward.boss_id = "MONSTER.VANTOM_BOSS";
+  reward.is_second_boss = true;
+  const rewardProjection = projectManagedCandidateDecision({ state: reward, ...projectionIdentity });
+  assert.deepEqual(rewardProjection.snapshot.interaction.content.surface, {
+    kind: "reward_completion", stage: "ready", is_boss: true, boss_id: "VANTOM_BOSS", is_second_boss: true
+  });
+});
+
+test("Wave 2B public intent history: last four rendered intents per enemy, reset on combat change, no move id", () => {
+  const moves = [
+    { type: "Attack", label: "Attack for 6", title: "Attack", description: "Deal 6 damage.", move_id: "hidden-1" },
+    { type: "Attack", label: "Attack for 9", title: "Attack", description: "Deal 9 damage.", move_id: "hidden-2" },
+    { type: "Defend", label: "Gain 5 Block", title: "Defend", description: "Gain 5 Block.", move_id: "hidden-3" },
+    { type: "Buff", label: "Gain 2 Strength", title: "Buff", description: "Gain 2 Strength.", move_id: "hidden-4" },
+    { type: "Debuff", label: "Apply 2 Weak", title: "Debuff", description: "Apply 2 Weak.", move_id: "hidden-5" },
+    { type: "Attack", label: "Attack for 12", title: "Attack", description: "Deal 12 damage.", move_id: "hidden-6" }
+  ];
+  const tracker = new PublicIntentHistory();
+  let snapshot = null;
+  for (let index = 0; index < moves.length; index += 1) {
+    const state = combatState();
+    state.round = index + 1;
+    state.enemies[0].intents = [moves[index]];
+    snapshot = projectManagedCandidateDecision({ state, ...projectionIdentity, intentHistory: tracker }).snapshot;
+    const history = snapshot.interaction.content.context.enemies[0].intent_history ?? [];
+    const expected = moves.slice(Math.max(0, index - 3), index + 1).map((intent) => intent.label);
+    assert.deepEqual(history.map((intent) => intent.label), expected, `frame ${index}`);
+  }
+  const history = snapshot.interaction.content.context.enemies[0].intent_history;
+  assert.equal(history.length, 4);
+  assert.deepEqual(Object.keys(history[0]).sort(), ["description", "label", "title", "type"]);
+  assert.equal(JSON.stringify(snapshot).includes("hidden-"), false);
+  assert.equal(JSON.stringify(snapshot).includes("move_id"), false);
+
+  // The same rendered intent on the next frame does not evict the ring.
+  const same = combatState();
+  same.round = moves.length + 1;
+  same.enemies[0].intents = [moves.at(-1)];
+  const sameSnapshot = projectManagedCandidateDecision({ state: same, ...projectionIdentity, intentHistory: tracker }).snapshot;
+  assert.deepEqual(sameSnapshot.interaction.content.context.enemies[0].intent_history.map((intent) => intent.label),
+    history.map((intent) => intent.label));
+
+  // A different public enemy set is a different combat: its ring starts empty and only holds this frame.
+  const nextCombat = combatState();
+  nextCombat.enemies = [{ ...nextCombat.enemies[0], native_ref: "native-999", combat_id: 999 }];
+  nextCombat.enemies[0].intents = [moves[0]];
+  const resetSnapshot = projectManagedCandidateDecision({ state: nextCombat, ...projectionIdentity, intentHistory: tracker }).snapshot;
+  assert.deepEqual(resetSnapshot.interaction.content.context.enemies[0].intent_history.map((intent) => intent.label),
+    ["Attack for 6"]);
+});
+
+test("Wave 2B public intent history is opt-in on the session and off by default", async () => {
+  const native = () => {
+    const state = combatState();
+    state.enemies[0].intents = [{ type: "Attack", label: "Attack for 6", title: "Attack", description: "Deal 6 damage." }];
+    return state;
+  };
+  const off = new ManagedPlayerEnvironmentSession({ process: { async request() { return native(); } },
+    runtimeInstanceId: "intent-off", environmentFingerprint: "fixture" });
+  const offSnapshot = await off.mount({ seed: "INTENT" });
+  assert.equal(JSON.stringify(offSnapshot).includes("intent_history"), false);
+
+  const on = new ManagedPlayerEnvironmentSession({ process: { async request() { return native(); } },
+    runtimeInstanceId: "intent-on", environmentFingerprint: "fixture", publicIntentHistory: true });
+  const onSnapshot = await on.mount({ seed: "INTENT" });
+  assert.deepEqual(onSnapshot.interaction.content.context.enemies[0].intent_history.map((intent) => intent.label),
+    ["Attack for 6"]);
+  assert.throws(() => new ManagedPlayerEnvironmentSession({ process: { request() {} }, publicIntentHistory: "yes" }),
+    /publicIntentHistory/u);
 });

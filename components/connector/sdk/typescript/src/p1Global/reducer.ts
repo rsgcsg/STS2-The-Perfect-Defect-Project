@@ -580,11 +580,19 @@ function reduceCatalog(state: P1SessionState, basis: P1Basis, execution?: readon
   } else reward = null;
 
   // Preserve every advertised instance. An aggregate has no implicit last-wins rule.
-  if (basis.reads.some(read => !snapshot.reads.some((listed: Record<string, any>) => listed.read_id === read.read_id)))
-    missing.push("read:unadvertised_capture");
+  // Both sides are indexed once: an exact read_id map keeps the same instances and order,
+  // without the quadratic scan of one array against the other (Wave 2B).
+  const capturesById = new Map<string, Record<string, any>[]>();
+  for (const item of basis.reads) {
+    const list = capturesById.get(item.read_id);
+    if (list === undefined) capturesById.set(item.read_id, [item]);
+    else list.push(item);
+  }
+  const listedIds = new Set((snapshot.reads as Record<string, any>[]).map((listed) => listed.read_id));
+  if (basis.reads.some(read => !listedIds.has(read.read_id))) missing.push("read:unadvertised_capture");
   const readInstances: { listed: Record<string, any>; read: Record<string, any> | null }[] = [];
   for (const listed of snapshot.reads as Record<string, any>[]) {
-    const captures = basis.reads.filter((item) => item.read_id === listed.read_id);
+    const captures = capturesById.get(listed.read_id) ?? [];
     let read: Record<string, any> | null = null;
     if (captures.length !== 1 || captures[0]!.response == null || captures[0]!.error !== null || captures[0]!.kind !== listed.kind) missing.push(`read:${listed.kind}:${listed.read_id}:missing_or_ambiguous`);
     else {

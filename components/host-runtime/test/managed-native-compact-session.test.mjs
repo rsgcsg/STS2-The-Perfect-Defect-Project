@@ -351,6 +351,10 @@ test("compactOutput is validated", () => {
   assert.throws(() => session({ request() {} }, { reconcileInterval: 0 }), TypeError);
   assert.throws(() => session({ request() {} }, { sampleRate: 2 }), TypeError);
   assert.throws(() => session({ request() {} }, "on"), TypeError);
+  assert.throws(() => session({ request() {} }, { reusePiles: "yes" }), /reusePiles/u);
+  // The option is opt-in in the reported shape: a config that never names it keeps today's keys.
+  assert.equal(session({ request() {} }, { sampleRate: 0 }).compactOutput.reusePiles, undefined);
+  assert.equal(session({ request() {} }, { sampleRate: 0, reusePiles: false }).compactOutput.reusePiles, false);
 });
 
 test("JsonLineProcess keeps the emitted line only on compact frames", async () => {
@@ -595,8 +599,14 @@ test("R4 lazy capture handle: the fast capture's total_bytes and sha256 are the 
   const snapshot = await target.mount({ seed: "SEED" });
   const fast = captureManagedPublicBasis(target, { generationId: "g", gameContinuityId: "c", ordinal: 1, fullCheck: false });
   const full = captureManagedPublicBasis(target, { generationId: "g", gameContinuityId: "c", ordinal: 2, fullCheck: true });
-  // Same keys in the same order on both paths; only the fast path defers the two measurements.
+  // Same keys in the same order on both paths; only the fast path defers the text and the two measurements.
   assert.deepEqual(Object.keys(fast.capture), Object.keys(full.capture));
+  assert.equal(typeof Object.getOwnPropertyDescriptor(fast, "serializedObservation").get, "function");
+  assert.equal(Object.getOwnPropertyDescriptor(fast, "serializedObservation").enumerable, true);
+  assert.equal(Object.getOwnPropertyDescriptor(full, "serializedObservation").value,
+    JSON.stringify(full.basis));
+  assert.equal(Object.keys(JSON.parse(JSON.stringify(fast))).sort().join(","),
+    Object.keys(JSON.parse(JSON.stringify(full))).sort().join(","));
   for (const key of ["total_bytes", "sha256"]) {
     assert.equal(typeof Object.getOwnPropertyDescriptor(fast.capture, key).get, "function", key);
     assert.equal(Object.getOwnPropertyDescriptor(fast.capture, key).enumerable, true, key);
