@@ -106,6 +106,10 @@ public sealed class P1ActionLowering
                 }
                 return;
             }
+            case "potion.discard":
+                Emit(builder, entry, "potion.discard", entry.SubjectDraft,
+                    OperandRole.Potion, Array.Empty<int>(), Array.Empty<NativePreview>());
+                return;
             case "combat.end_turn":
                 Emit(builder, entry, "combat.end_turn", -1, OperandRole.Subject,
                     Array.Empty<int>(), entry.Previews);
@@ -186,6 +190,22 @@ public sealed class P1ActionLowering
                 return;
             case "select.skip":
                 Emit(builder, entry, "select.skip", -1, OperandRole.Subject,
+                    Array.Empty<int>(), Array.Empty<NativePreview>());
+                return;
+            case "relic.choose":
+                Emit(builder, entry, "relic.choose", entry.SubjectDraft,
+                    OperandRole.Ref, Array.Empty<int>(), entry.Previews);
+                return;
+            case "relic.skip":
+                Emit(builder, entry, "relic.skip", -1, OperandRole.Subject,
+                    Array.Empty<int>(), Array.Empty<NativePreview>());
+                return;
+            case "upgrade.choose":
+                Emit(builder, entry, "upgrade.choose", entry.SubjectDraft,
+                    OperandRole.Card, Array.Empty<int>(), entry.Previews);
+                return;
+            case "upgrade.finish":
+                Emit(builder, entry, "upgrade.finish", -1, OperandRole.Subject,
                     Array.Empty<int>(), Array.Empty<NativePreview>());
                 return;
             case "map.move":

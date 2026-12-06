@@ -23,7 +23,7 @@
     "base_source_patch": "patches/sts2-cli-d11aa88-v01110.patch",
     "base_source_patch_sha256": "67afbf315a823d9626e2eb7c271b1c9b24006a06c0bfc588921ee214739ecf02",
     "stack_patch": "patches/sts2-cli-rl6-direct-host-v1.patch",
-    "stack_patch_sha256": "8a7f830b3f4d6ca6552a1ec08f4efdbfcbf0260ba8476fd3a82c3688e03fd4ed",
+    "stack_patch_sha256": "2eb3d4d4bb1651c249cdf48abdf1f200926bb64fe99a496246cf777bf8ee6537",
     "apply_order": ["base", "stack"],
     "base_git_revision": "d11aa883b582dd68bd39b331f3370746b30d447e",
     "wire_contract": "stpd/p1-v3-wire-1",

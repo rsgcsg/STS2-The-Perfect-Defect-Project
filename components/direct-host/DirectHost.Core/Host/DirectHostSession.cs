@@ -5,6 +5,7 @@ namespace DirectHost.Core.Host;
 public sealed class ReceiptAccounting
 {
     public long Requests { get; private set; }
+    public long CommitAcks { get; private set; }
     public long Delivered { get; private set; }
     public long NotStarted { get; private set; }
     public long Unknown { get; private set; }
@@ -39,6 +40,8 @@ public sealed class ReceiptAccounting
     }
 
     public void RecordDelivered() => Delivered++;
+
+    public void RecordCommitAck() => CommitAcks++;
 }
 
 public readonly record struct DirectStepOutcome(
@@ -46,7 +49,8 @@ public readonly record struct DirectStepOutcome(
     ushort ActionIndex,
     ulong ReceiptId,
     bool CanRetry,
-    string Detail);
+    string Detail,
+    bool Terminal = false);
 
 /// <summary>
 /// Direct in-process host loop: capture a P1v3 frame, send it on the binary
@@ -120,6 +124,14 @@ public sealed class DirectHostSession : IDisposable
         }
         if (frame.Actions.Length == 0)
         {
+            // A terminal run has no decision catalog.  It is a successful final
+            // state, not an empty catalog: the killing/finishing action already
+            // carried its terminal CommitAck on the previous Step.
+            if (_bridge is INativeTerminalSource { IsTerminal: true })
+            {
+                return new DirectStepOutcome(DirectReceiptStatus.Delivered, 0, 0, false,
+                    "terminal", Terminal: true);
+            }
             throw new DirectHostSessionException("empty_catalog",
                 "a decision frame needs at least one action");
         }
@@ -173,6 +185,11 @@ public sealed class DirectHostSession : IDisposable
                     $"{receipt.ActionIndex}; commit refused");
             }
             var commit = _bridge.CommitAction(binding);
+            var terminal = commit.Delivered && commit.Facts.Terminal;
+            var ack = BuildCommitAck(receipt.ReceiptId, commit, frame, terminal,
+                controlToken);
+            SendCommitAck(ack, _bridge.SnapshotId, controlToken);
+            Accounting.RecordCommitAck();
             if (!commit.Delivered)
             {
                 throw new DirectHostSessionException("apply_refused",
@@ -188,16 +205,76 @@ public sealed class DirectHostSession : IDisposable
                     $"successor (receipt {commit.SuccessorSnapshotId}, " +
                     $"bridge {_bridge.SnapshotId})");
             }
+            if (terminal)
+            {
+                // A killing/finishing action has no successor decision.  It is
+                // settled by its terminal CommitAck, not by asking for another
+                // frame that would expose an empty catalog.
+                Accounting.RecordDelivered();
+                RecordRenderedIntents(snapshotId);
+                return new DirectStepOutcome(receipt.Status, receipt.ActionIndex,
+                    receipt.ReceiptId, receipt.IsRetryable, receipt.Detail,
+                    Terminal: true);
+            }
             // Only a confirmed native commit with a verified successor settles
             // a delivered request.
             Accounting.RecordDelivered();
         }
+        RecordRenderedIntents(snapshotId);
+        return new DirectStepOutcome(receipt.Status, receipt.ActionIndex, receipt.ReceiptId,
+            receipt.IsRetryable, receipt.Detail);
+    }
+
+    private DirectCommitAck BuildCommitAck(ulong receiptId, in CommitResult commit,
+        P1v3Frame frame, bool terminal, ulong controlToken)
+    {
+        var facts = commit.Facts;
+        var ascension = frame.Run.Length != 0 &&
+                        frame.Run[0].AscensionState == TriState.Value
+            ? Math.Min(frame.Run[0].Ascension, (byte)10)
+            : (byte)0;
+        var nextFlags = commit.Delivered && !terminal &&
+                        commit.SuccessorSnapshotId != 0 &&
+                        _bridge.SnapshotId == commit.SuccessorSnapshotId
+            ? DirectCommitAck.HasSuccessorFlag
+            : 0u;
+        var status = commit.Delivered ? DirectReceiptStatus.Delivered : commit.CommitStatus;
+        var reward = terminal && float.IsFinite(facts.Reward) ? facts.Reward : 0f;
+        var hpTarget = float.IsFinite(facts.HpTarget) ? facts.HpTarget : 0f;
+        return new DirectCommitAck(
+            receiptId,
+            status,
+            terminal,
+            terminal ? facts.OutcomeClass : (ushort)0,
+            ascension,
+            facts.Combat,
+            reward,
+            hpTarget,
+            facts.EpisodeId != 0 ? facts.EpisodeId : controlToken,
+            facts.StepIndex,
+            nextFlags);
+    }
+
+    private void SendCommitAck(in DirectCommitAck ack, ulong nextSnapshotId,
+        ulong controlToken)
+    {
+        try
+        {
+            _transport.SendCommitAck(ack, nextSnapshotId, controlToken);
+        }
+        catch (DirectBinaryProtocolException error)
+        {
+            _faulted = true;
+            throw new DirectHostEnvCrashException(error.Message);
+        }
+    }
+
+    private void RecordRenderedIntents(ulong snapshotId)
+    {
         foreach (var intent in CaptureRenderedIntents())
         {
             IntentHistory.Record(snapshotId, intent);
         }
-        return new DirectStepOutcome(receipt.Status, receipt.ActionIndex, receipt.ReceiptId,
-            receipt.IsRetryable, receipt.Detail);
     }
 
     private IReadOnlyList<NativeRenderedIntent> CaptureRenderedIntents() =>

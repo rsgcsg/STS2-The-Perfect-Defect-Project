@@ -58,6 +58,59 @@ public sealed class ShadowParityTests
     }
 
     [Fact]
+    public void AdvanceFrameKeepsTheScheduleAtOneSixtyFiveOneTwentyNine()
+    {
+        var (frame, builder, bytes) = Combat();
+        using (builder)
+        {
+            var checker = new ShadowParityChecker();
+            var catalog = P1v3ShadowDigest.Catalog(frame);
+            var wire = P1v3ShadowDigest.Wire(bytes);
+            var observation = P1v3ShadowDigest.Observation(frame);
+            var sampled = new List<long>();
+            for (var frameIndex = 1; frameIndex <= 129; frameIndex++)
+            {
+                if (frameIndex is 1 or 65 or 129)
+                {
+                    Assert.True(checker.Observe(new ShadowFrameObservation(
+                        (ulong)frameIndex, frame.Actions.Length, catalog, wire,
+                        bytes.Length, catalog, frame.Actions.Length,
+                        ObservationDigest: observation,
+                        LegacyObservationDigest: observation)));
+                    sampled.Add(frameIndex);
+                }
+                else
+                {
+                    checker.AdvanceFrame();
+                }
+            }
+            Assert.Equal(new long[] { 1, 65, 129 }, sampled);
+            Assert.Equal(3, checker.Samples);
+            Assert.Equal(3, checker.Compared);
+            Assert.Equal(3, checker.FactsCompared);
+            Assert.Equal(129, checker.Frames);
+        }
+    }
+
+    [Fact]
+    public void IndependentlyProducedFactDigestDriftFailsClosed()
+    {
+        var (frame, builder, bytes) = Combat();
+        using (builder)
+        {
+            var checker = new ShadowParityChecker();
+            var catalog = P1v3ShadowDigest.Catalog(frame);
+            var observation = P1v3ShadowDigest.Observation(frame);
+            var error = Assert.Throws<ShadowParityException>(() => checker.Observe(
+                new ShadowFrameObservation(1, frame.Actions.Length, catalog,
+                    P1v3ShadowDigest.Wire(bytes), bytes.Length,
+                    ObservationDigest: observation,
+                    LegacyObservationDigest: new string('f', 64))));
+            Assert.Contains("observation digest", error.Message);
+        }
+    }
+
+    [Fact]
     public void ActionCountDriftFailsClosedAndStaysClosed()
     {
         var (frame, builder, bytes) = Combat();

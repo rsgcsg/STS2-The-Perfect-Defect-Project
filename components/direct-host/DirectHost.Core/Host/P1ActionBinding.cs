@@ -231,4 +231,6 @@ public sealed class LoweredActionBinding : IEquatable<LoweredActionBinding>
 public readonly record struct CommitResult(
     bool Delivered,
     ulong SuccessorSnapshotId,
-    string Detail = "");
+    string Detail = "",
+    DirectReceiptStatus CommitStatus = DirectReceiptStatus.NotStarted,
+    DirectCommitFacts Facts = default);

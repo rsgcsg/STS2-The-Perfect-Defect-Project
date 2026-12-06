@@ -37,6 +37,28 @@ public readonly record struct NativeRenderedIntent(
     short IncomingHits,
     short Turn);
 
+/// <summary>
+/// Public facts captured immediately after one native Commit.  The session turns
+/// these into the locked 48-byte CommitAck payload; no hidden state is read.
+/// </summary>
+public readonly record struct DirectCommitFacts(
+    bool Terminal,
+    ushort OutcomeClass,
+    bool Combat,
+    float Reward,
+    float HpTarget,
+    ulong EpisodeId,
+    ulong StepIndex);
+
+/// <summary>
+/// Optional bridge extension used when the native run is already terminal and
+/// therefore has no decision catalog to exchange.
+/// </summary>
+public interface INativeTerminalSource
+{
+    bool IsTerminal { get; }
+}
+
 public readonly record struct NativeIntentRecord(
     ulong SnapshotId,
     IntentKind Kind,

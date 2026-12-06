@@ -101,6 +101,68 @@ public sealed class P1ActionLoweringTests
     }
 
     [Fact]
+    public void RelicAndUpgradeSurfacesProduceExactNativeBindings()
+    {
+        var builder = new P1v3FrameBuilder
+        {
+            VocabVersion = Vocab.VersionToken,
+            SnapshotId = 0x1111_2222_3333_4444UL,
+            ControlToken = 0x5555_6666_7777_8888UL,
+        };
+        using (builder)
+        {
+            var relic = builder.AddEntity(EntityKind.Relic, 1, "relic");
+            var card = builder.AddEntity(EntityKind.Card, 2, "card");
+            var potion = builder.AddEntity(EntityKind.Potion, 3, "potion");
+            var catalog = new NativeCatalog
+            {
+                Entries = new[]
+                {
+                    new NativeCatalogEntry
+                    {
+                        Kind = "relic.choose", Label = "Choose relic",
+                        SubjectDraft = relic,
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "relic.skip", Label = "Skip relic",
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "upgrade.choose", Label = "Upgrade card",
+                        SubjectDraft = card,
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "upgrade.finish", Label = "Confirm upgrade",
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "potion.discard", Label = "Discard potion",
+                        SubjectDraft = potion,
+                    },
+                },
+            };
+            var binding = new ActionBinding(0x1111_2222_3333_4444UL,
+                0x5555_6666_7777_8888UL);
+            new P1ActionLowering(Vocab).Lower(builder, catalog, binding, binding);
+            var frame = builder.Build();
+            Assert.Equal(new[]
+            {
+                "relic.choose", "relic.skip", "upgrade.choose", "upgrade.finish",
+                "potion.discard",
+            }, frame.LoweredActions.Select(action => action.ActionKind).ToArray());
+            Assert.Equal(OperandRole.Ref, frame.Operands[0].Role);
+            Assert.Equal(OperandRole.Card, frame.Operands[1].Role);
+            Assert.Equal(OperandRole.Potion, frame.Operands[2].Role);
+            Assert.Equal(new ushort[] { 1, 0, 1, 0, 1 },
+                frame.Actions.ToArray().Select(action => action.OperandCount).ToArray());
+            Assert.All(frame.LoweredActions,
+                action => Assert.Equal(NativeActionOpcode.Unknown, action.NativeOp.Opcode));
+        }
+    }
+
+    [Fact]
     public void MultiTargetPreviewActionKeepsEveryTarget()
     {
         var frame = ParityFixtures.CreateFrame("preview5", out var builder);

@@ -151,6 +151,34 @@ public sealed class PatchIntegrityTests
     }
 
     [Fact]
+    public void StackCarriesTheRL6FinalFixSurfaces()
+    {
+        var (_, stackPath, _) = Manifest();
+        var additions = string.Join("\n", File.ReadAllText(stackPath).Split('\n')
+            .Where(line => line.StartsWith('+') && !line.StartsWith("+++"))
+            .Select(line => line[1..]));
+        foreach (var required in new[]
+                 {
+                     "total_floor", "relic_choice", "deck_upgrade_select",
+                     "potion_slots_full", "AddPotionDiscardPlans",
+                     "BuildRelicChoiceCatalog", "BuildDeckUpgradeCatalog",
+                     "IntentHistoryTracker", "NativeDirectProjector.IntentSignature",
+                     "_parity.AdvanceFrame()", "CaptureNativeCommitFacts",
+                     "RecordDirectBossClear", "TerminalOutcomeClass",
+                     "includeMap || !NativeDirectMode.Enabled",
+                     "NativeDirectMode.SettlePause(",
+                     "IsHealthBarVisible",
+                 })
+        {
+            Assert.Contains(required, additions, StringComparison.Ordinal);
+        }
+        Assert.Contains("BossesCleared = _directBossClears.Count", additions);
+        Assert.Contains("Floor = Short(context.GetValueOrDefault(\"total_floor\"))",
+            additions);
+        Assert.DoesNotContain("Thread.Sleep", additions);
+    }
+
+    [Fact]
     public void SpecUsesTheCurrentCommitActionAndFrozenVocabContract()
     {
         var spec = File.ReadAllText(Path.Combine(RepoRoot(), "components", "direct-host",

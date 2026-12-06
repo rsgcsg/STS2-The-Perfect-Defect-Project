@@ -14,10 +14,12 @@ internal sealed class UnixTestServer : IDisposable
     private readonly Socket _listener;
     private readonly Task _task;
     private readonly List<byte[]> _frames = new();
+    private readonly List<byte[]> _commitAcks = new();
     private readonly List<ulong> _snapshots = new();
     private readonly List<ulong> _tokens = new();
     private int _connections;
     private int _requests;
+    private int _committed;
 
     public UnixTestServer(string path, int expectedRequests,
         Func<int, byte[], DirectReceipt> handler)
@@ -37,12 +39,21 @@ internal sealed class UnixTestServer : IDisposable
 
     public int Connections => Volatile.Read(ref _connections);
     public int Requests => Volatile.Read(ref _requests);
+    public int CommitAcks => Volatile.Read(ref _committed);
 
     public byte[][] Frames()
     {
         lock (_frames)
         {
             return _frames.ToArray();
+        }
+    }
+
+    public byte[][] CommitAckPayloads()
+    {
+        lock (_frames)
+        {
+            return _commitAcks.ToArray();
         }
     }
 
@@ -69,28 +80,64 @@ internal sealed class UnixTestServer : IDisposable
             using var client = _listener.Accept();
             Interlocked.Increment(ref _connections);
             using var stream = new NetworkStream(client, ownsSocket: false);
-            for (var index = 0; index < _expectedRequests; index++)
+            while (true)
             {
+                // Decisions are expected quickly.  After the last expected
+                // decision the session may still send its CommitAck; give that
+                // one request a short window, then stop without blocking the
+                // test host teardown.
+                var timeoutMicroseconds = Volatile.Read(ref _requests) >= _expectedRequests
+                    ? 1_000_000 : 5_000_000;
+                if (!client.Poll(timeoutMicroseconds, SelectMode.SelectRead))
+                {
+                    return;
+                }
                 var header = new byte[DirectBinaryProtocol.RequestHeaderBytes];
-                stream.ReadExactly(header, 0, header.Length);
+                if (!ReadExactly(stream, header))
+                {
+                    return;
+                }
                 if (!header.AsSpan(0, 4).SequenceEqual(DirectBinaryProtocol.Magic))
                 {
                     return;
                 }
+                var flags = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(6));
                 var frameLength = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(
                     header.AsSpan(8)));
                 var frame = new byte[frameLength];
-                stream.ReadExactly(frame, 0, frame.Length);
+                if (!ReadExactly(stream, frame))
+                {
+                    return;
+                }
                 var snapshot = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(12));
                 var token = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(20));
+                if (flags == DirectBinaryProtocol.CommitAckFlags)
+                {
+                    if (frame.Length != DirectBinaryProtocol.CommitAckPayloadBytes)
+                    {
+                        return;
+                    }
+                    var receiptId = BinaryPrimitives.ReadUInt64LittleEndian(frame);
+                    lock (_frames)
+                    {
+                        _commitAcks.Add(frame);
+                    }
+                    Interlocked.Increment(ref _committed);
+                    var ackResponse = new byte[DirectBinaryProtocol.ResponseHeaderBytes];
+                    DirectBinaryProtocol.WriteResponse(ackResponse,
+                        DirectReceiptStatus.Delivered, 0, receiptId, 0);
+                    stream.Write(ackResponse, 0, ackResponse.Length);
+                    stream.Flush();
+                    continue;
+                }
                 lock (_frames)
                 {
                     _frames.Add(frame);
                     _snapshots.Add(snapshot);
                     _tokens.Add(token);
                 }
-                Interlocked.Increment(ref _requests);
-                var receipt = _handler(index, frame);
+                var requestIndex = Interlocked.Increment(ref _requests) - 1;
+                var receipt = _handler(requestIndex, frame);
                 var detail = Encoding.UTF8.GetBytes(receipt.Detail ?? string.Empty);
                 var response = new byte[DirectBinaryProtocol.ResponseHeaderBytes];
                 DirectBinaryProtocol.WriteResponse(response, receipt.Status,
@@ -109,6 +156,18 @@ internal sealed class UnixTestServer : IDisposable
         }
     }
 
+    private static bool ReadExactly(NetworkStream stream, byte[] buffer)
+    {
+        var offset = 0;
+        while (offset < buffer.Length)
+        {
+            var read = stream.Read(buffer, offset, buffer.Length - offset);
+            if (read == 0) return false;
+            offset += read;
+        }
+        return true;
+    }
+
     public void Dispose()
     {
         try
@@ -121,7 +180,7 @@ internal sealed class UnixTestServer : IDisposable
         }
         try
         {
-            _task.Wait(TimeSpan.FromSeconds(5));
+            _task.Wait(TimeSpan.FromSeconds(8));
         }
         catch (Exception)
         {

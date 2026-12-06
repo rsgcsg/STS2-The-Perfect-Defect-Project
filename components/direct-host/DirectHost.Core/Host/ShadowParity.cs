@@ -21,7 +21,9 @@ public readonly record struct ShadowFrameObservation(
     int WireBytes,
     string? LegacyCatalogDigest = null,
     int? LegacyActionCount = null,
-    string? LegacyStateDigest = null);
+    string? LegacyStateDigest = null,
+    string? ObservationDigest = null,
+    string? LegacyObservationDigest = null);
 
 public sealed class ShadowParityException : DirectHostSessionException
 {
@@ -51,6 +53,7 @@ public sealed class ShadowParityChecker
     private int _frames;
     private int _samples;
     private int _compared;
+    private int _factsCompared;
     private ulong _lastSampleSnapshot;
 
     public ShadowParityChecker(int sampleEvery = DefaultSampleEvery)
@@ -69,10 +72,22 @@ public sealed class ShadowParityChecker
     public long Frames => _frames;
     public long Samples => _samples;
     public long Compared => _compared;
+    public long FactsCompared => _factsCompared;
     public long Divergences => _divergence is null ? 0 : 1;
     public ulong LastSampleSnapshot => _lastSampleSnapshot;
     public bool Diverged => _divergence is not null;
     public string? Divergence => _divergence?.Message;
+
+    /// <summary>
+    /// Advance one frame that was not selected for the oracle comparison.  The
+    /// bridge calls this (or <see cref="Observe"/>) on every frame so the
+    /// 1, 65, 129, ... schedule cannot stick at frame one.
+    /// </summary>
+    public void AdvanceFrame()
+    {
+        ThrowIfDiverged();
+        _frames++;
+    }
 
     /// <summary>
     /// Record one frame.  Returns true when this frame was selected for the
@@ -81,12 +96,7 @@ public sealed class ShadowParityChecker
     /// </summary>
     public bool Observe(in ShadowFrameObservation observation)
     {
-        if (_divergence is not null)
-        {
-            throw new ShadowParityException(
-                "shadow parity already diverged; the direct path is closed: " +
-                _divergence.Message);
-        }
+        ThrowIfDiverged();
         Validate(observation);
         _frames++;
         var sampled = (_frames - 1) % _sampleEvery == 0;
@@ -117,7 +127,37 @@ public sealed class ShadowParityChecker
             }
             _compared++;
         }
+        if (observation.LegacyObservationDigest is { } legacyObservation)
+        {
+            if (!IsDigest(legacyObservation))
+            {
+                Fail($"legacy observation digest is not SHA-256 hex at snapshot " +
+                     $"{observation.SnapshotId}");
+            }
+            if (observation.ObservationDigest is null)
+            {
+                Fail($"direct observation digest is missing at snapshot " +
+                     $"{observation.SnapshotId}");
+            }
+            if (!string.Equals(legacyObservation, observation.ObservationDigest,
+                    StringComparison.Ordinal))
+            {
+                Fail($"observation digest {observation.ObservationDigest} != legacy " +
+                     $"{legacyObservation} at snapshot {observation.SnapshotId}");
+            }
+            _factsCompared++;
+        }
         return true;
+    }
+
+    private void ThrowIfDiverged()
+    {
+        if (_divergence is not null)
+        {
+            throw new ShadowParityException(
+                "shadow parity already diverged; the direct path is closed: " +
+                _divergence.Message);
+        }
     }
 
     private static void Validate(in ShadowFrameObservation observation)
@@ -145,6 +185,18 @@ public sealed class ShadowParityChecker
         if (observation.LegacyActionCount is < 0)
         {
             throw new ShadowParityException("legacy action count is negative");
+        }
+        if (observation.ObservationDigest is { } observationDigest &&
+            !IsDigest(observationDigest))
+        {
+            throw new ShadowParityException(
+                "direct observation digest is not SHA-256 hex");
+        }
+        if (observation.LegacyObservationDigest is { } legacyObservation &&
+            !IsDigest(legacyObservation))
+        {
+            throw new ShadowParityException(
+                "legacy observation digest is not SHA-256 hex");
         }
     }
 

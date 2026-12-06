@@ -8,7 +8,8 @@ namespace DirectHost.Tests;
 
 public sealed class DirectHostSessionTests
 {
-    private sealed class TestBridge : INativeGameBridge, INativeIntentSource
+    private sealed class TestBridge : INativeGameBridge, INativeIntentSource,
+        INativeTerminalSource
     {
         private readonly string _scenario;
         private readonly IReadOnlyList<NativeRenderedIntent> _intents;
@@ -29,6 +30,11 @@ public sealed class DirectHostSessionTests
         public int ResetCount { get; private set; }
         public bool RefuseCommit { get; set; }
         public bool TamperVocabVersion { get; set; }
+        public bool IsTerminal { get; set; }
+        public bool EmptyTerminalFrame { get; set; }
+        public DirectReceiptStatus CommitStatus { get; set; } =
+            DirectReceiptStatus.NotStarted;
+        public DirectCommitFacts Facts { get; set; }
         public LoweredActionBinding? LastCommitted { get; private set; }
         public IReadOnlyList<LoweredActionBinding> LastBindings { get; private set; } =
             Array.Empty<LoweredActionBinding>();
@@ -36,6 +42,10 @@ public sealed class DirectHostSessionTests
 
         public P1v3Frame BuildFrame(P1v3FrameBuilder builder, DefVocab vocab)
         {
+            if (EmptyTerminalFrame)
+            {
+                return builder.Build();
+            }
             ParityFixtures.Populate(_scenario, builder, vocab, SnapshotId, ControlToken);
             var frame = builder.Build();
             if (TamperVocabVersion)
@@ -61,12 +71,13 @@ public sealed class DirectHostSessionTests
             }
             if (RefuseCommit)
             {
-                return new CommitResult(false, SnapshotId, "refused");
+                return new CommitResult(false, SnapshotId, "refused", CommitStatus, Facts);
             }
             AppliedAction = binding.ActionIndex;
             LastCommitted = binding;
             SnapshotId++;
-            return new CommitResult(true, SnapshotId, "committed");
+            return new CommitResult(true, SnapshotId, "committed",
+                DirectReceiptStatus.Delivered, Facts);
         }
 
         public void AdvanceSnapshot() => SnapshotId++;
