@@ -109,6 +109,8 @@ DEFAULT_COMMIT_TTL_S = 120.0
 DEFAULT_MAX_PENDING_COMMITS = 65536
 DEFAULT_MAX_PENDING_BYTES = 256 * 1024 * 1024
 DEFAULT_EPISODE_CHUNK_STEPS = 64
+DEFAULT_PAGE_PACK_ROWS = 4096
+DEFAULT_PAGE_PACK_WAIT_MS = 500.0
 DEFAULT_WRITER_QUEUE_PAGES = 512
 DEFAULT_MAX_EPISODE_BUFFERS = 8192
 _PROBE_ROWS = 4
@@ -305,6 +307,8 @@ class Rl6InferenceRuntime:
                  max_pending_commits: int = DEFAULT_MAX_PENDING_COMMITS,
                  max_pending_bytes: int = DEFAULT_MAX_PENDING_BYTES,
                  episode_chunk_steps: int = DEFAULT_EPISODE_CHUNK_STEPS,
+                 page_pack_rows: int = DEFAULT_PAGE_PACK_ROWS,
+                 page_pack_wait_ms: float = DEFAULT_PAGE_PACK_WAIT_MS,
                  shard_fsync: bool = False,
                  writer_queue_pages: int = DEFAULT_WRITER_QUEUE_PAGES,
                  max_episode_buffers: int = DEFAULT_MAX_EPISODE_BUFFERS,
@@ -328,10 +332,15 @@ class Rl6InferenceRuntime:
         for name, value in (("max_pending_commits", max_pending_commits),
                             ("max_pending_bytes", max_pending_bytes),
                             ("episode_chunk_steps", episode_chunk_steps),
+                            ("page_pack_rows", page_pack_rows),
                             ("writer_queue_pages", writer_queue_pages),
                             ("max_episode_buffers", max_episode_buffers)):
             if type(value) is not int or value <= 0:
                 raise ValueError(f"rl6_{name}_must_be_positive")
+        if isinstance(page_pack_wait_ms, bool) or not isinstance(
+                page_pack_wait_ms, (int, float)) \
+                or not math.isfinite(page_pack_wait_ms) or page_pack_wait_ms < 0:
+            raise ValueError("rl6_page_pack_wait_ms_must_be_non_negative")
         if isinstance(commit_ttl_s, bool) or not isinstance(commit_ttl_s, (int, float)) \
                 or not math.isfinite(commit_ttl_s) or commit_ttl_s <= 0:
             raise ValueError("rl6_commit_ttl_s_must_be_positive")
@@ -381,6 +390,8 @@ class Rl6InferenceRuntime:
         self.max_pending_commits = max_pending_commits
         self.max_pending_bytes = max_pending_bytes
         self.episode_chunk_steps = episode_chunk_steps
+        self.page_pack_rows = page_pack_rows
+        self.page_pack_wait_s = float(page_pack_wait_ms) / 1000.0
         self.shard_fsync = shard_fsync
         self.writer_queue_pages = writer_queue_pages
         self.max_episode_buffers = max_episode_buffers
@@ -436,7 +447,7 @@ class Rl6InferenceRuntime:
         # for Rl6ShardDataset.
         self._episode_segments: dict[str, dict[str, Any]] = {}
         self._segment_sequence = 0
-        self._writer_queue: queue.Queue[_PageJob | None] = queue.Queue(
+        self._writer_queue: queue.Queue[_PageJob | str | None] = queue.Queue(
             maxsize=writer_queue_pages)
         self._writer_error: BaseException | None = None
         self._packed_host: torch.Tensor | None = None
@@ -1750,23 +1761,98 @@ class Rl6InferenceRuntime:
                 fatal=True) from error
 
     def _writer_loop(self) -> None:
-        while True:
-            job = self._writer_queue.get()
+        """Coalesce async chunk jobs into multi-trajectory pages (2k–4k rows).
+
+        Packing 416 workers' 64-row chunks into larger pages reduces shared-FS
+        file creation by ~50x while keeping each policy version and trajectory
+        segment strictly isolated within a page.  A synchronous ``job.done``
+        request, a ``"__flush__"`` barrier, a policy-version change, a repeated
+        trajectory id, or ``page_pack_wait_s`` immediately flushes the buffer.
+        """
+        buf_frames: list[bytes] = []
+        buf_drafts: list[dict[str, Any]] = []
+        buf_version: int | None = None
+        buf_trajectories: set[str] = set()
+        buf_deadline: float | None = None
+
+        def flush_buffered() -> None:
+            nonlocal buf_frames, buf_drafts, buf_version, buf_trajectories, buf_deadline
+            if not buf_frames:
+                return
+            assert buf_version is not None
+            packed = _PageJob(
+                frames=tuple(buf_frames),
+                drafts=tuple(buf_drafts),
+                policy_version=buf_version,
+            )
+            buf_frames = []
+            buf_drafts = []
+            buf_version = None
+            buf_trajectories = set()
+            buf_deadline = None
             try:
-                if job is None:
-                    return
-                emission = self._write_page_job(job)
+                self._write_page_job(packed)
             except BaseException as error:  # noqa: BLE001 - never kill the writer
                 self._record_writer_error(error)
-                if job is not None and job.done is not None and not job.done.done():
-                    job.done.set_exception(
-                        error if isinstance(error, Rl6InferenceError)
-                        else Rl6InferenceError(
-                            "page_flush_failed",
-                            f"{type(error).__name__}:{str(error)[:512]}", fatal=True))
+
+        while True:
+            if buf_frames and buf_deadline is not None:
+                timeout = max(0.0, buf_deadline - time.monotonic())
+                try:
+                    job = self._writer_queue.get(timeout=timeout)
+                except queue.Empty:
+                    flush_buffered()
+                    continue
             else:
-                if job is not None and job.done is not None and not job.done.done():
-                    job.done.set_result(emission)
+                job = self._writer_queue.get()
+            try:
+                if job is None:
+                    flush_buffered()
+                    return
+                if job == "__flush__":
+                    flush_buffered()
+                    continue
+                if not isinstance(job, _PageJob):  # pragma: no cover - defensive
+                    continue
+                if job.done is not None:
+                    flush_buffered()
+                    try:
+                        emission = self._write_page_job(job)
+                    except BaseException as error:  # noqa: BLE001
+                        self._record_writer_error(error)
+                        if not job.done.done():
+                            job.done.set_exception(
+                                error if isinstance(error, Rl6InferenceError)
+                                else Rl6InferenceError(
+                                    "page_flush_failed",
+                                    f"{type(error).__name__}:{str(error)[:512]}",
+                                    fatal=True))
+                    else:
+                        if not job.done.done():
+                            job.done.set_result(emission)
+                    continue
+                if self.page_pack_rows <= 1:
+                    flush_buffered()
+                    try:
+                        self._write_page_job(job)
+                    except BaseException as error:  # noqa: BLE001
+                        self._record_writer_error(error)
+                    continue
+                job_trajs = {str(draft.get("trajectory_id") or draft.get("episode_id") or "")
+                             for draft in job.drafts}
+                if buf_frames and (
+                        buf_version != job.policy_version
+                        or bool(buf_trajectories & job_trajs)
+                        or len(buf_frames) + len(job.frames) > self.page_pack_rows):
+                    flush_buffered()
+                if not buf_frames:
+                    buf_version = job.policy_version
+                    buf_deadline = time.monotonic() + self.page_pack_wait_s
+                buf_frames.extend(job.frames)
+                buf_drafts.extend(job.drafts)
+                buf_trajectories.update(job_trajs)
+                if len(buf_frames) >= self.page_pack_rows:
+                    flush_buffered()
             finally:
                 self._writer_queue.task_done()
 
@@ -1838,6 +1924,8 @@ class Rl6InferenceRuntime:
         with self._commit_lock:
             for episode_id, buffer in list(self._episode_buffers.items()):
                 self._flush_episode_locked(episode_id, buffer, force=True)
+        if self._writer_thread is not None and self._writer_thread.is_alive():
+            self._writer_queue.put("__flush__")
         self._writer_queue.join()
         if self._writer_error is not None:
             raise Rl6InferenceError(

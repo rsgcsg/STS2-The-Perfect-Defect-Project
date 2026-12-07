@@ -1324,29 +1324,33 @@ def test_csharp_rows_loopback_into_live_runtime(
     stats = runtime.stats()
     assert stats["rows"] == len(SCENARIOS)
     assert stats["wire_bytes"] == sum(len(frames[name]) for name in SCENARIOS)
-    assert stats["pages_flushed"] == len(SCENARIOS)
+    assert 1 <= stats["pages_flushed"] <= len(SCENARIOS)
     shards = tmp_path / "shards"
     sidecars = _sidecars(shards)
-    assert len(sidecars) == len(SCENARIOS)
+    assert len(sidecars) == stats["pages_flushed"]
     pages = _pages(shards)
-    assert len(pages) == len(SCENARIOS)
+    assert len(pages) == stats["pages_flushed"]
     frame_by_sha = {hashlib.sha256(frame).hexdigest(): frame
                     for frame in frames.values()}
     seen_snapshots: set[int] = set()
+    total_sidecar_rows = 0
     for sidecar in sidecars:
         assert sidecar["policy_version"] == 0
-        assert sidecar["row_count"] == len(sidecar["rows"]) == 1
-        row = sidecar["rows"][0]
-        assert row["frame_sha256"] in frame_by_sha
-        assert row["policy_version"] == 0
-        assert row["action_index"] >= 0
-        assert math.isfinite(row["behavior_logp"]) and row["behavior_logp"] <= 0
-        assert len(row["value_logits"]) == OUTCOME_CLASSES
-        seen_snapshots.add(row["snapshot_id"])
+        assert sidecar["row_count"] == len(sidecar["rows"]) >= 1
+        total_sidecar_rows += sidecar["row_count"]
         page = open_page(shards / sidecar["page_file"], full=True)
         try:
-            assert bytes(page.row(0)) == frame_by_sha[row["frame_sha256"]]
             assert page.page_sha256.hex() == sidecar["page_sha256"]
+            assert page.row_count == sidecar["row_count"]
+            for row_idx, row in enumerate(sidecar["rows"]):
+                assert row["frame_sha256"] in frame_by_sha
+                assert row["policy_version"] == 0
+                assert row["action_index"] >= 0
+                assert math.isfinite(row["behavior_logp"]) and row["behavior_logp"] <= 0
+                assert len(row["value_logits"]) == OUTCOME_CLASSES
+                assert bytes(page.row(row_idx)) == frame_by_sha[row["frame_sha256"]]
+                seen_snapshots.add(row["snapshot_id"])
         finally:
             page.close()
+    assert total_sidecar_rows == len(SCENARIOS)
     assert seen_snapshots == set(range(1, len(SCENARIOS) + 1))

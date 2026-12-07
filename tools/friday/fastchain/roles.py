@@ -1203,11 +1203,13 @@ def rl6_benchmark() -> int:
            or os.environ.get("FC_SITE_NCU_DRAM_JSON") or None)
     if ncu and not Path(ncu).is_absolute():
         ncu = str(RUN / ncu)
+    ncu_unavailable = (os.environ.get("FC_RL6_NCU_UNAVAILABLE_REASON")
+                       or os.environ.get("FC_SITE_NCU_UNAVAILABLE_REASON") or None)
     argv = rl6_launch.benchmark_command(
         profile if Path(profile).is_file() else None, output, evidence_path,
         device=device, rows=rl6_int("FC_RL6_BENCHMARK_ROWS", 32),
         python=sys.executable, ddp=device == "cuda",
-        ncu_dram_json=ncu)
+        ncu_dram_json=ncu, ncu_unavailable_reason=ncu_unavailable)
     if not Path(profile).is_file():
         print(f"RL6 benchmark profile {profile!r} is not a file; using the built-in "
               "profile defaults", file=sys.stderr, flush=True)

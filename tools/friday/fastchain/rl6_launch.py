@@ -90,6 +90,7 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "output": "--output", "steps": "--steps",
                  "wall_seconds": "--wall-seconds", "seed": "--seed",
                  "live": "--live", "grad_accum_steps": "--grad-accum-steps",
+                 "ppo_epochs": "--ppo-epochs",
                  "compile_model": "--compile",
                  "prefetch_workers": "--prefetch-workers",
                  "pin_memory": "--pin-memory",
@@ -283,6 +284,9 @@ def _learner_command(*, torchrun: str, rl6: dict[str, Any], arch: str, mode: str
     grad_accum = int(rl6.get("grad_accum_steps", 1))
     if grad_accum > 1:
         command += [LEARNER_FLAGS["grad_accum_steps"], str(grad_accum)]
+    ppo_epochs = int(rl6.get("ppo_epochs", 1))
+    if ppo_epochs > 1:
+        command += [LEARNER_FLAGS["ppo_epochs"], str(ppo_epochs)]
     prefetch = int(rl6.get("prefetch_workers", 2))
     command += [LEARNER_FLAGS["prefetch_workers"], str(prefetch)]
     if bool(rl6.get("pin_memory", True)):
@@ -1941,7 +1945,8 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
                       device: str = "cuda", rows: int = 32,
                       python: str | None = None, ddp: bool = False,
                       nproc_per_node: int = 2,
-                      ncu_dram_json: str | os.PathLike[str] | None = None
+                      ncu_dram_json: str | os.PathLike[str] | None = None,
+                      ncu_unavailable_reason: str | None = None
                       ) -> list[str]:
     """The post-window `rl6_benchmark.py` invocation (measured system evidence).
 
@@ -1960,6 +1965,8 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
         command += ["--profile", str(profile)]
     if ncu_dram_json:
         command += ["--ncu-dram-json", str(ncu_dram_json)]
+    elif ncu_unavailable_reason:
+        command += ["--ncu-unavailable-reason", str(ncu_unavailable_reason)]
     if ddp:
         torchrun = Path(interpreter).with_name("torchrun")
         command = [str(torchrun) if torchrun.exists() else "torchrun",

@@ -268,7 +268,8 @@ def test_8_tcp_workers_fast_decode_to_2rank_ddp_live_and_hot_reload(
         assert stats["commits_acked"] == expected_total
         assert stats["commits_dropped"] == 0
         assert stats["rows"] == expected_total
-        assert stats["pages_flushed"] >= 16
+        # Page coalescing packs 8 workers' chunks into far fewer multi-trajectory pages.
+        assert 1 <= stats["pages_flushed"] <= 16
 
         r0: dict[str, Any] = json.loads(Path(f"{out_prefix}-rank0.json").read_text())
         r1: dict[str, Any] = json.loads(Path(f"{out_prefix}-rank1.json").read_text())

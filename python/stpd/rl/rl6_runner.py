@@ -1375,6 +1375,8 @@ class Rl6LiveShardSource:
         self._finalized: dict[str, Path] = {}
         self._known_paths: set[Path] = set()
         self._ingested_paths: set[Path] = set()
+        self._consumed_paths: set[Path] = set()
+        self._last_batch_paths: list[str] = []
 
     @property
     def pages_consumed(self) -> int:
@@ -1384,6 +1386,11 @@ class Rl6LiveShardSource:
     def page_paths(self) -> list[str]:
         """The finalized page list in deterministic ingest order (rank 0 view)."""
         return [str(path) for path in self._finalized.values()]
+
+    @property
+    def last_batch_paths(self) -> list[str]:
+        """Only the incremental page paths ingested on the most recent refresh."""
+        return list(self._last_batch_paths)
 
     def _scan(self) -> None:
         """Discover newly finalized pages and remember their deterministic path."""
@@ -1415,23 +1422,23 @@ class Rl6LiveShardSource:
 
     def _ingest_paths(self, page_paths: Sequence[str | os.PathLike[str]]
                       ) -> tuple[Rl6ShardDataset | None, list[int]]:
-        """Rebuild over exactly ``page_paths`` and report the unconsumed rows.
+        """Incrementally ingest only unconsumed pages in ``O(new_pages)`` time.
 
-        Deterministic on every rank: the caller (rank 0) broadcasts the finalized
-        page list, and every rank rebuilds the same dataset, so episode assembly
-        and the new-row index list are identical before ranks take their strided
-        slices.  Transient "successor not landed yet" errors defer the whole
-        round consistently instead of partially consuming a page.
+        Every live page emitted by ``Rl6InferenceRuntime`` is self-contained
+        (terminal or anchored to its real step ``t+1`` successor), so opening
+        only unconsumed pages keeps scan/SHA-256/FD overhead ``O(batch)`` over
+        multi-hour runs.  If an older unanchored segment page lands before its
+        successor page, it stays unconsumed until the successor arrives and
+        both are assembled together.
         """
-        paths = [Path(path) for path in page_paths]
-        if not paths:
-            return self.dataset, []
-        path_set = set(paths)
-        if self.dataset is not None and path_set <= self._ingested_paths:
+        unconsumed = [Path(path) for path in page_paths
+                      if Path(path) not in self._consumed_paths]
+        if not unconsumed:
+            self._last_batch_paths = []
             return self.dataset, []
         try:
             dataset = Rl6ShardDataset(
-                paths, vocabulary=self.vocabulary,
+                unconsumed, vocabulary=self.vocabulary,
                 model_config=self.model_config, bucket_spec=self.bucket_spec,
                 advantage=self.advantage, verify_pages=self.verify_pages,
                 require_committed=self.require_committed)
@@ -1442,6 +1449,7 @@ class Rl6LiveShardSource:
                               "rl6_bootstrap_requires_successor",
                               "rl6_nonterminal_trajectory_requires_boundary",
                               "rl6_empty_dataset"):
+                self._last_batch_paths = []
                 return self.dataset, []
             raise
         new_ids = [page_id for page_id in dataset.page_ids
@@ -1451,7 +1459,9 @@ class Rl6LiveShardSource:
                        if dataset.page_ids[row.page_index] in new_set]
         previous = self.dataset
         self.dataset = dataset
-        self._ingested_paths = path_set
+        self._consumed_paths.update(unconsumed)
+        self._ingested_paths.update(unconsumed)
+        self._last_batch_paths = [str(path) for path in unconsumed]
         self.consumed_page_ids.update(new_ids)
         if previous is not None:
             previous.close()
@@ -1497,6 +1507,7 @@ class Rl6LiveConfig:
     # correctness-first path so existing unit tests stay bit-for-bit identical.
     compile_model: bool = False
     grad_accum_steps: int = 1
+    ppo_epochs: int = 1
     freeze_text_encoder: bool = False
     async_publish: bool = True
     prefetch_workers: int = 0
@@ -1524,6 +1535,8 @@ class Rl6LiveConfig:
         if type(self.grad_accum_steps) is not int or self.grad_accum_steps < 1:
             raise Rl6RunnerError("rl6_invalid_grad_accum_steps",
                                  repr(self.grad_accum_steps))
+        if type(self.ppo_epochs) is not int or not 1 <= self.ppo_epochs <= 16:
+            raise Rl6RunnerError("rl6_invalid_ppo_epochs", repr(self.ppo_epochs))
         if type(self.prefetch_workers) is not int or not 0 <= self.prefetch_workers <= 8:
             raise Rl6RunnerError("rl6_invalid_prefetch_workers",
                                  repr(self.prefetch_workers))
@@ -2241,6 +2254,7 @@ class Rl6LiveTrainer:
             "total_rows": self.total_rows,
             "grad_accum_steps": accumulation,
             "grad_accumulated": accumulation > 1,
+            "ppo_epochs": int(self.config.ppo_epochs),
             "compiled": bool(self.compiled),
             "prefetch_workers": int(self.config.prefetch_workers),
             "head_lr_at_step_zero": self.head_lr_at_step_zero,
@@ -2321,14 +2335,14 @@ class Rl6LiveTrainer:
                                 dataset, new_indices = source.refresh()
                             payload = {
                                 "stop": bool(timed_out),
-                                "page_paths": source.page_paths,
+                                "page_paths": source.last_batch_paths,
                                 "new_rows": len(new_indices),
                                 "error": None,
                             }
                         except BaseException as error:  # noqa: BLE001
                             # Never leave the peers waiting on a broadcast that
                             # this rank will not reach: report, then fail all.
-                            payload = {"stop": True, "page_paths": source.page_paths,
+                            payload = {"stop": True, "page_paths": [],
                                        "new_rows": None, "error": repr(error)}
                     box: list[dict[str, Any]] = [payload]
                     torch.distributed.broadcast_object_list(box, src=0)
@@ -2376,52 +2390,75 @@ class Rl6LiveTrainer:
                 if prefetcher is None:
                     prefetcher = self._prefetcher(dataset)
                     prefetcher_dataset = dataset
-                # The permutation is deliberately rank-independent: every rank
-                # shuffles the same new-row list and then takes its own strided
-                # slice, so the slices stay disjoint (a rank-dependent seed would
-                # let two ranks draw the same row from different permutations).
-                generator = torch.Generator().manual_seed(seed + step)
-                shuffled = [new_indices[index] for index in torch.randperm(
-                    len(new_indices), generator=generator).tolist()]
-                local = shuffled[self.rank::self.world_size] or shuffled
-                # Identical on every rank: ceil(global_new_rows / world / step).
-                round_steps = min(
-                    max_steps - step,
-                    max(1, math.ceil(len(new_indices)
-                                     / (self.world_size * rows_per_step))))
-                pending_jobs: list[Rl6PrefetchJob] = (
-                    prefetcher.submit_many(_live_microbatch_groups(
-                        local, 0, accumulation=accumulation,
-                        microbatch=microbatch))
-                    if prefetcher is not None else [])
-                for local_step in range(round_steps):
-                    if pending_jobs:
-                        batches = prefetcher.collect(pending_jobs) if prefetcher \
-                            is not None else []
-                        pending_jobs = []
-                    else:
-                        batches = [dataset.batch(group,
-                                                 pin_memory=self.config.pin_memory)
-                                   for group in _live_microbatch_groups(
-                                       local, local_step,
-                                       accumulation=accumulation,
-                                       microbatch=microbatch)]
-                    # Decode the next step while this one trains.
-                    if prefetcher is not None and local_step + 1 < round_steps:
-                        pending_jobs = prefetcher.submit_many(
-                            _live_microbatch_groups(
-                                local, local_step + 1,
-                                accumulation=accumulation, microbatch=microbatch))
-                    telemetry = self.step_ppo(
-                        batches,
-                        publish=(self.rank == 0 and self.publisher is not None
-                                 and (self.policy_version + 1) % every == 0),
-                        elapsed_seconds=time.monotonic() - began)
-                    history.append(telemetry)
-                    if progress is not None and self.rank == 0:
-                        progress(telemetry)
-                    step += 1
+                # Rank-independent order + optional B2 natural-problem replay
+                # weighting (when any ingested row is marked as a problem slice).
+                has_problem_rows = (
+                    not math.isclose(self.config.problem_replay_weight, 1.0)
+                    and any(dataset.rows[idx].problem or dataset.rows[idx].natural_problem
+                            for idx in new_indices)
+                )
+                batch_rows_slice = ([dataset.rows[idx] for idx in new_indices]
+                                    if has_problem_rows else None)
+                ppo_epochs = max(1, int(self.config.ppo_epochs))
+                for epoch in range(ppo_epochs):
                     if step >= max_steps:
+                        break
+                    if batch_rows_slice is not None:
+                        replay = Rl6ReplayBuffer(
+                            batch_rows_slice,
+                            problem_replay_weight=self.config.problem_replay_weight,
+                            seed=seed + step + epoch)
+                        shuffled = [new_indices[index]
+                                    for index in replay.sample(len(new_indices))]
+                    else:
+                        generator = torch.Generator().manual_seed(seed + step + epoch)
+                        shuffled = [new_indices[index] for index in torch.randperm(
+                            len(new_indices), generator=generator).tolist()]
+                    local = shuffled[self.rank::self.world_size] or shuffled
+                    # Identical on every rank: ceil(global_new_rows / world / step).
+                    round_steps = min(
+                        max_steps - step,
+                        max(1, math.ceil(len(new_indices)
+                                         / (self.world_size * rows_per_step))))
+                    pending_jobs: list[Rl6PrefetchJob] = (
+                        prefetcher.submit_many(_live_microbatch_groups(
+                            local, 0, accumulation=accumulation,
+                            microbatch=microbatch))
+                        if prefetcher is not None else [])
+                    kl_stopped = False
+                    for local_step in range(round_steps):
+                        if pending_jobs:
+                            batches = prefetcher.collect(pending_jobs) if prefetcher \
+                                is not None else []
+                            pending_jobs = []
+                        else:
+                            batches = [dataset.batch(group,
+                                                     pin_memory=self.config.pin_memory)
+                                       for group in _live_microbatch_groups(
+                                           local, local_step,
+                                           accumulation=accumulation,
+                                           microbatch=microbatch)]
+                        # Decode the next step while this one trains.
+                        if prefetcher is not None and local_step + 1 < round_steps:
+                            pending_jobs = prefetcher.submit_many(
+                                _live_microbatch_groups(
+                                    local, local_step + 1,
+                                    accumulation=accumulation, microbatch=microbatch))
+                        telemetry = self.step_ppo(
+                            batches,
+                            publish=(self.rank == 0 and self.publisher is not None
+                                     and (self.policy_version + 1) % every == 0),
+                            elapsed_seconds=time.monotonic() - began)
+                        history.append(telemetry)
+                        if progress is not None and self.rank == 0:
+                            progress(telemetry)
+                        step += 1
+                        if telemetry.get("kl_gate_triggered") and ppo_epochs > 1:
+                            kl_stopped = True
+                            break
+                        if step >= max_steps:
+                            break
+                    if kl_stopped:
                         break
         finally:
             if prefetcher is not None:
@@ -2453,6 +2490,7 @@ class Rl6LiveTrainer:
             "total_rows": self.total_rows,
             "grad_accum_steps": accumulation,
             "grad_accumulated": accumulation > 1,
+            "ppo_epochs": int(self.config.ppo_epochs),
             "compiled": bool(self.compiled),
             "prefetch_workers": int(self.config.prefetch_workers),
             "head_lr_at_step_zero": self.head_lr_at_step_zero,
@@ -3189,6 +3227,7 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         milestone_every=args.milestone_every, keep_recent=args.keep_recent,
         compile_model=args.compile_model,
         grad_accum_steps=args.grad_accum_steps,
+        ppo_epochs=args.ppo_epochs,
         freeze_text_encoder=args.freeze_text_encoder,
         prefetch_workers=args.prefetch_workers,
         pin_memory=bool(args.pin_memory and args.device == "cuda"),
@@ -3284,6 +3323,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "pages (rank 0 owns the scan under DDP)")
     parser.add_argument("--grad-accum-steps", type=int, default=1,
                         help="microbatches per optimizer step (8-32k global rows)")
+    parser.add_argument("--ppo-epochs", type=int, default=1,
+                        help="PPO update epochs per freshly ingested rollout batch "
+                             "(early-stops on synchronized target_kl)")
     parser.add_argument("--compile", dest="compile_model", action="store_true",
                         help="torch.compile the trunk on CUDA (graceful no-op on CPU)")
     parser.add_argument("--prefetch-workers", type=int, default=2,

@@ -1034,9 +1034,11 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
     td_conversion_ratio = (float(successful_td_rows) / commit_ack_delivered
                            if successful_td_rows is not None
                            and commit_ack_delivered else None)
+    ppo_epochs = max(1, int(supplied.get("ppo_epochs")
+                            or profile.get("ppo_epochs") or 1))
     if admitted:
         assert successful_td_per_second is not None
-        if successful_td_rows > commit_ack_delivered:
+        if successful_td_rows > ppo_epochs * commit_ack_delivered:
             admitted = False
             reasons.append("successful optimizer TD rows exceed CommitAck delivered")
         ethernet_measured = float(measured["nic_peak_dir_bytes_per_s"] or 0.0)
