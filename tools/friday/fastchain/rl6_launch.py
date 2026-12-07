@@ -88,7 +88,12 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "milestone_every": "--milestone-every",
                  "keep_recent": "--keep-recent", "checkpoint": "--checkpoint",
                  "output": "--output", "steps": "--steps",
-                 "wall_seconds": "--wall-seconds", "seed": "--seed"}
+                 "wall_seconds": "--wall-seconds", "seed": "--seed",
+                 "live": "--live", "grad_accum_steps": "--grad-accum-steps",
+                 "compile_model": "--compile",
+                 "prefetch_workers": "--prefetch-workers",
+                 "pin_memory": "--pin-memory",
+                 "freeze_text_encoder": "--freeze-text-encoder"}
 
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _USER_AT_HOST = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
@@ -273,6 +278,19 @@ def _learner_command(*, torchrun: str, rl6: dict[str, Any], arch: str, mode: str
                LEARNER_FLAGS["keep_recent"], str(int(rl6.get("keep_recent", 5))),
                LEARNER_FLAGS["seed"], str(int(rl6.get("seed", 1))),
                LEARNER_FLAGS["output"], str(run / "learner-summary.json")]
+    if mode == "ppo":
+        command.append(LEARNER_FLAGS["live"])
+    grad_accum = int(rl6.get("grad_accum_steps", 1))
+    if grad_accum > 1:
+        command += [LEARNER_FLAGS["grad_accum_steps"], str(grad_accum)]
+    prefetch = int(rl6.get("prefetch_workers", 2))
+    command += [LEARNER_FLAGS["prefetch_workers"], str(prefetch)]
+    if bool(rl6.get("pin_memory", True)):
+        command.append(LEARNER_FLAGS["pin_memory"])
+    if bool(rl6.get("freeze_text_encoder", True)):
+        command.append(LEARNER_FLAGS["freeze_text_encoder"])
+    if bool(rl6.get("compile_model", False)):
+        command.append(LEARNER_FLAGS["compile_model"])
     if paths.get("steps"):
         command += [LEARNER_FLAGS["steps"], str(paths["steps"])]
     if paths.get("wall_seconds"):

@@ -1789,24 +1789,50 @@ class Rl6LiveTrainer:
             metrics=metrics,
         )
 
-    def publish(self, *, milestone: bool | None = None) -> dict[str, Any]:
+    def publish(self, *, milestone: bool | None = None,
+                async_weights: bool = False) -> dict[str, Any]:
         if self.publisher is None:
             raise Rl6RunnerError("rl6_publish_requires_a_publish_dir")
         if self.rank != 0:
             raise Rl6RunnerError("rl6_only_rank_zero_publishes")
-        checkpoint = self.snapshot()
-        if checkpoint.policy_version == self.published_version:
+        if self.policy_version == self.published_version:
             raise Rl6CheckpointError("rl6_version_already_published",
-                                     str(checkpoint.policy_version))
+                                     str(self.policy_version))
+        if not self.contract.vocab_digest:
+            raise Rl6CheckpointError("rl6_vocabulary_contract_required")
+        is_milestone = bool(milestone) or (
+            milestone is None
+            and bool(getattr(self.publisher, "milestone_every", 0))
+            and self.policy_version > 0
+            and self.policy_version % int(self.publisher.milestone_every) == 0
+        )
         # Weight hot-reload publication must never stall training: a non-milestone
-        # version is handed to the publisher's async writer when it offers one
-        # (the milestone path stays synchronous so a resumable artifact exists).
-        if (self.config.async_publish and not milestone
+        # hot-loop version skips full EMA/AdamW snapshot and hands policy tensors
+        # directly to the publisher's non-blocking background writer.
+        if (async_weights and self.config.async_publish and not is_milestone
                 and hasattr(self.publisher, "publish_weights_async")):
-            record = self.publisher.publish_weights_async(  # type: ignore[attr-defined]
-                checkpoint, milestone=milestone)
-        else:
-            record = self.publisher.publish(checkpoint, milestone=milestone)
+            metrics = {key: value for key, value in self._last_telemetry.items()
+                       if isinstance(value, (bool, int, float, str)) and not (
+                           isinstance(value, float) and not math.isfinite(value))}
+            self.publisher.publish_weights_async(
+                policy_version=self.policy_version,
+                optimizer_step=self.optimizer_step,
+                total_rows=self.total_rows,
+                model_state=self.module.state_dict(),
+                metrics=metrics,
+                contract=self.contract,
+            )
+            self.published_version = self.policy_version
+            return {
+                "policy_version": self.policy_version,
+                "optimizer_step": self.optimizer_step,
+                "total_rows": self.total_rows,
+                "async": True,
+            }
+        if hasattr(self.publisher, "flush_async"):
+            self.publisher.flush_async()
+        checkpoint = self.snapshot()
+        record = self.publisher.publish(checkpoint, milestone=milestone)
         self.published_version = checkpoint.policy_version
         return record
 
@@ -1977,7 +2003,7 @@ class Rl6LiveTrainer:
         snapshot_ms = 0.0
         if publish and stepped and self.policy_version > self.published_version:
             began = time.perf_counter()
-            self.publish(milestone=milestone)
+            self.publish(milestone=milestone, async_weights=True)
             snapshot_ms = (time.perf_counter() - began) * 1000.0
         rows_per_second = rows / (update_ms / 1000.0) if update_ms > 0 else 0.0
         telemetry = self._telemetry(
@@ -2019,7 +2045,7 @@ class Rl6LiveTrainer:
         if publish and bool(diagnostics.get("stepped")) \
                 and self.policy_version > self.published_version:
             began = time.perf_counter()
-            self.publish(milestone=milestone)
+            self.publish(milestone=milestone, async_weights=True)
             snapshot_ms = (time.perf_counter() - began) * 1000.0
         rows_per_second = moved.rows / (update_ms / 1000.0) if update_ms > 0 else 0.0
         telemetry = {
@@ -2208,7 +2234,7 @@ class Rl6LiveTrainer:
             "rows_per_hour": (produced / elapsed * 3600.0) if elapsed > 0 else 0.0,
             "global_rows_per_hour": ((global_rows / elapsed * 3600.0)
                                      if elapsed > 0 else 0.0),
-            "mfu_pct": (mfu_percent(self.model_arch, produced / elapsed, self.world_size)
+            "mfu_pct": (mfu_percent(self.model_arch, global_rows / elapsed, self.world_size)
                         if elapsed > 0 else 0.0),
             "policy_version": self.policy_version,
             "optimizer_step": self.optimizer_step,
@@ -2227,6 +2253,8 @@ class Rl6LiveTrainer:
             "last": history[-1] if history else None,
         }
         if self.publisher is not None and self.rank == 0:
+            if hasattr(self.publisher, "flush_async"):
+                self.publisher.flush_async()
             summary["latest_publication"] = self.publisher.latest()
         return summary
 
@@ -2418,7 +2446,7 @@ class Rl6LiveTrainer:
             "rows_per_hour": (produced / elapsed * 3600.0) if elapsed > 0 else 0.0,
             "global_rows_per_hour": ((global_rows / elapsed * 3600.0)
                                      if elapsed > 0 else 0.0),
-            "mfu_pct": (mfu_percent(self.model_arch, produced / elapsed, self.world_size)
+            "mfu_pct": (mfu_percent(self.model_arch, global_rows / elapsed, self.world_size)
                         if elapsed > 0 else 0.0),
             "policy_version": self.policy_version,
             "optimizer_step": self.optimizer_step,
@@ -2444,6 +2472,8 @@ class Rl6LiveTrainer:
             "last": history[-1] if history else None,
         }
         if self.publisher is not None and self.rank == 0:
+            if hasattr(self.publisher, "flush_async"):
+                self.publisher.flush_async()
             summary["latest_publication"] = self.publisher.latest()
         return summary
 
@@ -2510,6 +2540,9 @@ class Rl6LiveTrainer:
             if progress is not None and self.rank == 0:
                 progress(telemetry)
         elapsed = time.monotonic() - began
+        if self.publisher is not None and self.rank == 0 and hasattr(
+                self.publisher, "flush_async"):
+            self.publisher.flush_async()
         return {
             "schema": RL6_RUN_SCHEMA,
             "mode": "distill",
