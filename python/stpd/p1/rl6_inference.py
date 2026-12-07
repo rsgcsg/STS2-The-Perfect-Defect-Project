@@ -930,8 +930,12 @@ class Rl6InferenceRuntime:
         try:
             future = self.submit(request.frame, snapshot_id=request.snapshot_id,
                                  control_token=request.control_token,
-                                 connection_id=request.connection_id)
-            decision = await asyncio.wrap_future(future)
+                                 connection_id=request.connection_id, timeout_s=0.0)
+            decision = await asyncio.wait_for(
+                asyncio.shield(asyncio.wrap_future(future)), self.request_timeout_s)
+        except TimeoutError:
+            return Dhr1Receipt(DirectReceiptStatus.NotStarted, 0, 0,
+                               "inference_timeout: no batch result in time")
         except Rl6InferenceError as error:
             status = (DirectReceiptStatus.EnvCrash if error.fatal
                       else DirectReceiptStatus.NotStarted)

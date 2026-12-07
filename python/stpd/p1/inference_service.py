@@ -494,6 +494,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     sample_metrics = bool(getattr(arguments, "sample_metrics", False))
     samples: list[dict[str, Any]] = []
     sample_keys = ("commits_acked", "commits_dropped", "rows_forwarded", "batches",
+                   "decode_ms", "forward_ms", "unanchored_tail_rows_dropped",
                    "pages_flushed", "policy_version", "cuda_graph_replays",
                    "cuda_graph_eager_fallbacks")
 

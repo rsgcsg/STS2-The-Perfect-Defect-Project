@@ -1743,10 +1743,10 @@ index 0000000..f553ca3
 +}
 diff --git a/src/Sts2Headless/NativeDirectProjection.cs b/src/Sts2Headless/NativeDirectProjection.cs
 new file mode 100644
-index 0000000..757a3de
+index 0000000..f405709
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectProjection.cs
-@@ -0,0 +1,1770 @@
+@@ -0,0 +1,1758 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Collections.Generic;
@@ -3317,37 +3317,25 @@ index 0000000..757a3de
 +    };
 +
 +    internal static void AddI64(P1v3FrameBuilder builder, DefVocab vocab, int ownerDraft,
-+        string path, long value)
-+    {
-+        builder.AddExtension(new ExtensionRow
-+        {
-+            FieldId = FieldId(vocab, path),
-+            FieldRef = (uint)builder.Texts.Add(path),
-+            OwnerEntityIdx = ownerDraft < 0 ? (ushort)0 : (ushort)(ownerDraft + 1),
-+            DType = ExtensionDType.I64,
-+            Value = unchecked((ulong)value),
-+        });
-+    }
++        string path, long value) => AddExtension(builder, vocab, ownerDraft, path,
++            new ExtensionRow { DType = ExtensionDType.I64, Value = unchecked((ulong)value) });
 +
 +    internal static void AddBool(P1v3FrameBuilder builder, DefVocab vocab, int ownerDraft,
-+        string path, bool value) => builder.AddExtension(new ExtensionRow
-+    {
-+        FieldId = FieldId(vocab, path),
-+        FieldRef = (uint)builder.Texts.Add(path),
-+        OwnerEntityIdx = ownerDraft < 0 ? (ushort)0 : (ushort)(ownerDraft + 1),
-+        DType = ExtensionDType.Bool,
-+        Value = value ? 1UL : 0UL,
-+    });
++        string path, bool value) => AddExtension(builder, vocab, ownerDraft, path,
++            new ExtensionRow { DType = ExtensionDType.Bool, Value = value ? 1UL : 0UL });
 +
 +    internal static void AddText(P1v3FrameBuilder builder, DefVocab vocab, int ownerDraft,
-+        string path, string value) => builder.AddExtension(new ExtensionRow
++        string path, string value) => AddExtension(builder, vocab, ownerDraft, path,
++            new ExtensionRow { DType = ExtensionDType.Text, TextRef = (uint)builder.Texts.Add(value) });
++
++    private static void AddExtension(P1v3FrameBuilder builder, DefVocab vocab, int ownerDraft,
++        string path, ExtensionRow row)
 +    {
-+        FieldId = FieldId(vocab, path),
-+        FieldRef = (uint)builder.Texts.Add(path),
-+        OwnerEntityIdx = ownerDraft < 0 ? (ushort)0 : (ushort)(ownerDraft + 1),
-+        DType = ExtensionDType.Text,
-+        TextRef = (uint)builder.Texts.Add(value),
-+    });
++        row.FieldId = FieldId(vocab, path);
++        row.FieldRef = row.FieldId == 0 ? (uint)builder.Texts.Add(path) : 0;
++        row.OwnerEntityIdx = ownerDraft < 0 ? (ushort)0 : (ushort)(ownerDraft + 1);
++        builder.AddExtension(row);
++    }
 +
 +    internal static ushort FieldId(DefVocab vocab, string path)
 +    {

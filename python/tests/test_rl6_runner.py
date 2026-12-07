@@ -293,8 +293,10 @@ def _ddp_accum_worker(rank: int, fixture_root: str, init_file: str,
             telemetry = trainer.step_ppo(batches)
         flat = torch.cat([parameter.detach().reshape(-1).double()
                           for parameter in trainer.module.parameters()])
+        weights = Path(init_file).with_name(f"accum-rank{rank}.pt")
+        torch.save(flat, weights)
         messages.put({
-            "rank": rank, "error": None, "flat": flat,
+            "rank": rank, "error": None, "weights": str(weights),
             "stepped": telemetry["stepped"],
             "grad_accum_steps": telemetry["grad_accum_steps"],
             "no_sync_microbatches": telemetry["no_sync_microbatches"],
@@ -375,11 +377,14 @@ def test_two_rank_gloo_accumulation_uses_one_allreduce_and_syncs_weights(
         # accumulated step, otherwise its one-shot all-reduce lands on the first
         # ``no_sync`` microbatch and the final weights differ across ranks.
         assert result["static_graph_primes"] == 1
-    assert torch.allclose(first["flat"], second["flat"], rtol=1e-6, atol=1e-7)
+    assert torch.allclose(torch.load(first["weights"], weights_only=True),
+                          torch.load(second["weights"], weights_only=True),
+                          rtol=1e-6, atol=1e-7)
 
 
 def test_run_live_multi_epoch_no_wrap_and_min_new_rows(tmp_path):
     import json
+
     from stpd.rl.rl6_runner import Rl6LiveShardSource
 
     vocabulary = _frozen_vocabulary()
