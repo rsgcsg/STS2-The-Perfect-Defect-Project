@@ -99,7 +99,7 @@ import tempfile
 import zlib
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -435,6 +435,29 @@ class ColumnarWirePage:
                verify_digests: bool = True) -> P1v3Row:
         return wire.unpack_wire_row(self.row(index), vocabulary=vocabulary,
                                     verify_digests=verify_digests)
+
+    def decode_rows_to_batch(self, indices: Any, bucket_spec: BucketSpec | None = None,
+                             *, config: Rl6ModelConfig | None = None,
+                             vocabulary: Any | None = None,
+                             verify_digests: bool = False, device: str = "cpu",
+                             max_text_tokens: int = 512, validate: bool = False,
+                             pin_memory: bool = False) -> Rl6GpuBatch:
+        """Decode only ``indices`` from this page, without ``page.decode()``.
+
+        Raw, zero-copy ``memoryview`` row slices go straight to the native
+        decoder; a page that was CRC/header verified at ``open_page`` can leave
+        ``verify_digests=False`` (the default) because its per-row SHA-256 was
+        already bound into the page identity.
+        """
+        if isinstance(indices, slice):
+            selected = range(*indices.indices(self.row_count))
+        else:
+            selected = indices
+        frames = [self.row(self._check_index(int(index))) for index in selected]
+        return wire_rows_to_gpu_batch(
+            frames, bucket_spec, device, config=config, vocabulary=vocabulary,
+            verify_digests=verify_digests, max_text_tokens=max_text_tokens,
+            validate=validate, pin_memory=pin_memory)
 
     # -- verification ---------------------------------------------------
     def verify(self, *, vocabulary: Any | None = None, full: bool = False) -> None:
@@ -1401,20 +1424,21 @@ def _normalise_rows(rows: object, *, vocabulary: Any | None,
     raise BridgeError("bridge_row_type", f"unsupported rows {type(rows).__name__}")
 
 
-def wire_rows_to_gpu_batch(
+def _wire_rows_to_gpu_batch_python(
         rows: object, bucket_spec: BucketSpec | None = None, device: str = "cpu", *,
         config: Rl6ModelConfig | None = None, vocabulary: Any | None = None,
         verify_digests: bool = True, max_text_tokens: int = 512,
-        validate: bool = False) -> Rl6GpuBatch:
-    """Convert typed/raw p1v3 rows into Track 2's dense ``Rl6GpuBatch``.
+        validate: bool = False, pin_memory: bool = False) -> Rl6GpuBatch:
+    """Reference (pure Python/NumPy) conversion from decoded rows to a batch.
 
+    This stays the authority for exact semantics; the C99 bridge is admitted
+    only after it has proved bit-identical output on the same wire bytes.
     ``rows`` may be one :class:`~stpd.p1.v3.schema.P1v3Row`, one wire row, a wire
     batch frame, a :class:`ColumnarWirePage`, or an iterable of those.  Every row
     is padded to the smallest common scene/action bucket (``BucketSpec``) that
     fits the whole call; a long-tail row uses its exact length, never a
-    truncated one.  The conversion is a pure function of the wire bytes.  Every
-    range/shape assertion runs here on the host tensors via
-    ``validate_batch_host`` before the optional device move, so the model's
+    truncated one.  Every range/shape assertion runs here on the host tensors
+    via ``validate_batch_host`` before the optional device move, so the model's
     ``validate=False`` forward path stays free of GPU->host synchronisation.
     """
     model_config = config or Rl6ModelConfig()
@@ -1546,6 +1570,10 @@ def wire_rows_to_gpu_batch(
         bosses_cleared=torch.from_numpy(bosses),
         ascension=torch.from_numpy(ascension),
     )
+    if pin_memory and torch.cuda.is_available():
+        moved = {name: (None if value is None else value.pin_memory())
+                 for name, value in batch_value.__dict__.items()}
+        batch_value = cast(Rl6GpuBatch, Rl6GpuBatch(**moved))
     # Admission boundary: every range/shape assertion runs here on the CPU
     # tensors, before the batch can reach a CUDA graph capture.  The model's
     # forward hot path deliberately contains no host synchronisation.
@@ -1553,6 +1581,69 @@ def wire_rows_to_gpu_batch(
     if validate:
         batch_value.validate(model_config)
     return batch_value if device == "cpu" else batch_value.to(device)
+
+
+def _fast_rows_candidate(rows: object) -> bool:
+    """True when ``rows`` is a raw byte source the native decoder understands."""
+    if isinstance(rows, ColumnarWirePage):
+        return rows.row_count > 0
+    if isinstance(rows, (bytes, bytearray, memoryview)):
+        raw = bytes(rows) if not isinstance(rows, memoryview) else rows.tobytes()
+        return len(raw) >= wire.HEADER_BYTES and raw[:4] != wire.BATCH_MAGIC
+    if (isinstance(rows, Sequence) and not isinstance(rows, (str, bytes, bytearray,
+                                                             memoryview))
+            and len(rows) > 0):
+        return all(isinstance(item, (bytes, bytearray, memoryview)) for item in rows)
+    return False
+
+
+def wire_rows_to_gpu_batch(
+        rows: object, bucket_spec: BucketSpec | None = None, device: str = "cpu", *,
+        config: Rl6ModelConfig | None = None, vocabulary: Any | None = None,
+        verify_digests: bool = True, max_text_tokens: int = 512,
+        validate: bool = False, pin_memory: bool = False) -> Rl6GpuBatch:
+    """Convert typed/raw p1v3 rows into Track 2's dense ``Rl6GpuBatch``.
+
+    Raw wire bytes (a :class:`ColumnarWirePage`, a wire frame, or a sequence of
+    frames) take the self-contained C99 decoder when it is available and
+    ``RL6_DISABLE_FAST_DECODE != "1"``.  Every native rejection is re-decoded by
+    the Python reference before the public exception is raised, and a row the
+    native decoder cannot prove identical is transparently handed back to that
+    same reference, so the fast path never changes semantics or error codes.
+    """
+    model_config = config or Rl6ModelConfig()
+    if not isinstance(model_config, Rl6ModelConfig):
+        raise TypeError("config must be an Rl6ModelConfig")
+    spec = bucket_spec or BucketSpec.common()
+    if not isinstance(spec, BucketSpec):
+        raise TypeError("bucket_spec must be a BucketSpec")
+    if type(max_text_tokens) is not int or max_text_tokens <= 0:
+        raise BridgeError("bridge_text_budget", "max_text_tokens must be positive")
+    if model_config.text_vocab_size <= TEXT_SEPARATOR_ID:
+        raise BridgeError("bridge_text_vocab", "text_vocab_size cannot hold byte tokens")
+    if (model_config.num_numeric_features != len(ENTITY_NUMERIC_FEATURES)
+            or model_config.num_global_features != len(GLOBAL_NUMERIC_FEATURES)
+            or model_config.num_action_numeric_features != len(ACTION_NUMERIC_FEATURES)):
+        raise BridgeError("bridge_feature_width_mismatch",
+                          "config numeric feature widths do not match the dense layout")
+    if (os.environ.get("RL6_DISABLE_FAST_DECODE") != "1"
+            and _fast_rows_candidate(rows)):
+        from . import _fast_bridge
+
+        if _fast_bridge.fast_bridge_available():
+            try:
+                fast = _fast_bridge.wire_bytes_to_gpu_batch(
+                    rows, spec, device, config=model_config, vocabulary=vocabulary,
+                    verify_digests=verify_digests, max_text_tokens=max_text_tokens,
+                    validate=validate, pin_memory=pin_memory)
+            except _fast_bridge.FastBridgeUnavailable:
+                fast = None
+            if fast is not None:
+                return cast(Rl6GpuBatch, fast)
+    return _wire_rows_to_gpu_batch_python(
+        rows, spec, device, config=model_config, vocabulary=vocabulary,
+        verify_digests=verify_digests, max_text_tokens=max_text_tokens,
+        validate=validate, pin_memory=pin_memory)
 
 
 __all__ = [

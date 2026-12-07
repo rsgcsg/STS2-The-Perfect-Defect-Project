@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -357,6 +358,74 @@ def encode_checkpoint(checkpoint: Rl6Checkpoint) -> bytes:
     return raw
 
 
+def encode_weights_checkpoint(
+        *, model_state: dict[str, Tensor], model_arch: str,
+        schema_hash_u64: int = schema.SCHEMA_HASH_U64,
+        encoder_sha_u64: int = schema.ENCODER_SHA_U64,
+        vocab_digest: str = "0" * 64, policy_version: int, optimizer_step: int,
+        total_rows: int, metrics: dict[str, Any] | None = None,
+        created_unix: float | None = None) -> bytes:
+    """Encode inference-only weights with the checkpoint file schema.
+
+    The payload deliberately omits EMA and AdamW state.  It is still a valid
+    ``RL6_CHECKPOINT_SCHEMA`` safetensors tree (marked ``weights_only``), so the
+    unchanged :meth:`Rl6InferenceRuntime.reload_from_published` reader can
+    install it.  Decoding aliases the EMA slot to the same model tensors; the
+    live service's default ``use_ema=False`` is therefore unaffected.
+    """
+    if model_arch not in RL6_MODEL_ARCHES:
+        raise Rl6CheckpointError("rl6_unknown_model_arch", repr(model_arch))
+    if not isinstance(model_state, dict) or not model_state:
+        raise Rl6CheckpointError("rl6_missing_model_state")
+    for name, value in (("policy_version", policy_version),
+                        ("optimizer_step", optimizer_step),
+                        ("total_rows", total_rows)):
+        if type(value) is not int or value < 0:
+            raise Rl6CheckpointError(f"rl6_invalid_{name}", repr(value))
+    for name, value in (("schema_hash_u64", schema_hash_u64),
+                        ("encoder_sha_u64", encoder_sha_u64)):
+        if type(value) is not int or not 0 < value < 1 << 64:
+            raise Rl6CheckpointError(f"rl6_invalid_{name}", repr(value))
+    if not vocab_digest or not _VOCAB_DIGEST.match(vocab_digest):
+        raise Rl6CheckpointError("rl6_invalid_vocab_digest", repr(vocab_digest))
+    if metrics is not None and not isinstance(metrics, dict):
+        raise Rl6CheckpointError("rl6_invalid_metrics")
+    payload: dict[str, Tensor] = {}
+    for name, tensor in model_state.items():
+        if not isinstance(name, str) or not name:
+            raise Rl6CheckpointError("rl6_invalid_state_key", repr(name))
+        if not isinstance(tensor, Tensor) or tensor.layout != torch.strided:
+            raise Rl6CheckpointError("rl6_invalid_state_tensor", name)
+        if not bool(torch.isfinite(tensor).all()):
+            raise Rl6CheckpointError("rl6_non_finite_state", name)
+        payload[f"model/{name}"] = tensor.detach().cpu().contiguous().clone()
+    meta = {
+        "schema": RL6_CHECKPOINT_SCHEMA,
+        "weights_only": True,
+        "model_arch": model_arch,
+        "schema_hash_u64": schema_hash_u64,
+        "encoder_sha_u64": encoder_sha_u64,
+        "vocab_digest": vocab_digest,
+        "policy_version": policy_version,
+        "optimizer_step": optimizer_step,
+        "total_rows": total_rows,
+        "cooling_state": {},
+        "metrics": {} if metrics is None else metrics,
+        "created_unix": float(time.time() if created_unix is None else created_unix),
+        "optimizer": {"state": {}, "param_groups": []},
+    }
+    raw_meta = _json_bytes(meta, "rl6_invalid_metadata")
+    if len(raw_meta) > MAX_METADATA_BYTES:
+        raise Rl6CheckpointError("rl6_metadata_too_large", str(len(raw_meta)))
+    payload["__meta__"] = torch.frombuffer(bytearray(raw_meta), dtype=torch.uint8).clone()
+    if len(payload) > MAX_STATE_TENSORS:
+        raise Rl6CheckpointError("rl6_too_many_state_tensors", str(len(payload)))
+    raw = save_safetensors(payload)
+    if len(raw) > MAX_CHECKPOINT_BYTES:
+        raise Rl6CheckpointError("rl6_checkpoint_too_large", str(len(raw)))
+    return raw
+
+
 def decode_checkpoint(raw: bytes, *, expected: Rl6Contract | None = None) -> Rl6Checkpoint:
     """Decode and contract-check one checkpoint payload (no file access)."""
     if not isinstance(raw, (bytes, bytearray, memoryview)):
@@ -380,6 +449,7 @@ def decode_checkpoint(raw: bytes, *, expected: Rl6Contract | None = None) -> Rl6
         raise Rl6CheckpointError("rl6_corrupt_metadata") from None
     if not isinstance(meta, dict) or meta.get("schema") != RL6_CHECKPOINT_SCHEMA:
         raise Rl6CheckpointError("rl6_unsupported_checkpoint_schema")
+    weights_only = meta.get("weights_only") is True
     model_state: dict[str, Tensor] = {}
     ema_state: dict[str, Tensor] = {}
     optimizer_tensors: dict[str, Tensor] = {}
@@ -387,14 +457,33 @@ def decode_checkpoint(raw: bytes, *, expected: Rl6Contract | None = None) -> Rl6
         if name.startswith("model/"):
             model_state[name[len("model/"):]] = tensor
         elif name.startswith("ema/"):
+            if weights_only:
+                raise Rl6CheckpointError("rl6_unknown_state_field", name)
             ema_state[name[len("ema/"):]] = tensor
         elif name.startswith("optimizer/"):
+            if weights_only:
+                raise Rl6CheckpointError("rl6_unknown_state_field", name)
             optimizer_tensors[name] = tensor
         else:
             raise Rl6CheckpointError("rl6_unknown_state_field", name)
-    optimizer_scalars = meta.get("optimizer")
-    if not isinstance(optimizer_scalars, dict):
-        raise Rl6CheckpointError("rl6_corrupt_optimizer_state", "missing")
+    if not model_state:
+        raise Rl6CheckpointError("rl6_missing_model_state")
+    if weights_only:
+        # A lightweight publication carries exactly the inference weights.  The
+        # EMA slot aliases the model state so the existing reload path stays
+        # usable (``use_ema=False`` is the live-service default) without writing
+        # a second copy or any AdamW state to disk.
+        ema_state = model_state
+        optimizer_state: dict[str, Any] = {}
+        cooling_state: dict[str, Any] = {}
+        metrics: dict[str, Any] = cast(dict[str, Any], meta.get("metrics") or {})
+    else:
+        optimizer_scalars = meta.get("optimizer")
+        if not isinstance(optimizer_scalars, dict):
+            raise Rl6CheckpointError("rl6_corrupt_optimizer_state", "missing")
+        optimizer_state = _unflatten_optimizer(optimizer_scalars, optimizer_tensors)
+        cooling_state = cast(dict[str, Any], meta.get("cooling_state"))
+        metrics = cast(dict[str, Any], meta.get("metrics"))
     checkpoint = Rl6Checkpoint(
         model_arch=cast(str, meta.get("model_arch")),
         schema_hash_u64=cast(int, meta.get("schema_hash_u64")),
@@ -405,9 +494,9 @@ def decode_checkpoint(raw: bytes, *, expected: Rl6Contract | None = None) -> Rl6
         total_rows=cast(int, meta.get("total_rows")),
         model_state=model_state,
         ema_state=ema_state,
-        optimizer_state=_unflatten_optimizer(optimizer_scalars, optimizer_tensors),
-        cooling_state=cast(dict[str, Any], meta.get("cooling_state")),
-        metrics=cast(dict[str, Any], meta.get("metrics")),
+        optimizer_state=optimizer_state,
+        cooling_state=cooling_state,
+        metrics=metrics,
         created_unix=float(meta.get("created_unix") or 0.0),
     )
     if expected is not None:
@@ -490,6 +579,41 @@ def _atomic_write_json(path: Path, value: dict[str, Any], *, fsync: bool) -> byt
     return raw
 
 
+def _infer_model_arch(model_state: dict[str, Tensor]) -> str:
+    """Best-effort architecture identity for a contract-less weights publish."""
+    preferred = ("entity_def", "entity_kind", "entity_zone", "flag_bits",
+                 "action_kind", "text_token")
+    for prefix in preferred:
+        for name, tensor in model_state.items():
+            if isinstance(name, str) and prefix in name and \
+                    isinstance(tensor, Tensor) and tensor.ndim == 2:
+                width = int(tensor.shape[-1])
+                if width == 256:
+                    return "mfast_256"
+                if width == 192:
+                    return "mfast_192"
+    for tensor in model_state.values():
+        if isinstance(tensor, Tensor) and tensor.ndim == 2:
+            width = int(tensor.shape[-1])
+            if width == 256:
+                return "mfast_256"
+            if width == 192:
+                return "mfast_192"
+    return "mfast_256"
+
+
+@dataclass
+class _PendingWeights:
+    policy_version: int
+    optimizer_step: int
+    total_rows: int
+    model_state: dict[str, Tensor]
+    metrics: dict[str, Any]
+    contract: Rl6Contract
+    created_unix: float
+    cuda_event: Any | None = None
+
+
 class Rl6WeightPublisher:
     """Atomic versioned weight publication with recent + milestone retention.
 
@@ -523,6 +647,17 @@ class Rl6WeightPublisher:
         # digest) as the trainer, so the first scheduled publication cannot
         # silently write weights another role's vocabulary cannot load.
         self.expected_contract = expected_contract
+        # Single background writer: coalescing keeps only the newest pending
+        # publication, so a slow disk never builds an unbounded queue and the
+        # latest policy version always wins.
+        self._async_cv = threading.Condition()
+        self._async_pending: _PendingWeights | None = None
+        self._async_retired: list[_PendingWeights] = []
+        self._async_writer: threading.Thread | None = None
+        self._async_busy = False
+        self._async_error: BaseException | None = None
+        self._async_closed = False
+        self._async_last_version: int | None = None
 
     @property
     def latest_path(self) -> Path:
@@ -536,6 +671,7 @@ class Rl6WeightPublisher:
     def publish(self, checkpoint: Rl6Checkpoint, *, milestone: bool | None = None
                 ) -> dict[str, Any]:
         """Publish one complete checkpoint; returns the ``latest.json`` record."""
+        self._raise_async_error()
         if not isinstance(checkpoint, Rl6Checkpoint):
             raise Rl6CheckpointError("rl6_checkpoint_required")
         checkpoint.validate()
@@ -601,6 +737,292 @@ class Rl6WeightPublisher:
         except BaseException:
             shutil.rmtree(temporary, ignore_errors=True)
             raise
+
+    # -- asynchronous lightweight publication ---------------------------
+    def _raise_async_error(self) -> None:
+        with self._async_cv:
+            error = self._async_error
+        if error is not None:
+            raise Rl6CheckpointError(
+                "rl6_async_publish_failed", f"{type(error).__name__}: {error}"
+            ) from error
+
+    @staticmethod
+    def _copy_inference_weights(model_state: dict[str, Tensor]
+                                ) -> tuple[dict[str, Tensor], Any | None]:
+        """Copy only the policy tensors; optionally GPU->pinned non-blocking."""
+        if not isinstance(model_state, dict) or not model_state:
+            raise Rl6CheckpointError("rl6_missing_model_state")
+        for name, tensor in model_state.items():
+            if not isinstance(name, str) or not name:
+                raise Rl6CheckpointError("rl6_invalid_state_key", repr(name))
+            if not isinstance(tensor, Tensor) or tensor.layout != torch.strided:
+                raise Rl6CheckpointError("rl6_invalid_state_tensor", name)
+        use_cuda = torch.cuda.is_available() and any(
+            tensor.is_cuda for tensor in model_state.values())
+        if not use_cuda:
+            return ({name: tensor.detach().to("cpu").clone()
+                     for name, tensor in model_state.items()}, None)
+        copied: dict[str, Tensor] = {}
+        try:
+            event = torch.cuda.Event()
+            for name, tensor in model_state.items():
+                destination = torch.empty(tensor.shape, dtype=tensor.dtype,
+                                          device="cpu", pin_memory=True)
+                destination.copy_(tensor.detach(), non_blocking=True)
+                copied[name] = destination
+            event.record()
+            return copied, event
+        except (RuntimeError, NotImplementedError):
+            # Pinned staging can be unavailable in a constrained worker; fall
+            # back to a blocking CPU copy rather than publishing torn weights.
+            return ({name: tensor.detach().to("cpu").clone()
+                     for name, tensor in model_state.items()}, None)
+
+    def publish_weights_async(
+            self, *, policy_version: int, optimizer_step: int, total_rows: int,
+            model_state: dict[str, Tensor], metrics: dict[str, Any] | None = None,
+            contract: Rl6Contract | None = None) -> None:
+        """Queue an inference-only publication and return immediately.
+
+        Only policy tensors are copied (no EMA/AdamW).  The caller-side cost is
+        one bounded copy into pinned memory (or a CPU clone); serialization,
+        fsync, the version rename and ``latest.json`` happen on the single
+        background writer.  Superseded pending jobs are dropped.
+        """
+        self._raise_async_error()
+        if not isinstance(model_state, dict) or not model_state:
+            raise Rl6CheckpointError("rl6_missing_model_state")
+        if type(policy_version) is not int or policy_version < 0:
+            raise Rl6CheckpointError("rl6_invalid_policy_version", repr(policy_version))
+        for name, value in (("optimizer_step", optimizer_step),
+                            ("total_rows", total_rows)):
+            if type(value) is not int or value < 0:
+                raise Rl6CheckpointError(f"rl6_invalid_{name}", repr(value))
+        if metrics is not None and not isinstance(metrics, dict):
+            raise Rl6CheckpointError("rl6_invalid_metrics")
+        if contract is not None and not isinstance(contract, Rl6Contract):
+            raise Rl6CheckpointError("rl6_invalid_contract")
+        chosen = contract if contract is not None else self.expected_contract
+        if chosen is None:
+            chosen = Rl6Contract(model_arch=_infer_model_arch(model_state),
+                                 vocab_digest="0" * 64)
+        if not chosen.vocab_digest:
+            # Rl6Checkpoint requires a non-empty registry digest.  A caller that
+            # omits it gets an explicit placeholder; a vocabulary-bound
+            # inference runtime still refuses the publication at pointer check.
+            chosen = Rl6Contract(
+                model_arch=chosen.model_arch,
+                schema_hash_u64=chosen.schema_hash_u64,
+                encoder_sha_u64=chosen.encoder_sha_u64,
+                vocab_digest="0" * 64)
+        if self.expected_contract is not None:
+            problems = self.expected_contract.problems_with(chosen)
+            if problems:
+                raise Rl6CheckpointError(problems[0], "; ".join(problems))
+        if self.version_directory(policy_version).exists():
+            raise Rl6CheckpointError("rl6_version_already_published",
+                                     str(policy_version))
+        copied, event = self._copy_inference_weights(model_state)
+        job = _PendingWeights(
+            policy_version=policy_version,
+            optimizer_step=optimizer_step,
+            total_rows=total_rows,
+            model_state=copied,
+            metrics={} if metrics is None else dict(metrics),
+            contract=chosen,
+            created_unix=time.time(),
+            cuda_event=event,
+        )
+        with self._async_cv:
+            if self._async_closed:
+                raise Rl6CheckpointError("rl6_publisher_closed")
+            if self._async_error is not None:
+                error = self._async_error
+            else:
+                error = None
+                if self._async_last_version is not None and \
+                        policy_version <= self._async_last_version:
+                    raise Rl6CheckpointError(
+                        "rl6_policy_version_regressed",
+                        f"{policy_version} < {self._async_last_version}")
+                if self._async_pending is not None and \
+                        self._async_pending.cuda_event is not None:
+                    # Keep the superseded job (including its pinned CPU buffers)
+                    # alive until its non-blocking GPU copy event is drained.
+                    self._async_retired.append(self._async_pending)
+                self._async_pending = job
+                self._async_last_version = policy_version
+                if self._async_writer is None or not self._async_writer.is_alive():
+                    self._async_writer = threading.Thread(
+                        target=self._async_writer_loop,
+                        name="rl6-weight-writer", daemon=True)
+                    self._async_writer.start()
+                self._async_cv.notify_all()
+        if error is not None:
+            raise Rl6CheckpointError(
+                "rl6_async_publish_failed",
+                f"{type(error).__name__}: {error}") from error
+
+    def _drain_retired(self) -> None:
+        """Synchronize copies belonging to superseded jobs (background only)."""
+        with self._async_cv:
+            retired = self._async_retired
+            self._async_retired = []
+        for old in retired:
+            if old.cuda_event is not None:
+                old.cuda_event.synchronize()
+
+    def _async_writer_loop(self) -> None:
+        while True:
+            try:
+                self._drain_retired()
+            except BaseException as error:  # noqa: BLE001 - surfaced to caller
+                with self._async_cv:
+                    self._async_error = error
+                    self._async_pending = None
+                    self._async_busy = False
+                    self._async_cv.notify_all()
+                return
+            with self._async_cv:
+                while self._async_pending is None and not self._async_closed:
+                    self._async_cv.wait()
+                if self._async_pending is None and self._async_closed:
+                    return
+                job = self._async_pending
+                self._async_pending = None
+                self._async_busy = True
+            assert job is not None
+            try:
+                if job.cuda_event is not None:
+                    job.cuda_event.synchronize()
+                self._publish_weights_job(job)
+            except BaseException as error:  # noqa: BLE001 - surfaced to caller
+                with self._async_cv:
+                    self._async_error = error
+                    self._async_pending = None
+                    self._async_busy = False
+                    self._async_cv.notify_all()
+                return
+            with self._async_cv:
+                self._async_busy = False
+                self._async_cv.notify_all()
+
+    def _publish_weights_job(self, job: _PendingWeights) -> dict[str, Any]:
+        version = job.policy_version
+        final = self.version_directory(version)
+        self.versions.mkdir(parents=True, exist_ok=True)
+        temporary = self.versions / f".tmp-{uuid.uuid4().hex}"
+        temporary.mkdir()
+        try:
+            raw = encode_weights_checkpoint(
+                model_state=job.model_state,
+                model_arch=job.contract.model_arch,
+                schema_hash_u64=job.contract.schema_hash_u64,
+                encoder_sha_u64=job.contract.encoder_sha_u64,
+                vocab_digest=job.contract.vocab_digest,
+                policy_version=job.policy_version,
+                optimizer_step=job.optimizer_step,
+                total_rows=job.total_rows,
+                metrics=job.metrics,
+                created_unix=job.created_unix,
+            )
+            checkpoint_path = temporary / "checkpoint.safetensors"
+            with open(checkpoint_path, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                if self.fsync:
+                    os.fsync(handle.fileno())
+            digest = hashlib.sha256(raw).hexdigest()
+            record = {
+                "schema": RL6_VERSION_SCHEMA,
+                "model_arch": job.contract.model_arch,
+                "schema_hash_u64": job.contract.schema_hash_u64,
+                "encoder_sha_u64": job.contract.encoder_sha_u64,
+                "vocab_digest": job.contract.vocab_digest,
+                "policy_version": version,
+                "optimizer_step": job.optimizer_step,
+                "total_rows": job.total_rows,
+                "milestone": False,
+                "sha256": digest,
+                "bytes": len(raw),
+                "created_unix": float(job.created_unix),
+                "checkpoint": f"versions/{final.name}/checkpoint.safetensors",
+                "metrics": job.metrics,
+            }
+            _atomic_write_json(temporary / "version.json", record, fsync=self.fsync)
+            if self.fsync:
+                _fsync_directory(temporary)
+            if final.exists():
+                raise Rl6CheckpointError("rl6_version_already_published", str(version))
+            os.replace(temporary, final)
+            if self.fsync:
+                _fsync_directory(self.versions)
+            latest = {**record, "schema": RL6_LATEST_SCHEMA}
+            _atomic_write_json(self.latest_path, latest, fsync=self.fsync)
+            self.prune()
+            return latest
+        except BaseException:
+            shutil.rmtree(temporary, ignore_errors=True)
+            raise
+
+    def flush_async(self, timeout_s: float = 30.0) -> None:
+        """Wait until the background writer drained; surface any write error."""
+        if isinstance(timeout_s, bool) or type(timeout_s) not in (int, float) \
+                or not timeout_s > 0:
+            raise Rl6CheckpointError("rl6_invalid_timeout", repr(timeout_s))
+        self._raise_async_error()
+        deadline = time.monotonic() + float(timeout_s)
+        with self._async_cv:
+            while self._async_pending is not None or self._async_busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Rl6CheckpointError("rl6_publish_timeout",
+                                             f"after {timeout_s}s")
+                self._async_cv.wait(remaining)
+        self._raise_async_error()
+
+    def close(self) -> None:
+        """Flush, stop and join the writer; fail closed on a previous error."""
+        with self._async_cv:
+            writer = self._async_writer
+        if writer is None or not writer.is_alive():
+            with self._async_cv:
+                self._async_closed = True
+            drain_error: BaseException | None = None
+            try:
+                self._drain_retired()
+            except BaseException as error:  # noqa: BLE001 - report after async error
+                drain_error = error
+            self._raise_async_error()
+            if drain_error is not None:
+                raise drain_error
+            return
+        failure: BaseException | None = None
+        try:
+            self.flush_async(30.0)
+        except BaseException as error:  # noqa: BLE001 - close still stops thread
+            failure = error
+        with self._async_cv:
+            self._async_closed = True
+            self._async_cv.notify_all()
+        writer.join(30.0)
+        if writer.is_alive():
+            raise Rl6CheckpointError("rl6_publish_timeout", "writer did not stop")
+        try:
+            self._drain_retired()
+        except BaseException as error:  # noqa: BLE001 - close must still report
+            if failure is None:
+                failure = error
+        if failure is not None:
+            raise failure
+        self._raise_async_error()
+
+    def __enter__(self) -> Rl6WeightPublisher:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def latest(self, *, verify: bool = True) -> dict[str, Any] | None:
         """The atomically published pointer, verified against the file on disk."""
@@ -697,6 +1119,7 @@ __all__ = [
     "checkpoint_sha256",
     "decode_checkpoint",
     "encode_checkpoint",
+    "encode_weights_checkpoint",
     "load_checkpoint",
     "model_config_for_arch",
     "save_checkpoint",

@@ -1,0 +1,625 @@
+"""ctypes bridge for the self-contained C99 p1-v3 wire decoder.
+
+The C source lives next to this module.  On first use it is compiled with
+``cc -O3 -shared -fPIC`` (honouring ``$CC`` and trying ``cc``/``clang``/``gcc``)
+into a content-SHA256-keyed shared object.  Compilation is atomic and safe for
+concurrent DDP workers: every process writes a private temporary file in the
+same directory and then ``os.replace``s it over the cache path, so a loader
+never observes a partial library.
+
+If no compiler is available the module degrades cleanly: ``fast_bridge_available``
+returns ``False`` and :func:`stpd.p1.v3.batch.wire_rows_to_gpu_batch` keeps using
+the pure-Python reference.  Every native rejection is re-decoded through that
+reference decoder before an exception escapes, so callers see exactly the same
+``WireError`` / ``BridgeError`` type and message as before.
+
+The native decoder also reports rows it cannot prove bit-identical (for example
+Unicode case-folding in an extension path); those batches are transparently
+routed through the reference decoder without changing any semantics.
+"""
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import hashlib
+import os
+import platform
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+# Hard gate: the C layout mirrors this exact schema.  If schema.py changes, the
+# content hash below stops matching and the fast path disables itself instead of
+# silently decoding with a stale table layout.
+_EXPECTED_SCHEMA_HASH = (
+    "fae881d8cd4b7f7968fa44b73edae5aa502d77e60a58e95ad20b1aed550bea7b"
+)
+_SOURCE_PATH = Path(__file__).with_name("_p1v3_fast.c")
+_LOCK = threading.Lock()
+_LIBRARY: ctypes.CDLL | None = None
+_LOAD_ERROR: str | None = None
+_LOAD_ATTEMPTED = False
+_LIBRARY_PATH: Path | None = None
+
+_ERROR_FALLBACK = "__fast_fallback__"
+
+
+class FastBridgeUnavailable(RuntimeError):
+    """The native decoder is not built or cannot be loaded."""
+
+
+class _FastDecodeError(RuntimeError):
+    def __init__(self, row: int, code: int, detail: str = "") -> None:
+        self.row = int(row)
+        self.code = int(code)
+        self.detail = detail
+        super().__init__(f"native row {row}: {detail or code}")
+
+
+class _Buffers(ctypes.Structure):
+    _fields_ = [
+        ("entity_kind", ctypes.c_void_p),
+        ("entity_def", ctypes.c_void_p),
+        ("entity_zone", ctypes.c_void_p),
+        ("entity_flags", ctypes.c_void_p),
+        ("entity_nums", ctypes.c_void_p),
+        ("entity_num_mask", ctypes.c_void_p),
+        ("scene_valid", ctypes.c_void_p),
+        ("entity_pos", ctypes.c_void_p),
+        ("pos_mask", ctypes.c_void_p),
+        ("global_nums", ctypes.c_void_p),
+        ("global_mask", ctypes.c_void_p),
+        ("action_kind", ctypes.c_void_p),
+        ("action_src", ctypes.c_void_p),
+        ("action_dst", ctypes.c_void_p),
+        ("action_nums", ctypes.c_void_p),
+        ("action_num_mask", ctypes.c_void_p),
+        ("action_valid", ctypes.c_void_p),
+        ("floor", ctypes.c_void_p),
+        ("bosses", ctypes.c_void_p),
+        ("ascension", ctypes.c_void_p),
+        ("text_ids", ctypes.c_void_p),
+        ("text_counts", ctypes.c_void_p),
+        ("text_owners", ctypes.c_void_p),
+        ("has_unknown_text", ctypes.c_void_p),
+        ("needs_python_fallback", ctypes.c_void_p),
+    ]
+
+
+class _PyBuffer(ctypes.Structure):
+    """CPython's ``Py_buffer`` (stable ABI shape)."""
+
+    _fields_ = [
+        ("buf", ctypes.c_void_p),
+        ("obj", ctypes.py_object),
+        ("len", ctypes.c_ssize_t),
+        ("itemsize", ctypes.c_ssize_t),
+        ("readonly", ctypes.c_int),
+        ("ndim", ctypes.c_int),
+        ("format", ctypes.c_char_p),
+        ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("internal", ctypes.c_void_p),
+    ]
+
+
+_PyObject_GetBuffer = ctypes.pythonapi.PyObject_GetBuffer
+_PyObject_GetBuffer.argtypes = [ctypes.py_object, ctypes.POINTER(_PyBuffer),
+                                ctypes.c_int]
+_PyObject_GetBuffer.restype = ctypes.c_int
+_PyBuffer_Release = ctypes.pythonapi.PyBuffer_Release
+_PyBuffer_Release.argtypes = [ctypes.POINTER(_PyBuffer)]
+_PyBuffer_Release.restype = None
+
+
+def _cache_root() -> Path:
+    override = os.environ.get("SPIREAGENT_NATIVE_CACHE")
+    if override:
+        return Path(override)
+    try:
+        root = Path.home() / ".cache" / "spireagent" / "native"
+        root.mkdir(parents=True, exist_ok=True)
+        probe = root / f".probe-{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+        return root
+    except (OSError, RuntimeError):
+        root = Path(tempfile.gettempdir()) / "spireagent-native"
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+
+def _cache_key(source: bytes) -> str:
+    hasher = hashlib.sha256()
+    hasher.update(source)
+    hasher.update(b"\x00layout-v1\x00")
+    hasher.update(sys.platform.encode())
+    hasher.update(b"\x00")
+    hasher.update(platform.machine().encode())
+    hasher.update(b"\x00")
+    hasher.update(str(ctypes.sizeof(ctypes.c_void_p)).encode())
+    return hasher.hexdigest()
+
+
+def _compiler_candidates() -> list[list[str]]:
+    candidates: list[list[str]] = []
+    configured = os.environ.get("CC")
+    if configured:
+        with contextlib.suppress(ValueError):
+            candidates.append(shlex.split(configured))
+    for name in ("cc", "clang", "gcc"):
+        candidates.append([name])
+    return candidates
+
+
+def _compile(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    errors: list[str] = []
+    for compiler in _compiler_candidates():
+        temporary = target.parent / f".{target.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+        command = [*compiler, "-O3", "-std=c99", "-shared", "-fPIC",
+                   "-ffp-contract=off", "-o", str(temporary), str(source)]
+        try:
+            completed = subprocess.run(command, capture_output=True, timeout=180)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            errors.append(f"{' '.join(command)}: {error}")
+            temporary.unlink(missing_ok=True)
+            continue
+        if completed.returncode != 0:
+            errors.append(
+                f"{' '.join(command)}: {completed.stderr.decode(errors='replace')[:800]}")
+            temporary.unlink(missing_ok=True)
+            continue
+        try:
+            os.replace(temporary, target)
+        except OSError as error:
+            errors.append(f"replace {target}: {error}")
+            temporary.unlink(missing_ok=True)
+            continue
+        return
+    raise FastBridgeUnavailable("; ".join(errors) or "no C compiler found")
+
+
+def _configure(library: ctypes.CDLL) -> None:
+    library.p1v3_scan_batch.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_int32, ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32)]
+    library.p1v3_scan_batch.restype = ctypes.c_int32
+    library.p1v3_decode_batch_to_dense.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_char_p), ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_int32, ctypes.POINTER(_Buffers), ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32)]
+    library.p1v3_decode_batch_to_dense.restype = ctypes.c_int32
+    library.p1v3_error_code.argtypes = [ctypes.c_int32]
+    library.p1v3_error_code.restype = ctypes.c_char_p
+
+
+def _ensure_loaded() -> ctypes.CDLL | None:
+    global _LIBRARY, _LOAD_ERROR, _LOAD_ATTEMPTED, _LIBRARY_PATH
+    if _LIBRARY is not None:
+        return _LIBRARY
+    if _LOAD_ATTEMPTED:
+        return None
+    with _LOCK:
+        if _LIBRARY is not None:
+            return _LIBRARY
+        if _LOAD_ATTEMPTED:
+            return None
+        _LOAD_ATTEMPTED = True
+        try:
+            if not _SOURCE_PATH.is_file():
+                raise FastBridgeUnavailable(f"missing C source {_SOURCE_PATH}")
+            source = _SOURCE_PATH.read_bytes()
+            cache_key = _cache_key(source)
+            target = _cache_root() / f"p1v3_fast_{cache_key}.so"
+            _LIBRARY_PATH = target
+            if not target.is_file():
+                _compile(_SOURCE_PATH, target)
+            try:
+                library = ctypes.CDLL(str(target), mode=ctypes.RTLD_LOCAL)
+            except OSError:
+                # A truncated/foreign cache entry is rebuilt once.
+                _compile(_SOURCE_PATH, target)
+                library = ctypes.CDLL(str(target), mode=ctypes.RTLD_LOCAL)
+            _configure(library)
+            # Smoke-test the ABI before declaring the fast path available.
+            if library.p1v3_error_code(0) != b"ok":
+                raise FastBridgeUnavailable("native error table ABI mismatch")
+            _LIBRARY = library
+            return library
+        except BaseException as error:  # noqa: BLE001 - degrade, never crash import
+            _LOAD_ERROR = f"{type(error).__name__}: {error}"
+            _LIBRARY = None
+            return None
+
+
+def fast_bridge_available() -> bool:
+    """True iff the C99 library was compiled and loaded successfully."""
+    from . import schema
+
+    if schema.SCHEMA_HASH != _EXPECTED_SCHEMA_HASH:
+        return False
+    return _ensure_loaded() is not None
+
+
+def fast_bridge_error() -> str | None:
+    """Diagnostic for a failed compile/load (``None`` when healthy)."""
+    return _LOAD_ERROR
+
+
+def fast_bridge_library_path() -> str | None:
+    """The content-addressed cache path, when known."""
+    path = _LIBRARY_PATH
+    return None if path is None else str(path)
+
+
+def fast_bridge_source_sha256() -> str:
+    return hashlib.sha256(_SOURCE_PATH.read_bytes()).hexdigest()
+
+
+@contextlib.contextmanager
+def _frame_buffers(frames: Sequence[Any]) -> Any:
+    addresses = (ctypes.c_void_p * len(frames))()
+    lengths = (ctypes.c_size_t * len(frames))()
+    held: list[_PyBuffer] = []
+    try:
+        for index, frame in enumerate(frames):
+            if not isinstance(frame, (bytes, bytearray, memoryview)):
+                raise TypeError(
+                    f"fast decoder needs bytes-like frames, got {type(frame).__name__}")
+            buffer = _PyBuffer()
+            result = _PyObject_GetBuffer(ctypes.py_object(frame),
+                                         ctypes.byref(buffer), 0)
+            if result != 0:
+                raise BufferError("frame is not a contiguous bytes-like buffer")
+            held.append(buffer)
+            addresses[index] = buffer.buf
+            lengths[index] = buffer.len
+        yield addresses, lengths
+    finally:
+        for buffer in held:
+            _PyBuffer_release(buffer)
+
+
+def _PyBuffer_release(buffer: _PyBuffer) -> None:
+    _PyBuffer_Release(ctypes.byref(buffer))
+
+
+def _namespace_sizes(vocabulary: Any) -> tuple[ctypes.Array[Any], ctypes.Array[Any]]:
+    from .vocab import NAMESPACES
+
+    sizes = (ctypes.c_int32 * len(NAMESPACES))()
+    for index, namespace in enumerate(NAMESPACES):
+        sizes[index] = len(vocabulary.entries(namespace))
+    fields = vocabulary.entries("field")
+    paths = (ctypes.c_char_p * len(fields))()
+    for index, definition in enumerate(fields):
+        paths[index] = definition.id.encode("utf-8")
+    return sizes, paths
+
+
+def _scan(
+        addresses: ctypes.Array[Any], lengths: ctypes.Array[Any], batch: int,
+        expected_schema: int) -> tuple[np.ndarray, np.ndarray, int]:
+    library = _ensure_loaded()
+    if library is None:
+        raise FastBridgeUnavailable(_LOAD_ERROR or "native library unavailable")
+    entity_counts = np.zeros(batch, dtype=np.int32)
+    action_counts = np.zeros(batch, dtype=np.int32)
+    capacity = ctypes.c_int32(0)
+    error_row = ctypes.c_int32(-1)
+    code = library.p1v3_scan_batch(
+        addresses, lengths, batch, expected_schema,
+        entity_counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        action_counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.byref(capacity), ctypes.byref(error_row))
+    if code != 0:
+        library.p1v3_error_code.argtypes = [ctypes.c_int32]
+        detail = library.p1v3_error_code(code).decode()
+        raise _FastDecodeError(int(error_row.value), int(code), detail)
+    return entity_counts, action_counts, int(capacity.value)
+
+
+def _pointer(array: np.ndarray | None) -> Any:
+    if array is None:
+        return ctypes.c_void_p()
+    if not array.flags.c_contiguous:
+        raise ValueError("native output array is not contiguous")
+    return ctypes.c_void_p(int(array.ctypes.data))
+
+
+def decode_frames_to_numpy(
+        frames: Sequence[Any], *, bucket_spec: Any, config: Any,
+        vocabulary: Any | None = None, verify_digests: bool = True,
+        max_text_tokens: int = 512,
+        verify_crc: bool = True) -> dict[str, Any] | None:
+    """Run the native two-pass decoder and return pre-allocated dense arrays.
+
+    Returns ``None`` when the native decoder is unavailable.  Raises
+    :class:`_FastDecodeError` for a native rejection (the caller re-decodes via
+    Python) and returns the sentinel string ``"__fast_fallback__"`` when a row
+    needs the reference projection.
+    """
+    library = _ensure_loaded()
+    if library is None:
+        return None
+    from . import schema
+
+    if schema.SCHEMA_HASH != _EXPECTED_SCHEMA_HASH:
+        return None
+    batch = len(frames)
+    if batch == 0:
+        return None
+    with _frame_buffers(frames) as (addresses, lengths):
+        entity_counts, action_counts, capacity = _scan(
+            addresses, lengths, batch, int(schema.SCHEMA_HASH_U64))
+        if action_counts.size and int(action_counts.min()) <= 0:
+            return None
+        # A pathological page with a text fallback on nearly every entity must
+        # not ask the native path to allocate an unbounded token matrix; the
+        # reference path sizes text by its actual maximum row width instead.
+        if capacity > 0 and capacity * int(max_text_tokens) > 64_000_000:
+            return None
+        scene_len = max(bucket_spec.scene_bucket(max(1, int(count)))
+                        for count in entity_counts)
+        action_len = max(bucket_spec.action_bucket(int(count))
+                         for count in action_counts)
+        entity_kind = np.zeros((batch, scene_len), dtype=np.int64)
+        entity_def = np.zeros((batch, scene_len), dtype=np.int64)
+        entity_zone = np.zeros((batch, scene_len), dtype=np.int64)
+        entity_flags = np.zeros((batch, scene_len), dtype=np.int64)
+        entity_nums = np.zeros((batch, scene_len, 28), dtype=np.float32)
+        entity_num_mask = np.zeros((batch, scene_len, 28), dtype=np.int8)
+        scene_valid = np.zeros((batch, scene_len), dtype=np.bool_)
+        entity_pos = np.zeros((batch, scene_len), dtype=np.int64)
+        pos_mask = np.zeros((batch, scene_len), dtype=np.bool_)
+        global_nums = np.zeros((batch, 14), dtype=np.float32)
+        global_mask = np.zeros((batch, 14), dtype=np.int8)
+        action_kind = np.zeros((batch, action_len), dtype=np.int64)
+        action_src = np.full((batch, action_len), -1, dtype=np.int64)
+        action_dst = np.full((batch, action_len), -1, dtype=np.int64)
+        action_nums = np.zeros((batch, action_len, 15), dtype=np.float32)
+        action_num_mask = np.zeros((batch, action_len, 15), dtype=np.int8)
+        action_valid = np.zeros((batch, action_len), dtype=np.bool_)
+        floor = np.zeros(batch, dtype=np.int64)
+        bosses = np.zeros(batch, dtype=np.int64)
+        ascension = np.zeros(batch, dtype=np.int64)
+        has_unknown_text = np.zeros(batch, dtype=np.uint8)
+        needs_fallback = np.zeros(batch, dtype=np.uint8)
+        text_ids = (np.zeros((capacity, max_text_tokens), dtype=np.int64)
+                    if capacity > 0 else None)
+        text_counts = np.zeros(capacity, dtype=np.int32) if capacity > 0 else None
+        text_owners = np.zeros(capacity, dtype=np.int64) if capacity > 0 else None
+        buffers = _Buffers(
+            entity_kind=_pointer(entity_kind), entity_def=_pointer(entity_def),
+            entity_zone=_pointer(entity_zone), entity_flags=_pointer(entity_flags),
+            entity_nums=_pointer(entity_nums), entity_num_mask=_pointer(entity_num_mask),
+            scene_valid=_pointer(scene_valid), entity_pos=_pointer(entity_pos),
+            pos_mask=_pointer(pos_mask), global_nums=_pointer(global_nums),
+            global_mask=_pointer(global_mask), action_kind=_pointer(action_kind),
+            action_src=_pointer(action_src), action_dst=_pointer(action_dst),
+            action_nums=_pointer(action_nums), action_num_mask=_pointer(action_num_mask),
+            action_valid=_pointer(action_valid), floor=_pointer(floor),
+            bosses=_pointer(bosses), ascension=_pointer(ascension),
+            text_ids=_pointer(text_ids), text_counts=_pointer(text_counts),
+            text_owners=_pointer(text_owners),
+            has_unknown_text=_pointer(has_unknown_text),
+            needs_python_fallback=_pointer(needs_fallback))
+        if vocabulary is not None:
+            namespace_sizes, field_paths = _namespace_sizes(vocabulary)
+            have_vocab = 1
+            expected_vocab = int(vocabulary.version_token)
+        else:
+            namespace_sizes = (ctypes.c_int32 * 16)()
+            field_paths = (ctypes.c_char_p * 1)()
+            have_vocab = 0
+            expected_vocab = 0
+        out_entity_counts = np.zeros(batch, dtype=np.int32)
+        out_action_counts = np.zeros(batch, dtype=np.int32)
+        out_text_count = ctypes.c_int32(0)
+        error_row = ctypes.c_int32(-1)
+        code = library.p1v3_decode_batch_to_dense(
+            addresses, lengths, batch, int(schema.SCHEMA_HASH_U64),
+            expected_vocab, have_vocab, 1 if verify_crc else 0,
+            1 if verify_digests else 0,
+            ctypes.cast(namespace_sizes, ctypes.POINTER(ctypes.c_int32)),
+            ctypes.cast(field_paths, ctypes.POINTER(ctypes.c_char_p)),
+            len(field_paths), scene_len, action_len,
+            int(config.num_kinds), int(config.num_zones), int(config.num_flag_bits),
+            int(config.vocab_size), int(config.num_action_kinds), int(max_text_tokens),
+            int(capacity), ctypes.byref(buffers),
+            out_entity_counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_action_counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.byref(out_text_count), ctypes.byref(error_row))
+        if code != 0:
+            detail = library.p1v3_error_code(code).decode()
+            raise _FastDecodeError(int(error_row.value), int(code), detail)
+        if bool(needs_fallback.any()):
+            return _ERROR_FALLBACK  # type: ignore[return-value]
+        count = int(out_text_count.value)
+        text_valid = None
+        if count > 0:
+            assert text_ids is not None
+            assert text_counts is not None
+            assert text_owners is not None
+            width = int(text_counts[:count].max())
+            text_ids = np.ascontiguousarray(text_ids[:count, :width])
+            text_counts = text_counts[:count].copy()
+            text_owners = text_owners[:count].copy()
+            text_valid = (np.arange(width, dtype=np.int32)[None, :] <
+                          text_counts[:, None])
+        elif text_ids is not None:
+            # The scan over-counts unknown definition rows (for example an
+            # unknown action kind has no text row).  Match the reference's
+            # "no unknown text" representation exactly: all three fields None.
+            text_ids = None
+            text_valid = None
+            text_owners = None
+            text_counts = np.zeros(0, dtype=np.int32)
+        return {
+            "entity_kind": entity_kind,
+            "entity_def": entity_def,
+            "entity_zone": entity_zone,
+            "entity_flags": entity_flags,
+            "entity_nums": entity_nums,
+            "entity_num_mask": entity_num_mask,
+            "scene_valid": scene_valid,
+            "entity_pos": entity_pos,
+            "pos_mask": pos_mask,
+            "global_nums": global_nums,
+            "global_mask": global_mask,
+            "action_kind": action_kind,
+            "action_src_idx": action_src,
+            "action_dst_idx": action_dst,
+            "action_nums": action_nums,
+            "action_num_mask": action_num_mask,
+            "action_valid": action_valid,
+            "floor": floor,
+            "bosses_cleared": bosses,
+            "ascension": ascension,
+            "text_ids": text_ids,
+            "text_valid": text_valid,
+            "text_owner": text_owners,
+            "has_unknown_text": has_unknown_text,
+        }
+
+
+def _to_batch(parts: dict[str, Any], *, config: Any, device: str,
+              pin_memory: bool) -> Any:
+    import torch
+
+    from stpd.p1.rl6_model import Rl6GpuBatch, validate_batch_host
+
+    tensors: dict[str, Any] = {}
+    for name in ("entity_kind", "entity_def", "entity_zone", "entity_flags",
+                 "entity_nums", "entity_num_mask", "scene_valid", "global_nums",
+                 "global_mask", "action_kind", "action_src_idx", "action_dst_idx",
+                 "action_nums", "action_num_mask", "action_valid", "entity_pos",
+                 "pos_mask", "floor", "bosses_cleared", "ascension", "text_ids",
+                 "text_valid", "text_owner"):
+        value = parts.get(name)
+        tensors[name] = None if value is None else torch.from_numpy(value)
+    batch_value = Rl6GpuBatch(**tensors)
+    validate_batch_host(batch_value, config)
+    if pin_memory and torch.cuda.is_available():
+        for name in tuple(tensors):
+            value = tensors[name]
+            if value is not None:
+                tensors[name] = value.pin_memory()
+        batch_value = Rl6GpuBatch(**tensors)
+    return batch_value if device == "cpu" else batch_value.to(device)
+
+
+def _reference_batch(rows: Any, *, bucket_spec: Any, device: str, config: Any,
+                     vocabulary: Any | None, verify_digests: bool,
+                     max_text_tokens: int, validate: bool,
+                     pin_memory: bool) -> Any:
+    from .batch import _wire_rows_to_gpu_batch_python
+
+    return _wire_rows_to_gpu_batch_python(
+        rows, bucket_spec, device, config=config, vocabulary=vocabulary,
+        verify_digests=verify_digests, max_text_tokens=max_text_tokens,
+        validate=validate, pin_memory=pin_memory)
+
+
+def _frames_of(rows: Any) -> list[Any] | None:
+    from .batch import ColumnarWirePage
+
+    if isinstance(rows, ColumnarWirePage):
+        return [rows.row(index) for index in range(rows.row_count)]
+    if isinstance(rows, (bytes, bytearray, memoryview)):
+        return [rows]
+    if isinstance(rows, Sequence) and not isinstance(
+            rows, (str, bytes, bytearray, memoryview)):
+        return list(rows)
+    return None
+
+
+def wire_bytes_to_gpu_batch(
+        rows: Any, bucket_spec: Any = None, device: str = "cpu", *,
+        config: Any = None, vocabulary: Any | None = None,
+        verify_digests: bool = True, max_text_tokens: int = 512,
+        validate: bool = False, pin_memory: bool = False) -> Any | None:
+    """Fast path entry point used by :func:`wire_rows_to_gpu_batch`.
+
+    Returns ``None`` when the input shape is not handled natively.  On a native
+    rejection the exact reference error is raised; on a rare unsupported row the
+    whole batch is transparently re-decoded by the reference implementation.
+    """
+    frames = _frames_of(rows)
+    if frames is None:
+        return None
+    if bucket_spec is None:
+        from stpd.p1.rl6_forward import BucketSpec
+
+        bucket_spec = BucketSpec.common()
+    if config is None:
+        from stpd.p1.rl6_model import Rl6ModelConfig
+
+        config = Rl6ModelConfig()
+    try:
+        parts = decode_frames_to_numpy(
+            frames, bucket_spec=bucket_spec, config=config,
+            vocabulary=vocabulary, verify_digests=verify_digests,
+            max_text_tokens=max_text_tokens)
+    except BufferError:
+        # A non-contiguous/unsupported buffer view is still valid input for the
+        # reference decoder; let it materialise the bytes instead.
+        return None
+    except _FastDecodeError as error:
+        # Delegate to the reference decoder so the public WireError/BridgeError
+        # code and message are byte-for-byte the ones callers already handle.
+        # A successful reference decode means the native decoder has a bug: fail
+        # closed instead of returning a possibly different batch.
+        _reference_batch(
+            rows, bucket_spec=bucket_spec, device=device, config=config,
+            vocabulary=vocabulary, verify_digests=verify_digests,
+            max_text_tokens=max_text_tokens, validate=validate,
+            pin_memory=pin_memory)
+        from .batch import BridgeError
+
+        raise BridgeError(
+            "bridge_fast_decode",
+            f"native decoder rejected row {error.row} ({error.detail}) "
+            "but the Python reference accepted it") from None
+    if parts is None:
+        return None
+    if parts == _ERROR_FALLBACK:
+        return _reference_batch(
+            rows, bucket_spec=bucket_spec, device=device, config=config,
+            vocabulary=vocabulary, verify_digests=verify_digests,
+            max_text_tokens=max_text_tokens, validate=validate,
+            pin_memory=pin_memory)
+    batch_value = _to_batch(parts, config=config, device=device,
+                            pin_memory=pin_memory)
+    if validate:
+        batch_value.validate(config)
+    return batch_value
+
+
+__all__ = [
+    "FastBridgeUnavailable",
+    "decode_frames_to_numpy",
+    "fast_bridge_available",
+    "fast_bridge_error",
+    "fast_bridge_library_path",
+    "fast_bridge_source_sha256",
+    "wire_bytes_to_gpu_batch",
+]
