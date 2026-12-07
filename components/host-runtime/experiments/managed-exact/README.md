@@ -50,14 +50,30 @@ dotnet test components/direct-host/ -c Release --nologo
 
 The direct path is opt-in at runtime (`STS2_HEADLESS_DIRECT=1` plus
 `STS2_HEADLESS_DIRECT_SOCKET`). `<socket>.control` handles in-process
-`load_save`/`reset`; shadow parity samples the first and every 64th frame against
-a fresh legacy JSON capture and fails closed. `STS2_HEADLESS_DIRECT_SELFTEST`
-exercises the real game without a host socket and reports core ms, µs/row,
-bytes/row and allocated bytes/row. The initial stack’s recorded local exact v0.111.0 measurement is
-2.6 ms p50 core, 1.68 ms capture, 42 µs encode and 0 B/row wire allocation;
-P95 included cold native card-reward rendering transitions. No new prepared
-artifact SHA/MVID, Windows admission, cross-host qualification or Human evidence
-is claimed for this stack.
+`load_save`/`reset`. A load now validates and deserializes the save before it
+touches the live run, so a genuinely invalid save leaves the current session
+intact; a post-parse setup failure tears down the half-loaded state and starts a
+clean run instead of exposing a `decision unknown` simulator. The catalog covers
+the base patch's full direct decision surface, including `deck_card_select`,
+`deck_upgrade_select`, `bundle_select`, `crystal_sphere`, `abandon_confirm`,
+native hand/pile selectors, shop, treasure, relic, reward and rest controls.
+
+Shadow parity samples the first and every 64th frame against a fresh legacy JSON
+capture and fails closed. `STS2_HEADLESS_DIRECT_SELFTEST` exercises the real game
+without a host socket and reports core ms, µs/row, bytes/row and allocated
+bytes/row. `RL6_DIRECT_PROFILE=1` (or `STS2_HEADLESS_DIRECT_PROFILE=1`) adds a
+per-verb CPU/allocation breakdown: `count`, `total_cpu_ms`, `capture_ms`,
+`preview_ms`, `markov_ms`, `encode_ms`, `commit_ms`, `settle_ms` and `alloc_kb`
+for each action verb (`combat.play_card`, `combat.end_turn`, `map.move`,
+`reward`, `event`, `select`, `shop`, `rest`, `load_save`, `terminal`). It is
+emitted as one `[direct-profile]` JSON line on stderr when the session closes and
+as the structured `profile` object in `direct_exit`; it never changes an action,
+operand, receipt or Commit rule. The current local exact v0.111.0 Apple Silicon
+Release extended-probe arm measured 4.59 core·ms mean over 122 delivered
+requests with shadow parity and profiling enabled, with zero drift. `map.move`
+still includes cold native room/encounter entry and `terminal` includes native
+run finalization. No new prepared artifact SHA/MVID, Windows admission,
+cross-host qualification or Human evidence is claimed for this stack.
 
 The Linux x64 baseline executes the exact x86_64 `sts2.dll` shipped in the
 macOS `v0.111.0/41cef1ea` package. It has its own DLL hash, runtime assembly hash,

@@ -23,7 +23,7 @@
     "base_source_patch": "patches/sts2-cli-d11aa88-v01110.patch",
     "base_source_patch_sha256": "67afbf315a823d9626e2eb7c271b1c9b24006a06c0bfc588921ee214739ecf02",
     "stack_patch": "patches/sts2-cli-rl6-direct-host-v1.patch",
-    "stack_patch_sha256": "b36c3b64d3a9d4924a367045a54c3298c52e3866450eb9bcea5ea90c8ff1c7b9",
+    "stack_patch_sha256": "e8610800c6caeaf94bf0bc9dec4b3c8eb37f420dccedab8ebdcebfb3dd87bdea",
     "apply_order": ["base", "stack"],
     "base_git_revision": "d11aa883b582dd68bd39b331f3370746b30d447e",
     "wire_contract": "stpd/p1-v3-wire-1",
@@ -57,21 +57,24 @@
       "hidden_state_exports": "none (no move_id, draw order, shuffle seed, RNG state, private relic totals)"
     },
     "measured": {
-      "scope": "local exact v0.111.0 sts2.dll, Apple Silicon, Release, shadow parity enabled, 29 measured requests",
-      "stack_patch_sha256": "2eb3d4d4bb1651c249cdf48abdf1f200926bb64fe99a496246cf777bf8ee6537",
-      "seed": "TESTSHADOW1",
-      "core_ms_p50": 2.53,
-      "core_ms_p95": 55.7,
-      "capture_us_p50": 1608,
-      "capture_us_p95": 9800,
-      "encode_us_p50": 41.8,
-      "step_us_p50": 288,
-      "wire_bytes": 2400,
-      "bytes_per_row": 89,
-      "allocated_bytes_per_row": 0,
-      "shadow_samples": 1,
-      "shadow_compared": 1,
-      "note": "P95 includes cold native reward/card-reward rendering transitions. This initial self-test used a P50 wall-time gate."
+      "scope": "local exact v0.111.0 sts2.dll, Apple Silicon, Release, shadow parity enabled, extended DHR1 probe arm 1 with RL6_DIRECT_PROFILE=1 (one terminal episode, 122 delivered requests)",
+      "stack_patch_sha256": "e8610800c6caeaf94bf0bc9dec4b3c8eb37f420dccedab8ebdcebfb3dd87bdea",
+      "seed": "RL6ENG05",
+      "steps": 122,
+      "core_ms_mean": 4.591,
+      "alloc_kb": 85935,
+      "shadow_samples": 2,
+      "shadow_compared": 2,
+      "verb_means_ms": {
+        "combat.play_card": 2.977,
+        "combat.end_turn": 3.843,
+        "map.move": 16.579,
+        "reward": 5.709,
+        "event": 2.076,
+        "select": 2.417,
+        "terminal": 52.892
+      },
+      "note": "Local profile only: no Linux admission, qualified artifact, or training-speed claim. map.move includes cold room/encounter entry; terminal includes native run finalization. The extended route also completed the load_save arm (accepted:1, 200 steps) and deck_card_select arms with zero shadow drift."
     },
     "verification": {
       "series_script": "components/host-runtime/experiments/managed-exact/verify-direct-host-series.mjs",

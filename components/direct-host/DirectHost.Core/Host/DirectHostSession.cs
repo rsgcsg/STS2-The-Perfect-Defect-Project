@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using DirectHost.Core.P1v3;
 
 namespace DirectHost.Core.Host;
@@ -70,11 +71,13 @@ public sealed class DirectHostSession : IDisposable
     private readonly DirectBinaryTransport _transport;
     private readonly P1v3WireWriter _writer;
     private readonly DefVocab _vocab;
+    private readonly DirectHostProfile? _profile;
     private bool _faulted;
     private bool _disposed;
 
     public DirectHostSession(INativeGameBridge bridge, DirectBinaryTransport transport,
-        P1v3WireWriter writer, DefVocab vocab, int intentCapacity = 4)
+        P1v3WireWriter writer, DefVocab vocab, int intentCapacity = 4,
+        DirectHostProfile? profile = null)
     {
         _bridge = bridge ?? throw new ArgumentNullException(nameof(bridge));
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
@@ -91,10 +94,12 @@ public sealed class DirectHostSession : IDisposable
                 nameof(vocab));
         }
         IntentHistory = new RenderIntentRing(intentCapacity);
+        _profile = profile;
     }
 
     public ReceiptAccounting Accounting { get; } = new();
     public RenderIntentRing IntentHistory { get; }
+    public DirectHostProfile? Profile => _profile;
     public ulong VocabVersion => _vocab.VersionToken;
     public int LoadMapSaveCount { get; private set; }
     public bool Faulted => _faulted;
@@ -107,123 +112,160 @@ public sealed class DirectHostSession : IDisposable
             throw new DirectHostSessionException("session_faulted",
                 "a previous request isolated an environment crash");
         }
-        var snapshotId = _bridge.SnapshotId;
-        var controlToken = _bridge.ControlToken;
-        using var builder = new P1v3FrameBuilder
-        {
-            VocabVersion = _vocab.VersionToken,
-            SnapshotId = snapshotId,
-            ControlToken = controlToken,
-        };
-        var frame = _bridge.BuildFrame(builder, _vocab);
-        if (frame.VocabVersion != _vocab.VersionToken)
-        {
-            throw new DirectHostSessionException("vocab_token",
-                $"frame vocabulary token {frame.VocabVersion} != " +
-                $"frozen token {_vocab.VersionToken}");
-        }
-        if (frame.Actions.Length == 0)
-        {
-            // A terminal run has no decision catalog.  It is a successful final
-            // state, not an empty catalog: the killing/finishing action already
-            // carried its terminal CommitAck on the previous Step.
-            if (_bridge is INativeTerminalSource { IsTerminal: true })
-            {
-                return new DirectStepOutcome(DirectReceiptStatus.Delivered, 0, 0, false,
-                    "terminal", Terminal: true);
-            }
-            throw new DirectHostSessionException("empty_catalog",
-                "a decision frame needs at least one action");
-        }
-        var encoded = _writer.Encode(frame);
-        DirectReceipt receipt;
+        var profile = _profile;
+        var profileCpuStart = profile is null ? 0 : DirectHostProfile.ProcessCpuTicks();
+        var profileAllocStart = profile is null
+            ? 0 : GC.GetAllocatedBytesForCurrentThread();
+        var profileVerb = DirectProfileVerb.Other;
+        profile?.BeginStep();
         try
         {
-            receipt = _transport.Exchange(encoded.Bytes, snapshotId, controlToken);
-        }
-        catch (DirectHostEnvCrashException)
-        {
-            Accounting.Record(DirectReceiptStatus.EnvCrash);
-            _faulted = true;
-            throw;
-        }
-        catch (DirectBinaryProtocolException error)
-        {
-            Accounting.Record(DirectReceiptStatus.EnvCrash);
-            _faulted = true;
-            throw new DirectHostEnvCrashException(error.Message);
-        }
-        Accounting.Record(receipt.Status);
-        if (receipt.Status == DirectReceiptStatus.EnvCrash)
-        {
-            _faulted = true;
-            throw new DirectHostEnvCrashException(receipt.Detail);
-        }
-        if (receipt.Status == DirectReceiptStatus.Delivered)
-        {
-            if (receipt.ActionIndex >= frame.Actions.Length)
+            var snapshotId = _bridge.SnapshotId;
+            var controlToken = _bridge.ControlToken;
+            using var builder = new P1v3FrameBuilder
+            {
+                VocabVersion = _vocab.VersionToken,
+                SnapshotId = snapshotId,
+                ControlToken = controlToken,
+            };
+            var captureStarted = profile is null ? 0 : Stopwatch.GetTimestamp();
+            var frame = _bridge.BuildFrame(builder, _vocab);
+            if (profile is not null)
+                profile.Add(DirectProfilePhase.Capture,
+                    Stopwatch.GetTimestamp() - captureStarted);
+            if (frame.VocabVersion != _vocab.VersionToken)
+            {
+                throw new DirectHostSessionException("vocab_token",
+                    $"frame vocabulary token {frame.VocabVersion} != " +
+                    $"frozen token {_vocab.VersionToken}");
+            }
+            if (frame.Actions.Length == 0)
+            {
+                // A terminal run has no decision catalog.  It is a successful final
+                // state, not an empty catalog: the killing/finishing action already
+                // carried its terminal CommitAck on the previous Step.
+                if (_bridge is INativeTerminalSource { IsTerminal: true })
+                {
+                    profileVerb = DirectProfileVerb.Terminal;
+                    return new DirectStepOutcome(DirectReceiptStatus.Delivered, 0, 0, false,
+                        "terminal", Terminal: true);
+                }
+                throw new DirectHostSessionException("empty_catalog",
+                    "a decision frame needs at least one action");
+            }
+            var encodeStarted = profile is null ? 0 : Stopwatch.GetTimestamp();
+            var encoded = _writer.Encode(frame);
+            if (profile is not null)
+                profile.Add(DirectProfilePhase.Encode,
+                    Stopwatch.GetTimestamp() - encodeStarted);
+            DirectReceipt receipt;
+            try
+            {
+                receipt = _transport.Exchange(encoded.Bytes, snapshotId, controlToken);
+            }
+            catch (DirectHostEnvCrashException)
+            {
+                Accounting.Record(DirectReceiptStatus.EnvCrash);
+                _faulted = true;
+                throw;
+            }
+            catch (DirectBinaryProtocolException error)
+            {
+                Accounting.Record(DirectReceiptStatus.EnvCrash);
+                _faulted = true;
+                throw new DirectHostEnvCrashException(error.Message);
+            }
+            Accounting.Record(receipt.Status);
+            if (receipt.Status == DirectReceiptStatus.EnvCrash)
             {
                 _faulted = true;
-                throw new DirectHostSessionException("action_index",
-                    $"server returned action {receipt.ActionIndex} outside the catalog");
+                throw new DirectHostEnvCrashException(receipt.Detail);
             }
-            var binding = frame.LoweredAction(receipt.ActionIndex);
-            if (binding is null)
+            if (receipt.Status == DirectReceiptStatus.Delivered)
             {
-                _faulted = true;
-                throw new DirectHostSessionException("binding_missing",
-                    $"action {receipt.ActionIndex} has no native binding");
-            }
-            // The aggregator may have waited on the GPU.  The binding carries the
-            // exact state the frame was built against, so a changed snapshot or
-            // control token refuses the commit before the native call.
-            if (_bridge.SnapshotId != binding.ExpectedSnapshotId ||
-                _bridge.ControlToken != binding.ControlToken)
-            {
-                throw new DirectHostSessionException("stale_snapshot",
-                    $"native snapshot/token changed while awaiting action " +
-                    $"{receipt.ActionIndex}; commit refused");
-            }
-            var commit = _bridge.CommitAction(binding);
-            var terminal = commit.Delivered && commit.Facts.Terminal;
-            var ack = BuildCommitAck(receipt.ReceiptId, commit, frame, terminal,
-                controlToken);
-            SendCommitAck(ack, _bridge.SnapshotId, controlToken);
-            Accounting.RecordCommitAck();
-            if (!commit.Delivered)
-            {
-                throw new DirectHostSessionException("apply_refused",
-                    $"native bridge refused action {receipt.ActionIndex}: {commit.Detail}");
-            }
-            if (commit.SuccessorSnapshotId == 0 ||
-                commit.SuccessorSnapshotId == binding.ExpectedSnapshotId ||
-                _bridge.SnapshotId != commit.SuccessorSnapshotId)
-            {
-                _faulted = true;
-                throw new DirectHostSessionException("commit_successor",
-                    $"native commit for action {receipt.ActionIndex} has no verified " +
-                    $"successor (receipt {commit.SuccessorSnapshotId}, " +
-                    $"bridge {_bridge.SnapshotId})");
-            }
-            if (terminal)
-            {
-                // A killing/finishing action has no successor decision.  It is
-                // settled by its terminal CommitAck, not by asking for another
-                // frame that would expose an empty catalog.
+                if (receipt.ActionIndex >= frame.Actions.Length)
+                {
+                    _faulted = true;
+                    throw new DirectHostSessionException("action_index",
+                        $"server returned action {receipt.ActionIndex} outside the catalog");
+                }
+                var binding = frame.LoweredAction(receipt.ActionIndex);
+                if (binding is null)
+                {
+                    _faulted = true;
+                    throw new DirectHostSessionException("binding_missing",
+                        $"action {receipt.ActionIndex} has no native binding");
+                }
+                profileVerb = DirectHostProfile.VerbFor(binding.ActionKind,
+                    SceneFamilyOf(frame));
+                // The aggregator may have waited on the GPU.  The binding carries the
+                // exact state the frame was built against, so a changed snapshot or
+                // control token refuses the commit before the native call.
+                if (_bridge.SnapshotId != binding.ExpectedSnapshotId ||
+                    _bridge.ControlToken != binding.ControlToken)
+                {
+                    throw new DirectHostSessionException("stale_snapshot",
+                        $"native snapshot/token changed while awaiting action " +
+                        $"{receipt.ActionIndex}; commit refused");
+                }
+                var commitStarted = profile is null ? 0 : Stopwatch.GetTimestamp();
+                var commit = _bridge.CommitAction(binding);
+                if (profile is not null)
+                    profile.Add(DirectProfilePhase.Commit,
+                        Stopwatch.GetTimestamp() - commitStarted);
+                var terminal = commit.Delivered && commit.Facts.Terminal;
+                var ack = BuildCommitAck(receipt.ReceiptId, commit, frame, terminal,
+                    controlToken);
+                SendCommitAck(ack, _bridge.SnapshotId, controlToken);
+                Accounting.RecordCommitAck();
+                if (!commit.Delivered)
+                {
+                    throw new DirectHostSessionException("apply_refused",
+                        $"native bridge refused action {receipt.ActionIndex}: {commit.Detail}");
+                }
+                if (commit.SuccessorSnapshotId == 0 ||
+                    commit.SuccessorSnapshotId == binding.ExpectedSnapshotId ||
+                    _bridge.SnapshotId != commit.SuccessorSnapshotId)
+                {
+                    _faulted = true;
+                    throw new DirectHostSessionException("commit_successor",
+                        $"native commit for action {receipt.ActionIndex} has no verified " +
+                        $"successor (receipt {commit.SuccessorSnapshotId}, " +
+                        $"bridge {_bridge.SnapshotId})");
+                }
+                if (terminal)
+                {
+                    // A killing/finishing action has no successor decision.  It is
+                    // settled by its terminal CommitAck, not by asking for another
+                    // frame that would expose an empty catalog.
+                    Accounting.RecordDelivered();
+                    RecordRenderedIntents(snapshotId);
+                    profileVerb = DirectProfileVerb.Terminal;
+                    return new DirectStepOutcome(receipt.Status, receipt.ActionIndex,
+                        receipt.ReceiptId, receipt.IsRetryable, receipt.Detail,
+                        Terminal: true);
+                }
+                // Only a confirmed native commit with a verified successor settles
+                // a delivered request.
                 Accounting.RecordDelivered();
-                RecordRenderedIntents(snapshotId);
-                return new DirectStepOutcome(receipt.Status, receipt.ActionIndex,
-                    receipt.ReceiptId, receipt.IsRetryable, receipt.Detail,
-                    Terminal: true);
             }
-            // Only a confirmed native commit with a verified successor settles
-            // a delivered request.
-            Accounting.RecordDelivered();
+            RecordRenderedIntents(snapshotId);
+            return new DirectStepOutcome(receipt.Status, receipt.ActionIndex, receipt.ReceiptId,
+                receipt.IsRetryable, receipt.Detail);
         }
-        RecordRenderedIntents(snapshotId);
-        return new DirectStepOutcome(receipt.Status, receipt.ActionIndex, receipt.ReceiptId,
-            receipt.IsRetryable, receipt.Detail);
+        finally
+        {
+            if (profile is not null)
+            {
+                profile.EndStep(profileVerb,
+                    DirectHostProfile.ProcessCpuTicks() - profileCpuStart,
+                    GC.GetAllocatedBytesForCurrentThread() - profileAllocStart);
+            }
+        }
     }
+
+    private static SceneFamily SceneFamilyOf(P1v3Frame frame) =>
+        frame.Scene.Length == 0 ? SceneFamily.Other : frame.Scene[0].Family;
 
     private DirectCommitAck BuildCommitAck(ulong receiptId, in CommitResult commit,
         P1v3Frame frame, bool terminal, ulong controlToken)
@@ -284,21 +326,40 @@ public sealed class DirectHostSession : IDisposable
 
     public void LoadMapSave(ReadOnlySpan<byte> save)
     {
-        ThrowIfDisposed();
-        if (_faulted)
+        var profile = _profile;
+        var profileCpuStart = profile is null ? 0 : DirectHostProfile.ProcessCpuTicks();
+        var profileAllocStart = profile is null
+            ? 0 : GC.GetAllocatedBytesForCurrentThread();
+        try
         {
-            throw new DirectHostSessionException("session_faulted",
-                "a previous request isolated an environment crash");
+            ThrowIfDisposed();
+            if (_faulted)
+            {
+                throw new DirectHostSessionException("session_faulted",
+                    "a previous request isolated an environment crash");
+            }
+            if (save.Length == 0)
+            {
+                throw new DirectHostSessionException("save_empty", "map save is empty");
+            }
+            if (!_bridge.LoadMapSave(save))
+            {
+                var detail = (_bridge as INativeLoadSaveDiagnostics)?.LastLoadSaveError;
+                throw new DirectHostSessionException("save_refused",
+                    string.IsNullOrWhiteSpace(detail)
+                        ? "native bridge refused the save" : detail);
+            }
+            LoadMapSaveCount++;
         }
-        if (save.Length == 0)
+        finally
         {
-            throw new DirectHostSessionException("save_empty", "map save is empty");
+            if (profile is not null)
+            {
+                profile.RecordLoadSave(
+                    DirectHostProfile.ProcessCpuTicks() - profileCpuStart,
+                    GC.GetAllocatedBytesForCurrentThread() - profileAllocStart);
+            }
         }
-        if (!_bridge.LoadMapSave(save))
-        {
-            throw new DirectHostSessionException("save_refused", "native bridge refused the save");
-        }
-        LoadMapSaveCount++;
     }
 
     private void ThrowIfDisposed()
@@ -316,8 +377,12 @@ public sealed class DirectHostSession : IDisposable
             return;
         }
         _disposed = true;
-        _transport.Dispose();
-        _writer.Dispose();
+        try { _profile?.WriteJson(Console.Error); }
+        finally
+        {
+            _transport.Dispose();
+            _writer.Dispose();
+        }
     }
 }
 

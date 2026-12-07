@@ -205,8 +205,40 @@ public sealed class P1ActionLowering
                     OperandRole.Card, Array.Empty<int>(), entry.Previews);
                 return;
             case "upgrade.finish":
-                Emit(builder, entry, "upgrade.finish", -1, OperandRole.Subject,
+            case "upgrade.confirm":
+                Emit(builder, entry, entry.Kind, -1, OperandRole.Subject,
                     Array.Empty<int>(), Array.Empty<NativePreview>());
+                return;
+            case "select.deselect":
+            case "deck.select_card":
+            case "deck.deselect_card":
+                Emit(builder, entry, entry.Kind, entry.SubjectDraft, OperandRole.Card,
+                    Array.Empty<int>(), entry.Previews);
+                return;
+            case "deck.preview":
+            case "deck.confirm":
+            case "deck.cancel":
+            case "deck.cancel_preview":
+            case "deck.toggle_view":
+            case "upgrade.deselect":
+            case "upgrade.cancel":
+            case "upgrade.cancel_preview":
+            case "upgrade.toggle_view":
+                Emit(builder, entry, entry.Kind, -1, OperandRole.Subject,
+                    Array.Empty<int>(), entry.Previews);
+                return;
+            case "bundle.select":
+            case "bundle.preview":
+            case "bundle.confirm":
+            case "bundle.cancel_preview":
+                Emit(builder, entry, entry.Kind, entry.SubjectDraft, OperandRole.Offer,
+                    Array.Empty<int>(), entry.Previews);
+                return;
+            case "crystal_sphere.click":
+            case "run.abandon":
+            case "run.abandon_cancel":
+                Emit(builder, entry, entry.Kind, entry.SubjectDraft, OperandRole.Ref,
+                    Array.Empty<int>(), entry.Previews);
                 return;
             case "map.move":
             case "map.choose":

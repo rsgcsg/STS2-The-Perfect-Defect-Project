@@ -240,6 +240,103 @@ public sealed class P1ActionLoweringTests
     }
 
     [Fact]
+    public void DeckBundleSphereAndAbandonSurfacesKeepTheirExactOperands()
+    {
+        var builder = new P1v3FrameBuilder
+        {
+            VocabVersion = Vocab.VersionToken,
+            SnapshotId = 0x1111_2222_3333_4444UL,
+            ControlToken = 0x5555_6666_7777_8888UL,
+        };
+        using (builder)
+        {
+            var card = builder.AddEntity(EntityKind.Card, 1, "card");
+            var otherCard = builder.AddEntity(EntityKind.Card, 2, "card2");
+            var bundle = builder.AddEntity(EntityKind.Other, 3, "bundle");
+            var cell = builder.AddEntity(EntityKind.Other, 4, "cell");
+            var control = builder.AddEntity(EntityKind.Other, 5, "control");
+            var catalog = new NativeCatalog
+            {
+                Entries = new[]
+                {
+                    new NativeCatalogEntry
+                    {
+                        Kind = "deck.select_card", Label = "Select deck card",
+                        SubjectDraft = card, NativeOpcode = NativeActionOpcode.SelectPick,
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "deck.deselect_card", Label = "Deselect deck card",
+                        SubjectDraft = otherCard,
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "deck.confirm", Label = "Confirm deck selection",
+                        NativeOpcode = NativeActionOpcode.SelectConfirm,
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "upgrade.confirm", Label = "Confirm upgrade",
+                        NativeOpcode = NativeActionOpcode.SelectConfirm,
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "bundle.select", Label = "Select bundle",
+                        SubjectDraft = bundle,
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "bundle.preview", Label = "Preview bundle",
+                        SubjectDraft = bundle,
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "crystal_sphere.click", Label = "Small (1,2)",
+                        SubjectDraft = cell,
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "run.abandon", Label = "Confirm abandon",
+                        SubjectDraft = control,
+                    },
+                    new NativeCatalogEntry
+                    {
+                        Kind = "run.abandon_cancel", Label = "Cancel abandon",
+                        SubjectDraft = control,
+                    },
+                },
+            };
+            var binding = new ActionBinding(0x1111_2222_3333_4444UL,
+                0x5555_6666_7777_8888UL);
+            new P1ActionLowering(Vocab).Lower(builder, catalog, binding, binding);
+            var frame = builder.Build();
+            Assert.Equal(new[]
+            {
+                "deck.select_card", "deck.deselect_card", "deck.confirm",
+                "upgrade.confirm", "bundle.select", "bundle.preview",
+                "crystal_sphere.click", "run.abandon", "run.abandon_cancel",
+            }, frame.LoweredActions.Select(action => action.ActionKind).ToArray());
+            Assert.Equal(new ushort[] { 1, 1, 0, 0, 1, 1, 1, 1, 1 },
+                frame.Actions.ToArray().Select(action => action.OperandCount).ToArray());
+            Assert.Equal(OperandRole.Card, frame.Operands[0].Role);
+            Assert.Equal(OperandRole.Card, frame.Operands[1].Role);
+            Assert.Equal(OperandRole.Offer, frame.Operands[2].Role);
+            Assert.Equal(OperandRole.Offer, frame.Operands[3].Role);
+            Assert.Equal(OperandRole.Ref, frame.Operands[4].Role);
+            Assert.Equal(OperandRole.Ref, frame.Operands[5].Role);
+            Assert.Equal(OperandRole.Ref, frame.Operands[6].Role);
+            Assert.Equal(NativeActionOpcode.SelectPick,
+                frame.LoweredActions[0].NativeOp.Opcode);
+            Assert.Equal(NativeActionOpcode.SelectConfirm,
+                frame.LoweredActions[2].NativeOp.Opcode);
+            Assert.Equal(NativeActionOpcode.SelectConfirm,
+                frame.LoweredActions[3].NativeOp.Opcode);
+            Assert.All(frame.LoweredActions,
+                action => Assert.Equal(0, action.NativeOp.SplitOrdinal));
+        }
+    }
+
+    [Fact]
     public void UnknownActionKindKeepsTextFallbackAndMappedFalse()
     {
         var frame = ParityFixtures.CreateFrame("unknown", out var builder);

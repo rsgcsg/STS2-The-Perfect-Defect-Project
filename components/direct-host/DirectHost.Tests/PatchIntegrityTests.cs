@@ -179,6 +179,87 @@ public sealed class PatchIntegrityTests
     }
 
     [Fact]
+    public void StackClosesTheDeckBundleSphereAndAbandonDecisionSurfaces()
+    {
+        var (_, stackPath, _) = Manifest();
+        var additions = string.Join("\n", File.ReadAllText(stackPath).Split('\n')
+            .Where(line => line.StartsWith('+') && !line.StartsWith("+++"))
+            .Select(line => line[1..]));
+        foreach (var required in new[]
+                 {
+                     "case \"deck_card_select\":",
+                     "BuildDeckCardSelectCatalog",
+                     "deck.select_card",
+                     "deck.deselect_card",
+                     "deck.preview",
+                     "deck.confirm",
+                     "case \"bundle_select\":",
+                     "BuildBundleCatalog",
+                     "bundle.select",
+                     "bundle.preview",
+                     "case \"crystal_sphere\":",
+                     "BuildCrystalSphereCatalog",
+                     "crystal_sphere.click",
+                     "case \"abandon_confirm\":",
+                     "BuildAbandonCatalog",
+                     "run.abandon",
+                     "confirm_upgrade_selection",
+                     "upgrade.confirm",
+                     "is_selectable",
+                     "is_deselectable",
+                 })
+        {
+            Assert.Contains(required, additions, StringComparison.Ordinal);
+        }
+        // The direct deck-card catalog must not depend on the legacy JSON
+        // before/after preview payload, and the preview cache key must gate the
+        // visible HP read rather than reading raw hidden target HP.
+        Assert.DoesNotContain("AfterUpgrade", additions);
+        Assert.Contains("visible.CurrentHp.ToString()", additions);
+        Assert.DoesNotContain("target.CurrentHp.ToString()", additions);
+        Assert.Contains("owner?.Relics", additions);
+        Assert.Contains("owner?.PlayerCombatState?.Energy", additions);
+        // The intent memo key has the same visibility gate: hidden enemy HP is
+        // never read into a cache key.
+        Assert.Contains("visibleHp ? (ulong)creature.CurrentHp : 0", additions);
+    }
+
+    [Fact]
+    public void StackKeepsLoadSaveAtomicAndProfilesEveryVerb()
+    {
+        var (_, stackPath, _) = Manifest();
+        var additions = string.Join("\n", File.ReadAllText(stackPath).Split('\n')
+            .Where(line => line.StartsWith('+') && !line.StartsWith("+++"))
+            .Select(line => line[1..]));
+        foreach (var required in new[]
+                 {
+                     "PrepareSave(",
+                     "ApplyPreparedSave",
+                     "if (!PrepareSave(",
+                     "native session is not quiescent",
+                     "loaded save settled on an unknown decision surface",
+                     "LoadSaveThroughSession",
+                     "LastLoadSaveError",
+                     "INativeLoadSaveDiagnostics",
+                     "NativeDirectMode.ResetSettle()",
+                     "LastMarkovTicks",
+                     "LastPreviewTicks",
+                     "LastSettleTicks",
+                     "DirectProfilePhase.Capture",
+                     "DirectHostProfile.VerbFor",
+                     "RL6_DIRECT_PROFILE",
+                     "[direct-profile]",
+                 })
+        {
+            Assert.Contains(required, additions, StringComparison.Ordinal);
+        }
+        // The stack must not call the bridge save hook directly from the control
+        // loop; the session owns the profile and the refusal detail.
+        Assert.DoesNotContain("bridge.LoadMapSave(System.Text.Encoding.UTF8", additions);
+        Assert.Contains("public string LastLoadSaveError", additions);
+    }
+
+    [Fact]
     public void SpecUsesTheCurrentCommitActionAndFrozenVocabContract()
     {
         var spec = File.ReadAllText(Path.Combine(RepoRoot(), "components", "direct-host",

@@ -9,7 +9,7 @@ namespace DirectHost.Tests;
 public sealed class DirectHostSessionTests
 {
     private sealed class TestBridge : INativeGameBridge, INativeIntentSource,
-        INativeTerminalSource
+        INativeTerminalSource, INativeLoadSaveDiagnostics
     {
         private readonly string _scenario;
         private readonly IReadOnlyList<NativeRenderedIntent> _intents;
@@ -29,6 +29,8 @@ public sealed class DirectHostSessionTests
         public int LoadCount { get; private set; }
         public int ResetCount { get; private set; }
         public bool RefuseCommit { get; set; }
+        public bool RefuseSave { get; set; }
+        public string LastLoadSaveError { get; private set; } = string.Empty;
         public bool TamperVocabVersion { get; set; }
         public bool IsTerminal { get; set; }
         public bool EmptyTerminalFrame { get; set; }
@@ -88,6 +90,12 @@ public sealed class DirectHostSessionTests
         {
             LoadCount++;
             LastSave = save.ToArray();
+            if (RefuseSave)
+            {
+                LastLoadSaveError = "invalid save: schema_version is not a valid integer";
+                return false;
+            }
+            LastLoadSaveError = string.Empty;
             SnapshotId++;
             return true;
         }
@@ -274,6 +282,31 @@ public sealed class DirectHostSessionTests
         Assert.Equal(1, server.Connections);
         Assert.Equal(2, server.Requests);
         Assert.True(server.Snapshots()[1] > server.Snapshots()[0]);
+    }
+
+    [Fact]
+    public void RefusedLoadSaveCarriesNativeDetailAndKeepsSessionUsable()
+    {
+        var path = SocketPath();
+        using var server = new UnixTestServer(path, 2,
+            (_, _) => Receipt(DirectReceiptStatus.Delivered, 0));
+        var bridge = new TestBridge("combat") { RefuseSave = true };
+        using var transport = new DirectBinaryTransport(path);
+        using var writer = new P1v3WireWriter();
+        using var session = new DirectHostSession(bridge, transport, writer,
+            DefVocab.Standard());
+        session.Step();
+        var snapshot = bridge.SnapshotId;
+        var error = Assert.Throws<DirectHostSessionException>(() =>
+            session.LoadMapSave(new byte[] { 1, 2, 3 }));
+        Assert.Contains("invalid save", error.Message, StringComparison.Ordinal);
+        Assert.Equal(0, session.LoadMapSaveCount);
+        Assert.False(session.Faulted);
+        // The refused save did not rotate the snapshot or fault the session.
+        Assert.Equal(snapshot, bridge.SnapshotId);
+        var outcome = session.Step();
+        Assert.Equal(DirectReceiptStatus.Delivered, outcome.Status);
+        Assert.Equal(2, server.Requests);
     }
 
     [Fact]

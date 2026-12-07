@@ -18,13 +18,14 @@ public readonly record struct NativeSpeedSample(
     long AllocatedBytes,
     int Rows,
     bool ShadowCompared,
-    bool Committed)
+    bool Committed,
+    string Verb = "other")
 {
     public static NativeSpeedSample Create(long captureTicks, long markovTicks,
         long encodeTicks, long stepTicks, long wireBytes, long allocatedBytes, int rows,
-        bool shadowCompared, bool committed) =>
+        bool shadowCompared, bool committed, string verb = "other") =>
         new(captureTicks, markovTicks, encodeTicks, stepTicks, wireBytes, allocatedBytes,
-            rows, shadowCompared, committed);
+            rows, shadowCompared, committed, verb);
 }
 
 public sealed class NativeSpeedGateException : DirectHostSessionException
@@ -87,6 +88,32 @@ public sealed class NativeSpeedBudget
     }
 
     public void Clear() => _samples.Clear();
+
+    /// <summary>
+    /// Per-action-verb aggregate used by the opt-in profile.  It groups the
+    /// same raw samples as <see cref="Report"/> (no percentile substitution and
+    /// no dropped cold native transitions).
+    /// </summary>
+    public IReadOnlyList<NativeVerbSpeedReport> VerbReport()
+    {
+        var groups = new List<NativeVerbSpeedReport>();
+        foreach (var group in _samples.GroupBy(value => value.Verb ?? "other",
+                     StringComparer.Ordinal).OrderBy(group => group.Key, StringComparer.Ordinal))
+        {
+            var items = group.ToArray();
+            groups.Add(new NativeVerbSpeedReport(
+                group.Key,
+                items.Length,
+                items.Average(value => TicksToMicroseconds(value.CaptureTicks +
+                    value.MarkovTicks + value.EncodeTicks + value.StepTicks)) / 1000.0,
+                items.Sum(value => value.WireBytes),
+                items.Sum(value => value.AllocatedBytes),
+                items.Sum(value => (long)value.Rows),
+                items.Count(value => value.Committed),
+                items.Count(value => value.ShadowCompared)));
+        }
+        return groups;
+    }
 
     public NativeSpeedReport Report()
     {
@@ -186,6 +213,16 @@ public sealed class NativeSpeedBudget
         return value;
     }
 }
+
+public readonly record struct NativeVerbSpeedReport(
+    string Verb,
+    int Count,
+    double MeanCoreMilliseconds,
+    long WireBytes,
+    long AllocatedBytes,
+    long Rows,
+    int Committed,
+    int ShadowCompared);
 
 public readonly record struct NativeSpeedReport(
     int Samples,

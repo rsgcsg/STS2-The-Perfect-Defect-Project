@@ -59,6 +59,16 @@ public interface INativeTerminalSource
     bool IsTerminal { get; }
 }
 
+/// <summary>
+/// Optional bridge extension carrying the native refusal detail for a rejected
+/// in-process save.  The detail is diagnostic only; it never changes the
+/// session's fail-closed receipt semantics.
+/// </summary>
+public interface INativeLoadSaveDiagnostics
+{
+    string LastLoadSaveError { get; }
+}
+
 public readonly record struct NativeIntentRecord(
     ulong SnapshotId,
     IntentKind Kind,
