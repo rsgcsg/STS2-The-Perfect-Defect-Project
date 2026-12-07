@@ -772,6 +772,8 @@ def rl6_inference() -> int:
             "--report", str(RUN / "rl6-inference-report.json")]
     if not rl6_int("FC_RL6_USE_CUDA_GRAPH", 1):
         argv.append("--no-cuda-graph")
+    if os.environ.get("FC_RL6_SAMPLE_METRICS") == "1":
+        argv.append("--sample-metrics")
     weights = os.environ.get("FC_RL6_WEIGHTS")
     if weights:
         argv += ["--weights", weights]
@@ -837,6 +839,8 @@ def _rl6_rank0_summary(path: Path) -> dict[str, Any] | None:
 
 def rl6_learner() -> int:
     """GPU 1+2: torchrun --nproc_per_node=2 -m stpd.rl.rl6_runner."""
+    from rl6_launch import learner_execution_flags
+
     torchrun_path = Path(sys.executable).with_name("torchrun")
     torchrun = str(torchrun_path) if torchrun_path.exists() else "torchrun"
     mode = os.environ.get("FC_RL6_MODE", "ppo")
@@ -859,6 +863,9 @@ def rl6_learner() -> int:
             "--keep-recent", str(rl6_int("FC_RL6_KEEP_RECENT", 5)),
             "--seed", str(rl6_int("FC_RL6_SEED", 1)),
             "--output", str(RUN / "learner-summary.json")]
+    argv += learner_execution_flags(config, mode)
+    if os.environ.get("FC_RL6_SAMPLE_METRICS") == "1":
+        argv += ["--step-metrics-dir", str(RUN)]
     steps = rl6_int("FC_RL6_STEPS", 0)
     if steps:
         argv += ["--steps", str(steps)]

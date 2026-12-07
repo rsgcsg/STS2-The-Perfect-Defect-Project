@@ -258,6 +258,28 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
     return command
 
 
+def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
+    """Execution options shared by the launch plan and the Slurm role."""
+    command: list[str] = []
+    if mode == "ppo":
+        command.append(LEARNER_FLAGS["live"])
+    grad_accum = int(rl6.get("grad_accum_steps", 1))
+    if grad_accum > 1:
+        command += [LEARNER_FLAGS["grad_accum_steps"], str(grad_accum)]
+    ppo_epochs = int(rl6.get("ppo_epochs", 1))
+    if ppo_epochs > 1:
+        command += [LEARNER_FLAGS["ppo_epochs"], str(ppo_epochs)]
+    prefetch = int(rl6.get("prefetch_workers", 2))
+    command += [LEARNER_FLAGS["prefetch_workers"], str(prefetch)]
+    if bool(rl6.get("pin_memory", True)):
+        command.append(LEARNER_FLAGS["pin_memory"])
+    if bool(rl6.get("freeze_text_encoder", True)):
+        command.append(LEARNER_FLAGS["freeze_text_encoder"])
+    if bool(rl6.get("compile_model", False)):
+        command.append(LEARNER_FLAGS["compile_model"])
+    return command
+
+
 def _learner_command(*, torchrun: str, rl6: dict[str, Any], arch: str, mode: str,
                      paths: dict[str, Any], teacher_json: Path | None,
                      run: Path) -> list[str]:
@@ -279,22 +301,7 @@ def _learner_command(*, torchrun: str, rl6: dict[str, Any], arch: str, mode: str
                LEARNER_FLAGS["keep_recent"], str(int(rl6.get("keep_recent", 5))),
                LEARNER_FLAGS["seed"], str(int(rl6.get("seed", 1))),
                LEARNER_FLAGS["output"], str(run / "learner-summary.json")]
-    if mode == "ppo":
-        command.append(LEARNER_FLAGS["live"])
-    grad_accum = int(rl6.get("grad_accum_steps", 1))
-    if grad_accum > 1:
-        command += [LEARNER_FLAGS["grad_accum_steps"], str(grad_accum)]
-    ppo_epochs = int(rl6.get("ppo_epochs", 1))
-    if ppo_epochs > 1:
-        command += [LEARNER_FLAGS["ppo_epochs"], str(ppo_epochs)]
-    prefetch = int(rl6.get("prefetch_workers", 2))
-    command += [LEARNER_FLAGS["prefetch_workers"], str(prefetch)]
-    if bool(rl6.get("pin_memory", True)):
-        command.append(LEARNER_FLAGS["pin_memory"])
-    if bool(rl6.get("freeze_text_encoder", True)):
-        command.append(LEARNER_FLAGS["freeze_text_encoder"])
-    if bool(rl6.get("compile_model", False)):
-        command.append(LEARNER_FLAGS["compile_model"])
+    command += learner_execution_flags(rl6, mode)
     if paths.get("steps"):
         command += [LEARNER_FLAGS["steps"], str(paths["steps"])]
     if paths.get("wall_seconds"):

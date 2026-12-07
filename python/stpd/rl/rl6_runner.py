@@ -2282,7 +2282,8 @@ class Rl6LiveTrainer:
                  poll_seconds: float = 0.05,
                  publish_every: int | None = None, seed: int = 1,
                  source: Rl6LiveShardSource | None = None,
-                 progress: Callable[[dict[str, Any]], None] | None = None
+                 progress: Callable[[dict[str, Any]], None] | None = None,
+                 step_metrics_dir: str | None = None
                  ) -> dict[str, Any]:
         """PPO over a live shard directory, rescanning it on every iteration.
 
@@ -2322,6 +2323,8 @@ class Rl6LiveTrainer:
         dataset = source.dataset
         prefetcher: Rl6BatchPrefetcher | None = None
         prefetcher_dataset: Rl6ShardDataset | None = None
+        metrics = ((Path(step_metrics_dir) / f"rl6-steps-rank{self.rank}.jsonl").open(
+            "w", encoding="utf-8") if step_metrics_dir else None)
         try:
             while step < max_steps:
                 elapsed = time.monotonic() - began
@@ -2452,6 +2455,25 @@ class Rl6LiveTrainer:
                                      and (self.policy_version + 1) % every == 0),
                             elapsed_seconds=time.monotonic() - began)
                         history.append(telemetry)
+                        if metrics is not None:
+                            flops = sum(
+                                3.0 * float(estimate_flops_per_row(
+                                    self.model_config, item.batch.scene_len, item.batch.action_len))
+                                * item.rows for item in batches)
+                            wrapped = max(0, (local_step + 1) * rows_per_step
+                                          - max(len(local), local_step * rows_per_step))
+                            metrics.write(json.dumps({
+                                "t": time.time(), "step": step + 1, "epoch": epoch + 1,
+                                "rows": telemetry["rows"], "wrapped_rows": wrapped,
+                                "stepped": telemetry["stepped"],
+                                "kl_gate_triggered": telemetry["kl_gate_triggered"],
+                                "kl_synchronized": telemetry["kl_synchronized"],
+                                "policy_version": telemetry["policy_version"],
+                                "update_ms": telemetry["update_ms"],
+                                "scheduled_model_flops": flops,
+                                "b2_resampled": has_problem_rows,
+                            }) + "\n")
+                            metrics.flush()
                         if progress is not None and self.rank == 0:
                             progress(telemetry)
                         step += 1
@@ -2465,6 +2487,8 @@ class Rl6LiveTrainer:
         finally:
             if prefetcher is not None:
                 prefetcher.close()
+            if metrics is not None:
+                metrics.close()
         elapsed = time.monotonic() - began
         produced = self.total_rows - start_rows
         global_rows, global_successful = self._distributed_row_counts(
@@ -3243,7 +3267,8 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         return trainer.run_live(
             shard_root=args.shard_root, vocabulary=vocabulary,
             target_rows=args.rows, steps=args.steps or None,
-            wall_seconds=args.wall_seconds or None, seed=args.seed)
+            wall_seconds=args.wall_seconds or None, seed=args.seed,
+            step_metrics_dir=args.step_metrics_dir)
     assert dataset is not None
     return trainer.run(dataset=dataset, rows=args.rows, steps=args.steps or None,
                        wall_seconds=args.wall_seconds or None, seed=args.seed)
@@ -3348,6 +3373,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--keep-recent", type=int, default=5)
     parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--output", type=str, default=None)
+    parser.add_argument("--step-metrics-dir", type=str, default=None)
     parser.add_argument("--benchmark-rows", type=int, default=32)
     return parser
 

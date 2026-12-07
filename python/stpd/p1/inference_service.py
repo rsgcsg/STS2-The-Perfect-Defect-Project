@@ -368,6 +368,8 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
                         help="seconds between published-weight polls (default: 2)")
     parser.add_argument("--report", default=None,
                         help="optional path for the JSON close-out report")
+    parser.add_argument("--sample-metrics", action="store_true",
+                        help="include two-second runtime counter samples in the report")
     return parser
 
 
@@ -489,6 +491,11 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
             signal.signal(name, lambda *_: stopping.set())
 
     ready_file = getattr(arguments, "ready_file", None)
+    sample_metrics = bool(getattr(arguments, "sample_metrics", False))
+    samples: list[dict[str, Any]] = []
+    sample_keys = ("commits_acked", "commits_dropped", "rows_forwarded", "batches",
+                   "pages_flushed", "policy_version", "cuda_graph_replays",
+                   "cuda_graph_eager_fallbacks")
 
     async def run() -> dict[str, int]:
         if endpoint.is_tcp:
@@ -505,8 +512,14 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         await server.start()
         _write_rl6_ready(ready_file, endpoint,
                          bound_port=getattr(server, "bound_port", None))
+        sample_at = 0.0
         try:
             while not stopping.is_set():
+                now = time.monotonic()
+                if sample_metrics and now >= sample_at:
+                    stats = runtime.stats()
+                    samples.append({"t": time.time(), **{key: stats[key] for key in sample_keys}})
+                    sample_at = now + 2.0
                 await asyncio.sleep(0.2)
         finally:
             report = await server.close()
@@ -525,7 +538,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     return {"schema": "stpd/p1-rl6-dhr1-service-1", "role": "rl6_dhr1_inference_service",
             "endpoint": endpoint.uri, "transport": endpoint.scheme,
             "server": server_report, "runtime": runtime_report,
-            "publication": poll_report}
+            "publication": poll_report, **({"samples": samples} if sample_metrics else {})}
 
 
 def main_rl6_dhr1(argv: list[str] | None = None) -> dict[str, Any]:

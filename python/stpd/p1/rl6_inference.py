@@ -469,6 +469,10 @@ class Rl6InferenceRuntime:
             "commits_acked": 0,
             "commits_failed": 0,
             "commits_expired": 0,
+            "cuda_graph_captures": 0,
+            "cuda_graph_replays": 0,
+            "cuda_graph_eager_fallbacks": 0,
+            "commits_dropped_shutdown": 0,
             "commits_dropped": 0,
             "commit_failures": {},
             "episode_gaps": 0,
@@ -1496,6 +1500,7 @@ class Rl6InferenceRuntime:
             # Receipt ids are stable per request and key the sampling draw, so
             # two singleton batches never share batch-slot-0's uniform.
             receipt_ids = self._next_receipts(len(retained))
+            graph_before = (runner.captures, runner.replays, runner.eager_fallbacks)
             forward_started = time.perf_counter()
             try:
                 with torch.no_grad(), precision_scope(self.device, self.use_bf16):
@@ -1519,6 +1524,11 @@ class Rl6InferenceRuntime:
                                  fatal=True)
                 return
             forward_ms = (time.perf_counter() - forward_started) * 1000.0
+            with self._stats_lock:
+                self._stats["cuda_graph_captures"] += runner.captures - graph_before[0]
+                self._stats["cuda_graph_replays"] += runner.replays - graph_before[1]
+                self._stats["cuda_graph_eager_fallbacks"] += (
+                    runner.eager_fallbacks - graph_before[2])
         host_rows = packed_host.tolist()
         drafts: list[dict[str, Any]] = []
         for index, item in enumerate(retained):
@@ -1978,6 +1988,7 @@ class Rl6InferenceRuntime:
             if dropped:
                 with self._stats_lock:
                     self._stats["commits_dropped"] += dropped
+                    self._stats["commits_dropped_shutdown"] += dropped
         try:
             self.flush()
         except Rl6InferenceError as error:
