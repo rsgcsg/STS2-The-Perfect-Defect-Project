@@ -353,11 +353,12 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     microbatch = max(1, min(microbatch, rows))
     page, vocabulary = build_fixture_page(rows, page_id="rl6-bench-inference")
     decode_started = time.perf_counter()
-    decoded = [page.decode(index, vocabulary=vocabulary) for index in range(rows)]
+    raw_chunks = [[page.row(index) for index in range(start, min(rows, start + microbatch))]
+                  for start in range(0, rows, microbatch)]
+    batches = [wire_rows_to_gpu_batch(chunk, vocabulary=vocabulary, device="cpu",
+                                      verify_digests=False)
+               for chunk in raw_chunks]
     decode_ms = (time.perf_counter() - decode_started) * 1000.0
-    chunks = [decoded[start:start + microbatch] for start in range(0, rows, microbatch)]
-    batches = [wire_rows_to_gpu_batch(chunk, vocabulary=vocabulary, device="cpu")
-               for chunk in chunks]
     batches = [batch.to(device) for batch in batches]
     total_rows = sum(batch.batch_size for batch in batches)
     torch.manual_seed(7)
@@ -626,10 +627,24 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     snapshot_ms = (time.perf_counter() - snapshot_started) * 1000.0
     publish_root = Path(tempfile.mkdtemp(prefix="rl6-bench-publish-"))
     publisher = Rl6WeightPublisher(publish_root, keep_recent=2)
+    async_publish_ms = 0.0
     publish_started = time.perf_counter()
     try:
         publisher.publish(checkpoint)
         publish_ms = (time.perf_counter() - publish_started) * 1000.0
+        if hasattr(publisher, "publish_weights_async"):
+            async_started = time.perf_counter()
+            publisher.publish_weights_async(
+                policy_version=checkpoint.policy_version + 1,
+                optimizer_step=checkpoint.optimizer_step + 1,
+                total_rows=checkpoint.total_rows,
+                model_state=trainer.module.state_dict(),
+                metrics={},
+                contract=trainer.contract,
+            )
+            async_publish_ms = (time.perf_counter() - async_started) * 1000.0
+            publisher.flush_async()
+            publisher.close()
     finally:
         # A checkpoint is ~100MB; the publish probe is measured and then freed so
         # repeated benchmark/test runs cannot fill the host temp volume.
@@ -661,6 +676,7 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "allreduce_ms": _mean([float(entry["allreduce_ms"]) for entry in history]),
         "snapshot_ms": snapshot_ms,
         "publish_ms": publish_ms,
+        "async_publish_ms": async_publish_ms,
         "opt_ms": _mean([float(entry["opt_ms"]) for entry in history]),
         "update_ms": _mean([float(entry["update_ms"]) for entry in history]),
         "wall_ms": _mean(wall_ms[1:]),

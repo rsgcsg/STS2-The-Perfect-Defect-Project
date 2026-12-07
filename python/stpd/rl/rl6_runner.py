@@ -1595,6 +1595,9 @@ class Rl6LiveTrainer:
         self.model_arch = arch_for_config(self.model_config)
         if config.freeze_text_encoder:
             self.module.freeze_text_encoder_for_closed_vocab()
+        self.module.to(self.device)
+        # Build optimizer AFTER moving parameters to CUDA so AdamW(fused=True)
+        # actually activates on CUDA instead of falling back on CPU tensors.
         self.optimizer = self._build_optimizer(
             self.module, self.train_config, self.device)
         self._check_head_lr_uncoupled()
@@ -1616,7 +1619,6 @@ class Rl6LiveTrainer:
             self._frozen_parameters = tuple(
                 name for name, parameter in self.module.named_parameters()
                 if not parameter.requires_grad)
-        self.module.to(self.device)
         # EMA is a plain deepcopy of the eager module; compile is applied in
         # place afterwards so the shadow model keeps ordinary tensor storage.
         self.ema = copy.deepcopy(self.module).eval()

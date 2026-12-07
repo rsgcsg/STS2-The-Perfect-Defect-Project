@@ -216,9 +216,12 @@ class CudaGraphBucketRunner:
     caller cannot observe them mutate under a later replay.
     """
 
+    DEFAULT_BATCH_BUCKETS: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024)
+
     def __init__(self, model: Rl6MFast, buckets: BucketSpec | None = None, *,
                  device: torch.device | str | None = None, enabled: bool = True,
-                 max_graphs: int = 64, use_bf16: bool = True) -> None:
+                 max_graphs: int = 64, use_bf16: bool = True,
+                 batch_buckets: tuple[int, ...] | None = DEFAULT_BATCH_BUCKETS) -> None:
         if not isinstance(model, Rl6MFast):
             raise TypeError("rl6_graph_runner_requires_mfast_model")
         if type(max_graphs) is not int or max_graphs <= 0:
@@ -235,6 +238,8 @@ class CudaGraphBucketRunner:
         self.enabled = bool(enabled)
         self.max_graphs = max_graphs
         self.use_bf16 = use_bf16
+        self.batch_buckets = (tuple(sorted(set(batch_buckets)))
+                              if batch_buckets else None)
         self.graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
         self._static_batches: dict[tuple[int, int, int], Rl6GpuBatch] = {}
         self._static_outputs: dict[tuple[int, int, int], Rl6ForwardOutput] = {}
@@ -242,6 +247,14 @@ class CudaGraphBucketRunner:
         self.replays = 0
         self.eager_fallbacks = 0
         self.capture_failures = 0
+
+    def _padded_batch_size(self, rows: int) -> int:
+        if not self.batch_buckets:
+            return rows
+        for bucket in self.batch_buckets:
+            if rows <= bucket:
+                return bucket
+        return rows
 
     def graph_key(self, batch: Rl6GpuBatch) -> tuple[int, int, int] | None:
         """The capture key, or None when this batch must fall back to eager."""
@@ -256,18 +269,41 @@ class CudaGraphBucketRunner:
         scene, action = batch.scene_len, batch.action_len
         if not self.buckets.graphable(scene, action):
             return None
-        return (scene, action, batch.batch_size)
+        return (scene, action, self._padded_batch_size(batch.batch_size))
+
+    @staticmethod
+    def _allocate_static_batch(source: Rl6GpuBatch, padded_rows: int) -> Rl6GpuBatch:
+        rows = source.batch_size
+        if padded_rows == rows:
+            return replace(source, **{
+                name: (None if value is None else value.detach().clone())
+                for name, value in source.__dict__.items()})
+        allocated: dict[str, Any] = {}
+        for name, value in source.__dict__.items():
+            if value is None:
+                allocated[name] = None
+                continue
+            target_shape = (padded_rows, *value.shape[1:])
+            buf = torch.zeros(target_shape, dtype=value.dtype, device=value.device)
+            # Duplicate row 0 into padded slots so every padded row has a valid
+            # action/scene/progress contract and never produces NaN/illegal masks.
+            buf[:rows].copy_(value)
+            if padded_rows > rows:
+                buf[rows:].copy_(value[0:1].expand(padded_rows - rows, *value.shape[1:]))
+            allocated[name] = buf
+        return replace(source, **allocated)
 
     def _copy_batch(self, source: Rl6GpuBatch, target: Rl6GpuBatch) -> None:
+        rows = source.batch_size
         for name, value in source.__dict__.items():
             destination = getattr(target, name)
             if value is None or destination is None:
                 if value is not destination:
                     raise ValueError(f"rl6_static_batch_field_mismatch:{name}")
                 continue
-            if destination.shape != value.shape:
+            if destination.shape[1:] != value.shape[1:] or destination.shape[0] < rows:
                 raise ValueError(f"rl6_static_batch_shape_mismatch:{name}")
-            destination.copy_(value)
+            destination[:rows].copy_(value)
 
     def capture(self, batch: Rl6GpuBatch) -> tuple[int, int, int]:
         """Capture one static shape; raises when the batch is not graphable."""
@@ -278,9 +314,8 @@ class CudaGraphBucketRunner:
             return key
         if len(self.graphs) >= self.max_graphs:
             raise RuntimeError("rl6_graph_budget_exhausted")
-        static = replace(batch, **{
-            name: (None if value is None else value.detach().clone())
-            for name, value in batch.__dict__.items()})
+        padded_rows = key[2]
+        static = self._allocate_static_batch(batch, padded_rows)
         graph = torch.cuda.CUDAGraph()
         warmup_stream = torch.cuda.Stream(device=self.device)
         warmup_stream.wait_stream(torch.cuda.current_stream(self.device))
@@ -322,15 +357,24 @@ class CudaGraphBucketRunner:
                 with precision_scope(self.device, self.use_bf16):
                     eager = self.model(batch, validate=validate)
                 return eager
+        rows = batch.batch_size
         self._copy_batch(batch, self._static_batches[key])
         self.graphs[key].replay()
         self.replays += 1
         output = self._static_outputs[key]
-        if not clone:
+        if rows == key[2] and not clone:
             return output
+        if clone:
+            return Rl6ForwardOutput(
+                scores=output.scores[:rows].clone(),
+                outcome_logits=output.outcome_logits[:rows].clone(),
+                hp=output.hp[:rows].clone(),
+                pooled=output.pooled[:rows].clone())
         return Rl6ForwardOutput(
-            scores=output.scores.clone(), outcome_logits=output.outcome_logits.clone(),
-            hp=output.hp.clone(), pooled=output.pooled.clone())
+            scores=output.scores[:rows],
+            outcome_logits=output.outcome_logits[:rows],
+            hp=output.hp[:rows],
+            pooled=output.pooled[:rows])
 
     def run_many(self, batches: Sequence[Rl6GpuBatch], *,
                  value_config: Tensor | None = None, validate: bool = False,

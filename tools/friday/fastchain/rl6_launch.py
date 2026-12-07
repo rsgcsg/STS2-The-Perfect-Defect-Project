@@ -1956,11 +1956,12 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
     gloo-only benchmark may never claim the hardware gate.
     """
     interpreter = python or sys.executable
+    train_steps = "8" if device == "cuda" else "2"
     command = [interpreter, str(HERE / "rl6_benchmark.py"),
                "--mode", "all", "--device", device,
                "--output-dir", str(output_dir),
                "--system-evidence", str(evidence_path),
-               "--rows", str(int(rows)), "--train-steps", "2"]
+               "--rows", str(int(rows)), "--train-steps", train_steps]
     if profile:
         command += ["--profile", str(profile)]
     if ncu_dram_json:
