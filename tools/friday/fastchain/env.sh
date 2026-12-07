@@ -42,31 +42,25 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   done
   [ $JOINED = 1 ] || { echo "rl6 inference not ready after the join wait $(date -Is)"; exit 2; }
   [ -e $RUN/STOP ] || [ -e $RUN/DRAIN ] && { echo "gpu side ended before this RL6 node joined: $(date -Is)"; exit 0; }
-  LOCAL_SOCK=$FC_RL6_SOCKET
-  BR=""
-  if [ "$FC_RL6_TRANSPORT" = tcp ]; then
-    LOCAL_SOCK=$TMPDIR/rl6-dhr1.sock
-    $PY -u $H/roles.py rl6-tcp-bridge --listen-unix "$LOCAL_SOCK" --connect-tcp "$FC_RL6_TCP_HOST:$FC_RL6_TCP_PORT" > $O/bridge.log 2>&1 &
-    BR=$!
-    for i in $(seq 1 60); do [ -S "$LOCAL_SOCK" ] && break; [ -e $RUN/STOP ] && break; sleep 1; done
-    if [ ! -S "$LOCAL_SOCK" ]; then
-      echo "rl6 local TCP-to-Unix bridge did not bind $LOCAL_SOCK (see $O/bridge.log) $(date -Is)"
-      kill $BR 2>/dev/null; exit 3
-    fi
-    echo "rl6 local bridge ready: $LOCAL_SOCK -> tcp"
-  fi
-  export FC_RL6_LOCAL_SOCKET=$LOCAL_SOCK
+  # No proxy and no local Unix socket: a TCP deployment hands the native host
+  # the site's tcp:// dial endpoint directly; a unix deployment uses the shared
+  # run-directory socket.  Direct workers run continuous in-process episodes.
+  export STS2_HEADLESS_DIRECT_MAX_EPISODES=0
   W=${FC_RL6_ENV_WORKERS_PER_NODE:-1}
+  PIDS_DIR=$O/rl6-worker-pids.d; mkdir -p "$PIDS_DIR"
   pids=(); idx=()
   for p in $(seq 0 $((W - 1))); do
-    $PY -u $H/roles.py rl6-direct-env "$RUN" "$NODEIDX" "$p" > $O/p$p.log 2>&1 &
+    # One bounded supervisor per slot: it restarts an unexpected exit and
+    # atomically replaces p<slot>.json with the live worker pid, so the
+    # sampler's /proc numerator follows every restart across the window.
+    $PY -u $H/roles.py rl6-worker-supervisor "$RUN" "$NODEIDX" "$p" "$PIDS_DIR" > $O/p$p.log 2>&1 &
     pids+=($!); idx+=($p)
   done
-  # Real /proc/<pid>/stat CPU across this node's worker PIDs.  The snapshot is
-  # atomically replaced every sample so the post-window benchmark sees measured
-  # env_core_ms even while the last workers are still draining.
-  printf '%s\n' "${pids[@]}" > $O/rl6-worker-pids
-  $PY -u $H/roles.py rl6-env-sampler "$RUN" "$NODEIDX" "$O/rl6-worker-pids" "$O/rl6-env-resources.json" > $O/rl6-resources.log 2>&1 &
+  # Real /proc/<pid>/stat CPU across this node's live worker PIDs.  The
+  # supervisor slot directory is re-read every sample and the snapshot is
+  # atomically replaced, so the post-window benchmark sees measured env_core_ms
+  # even while the last workers are still draining.
+  $PY -u $H/roles.py rl6-env-sampler "$RUN" "$NODEIDX" "$PIDS_DIR" "$O/rl6-env-resources.json" > $O/rl6-resources.log 2>&1 &
   RES=$!
   drain() { echo "rl6 drain $1 $(date -Is)"; kill -TERM "${pids[@]}" 2>/dev/null; }
   trap "drain slurm_signal" USR1
@@ -103,7 +97,6 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   done
   kill $WATCH 2>/dev/null
   kill -TERM $RES 2>/dev/null; wait $RES 2>/dev/null
-  [ -n "$BR" ] && { kill -TERM $BR 2>/dev/null; wait $BR 2>/dev/null; }
   STOPTXT=$(cat $RUN/STOP 2>/dev/null)
   if [ $FAIL -ne 0 ] && [ $FAIL_BEFORE_STOP = 0 ] && [[ "$STOPTXT" == "gpu job end"* ]]; then
     echo "rl6 end=$(date -Is) fail=$FAIL ended with the GPU side: $STOPTXT"; exit 0

@@ -40,6 +40,13 @@ shared_fs_prefixes = ["/scratch", "/home", "/data"]
 # Optional: exported Nsight Compute DRAM counters (stpd/rl6-ncu-dram-1) for the
 # real HBM bound; absent = the benchmark reports HBM_COUNTERS_REQUIRED.
 # ncu_dram_json = "/scratch/USER/fastchain/rl6-ncu-dram.json"
+# Optional RL6 cross-node DHR1 transport (private values; the portable profile
+# never names an address).  tcp_bind is the GPU node's listen address,
+# tcp_host is the address env nodes dial.  Absent = the profile's unix default.
+# rl6_transport = "tcp"
+# rl6_tcp_bind = "GPU-NODE-PRIVATE-ADDR"
+# rl6_tcp_host = "GPU-NODE-DIAL-ADDR"
+# rl6_tcp_port = 7000
 # env and prep jobs start only after the GPU job started (--dependency=after). Under load
 # put them on nodes outside the GPU partition's node set (CLUSTER-QUEUE-DIAG 11-14).
 env_partition = "CPU-PARTITION"

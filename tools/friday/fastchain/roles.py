@@ -42,11 +42,8 @@ import learner_config  # noqa: E402
 MODE = sys.argv[1]
 RUN = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".")
 STOP = RUN / "STOP"
-Rl6_BRIDGE_MODES = ("rl6-tcp-bridge", "rl6_tcp_bridge")
-K: dict[str, Any] = {}
-if MODE not in Rl6_BRIDGE_MODES:
-    K = {name: knob["value"] for name, knob in
-         json.loads((RUN / "effective-profile.json").read_text())["knobs"].items()}
+K: dict[str, Any] = {name: knob["value"] for name, knob in
+                     json.loads((RUN / "effective-profile.json").read_text())["knobs"].items()}
 SITE = os.environ  # FC_SITE_* from job-env.sh
 CANDIDATE_DLL = "src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
 
@@ -759,8 +756,11 @@ def rl6_forwarded(argv: list[str], rc_path: Path,
 
 def rl6_inference() -> int:
     """GPU 0: the DHR1 binary inference server (CommitAck live mode)."""
+    listening = (os.environ.get("FC_RL6_LISTENING_FILE")
+                 or str(RUN / "rl6-inference-listening"))
     argv = [sys.executable, "-m", "stpd.p1.inference_service", "rl6-dhr1",
             "--socket", os.environ["FC_RL6_SOCKET"],
+            "--ready-file", listening,
             "--shard-dir", os.environ["FC_RL6_SHARD_DIR"],
             "--publish-dir", os.environ["FC_RL6_PUBLISH_DIR"],
             "--vocabulary", os.environ["FC_RL6_VOCAB_PATH"],
@@ -920,17 +920,25 @@ def rl6_learner() -> int:
 
 
 def rl6_direct_env(node_index: int, worker: int) -> None:
-    """One pinned `Sts2Headless` DHR1 worker: no Node.js anywhere on this path."""
+    """One pinned `Sts2Headless` DHR1 worker: no Node.js anywhere on this path.
+
+    A TCP deployment carries the dial endpoint (``tcp://host:port``) straight
+    to the native host; there is no local Unix socket and no proxy.  A single
+    node keeps the shared-run-directory Unix path.
+    """
     config = rl6_config()
     transport = str(config.get("transport", "unix"))
-    if transport == "tcp":
-        socket = os.environ.get("FC_RL6_LOCAL_SOCKET") or str(
-            Path(os.environ.get("TMPDIR", "/tmp")) / "rl6-dhr1.sock")
-    else:
-        socket = os.environ["FC_RL6_SOCKET"]
-    cpus = sorted(os.sched_getaffinity(0)) or [0]
+    socket = (os.environ.get("FC_RL6_DIAL_SOCKET")
+              or os.environ.get("STS2_HEADLESS_DIRECT_SOCKET")
+              or os.environ["FC_RL6_SOCKET"])
+    if transport == "tcp" and not socket.startswith("tcp://"):
+        raise SystemExit("rl6-direct-env tcp transport needs a tcp:// dial endpoint")
+    if hasattr(os, "sched_getaffinity"):
+        cpus = sorted(os.sched_getaffinity(0)) or [0]
+    else:  # non-Linux import (tests): one logical CPU per worker
+        cpus = list(range(max(1, os.cpu_count() or 1)))
     cpu = cpus[worker % len(cpus)]
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, AttributeError):
         os.sched_setaffinity(0, {cpu})
     workers = max(1, rl6_int("FC_RL6_ENV_WORKERS_PER_NODE", 1))
     seed = rl6_int("FC_RL6_SEED_START",
@@ -948,6 +956,8 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
         "STS2_HEADLESS_SHADOW": os.environ.get("FC_RL6_SHADOW_PARITY", "0"),
         "STS2_HEADLESS_DIRECT_SOCKET": socket,
         "STS2_HEADLESS_DIRECT_VOCAB": os.environ["FC_RL6_VOCAB_PATH"],
+        "STS2_HEADLESS_DIRECT_MAX_EPISODES": str(
+            rl6_int("FC_RL6_DIRECT_MAX_EPISODES", 0)),
         "STS2_HEADLESS_DIRECT_SEED": str(seed),
         "STS2_HEADLESS_DIRECT_ASCENSION": str(ascension),
         "STS2_HEADLESS_DIRECT_CHARACTER": "Ironclad",
@@ -959,6 +969,7 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
         "STS2_DIRECT_HOST": "1",
         "STS2_DIRECT_SOCKET": socket,
         "STS2_DIRECT_VOCAB": os.environ["FC_RL6_VOCAB_PATH"],
+        "STS2_DIRECT_MAX_EPISODES": str(rl6_int("FC_RL6_DIRECT_MAX_EPISODES", 0)),
     })
     command = [str(dotnet), str(dll)]
     if rl6_int("FC_RL6_NUMA_PINNING", 0) and shutil.which("numactl"):
@@ -972,18 +983,106 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
     os.execvpe(command[0], command, env)
 
 
-def rl6_env_sampler(node_index: int, pid_file: Path, output: Path) -> int:
-    """Per-env-node `/proc/<pid>/stat` sampler for the direct-host workers.
+def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
+    """Keep one direct-host worker slot alive across unexpected exits.
 
-    Writes an atomically replaced JSON snapshot every sample, so the post-window
-    benchmark can read the measured worker CPU even before every env node has
-    reaped its last worker.  The pid file holds the `rl6-direct-env` role PIDs
-    (each one exec's the native Sts2Headless process in place).
+    Each attempt is the same ``rl6-direct-env`` role (which execs the native
+    process in place) and its PID is atomically published as
+    ``<pid_dir>/p<worker>.json`` before the wait.  ``rl6-env-sampler`` re-reads
+    that directory on every sample, so a restart replaces the pid without a
+    coverage hole in the cumulative ``/proc/<pid>/stat`` numerator.  Restarts
+    are bounded; once the cap is reached the supervisor writes the failure and
+    exits nonzero so the env node reports it instead of looping forever.
     """
     import rl6_launch
 
-    pid_file = Path(pid_file)
+    pid_dir = Path(pid_dir)
+    pid_dir.mkdir(parents=True, exist_ok=True)
+    pid_path = pid_dir / f"p{worker}.json"
+    stop = threading.Event()
+    current: list[subprocess.Popen[bytes]] = []
+
+    def halt(signum: int, _frame: Any) -> None:
+        del signum
+        stop.set()
+        for child in list(current):
+            with contextlib.suppress(ProcessLookupError, OSError):
+                child.send_signal(signal.SIGTERM)
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError):
+            signal.signal(signum, halt)
+    max_restarts = rl6_int("FC_RL6_WORKER_RESTART_MAX", 12)
+    backoff = rl6_number("FC_RL6_WORKER_RESTART_BACKOFF_S", 1.0)
+    if backoff < 0:
+        raise SystemExit("FC_RL6_WORKER_RESTART_BACKOFF_S must be non-negative")
+    attempt = 0
+    command = [sys.executable, "-u", str(Path(__file__).resolve()),
+               "rl6-direct-env", str(RUN), str(node_index), str(worker)]
+    while not stop.is_set():
+        if (RUN / "STOP").exists() or (RUN / "DRAIN").exists():
+            break
+        attempt += 1
+        child = subprocess.Popen(command)
+        current[:] = [child]
+        rl6_launch.write_json_atomic(pid_path, {
+            "schema": "spireagent/friday-fastchain-rl6-worker-pid-1",
+            "node": node_index, "slot": worker, "pid": child.pid,
+            "attempt": attempt, "started_unix": time.time(), "active": True})
+        print(json.dumps({"rl6_worker_supervisor": {
+            "node": node_index, "slot": worker, "pid": child.pid,
+            "attempt": attempt}}), flush=True)
+        if stop.is_set():
+            # A drain signal before the worker was built: give the native
+            # process a bounded graceful exit, then never hang the env node.
+            try:
+                code = child.wait(timeout=30.0)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                code = child.wait()
+        else:
+            code = child.wait()
+        current.clear()
+        if stop.is_set() or (RUN / "STOP").exists() or (RUN / "DRAIN").exists():
+            break
+        restarts = attempt - 1
+        if restarts >= max_restarts:
+            rl6_launch.write_json_atomic(pid_path, {
+                "schema": "spireagent/friday-fastchain-rl6-worker-pid-1",
+                "node": node_index, "slot": worker, "pid": 0,
+                "attempt": attempt, "active": False, "failed": True,
+                "exit_code": code, "ended_unix": time.time()})
+            print(json.dumps({"rl6_worker_supervisor_failed": {
+                "node": node_index, "slot": worker, "attempt": attempt,
+                "exit_code": code, "max_restarts": max_restarts}}), flush=True)
+            return code if code else 1
+        print(json.dumps({"rl6_worker_supervisor_restart": {
+            "node": node_index, "slot": worker, "exit_code": code,
+            "restart": restarts + 1, "max_restarts": max_restarts}}), flush=True)
+        if stop.wait(min(30.0, backoff * attempt)):
+            break
+    rl6_launch.write_json_atomic(pid_path, {
+        "schema": "spireagent/friday-fastchain-rl6-worker-pid-1",
+        "node": node_index, "slot": worker, "pid": 0,
+        "attempt": attempt, "active": False, "stopped_unix": time.time()})
+    return 0
+
+
+def rl6_env_sampler(node_index: int, pid_source: Path, output: Path) -> int:
+    """Per-env-node `/proc/<pid>/stat` sampler for the direct-host workers.
+
+    ``pid_source`` is the supervisor slot directory (or, for an older layout, a
+    plain pid file).  In the directory case the active pid list is re-read on
+    every sample, so a restarted worker's cumulative CPU is still counted and
+    the coverage record names the expected slot count.  The snapshot is
+    atomically replaced every sample, so the post-window benchmark can read the
+    measured worker CPU even before every env node has reaped its last worker.
+    """
+    import rl6_launch
+
+    pid_source = Path(pid_source)
     output = Path(output)
+    dynamic = pid_source.is_dir()
     stop = threading.Event()
 
     def halt(signum: int, _frame: Any) -> None:
@@ -993,16 +1092,26 @@ def rl6_env_sampler(node_index: int, pid_file: Path, output: Path) -> int:
     for signum in (signal.SIGTERM, signal.SIGINT):
         with contextlib.suppress(ValueError):
             signal.signal(signum, halt)
-    pids = rl6_launch.read_pid_file(pid_file)
+    expected = rl6_int("FC_RL6_ENV_WORKERS_PER_NODE", 0)
+    if dynamic:
+        if expected <= 0:
+            expected = len(rl6_launch.read_worker_pids(pid_source))
+        pids = rl6_launch.read_worker_pids(pid_source)
+    else:
+        pids = rl6_launch.read_pid_file(pid_source)
+        expected = len(pids)
     print(json.dumps({"rl6_env_sampler": {"node": node_index, "pids": len(pids),
-                                        "pid_file": str(pid_file),
+                                        "pid_source": str(pid_source),
+                                        "dynamic": dynamic,
+                                        "expected_pids": expected,
                                         "output": str(output)}}), flush=True)
-    if not pids:
+    if not dynamic and not pids:
         rl6_launch.write_json_atomic(output, {
             "schema": rl6_launch.RL6_ENV_RESOURCE_SCHEMA, "kind": "env_cpu",
             "node": node_index, "pids": [], "samples": [], "cpu_ms": 0.0,
             "workers": {}, "source": "proc_stat_worker_cpu",
-            "coverage": {"samples": 0, "live_pids": 0, "expected_pids": 0}})
+            "coverage": {"samples": 0, "live_pids": 0, "expected_pids": 0,
+                         "ratio": 0.0, "complete": False}})
         return 0
 
     # Samples stream to JSONL; the atomically replaced summary only keeps a
@@ -1016,18 +1125,23 @@ def rl6_env_sampler(node_index: int, pid_file: Path, output: Path) -> int:
         snapshot["samples"] = list(snapshot.get("samples") or [])[-8:]
         rl6_launch.write_json_atomic(output, snapshot)
 
+    provider = ((lambda: rl6_launch.read_worker_pids(pid_source))
+                if dynamic else None)
     summary = rl6_launch.sample_proc_group_cpu(
         pids, interval_s=float(os.environ.get("FC_RL6_CPU_INTERVAL_S",
                                               rl6_launch.RL6_ENV_RESOURCE_DEFAULT_INTERVAL_S)),
-        stop=stop, on_sample=publish, sample_path=samples_path)
+        stop=stop, on_sample=publish, sample_path=samples_path,
+        pid_provider=provider, expected_pids=expected if dynamic else None,
+        end_on_empty=not dynamic)
     summary["node"] = node_index
     summary["source"] = "proc_stat_worker_cpu"
     summary["samples_count"] = len(summary.get("samples") or [])
     summary["samples"] = list(summary.get("samples") or [])[-8:]
     rl6_launch.write_json_atomic(output, summary)
-    print(json.dumps({"rl6_env_sampler_done": {"node": node_index,
-                                              "cpu_ms": summary.get("cpu_ms"),
-                                              "pids": len(pids)}}), flush=True)
+    print(json.dumps({"rl6_env_sampler_done": {
+        "node": node_index, "cpu_ms": summary.get("cpu_ms"),
+        "pids": len(summary.get("pids") or []),
+        "coverage": summary.get("coverage")}}), flush=True)
     return 0
 
 
@@ -1096,102 +1210,6 @@ def rl6_benchmark() -> int:
     return rl6_forwarded(argv, RUN / "rl6-benchmark-rc")
 
 
-def _bridge_pump(reader: Any, writer: Any) -> Any:
-    async def pump() -> None:
-        try:
-            while True:
-                chunk = await reader.read(1 << 20)
-                if not chunk:
-                    break
-                writer.write(chunk)
-                await writer.drain()
-        finally:
-            with contextlib.suppress(Exception):
-                writer.close()
-                await writer.wait_closed()
-    return pump()
-
-
-def rl6_tcp_bridge(argv: list[str]) -> int:
-    """A bounded byte bridge for `transport = tcp` (one extra frame hop).
-
-    `--listen-tcp BIND:PORT --connect-unix PATH` on the GPU node exposes the
-    DHR1 Unix socket; `--listen-unix PATH --connect-tcp HOST:PORT` on each env
-    node gives the unmodified C# worker its local Unix socket.
-    """
-    import asyncio
-
-    options = {"--listen-unix": None, "--listen-tcp": None,
-               "--connect-unix": None, "--connect-tcp": None}
-    index = 0
-    while index < len(argv):
-        name = argv[index]
-        if name not in options or index + 1 >= len(argv):
-            raise SystemExit(f"rl6-tcp-bridge: unknown or incomplete {name!r}")
-        options[name] = argv[index + 1]
-        index += 2
-
-    def endpoint(text: str) -> tuple[str, int]:
-        host, sep, port = text.rpartition(":")
-        if not sep or not host:
-            raise SystemExit(f"rl6-tcp-bridge: expected HOST:PORT, got {text!r}")
-        return host.strip("[]"), int(port)
-
-    async def run() -> None:
-        stop = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(signum, stop.set)
-        if options["--listen-tcp"] and options["--connect-unix"]:
-            host, port = endpoint(options["--listen-tcp"])
-            unix_path = options["--connect-unix"]
-            assert unix_path is not None
-
-            async def bridge(reader: Any, writer: Any) -> None:
-                try:
-                    target_reader, target_writer = await asyncio.open_unix_connection(
-                        unix_path)
-                except (OSError, ConnectionError):
-                    writer.close()
-                    return
-                await asyncio.gather(_bridge_pump(reader, target_writer),
-                                     _bridge_pump(target_reader, writer),
-                                     return_exceptions=True)
-
-            server = await asyncio.start_server(bridge, host=host, port=port)
-            print(json.dumps({"ready": True, "mode": "tcp-to-unix",
-                              "listen": options["--listen-tcp"]}), flush=True)
-        elif options["--listen-unix"] and options["--connect-tcp"]:
-            path = options["--listen-unix"]
-            assert path is not None
-            host, port = endpoint(options["--connect-tcp"])
-            with contextlib.suppress(FileNotFoundError):
-                Path(path).unlink()
-
-            async def bridge(reader: Any, writer: Any) -> None:
-                try:
-                    target_reader, target_writer = await asyncio.open_connection(
-                        host, port)
-                except (OSError, ConnectionError):
-                    writer.close()
-                    return
-                await asyncio.gather(_bridge_pump(reader, target_writer),
-                                     _bridge_pump(target_reader, writer),
-                                     return_exceptions=True)
-
-            server = await asyncio.start_unix_server(bridge, path=path)
-            print(json.dumps({"ready": True, "mode": "unix-to-tcp",
-                              "listen": path}), flush=True)
-        else:
-            raise SystemExit("rl6-tcp-bridge needs one listen and one connect side")
-        async with server:
-            await stop.wait()
-
-    asyncio.run(run())
-    return 0
-
-
 if __name__ == "__main__":
     if MODE in ("rl6-inference", "rl6_inference"):
         sys.exit(rl6_inference())
@@ -1202,13 +1220,16 @@ if __name__ == "__main__":
             raise SystemExit(f"{MODE} RUN NODE_INDEX WORKER")
         rl6_direct_env(int(sys.argv[3]), int(sys.argv[4]))
         sys.exit(127)  # execvpe never returns
-    if MODE in Rl6_BRIDGE_MODES:
-        sys.exit(rl6_tcp_bridge(sys.argv[2:]))
+    if MODE in ("rl6-worker-supervisor", "rl6_worker_supervisor"):
+        if len(sys.argv) < 6:
+            raise SystemExit(f"{MODE} RUN NODE_INDEX WORKER PID_DIR")
+        sys.exit(rl6_worker_supervisor(int(sys.argv[3]), int(sys.argv[4]),
+                                       Path(sys.argv[5])))
     if MODE in ("rl6-benchmark", "rl6_benchmark"):
         sys.exit(rl6_benchmark())
     if MODE in ("rl6-env-sampler", "rl6_env_sampler"):
         if len(sys.argv) < 6:
-            raise SystemExit(f"{MODE} RUN NODE_INDEX PID_FILE OUTPUT")
+            raise SystemExit(f"{MODE} RUN NODE_INDEX PID_SOURCE OUTPUT")
         sys.exit(rl6_env_sampler(int(sys.argv[3]), Path(sys.argv[4]),
                                  Path(sys.argv[5])))
     if MODE in ("rl6-nic-sampler", "rl6_nic_sampler"):

@@ -541,6 +541,12 @@ def test_kl_gate_skips_the_step_without_touching_ema(fixture_run):
     assert telemetry["kl_gate_triggered"] is True
     assert telemetry["stepped"] is False
     assert trainer.optimizer_step == 0 and trainer.policy_version == 0
+    # No successful optimizer step means no TD row may enter the rows/h
+    # numerator, even though the micro-batch was decoded and evaluated.
+    assert trainer.total_rows == 0
+    launch = _fastchain("rl6_launch")
+    assert launch.learner_successful_td_rows(
+        {"mode": "ppo", "rows": trainer.total_rows}) == 0
     assert all(torch.equal(parameter.detach(), before[name])
                for name, parameter in trainer.module.named_parameters())
     assert all(torch.equal(parameter.detach(), ema_before[name])
@@ -978,6 +984,7 @@ def test_system_gate_never_admits_codex_synthetic_projection():
     assert claimed["passed"] is False
     assert claimed["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
     assert "env_core_ms" in claimed["admission"]["missing"]
+    assert "successful_optimizer_td_rows" in claimed["admission"]["missing"]
 
 
 def test_training_hbm_accounting_is_fused_and_optimizer_once_per_step():
@@ -1024,6 +1031,11 @@ def test_system_gate_admits_only_a_fully_measured_concurrent_run():
     }
     evidence = {
         "kind": "measured_concurrent_1i2t",
+        "window_seconds": 60.0,
+        "successful_optimizer_td_rows": 120_000 * 60,
+        "successful_optimizer_td_rows_per_second": 120_000.0,
+        "commit_ack_delivered": 120_000 * 60,
+        "commit_ack_per_s": 120_000.0,
         "committed_rows_per_second": 120_000.0,
         "env_core_ms": 0.1,
         "env_cpu_source": "proc_stat_worker_cpu",
@@ -1048,6 +1060,11 @@ def test_system_gate_admits_only_a_fully_measured_concurrent_run():
     assert report["bounds"]["ethernet"]["evidence"] == "measured_10gbe_sysfs"
     assert report["hardware_roofline_util_pct"] >= 80.0
     assert report["env_cpu_util_pct"] < 80.0
+    assert report["system_rows_per_hour"] == pytest.approx(120_000.0 * 3600.0)
+    assert report["successful_optimizer_td_rows"] == 120_000 * 60
+    assert report["commit_ack_delivered"] == 120_000 * 60
+    assert report["commit_ack_rows_per_hour"] == pytest.approx(120_000.0 * 3600.0)
+    assert report["td_conversion_ratio"] == pytest.approx(1.0)
 
 
 def test_benchmark_cli_exits_nonzero_when_the_gate_is_not_admitted(tmp_path):
@@ -1201,6 +1218,11 @@ def test_cpu_saturation_alone_can_never_pass_the_hardware_roofline_gate():
     }
     evidence = {
         "kind": "measured_concurrent_1i2t",
+        "window_seconds": 3600.0,
+        "successful_optimizer_td_rows": 20_000_000,
+        "successful_optimizer_td_rows_per_second": rate,
+        "commit_ack_delivered": 20_000_000,
+        "commit_ack_per_s": rate,
         "committed_rows_per_second": rate,
         "env_core_ms": core_ms,
         "env_cpu_source": "proc_stat_worker_cpu",
@@ -1262,6 +1284,11 @@ def test_fully_measured_hardware_roofline_at_83pct_passes_180m_rows_per_hour():
     nic_peak = rate * 4096.0 * 1.1
     evidence = {
         "kind": "measured_concurrent_1i2t",
+        "window_seconds": 3600.0,
+        "successful_optimizer_td_rows": 180_000_000,
+        "successful_optimizer_td_rows_per_second": rate,
+        "commit_ack_delivered": 180_000_000,
+        "commit_ack_per_s": rate,
         "committed_rows_per_second": rate,
         "env_core_ms": 0.5,
         "env_cpu_source": "proc_stat_worker_cpu",
@@ -1301,6 +1328,11 @@ def test_fully_measured_hardware_roofline_at_83pct_passes_180m_rows_per_hour():
     slow_nic = slow_rate * 4096.0 * 1.1
     slow_evidence = {
         **evidence,
+        "window_seconds": 3600.0,
+        "successful_optimizer_td_rows": 20_000_000,
+        "successful_optimizer_td_rows_per_second": slow_rate,
+        "commit_ack_delivered": 20_000_000,
+        "commit_ack_per_s": slow_rate,
         "committed_rows_per_second": slow_rate,
         "nic_peak_dir_bytes_per_s": slow_nic,
         "nic_rx_bytes_per_s": slow_nic,
@@ -1313,3 +1345,71 @@ def test_fully_measured_hardware_roofline_at_83pct_passes_180m_rows_per_hour():
     assert slow["passed"] is False
     assert slow["verdict"] == "REFERENCE_BASELINE_NOT_CLEARED"
     assert slow["reference_cleared"] is False
+
+
+def test_high_commit_ack_but_low_successful_td_fails_the_100m_reference():
+    """Codex report.md:41: CommitAck/s must not stand in for successful TD rows.
+
+    A measured run can deliver 120M CommitAck rows/h while KL skips / failed
+    optimizer steps leave only 60M successful TD rows/h.  The system numerator
+    is the TD count, so the 100M reference floor is not cleared even though the
+    hardware Roofline is above 80%.
+    """
+    benchmark = _fastchain("rl6_benchmark")
+    td_rate = 60_000_000.0 / 3600.0
+    commit_rate = 120_000_000.0 / 3600.0
+    hardware_capacity = td_rate / 0.83
+    inference = {
+        "model_arch": "mfast_256", "rows_per_second": commit_rate,
+        "rows_per_hour": commit_rate * 3600.0,
+        "computing_flops_per_row": 312.0e12 / hardware_capacity,
+        "inference_bytes_per_row": 1.0e6, "admitted_bytes_per_row": 1.0e6,
+        "wire_bytes_per_row": 4096.0, "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": "measured_ncu_dram", "admitted": True},
+    }
+    training = {
+        "model_arch": "mfast_256", "rows_per_second": commit_rate,
+        "rows_per_hour": commit_rate * 3600.0, "world_size": 2,
+        "ddp_active": True,
+        "computing_flops_per_row": 2.0 * 312.0e12 / hardware_capacity,
+        "training_bytes_per_row": 1.0e7, "admitted_bytes_per_row": 1.0e7,
+        "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": "measured_ncu_dram", "admitted": True},
+    }
+    profile = {
+        "target_roofline_pct": 80.0, "reference_rows_per_hour": 1e8,
+        "env_cores": 304.0, "target_env_core_ms": 5.0,
+        "continue_past_80_if_high_roi": True, "fallback_model": "mfast_192",
+        "wire_bytes_per_row": 4096.0,
+    }
+    nic_peak = commit_rate * 4096.0 * 1.1
+    evidence = {
+        "kind": "measured_concurrent_1i2t",
+        "window_seconds": 3600.0,
+        "successful_optimizer_td_rows": 60_000_000,
+        "successful_optimizer_td_rows_per_second": td_rate,
+        "commit_ack_delivered": 120_000_000,
+        "commit_ack_per_s": commit_rate,
+        "committed_rows_per_second": commit_rate,
+        "env_core_ms": 0.5,
+        "env_cpu_source": "proc_stat_worker_cpu",
+        "env_cores": 304,
+        "nic_interface": "eth0",
+        "nic_counter_source": "sysfs_delta",
+        "nic_peak_dir_bytes_per_s": nic_peak,
+        "nic_rx_bytes_per_s": nic_peak,
+        "nic_tx_bytes_per_s": 1.0e6,
+        "training_rows_per_second": commit_rate,
+    }
+    report = benchmark.run_system_gate(
+        inference=inference, training=training, profile=profile, evidence=evidence)
+    assert report["passed"] is False
+    assert report["verdict"] == "REFERENCE_BASELINE_NOT_CLEARED"
+    assert report["system_rows_per_hour"] == pytest.approx(60_000_000.0)
+    assert report["successful_optimizer_td_rows"] == 60_000_000
+    assert report["commit_ack_delivered"] == 120_000_000
+    assert report["commit_ack_per_s"] == pytest.approx(commit_rate)
+    assert report["commit_ack_rows_per_hour"] == pytest.approx(120_000_000.0)
+    assert report["td_conversion_ratio"] == pytest.approx(0.5)
+    assert report["reference_cleared"] is False
+    assert report["hardware_roofline_util_pct"] == pytest.approx(83.0)

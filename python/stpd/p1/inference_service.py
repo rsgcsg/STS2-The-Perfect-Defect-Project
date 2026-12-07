@@ -38,8 +38,8 @@ from pathlib import Path
 from typing import Any, NamedTuple, Protocol, cast
 
 import torch
-
 from spireagent.json_boundary import BoundaryError
+
 from stpd.rl.heads import value_config_vector
 
 from .data import digest, json_bytes
@@ -332,8 +332,14 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="inference_service rl6-dhr1",
         description="RL6 DHR1 binary inference server: P1v3 frames in, actions out.")
-    parser.add_argument("--socket", required=True,
-                        help="Unix-domain socket path the C# DirectHost workers connect to")
+    endpoint = parser.add_mutually_exclusive_group(required=False)
+    endpoint.add_argument("--socket", default=None,
+                          help="DHR1 endpoint: a Unix socket path or tcp://host:port")
+    endpoint.add_argument("--listen", default=None,
+                          help="bind endpoint (alias of --socket), e.g. "
+                               "tcp://0.0.0.0:7000")
+    parser.add_argument("--ready-file", default=None,
+                        help="optional JSON readiness file written once the endpoint is bound")
     parser.add_argument("--shard-dir", required=True,
                         help="directory for immutable *.p1v3page + *.rollout.json shards")
     parser.add_argument("--model", choices=("MFast-256", "MFast-192"),
@@ -363,6 +369,39 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
     parser.add_argument("--report", default=None,
                         help="optional path for the JSON close-out report")
     return parser
+
+
+def _rl6_dhr1_endpoint(arguments: argparse.Namespace) -> Any:
+    """The one parsed endpoint for ``--socket`` / ``--listen`` (fail closed)."""
+    from .v3.transport import Dhr1ProtocolError, parse_dhr1_endpoint
+
+    socket_arg = getattr(arguments, "socket", None)
+    listen_arg = getattr(arguments, "listen", None)
+    if socket_arg and listen_arg:
+        raise SystemExit("rl6-dhr1 takes exactly one of --socket or --listen")
+    value = listen_arg or socket_arg
+    if not value:
+        raise SystemExit("rl6-dhr1 needs --socket PATH|tcp://host:port (or --listen)")
+    try:
+        return parse_dhr1_endpoint(value)
+    except Dhr1ProtocolError as error:
+        raise SystemExit(f"rl6-dhr1 endpoint refused: {error}") from None
+
+
+def _write_rl6_ready(path: str | os.PathLike[str] | None,
+                     endpoint: Any, *, bound_port: int | None = None) -> None:
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    value = {"schema": "stpd/p1-rl6-dhr1-ready-1",
+             "endpoint": endpoint.uri, "transport": endpoint.scheme,
+             "pid": os.getpid(), "started_unix": time.time()}
+    if bound_port is not None:
+        value["bound_port"] = int(bound_port)
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(value, sort_keys=True) + "\n")
+    os.replace(temporary, target)
 
 
 def _load_rl6_state(path: str | None) -> Any:
@@ -399,9 +438,11 @@ def _poll_rl6_publications(runtime: Any, publish_dir: str, *,
 
 
 def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
-    """Run an RL6 runtime on a ``DHR1`` Unix socket until SIGTERM/SIGINT."""
+    """Run an RL6 runtime on a ``DHR1`` Unix or TCP endpoint until SIGTERM/SIGINT."""
     from .rl6_inference import Rl6InferenceRuntime
-    from .v3.transport import Dhr1UnixServer
+    from .v3.transport import Dhr1TcpServer, Dhr1UnixServer
+
+    endpoint = _rl6_dhr1_endpoint(arguments)
 
     publish_dir = getattr(arguments, "publish_dir", None)
     interval_s = float(getattr(arguments, "poll_interval_s", 2.0))
@@ -447,17 +488,31 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         with contextlib.suppress(ValueError):
             signal.signal(name, lambda *_: stopping.set())
 
+    ready_file = getattr(arguments, "ready_file", None)
+
     async def run() -> dict[str, int]:
-        server = Dhr1UnixServer(
-            arguments.socket, runtime.handle_request,
-            max_frame_bytes=arguments.max_frame_bytes,
-            max_connections=arguments.max_connections)
+        if endpoint.is_tcp:
+            server: Any = Dhr1TcpServer(
+                endpoint.host, endpoint.port, runtime.handle_request,
+                max_frame_bytes=arguments.max_frame_bytes,
+                max_connections=arguments.max_connections)
+        else:
+            assert endpoint.path is not None
+            server = Dhr1UnixServer(
+                endpoint.path, runtime.handle_request,
+                max_frame_bytes=arguments.max_frame_bytes,
+                max_connections=arguments.max_connections)
         await server.start()
+        _write_rl6_ready(ready_file, endpoint,
+                         bound_port=getattr(server, "bound_port", None))
         try:
             while not stopping.is_set():
                 await asyncio.sleep(0.2)
         finally:
             report = await server.close()
+            if ready_file:
+                with contextlib.suppress(OSError):
+                    Path(ready_file).unlink()
         return report
 
     try:
@@ -468,12 +523,14 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
             poll_thread.join(timeout=60.0)
         runtime_report = runtime.close()
     return {"schema": "stpd/p1-rl6-dhr1-service-1", "role": "rl6_dhr1_inference_service",
+            "endpoint": endpoint.uri, "transport": endpoint.scheme,
             "server": server_report, "runtime": runtime_report,
             "publication": poll_report}
 
 
 def main_rl6_dhr1(argv: list[str] | None = None) -> dict[str, Any]:
     arguments = rl6_dhr1_parser().parse_args(argv)
+    _rl6_dhr1_endpoint(arguments)  # fail before loading a model or creating shards
     report = serve_rl6_dhr1(arguments)
     if arguments.report:
         Path(arguments.report).write_bytes(json_bytes(report))

@@ -59,7 +59,11 @@ CORE_SCENES = ("combat", "map_select", "event", "reward_set", "rest_site",
                "deck_card_select", "relic_choice", "shop", "shop_room",
                "deck_upgrade_select")
 EXTENDED_ROUTES = ("deck_card_select", "shop", "relic_choice",
-                   "deck_upgrade_select", "potion_belt", "load_save")
+                   "deck_upgrade_select", "potion_belt", "treasure_relic",
+                   "load_save")
+# The task-facing name for the route table (kept as an alias of the report's
+# ordered extended routes).
+RL6_ROUTES = EXTENDED_ROUTES
 _IPV4 = re.compile(r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)")
 _USER_HOST = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 _SECRET = re.compile(r"(?i)\b(?:password|passwd|secret|api[_-]?key|token)"
@@ -328,7 +332,9 @@ def choose_action(*, scene: str, kinds: list[str], labels: list[str], arm: int,
                 state["selection_pick_done"] = False
                 return confirm
         pick = index_of("select.pick", "upgrade.choose", "deck.select_card",
-                        "card.select", "card.choose", "relic.choose", "native.relic_choose")
+                        "card.select", "card.choose", "relic.choose",
+                        "native.relic_choose", "native.treasure_relic",
+                        "native.treasure_take")
         if pick is not None:
             state["selection_pick_done"] = True
             return pick
@@ -395,7 +401,8 @@ def choose_action(*, scene: str, kinds: list[str], labels: list[str], arm: int,
         skip = index_of("reward.skip", "native.reward_skip")
         if skip is not None and not extended:
             return skip
-    if extended and lowered in ("relic_choice", "relics", "relic_select"):
+    if extended and lowered in ("relic_choice", "relics", "relic_select",
+                                "treasure_relic", "treasure_relic_select"):
         chosen = pick_or_confirm()
         if chosen is not None:
             return chosen
@@ -810,6 +817,14 @@ def build_report(*, mode: str, episodes: list[dict[str, Any]], options: dict[str
             routes["shop"] += 1
         if "relic_choice" in scenes_seen:
             routes["relic_choice"] += 1
+        # Chest relics emit `treasure_relic` (take/skip); it is the reachable
+        # v0.111.0 route that stands in for a standalone relic choice screen.
+        action_seen = set(episode.get("actions") or {})
+        if any(name == "treasure_relic"
+               or name.startswith("native.treasure_relic")
+               or name.startswith("native.treasure_skip")
+               for name in scenes_seen | action_seen):
+            routes["treasure_relic"] += 1
         if "deck_upgrade_select" in scenes_seen:
             routes["deck_upgrade_select"] += 1
         if (episode.get("states") or {}).get("potion_belt_full"):
@@ -969,6 +984,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ascension", type=int, default=0)
     parser.add_argument("--skip-load-save", action="store_true",
                         help="do not generate/send the extended load_save round trip")
+    parser.add_argument("--require-relic-choice", action="store_true",
+                        help="also require the standalone relic_choice route; off by "
+                             "default because RelicSelectCmd.FromChooseARelicScreen has "
+                             "no reachable call site in v0.111.0 (chest relics emit "
+                             "treasure_relic, which is required instead)")
     return parser
 
 
@@ -988,7 +1008,30 @@ def _redacted_options(args: argparse.Namespace) -> dict[str, Any]:
         "character": args.character,
         "ascension": int(args.ascension),
         "skip_load_save": bool(args.skip_load_save),
+        "require_relic_choice": bool(args.require_relic_choice),
     }
+
+
+def probe_missing_routes(report: dict[str, Any], *, mode: str,
+                         skip_load_save: bool = False,
+                         require_relic_choice: bool = False) -> list[str]:
+    """Required extended routes not covered by the measured episodes.
+
+    ``relic_choice`` is opt-in: Codex verified no direct
+    ``RelicSelectCmd.FromChooseARelicScreen`` call site in the scanned v0.111.0
+    assembly, while chest relics already emit ``treasure_relic`` (take/skip).
+    Every other extended route and the invalid-save preservation stay strict.
+    """
+    if "extended" not in _modes(mode):
+        return []
+    coverage = report["summary"]["routes"]
+    required = [name for name in EXTENDED_ROUTES
+                if (name != "load_save" or not skip_load_save)
+                and (name != "relic_choice" or require_relic_choice)]
+    missing = [name for name in required if coverage.get(name, 0) == 0]
+    if not skip_load_save and report["summary"]["invalid_save_preserved"] == 0:
+        missing.append("invalid_save_preserved")
+    return sorted(set(missing))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1064,14 +1107,9 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(work, ignore_errors=True)
     report = build_report(mode=args.mode, episodes=episodes, options=options,
                           started_at=started_at, save_generated=save_generated)
-    coverage = report["summary"]["routes"]
-    missing_routes = sorted(
-        name for name, count in coverage.items()
-        if "extended" in _modes(args.mode) and count == 0
-        and (name != "load_save" or not args.skip_load_save))
-    if ("extended" in _modes(args.mode) and not args.skip_load_save
-            and report["summary"]["invalid_save_preserved"] == 0):
-        missing_routes.append("invalid_save_preserved")
+    missing_routes = probe_missing_routes(
+        report, mode=args.mode, skip_load_save=args.skip_load_save,
+        require_relic_choice=args.require_relic_choice)
     terminal_verified = all(
         (episode.get("parity") or {}).get("reward_matches") is True
         and (episode.get("parity") or {}).get("outcome_matches") is True

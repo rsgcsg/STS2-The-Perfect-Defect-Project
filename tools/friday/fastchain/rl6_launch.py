@@ -8,9 +8,11 @@ stpd.rl.rl6_runner`) and the direct-host environment pool
 (`rl6-direct-env`, pinned `Sts2Headless` processes, no Node.js on the hot path).
 
 This module owns only the plan and its checks.  It imports nothing from
-`launch.py`/`supervise.py` so both can use it, and it never reads a host name,
-an IP, a user name, a remote path or a credential: every path comes from the
-run directory, the portable profile and the separate site profile.  The one
+`launch.py`/`supervise.py` so both can use it, and it hardcodes no host name,
+IP, user name, remote path or credential: every path comes from the run
+directory and every cross-node address from the private site profile (the one
+exception is the site-provided `tcp://` endpoint, which the portability check
+allows by exact value).  The one
 canonical model/vocabulary/shard/publish contract is repeated on every role and
 compared by `checks()`, so a drifted role is refused before anything starts.
 
@@ -55,6 +57,10 @@ RL6_CARDS = 3
 # = launch.CANDIDATE_DLL (duplicated: importing launch here would be a cycle).
 CANDIDATE_DLL = "src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
 DISTILL_ENTRIES = ("distill", "distill_5m", "distill_then_ppo")
+# Continuous in-process direct-host episodes for a steady concurrent window.
+RL6_DIRECT_MAX_EPISODES = 0
+RL6_WORKER_RESTART_MAX = 12
+RL6_WORKER_RESTART_BACKOFF_S = 1.0
 # Linux sockaddr_un.sun_path is 108 bytes including the trailing NUL.
 UNIX_PATH_MAX = 107
 # The service/learner parsers' accepted spellings for the one contract.  A test
@@ -64,6 +70,7 @@ INFERENCE_FLAGS = {"vocab_path": "--vocabulary", "shard_dir": "--shard-dir",
                    "max_batch_rows": "--max-batch-rows", "socket": "--socket",
                    "device": "--device", "poll_interval_s": "--poll-interval-s",
                    "use_cuda_graph": "--no-cuda-graph",
+                   "ready_file": "--ready-file",
                    "report": "--report"}
 LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "publish_dir": "--publish-dir", "model": "--model",
@@ -170,10 +177,18 @@ def _scrub_repo(value: Any) -> Any:
     return value
 
 
-def _portable_problems(value: Any, *, where: str) -> list[str]:
-    """Host/IP/user/secret patterns in a generated role/contract value."""
+def _portable_problems(value: Any, *, where: str,
+                       allowed: frozenset[str] = frozenset()) -> list[str]:
+    """Host/IP/user/secret patterns in a generated role/contract value.
+
+    ``allowed`` holds exact site-provided values (a TCP endpoint the operator
+    wrote in the private site/profile): they are job inputs, not a hardcoded
+    address.  Any other address-shaped value is still a portability leak.
+    """
     problems: list[str] = []
     if isinstance(value, str):
+        if value in allowed:
+            return problems
         # Site-provided absolute paths are legitimate job inputs; only a literal
         # address, a user@host or a secret is a portability/confidentiality leak.
         checks = (("address", _IPV4), ("user@host", _USER_AT_HOST),
@@ -183,10 +198,12 @@ def _portable_problems(value: Any, *, where: str) -> list[str]:
                 problems.append(f"{where}: {name} in {value!r}")
     elif isinstance(value, dict):
         for key, item in value.items():
-            problems.extend(_portable_problems(item, where=f"{where}.{key}"))
+            problems.extend(_portable_problems(item, where=f"{where}.{key}",
+                                               allowed=allowed))
     elif isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
-            problems.extend(_portable_problems(item, where=f"{where}[{index}]"))
+            problems.extend(_portable_problems(item, where=f"{where}[{index}]",
+                                               allowed=allowed))
     return problems
 
 
@@ -195,6 +212,15 @@ def _gpu_type(site: dict[str, Any], card_type: str) -> dict[str, Any]:
     if gpu is None:
         raise Rl6PlanError(f"card type {card_type!r} not in the site profile")
     return gpu
+
+
+def _tcp_uri(host: str, port: int) -> str:
+    """One IPv4/hostname or bracketed IPv6 TCP URI (never a resolved address)."""
+    text = host.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    rendered = f"[{text}]" if ":" in text else text
+    return f"tcp://{rendered}:{int(port)}"
 
 
 def _worker_command(*, dotnet: Path, dll: Path, cpu: int, numapin: bool,
@@ -210,7 +236,8 @@ def _worker_command(*, dotnet: Path, dll: Path, cpu: int, numapin: bool,
 def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
                        paths: dict[str, Any], run: Path) -> list[str]:
     command = [python, "-m", "stpd.p1.inference_service", "rl6-dhr1",
-               INFERENCE_FLAGS["socket"], str(paths["socket"]),
+               INFERENCE_FLAGS["socket"], str(paths["endpoint"]),
+               INFERENCE_FLAGS["ready_file"], str(paths["listening_file"]),
                INFERENCE_FLAGS["shard_dir"], str(paths["shard_dir"]),
                INFERENCE_FLAGS["publish_dir"], str(paths["publish_dir"]),
                INFERENCE_FLAGS["vocab_path"], str(paths["vocab_path"]),
@@ -342,15 +369,18 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
     if not bool(rl6.get("use_bf16", True)):
         raise Rl6PlanError("rl6-dhr1 has no BF16-off switch; the Roofline contract is "
                            "BF16 trunk + strict-FP32 score head")
-    transport = str(rl6.get("transport", "unix"))
+    # A private site profile may carry the cross-node transport (the only place
+    # a real bind/dial address belongs); the portable profile supplies defaults
+    # and `--set rl6.*` remains the per-run override.
+    transport = str(site.get("rl6_transport") or rl6.get("transport", "unix"))
     if transport not in ("unix", "tcp"):
         raise Rl6PlanError(f"rl6.transport {transport!r}: expected unix or tcp")
-    tcp_bind = str(rl6.get("tcp_bind") or "").strip()
-    tcp_host = str(rl6.get("tcp_host") or "").strip()
-    tcp_port = int(rl6.get("tcp_port") or 0)
+    tcp_bind = str(site.get("rl6_tcp_bind") or rl6.get("tcp_bind") or "").strip()
+    tcp_host = str(site.get("rl6_tcp_host") or rl6.get("tcp_host") or "").strip()
+    tcp_port = int(site.get("rl6_tcp_port") or rl6.get("tcp_port") or 0)
     if transport == "tcp":
-        if not tcp_port:
-            raise Rl6PlanError("rl6.transport=tcp requires rl6.tcp_port")
+        if not 0 < tcp_port < 1 << 16:
+            raise Rl6PlanError("rl6.transport=tcp requires rl6.tcp_port in 1..65535")
         if not tcp_bind:
             raise Rl6PlanError("rl6.transport=tcp requires rl6.tcp_bind (the GPU-side "
                                "listen address; a site value, never committed)")
@@ -397,6 +427,15 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "wall_seconds": 0,
         "checkpoint": None,
     }
+    if transport == "tcp":
+        inference_endpoint = _tcp_uri(tcp_bind, tcp_port)
+        env_endpoint = _tcp_uri(tcp_host, tcp_port)
+    else:
+        inference_endpoint = str(paths["socket"])
+        env_endpoint = str(paths["socket"])
+    paths["endpoint"] = inference_endpoint
+    paths["dial_endpoint"] = env_endpoint
+    paths["listening_file"] = run / "rl6-inference-listening"
     if resume_checkpoint:
         paths["checkpoint"] = _resolve(resume_checkpoint, run)
     if smoke:
@@ -422,9 +461,6 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
     if not str(site.get("node_release") or "").strip():
         dotnet = Path("dotnet")
     dll = Path(str(site.get("env_candidate", ""))) / CANDIDATE_DLL
-    env_socket = str(paths["socket"])
-    if transport == "tcp":
-        env_socket = "$TMPDIR/rl6-dhr1.sock"
     shared_contract = {
         "layout": RL6_LAYOUT, "entry": entry, "runner_mode": mode,
         "model_arch": arch, "service_model": service_model(arch),
@@ -449,27 +485,44 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
     env: dict[str, str] = {
         "STS2_HEADLESS_DIRECT": "1",
         "STS2_HEADLESS_SHADOW": "1" if shadow else "0",
-        "STS2_HEADLESS_DIRECT_SOCKET": env_socket,
+        # A direct worker loop is continuous: 0 means no per-episode exit, so a
+        # 10-minute concurrent window keeps every slot alive (env.sh restarts an
+        # unexpected exit and updates the PID list read by rl6-env-sampler).
+        "STS2_HEADLESS_DIRECT_SOCKET": env_endpoint,
         "STS2_HEADLESS_DIRECT_VOCAB": str(vocab_path),
+        "STS2_HEADLESS_DIRECT_MAX_EPISODES": str(RL6_DIRECT_MAX_EPISODES),
         "STS2_HEADLESS_FAST_CHAIN": "1",
         "STS2_HEADLESS_QUIET": "1",
         # The task's stable aliases: a launcher/probe may look for these names
         # without knowing the native implementation's historical spelling.
         "STS2_DIRECT_HOST": "1",
-        "STS2_DIRECT_SOCKET": env_socket,
+        "STS2_DIRECT_SOCKET": env_endpoint,
         "STS2_DIRECT_VOCAB": str(vocab_path),
+        "STS2_DIRECT_MAX_EPISODES": str(RL6_DIRECT_MAX_EPISODES),
         "RL6_WORKERS_PER_NODE": str(workers_per_node),
+        "RL6_WORKER_RESTART_MAX": str(RL6_WORKER_RESTART_MAX),
     }
+    if transport == "tcp":
+        readiness = {"kind": "tcp", "endpoint": inference_endpoint,
+                     "host": tcp_bind, "port": tcp_port,
+                     "dial": env_endpoint,
+                     "timeout_s": float(rl6.get("ready_timeout_s", 300.0)),
+                     "ready_file": str(run / "rl6-inference-ready"),
+                     "listening_file": str(paths["listening_file"])}
+    else:
+        readiness = {"kind": "unix_socket", "path": str(paths["socket"]),
+                     "endpoint": inference_endpoint,
+                     "control": f"{paths['socket']}.control",
+                     "timeout_s": float(rl6.get("ready_timeout_s", 300.0)),
+                     "ready_file": str(run / "rl6-inference-ready"),
+                     "listening_file": str(paths["listening_file"])}
     roles: list[dict[str, Any]] = [
         {"role": RL6_ROLE_INFERENCE, "cards": [service_card],
          "visible_cards": str(service_card), "command": inference_command,
          "env": {"CUDA_VISIBLE_DEVICES": str(service_card),
                  "RL6_REQUIRE_COMMIT_ACK": "1", "RL6_USE_BF16": "1",
                  "RL6_USE_CUDA_GRAPH": "1" if shared_contract["use_cuda_graph"] else "0"},
-         "readiness": {"kind": "unix_socket", "path": str(paths["socket"]),
-                       "control": f"{paths['socket']}.control",
-                       "timeout_s": float(rl6.get("ready_timeout_s", 300.0)),
-                       "ready_file": str(run / "rl6-inference-ready")},
+         "readiness": readiness,
          "cli": dict(INFERENCE_FLAGS),
          "capabilities": {
              "require_commit_ack": "runtime default True in Rl6InferenceRuntime; the "
@@ -502,15 +555,6 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
          "env": env,
          "contract": dict(shared_contract)},
     ]
-    if transport == "tcp":
-        bridge = [python, "-u", str(run / "harness" / "roles.py"), "rl6-tcp-bridge"]
-        roles[0]["bridge"] = {
-            "server": [*bridge, "--listen-tcp", f"{tcp_bind}:{tcp_port}",
-                       "--connect-unix", str(paths["socket"])],
-            "client": [*bridge, "--listen-unix", "$TMPDIR/rl6-dhr1.sock",
-                       "--connect-tcp", f"{tcp_host}:{tcp_port}"],
-            "note": "one extra proxy hop per frame; unix mode on a shared run "
-                    "directory has no bridge"}
     plan: dict[str, Any] = {
         "schema": RL6_PLAN_SCHEMA, "runtag": tag, "t": time.time(),
         "run": str(run), "dry_run": bool(dry_run), "layout": RL6_LAYOUT,
@@ -522,7 +566,8 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                       "learner_device": placement.learner_device},
         "contract": dict(shared_contract), "roles": roles,
         "transport": transport,
-        "tcp": ({"bind": tcp_bind, "host": tcp_host, "port": tcp_port}
+        "tcp": ({"bind": tcp_bind, "host": tcp_host, "port": tcp_port,
+                 "endpoint": inference_endpoint, "dial": env_endpoint}
                 if transport == "tcp" else None),
         "teacher": ({"dir": str(rl6.get("teacher_dir") or ""),
                      "json": str(teacher_json)} if teacher_json is not None else None),
@@ -578,7 +623,10 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         _resolve(rl6.get("profile_path"), path_base)
         or (path_base / "tools" / "friday" / "fastchain" / "rl6-100m.toml"))
     plan["paths"] = {name: str(value) if value is not None else None for name, value in {
-        "socket": paths["socket"], "shard_dir": paths["shard_dir"],
+        "socket": paths["socket"], "endpoint": paths["endpoint"],
+        "dial_endpoint": paths["dial_endpoint"],
+        "listening_file": paths["listening_file"],
+        "shard_dir": paths["shard_dir"],
         "publish_dir": paths["publish_dir"], "checkpoint_dir": paths["checkpoint_dir"],
         "checkpoint": paths["checkpoint"], "vocab_path": paths["vocab_path"],
         "learner_summary": run / "learner-summary.json",
@@ -586,7 +634,8 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "inference_report": run / "rl6-inference-report.json",
         "ready_file": run / "rl6-inference-ready",
         "benchmark_dir": run / "rl6-benchmark"}.items()}
-    plan["rl6"] = dict(rl6)
+    plan["rl6"] = {**rl6, "transport": transport, "tcp_bind": tcp_bind,
+                   "tcp_host": tcp_host, "tcp_port": tcp_port}
     plan["roles_by_name"] = {item["role"]: item for item in roles}
     plan["commands"] = commands(plan)
     plan["checks"] = checks(plan, dry_run=dry_run)
@@ -685,13 +734,21 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_VOCAB_PATH": plan["contract"]["vocab_path"],
         "FC_RL6_SHARD_DIR": plan["contract"]["shard_dir"],
         "FC_RL6_PUBLISH_DIR": plan["contract"]["publish_dir"],
-        "FC_RL6_SOCKET": inference["readiness"]["path"],
-        "FC_RL6_SOCKET_CONTROL": inference["readiness"]["control"],
+        "FC_RL6_SOCKET": inference["readiness"].get(
+            "endpoint", inference["readiness"].get("path", "")),
+        "FC_RL6_DIAL_SOCKET": inference["readiness"].get(
+            "dial", inference["readiness"].get("path", "")),
+        "FC_RL6_SOCKET_CONTROL": inference["readiness"].get("control", ""),
+        "FC_RL6_LISTENING_FILE": inference["readiness"]["listening_file"],
         "FC_RL6_READY_FILE": ready,
         "FC_RL6_TRANSPORT": plan["transport"],
         "FC_RL6_TCP_BIND": (plan["tcp"] or {}).get("bind", ""),
         "FC_RL6_TCP_HOST": (plan["tcp"] or {}).get("host", ""),
         "FC_RL6_TCP_PORT": (plan["tcp"] or {}).get("port", 0),
+        "FC_RL6_TCP_ENDPOINT": (plan["tcp"] or {}).get("endpoint", ""),
+        "FC_RL6_DIRECT_MAX_EPISODES": RL6_DIRECT_MAX_EPISODES,
+        "FC_RL6_WORKER_RESTART_MAX": RL6_WORKER_RESTART_MAX,
+        "FC_RL6_WORKER_RESTART_BACKOFF_S": RL6_WORKER_RESTART_BACKOFF_S,
         "FC_RL6_ENV_WORKERS_PER_NODE": plan["env_workers_per_node"],
         "FC_RL6_ENV_NODES": plan["env_nodes"],
         # The measured NIC interface: an operator-configured site value wins,
@@ -820,17 +877,23 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
     zero_node = all(Path(str(command[0])).name not in ("node", "nodejs", "node.exe")
                     for command in env_commands if command)
     add("env.zero-node", zero_node, "no Node.js executable on the hot path")
-    socket = str(inference.get("readiness", {}).get("path", ""))
-    socket_ok = bool(socket) and len(socket.encode()) <= UNIX_PATH_MAX
-    add("inference.socket-length", socket_ok or dry_run,
-        f"{len(socket.encode())} bytes (max {UNIX_PATH_MAX})",
-        warn=dry_run and not socket_ok)
     if contract["transport"] == "tcp":
         tcp = plan.get("tcp") or {}
-        add("transport.tcp", bool(tcp.get("bind") and tcp.get("port") and tcp.get("host")),
+        add("transport.tcp", bool(tcp.get("bind") and tcp.get("port")
+                                  and tcp.get("host") and tcp.get("endpoint")
+                                  and tcp.get("dial")),
             json.dumps(tcp, sort_keys=True))
+        add("inference.tcp-endpoint",
+            inference.get("readiness", {}).get("kind") == "tcp"
+            and inference.get("readiness", {}).get("endpoint") == tcp.get("endpoint"),
+            str(inference.get("readiness", {}).get("endpoint")))
     else:
         add("transport.unix", plan.get("tcp") is None, "shared run-directory socket")
+        socket = str(inference.get("readiness", {}).get("path", ""))
+        socket_ok = bool(socket) and len(socket.encode()) <= UNIX_PATH_MAX
+        add("inference.socket-length", socket_ok or dry_run,
+            f"{len(socket.encode())} bytes (max {UNIX_PATH_MAX})",
+            warn=dry_run and not socket_ok)
     if contract["runner_mode"] == "distill":
         teacher = plan.get("teacher") or {}
         add("distill.teacher", bool(teacher.get("json")),
@@ -844,11 +907,14 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
         "require_commit_ack=true")
     add("bf16", contract.get("use_bf16") is True, "BF16 trunk / strict-FP32 head")
     portable = []
+    tcp = plan.get("tcp") or {}
+    allowed = frozenset(str(tcp.get(key)) for key in
+                        ("endpoint", "dial", "bind", "host") if tcp.get(key))
     for role in plan["roles"]:
         portable += _portable_problems(
             _scrub_repo({key: role.get(key) for key in (
                 "role", "command", "worker_commands", "env", "contract", "readiness")}),
-            where=role.get("role", "role"))
+            where=role.get("role", "role"), allowed=allowed)
     unique = sorted({item for item in portable if item})
     add("portability", not unique,
         "no host/IP/user path/secret in the generated roles" if not unique
@@ -981,6 +1047,28 @@ def read_pid_file(path: str | os.PathLike[str]) -> list[int]:
     return sorted(set(pids))
 
 
+def read_worker_pids(source: str | os.PathLike[str]) -> list[int]:
+    """Active worker pids from a file or a supervisor ``*.json`` slot directory.
+
+    Each supervisor atomically replaces ``p<slot>.json`` with
+    ``{"slot", "pid", "attempt", ...}`` whenever it restarts the worker, so a
+    sampler re-reading this source always follows the live process.
+    """
+    path = Path(source)
+    if not path.is_dir():
+        return read_pid_file(path)
+    pids: list[int] = []
+    for record_path in sorted(path.glob("*.json")):
+        try:
+            record = json.loads(record_path.read_text())
+            pid = int(record["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if pid > 0:
+            pids.append(pid)
+    return sorted(set(pids))
+
+
 def write_json_atomic(path: str | os.PathLike[str], value: Any) -> None:
     """Write one JSON snapshot atomically (a reader never sees a half file)."""
     target = Path(path)
@@ -1000,7 +1088,10 @@ def sample_proc_group_cpu(
         clock: Any = time.time,
         sleep: Any = time.sleep,
         on_sample: Any = None,
-        sample_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+        sample_path: str | os.PathLike[str] | None = None,
+        pid_provider: Any = None,
+        expected_pids: int | None = None,
+        end_on_empty: bool | None = None) -> dict[str, Any]:
     """Sample the summed CPU ticks of ``pids`` until they exit or ``stop`` is set.
 
     The return value is a self-describing snapshot (schema, pids, per-sample
@@ -1009,6 +1100,12 @@ def sample_proc_group_cpu(
     sample so a post-window benchmark can read a complete-enough file even
     before the sampler has exited.  CPU is only ever read from ``/proc``; a pid
     that vanishes keeps its last observed value (a lower bound, never a guess).
+
+    With ``pid_provider`` the active worker list is re-read on every sample, so
+    an env node whose worker supervisor restarts a slot keeps covering the new
+    pid.  Per-pid cumulative maxima are summed across restarts; ``coverage``
+    reports the fraction of expected slot-samples with a live pid.  The sampler
+    does not end just because a restart briefly leaves no live pid.
     """
     tick = int(tick_hz or clock_ticks_per_second())
     pids = sorted({int(pid) for pid in pids if int(pid) > 0})
@@ -1018,6 +1115,11 @@ def sample_proc_group_cpu(
     samples: list[dict[str, Any]] = []
     seen_any = False
     last_live = len(pids)
+    all_pids = set(pids)
+    if end_on_empty is None:
+        end_on_empty = pid_provider is None
+    expected = (int(expected_pids) if expected_pids is not None and expected_pids > 0
+                else len(pids))
     # A 20 h run produces 144k samples: append them to a JSONL file rather than
     # rewriting an ever-growing list into the atomic summary every 0.5 s.
     log_handle = None
@@ -1027,26 +1129,41 @@ def sample_proc_group_cpu(
         log_handle = sample_file.open("w")
 
     def snapshot(now: float) -> dict[str, Any]:
+        sample_count = len(samples)
+        covered = sum(min(int(item.get("live_pids", 0)), expected)
+                      for item in samples)
+        ratio = (covered / (sample_count * expected)
+                 if sample_count and expected else 0.0)
         return {
             "schema": RL6_ENV_RESOURCE_SCHEMA,
             "kind": "env_cpu",
             "tick_hz": tick,
             "interval_s": float(interval_s),
-            "pids": list(pids),
+            "pids": sorted(all_pids),
             "started_unix": started,
             "ended_unix": now,
             "samples": samples,
             "cpu_ms": sum(best.values()) * 1000.0 / tick,
             "workers": workers,
             "samples_path": str(sample_path) if sample_path is not None else None,
-            "coverage": {"samples": len(samples), "live_pids": last_live,
-                         "expected_pids": len(pids)},
+            "coverage": {"samples": sample_count, "live_pids": last_live,
+                         "expected_pids": expected, "ratio": ratio,
+                         "complete": bool(sample_count and expected
+                                          and ratio >= 0.99)},
         }
 
     try:
         while True:
             now = float(clock())
-            current = proc_cpu_snapshot(pids, proc_root=proc_root)
+            active = pids
+            if pid_provider is not None:
+                try:
+                    active = sorted({int(pid) for pid in pid_provider()
+                                     if int(pid) > 0})
+                except (TypeError, ValueError):
+                    active = list(pids)
+            all_pids.update(active)
+            current = proc_cpu_snapshot(active, proc_root=proc_root)
             if current:
                 seen_any = True
             for pid, ticks in current.items():
@@ -1055,7 +1172,7 @@ def sample_proc_group_cpu(
                                                       "first_unix": now, "last_unix": now})
                 entry["cpu_ms"] = best[pid] * 1000.0 / tick
                 entry["last_unix"] = now
-            for pid in pids:
+            for pid in all_pids:
                 if pid not in current and str(pid) in workers:
                     workers[str(pid)]["exited_unix"] = now
             last_live = len(current)
@@ -1071,11 +1188,10 @@ def sample_proc_group_cpu(
                 break
             if duration_s is not None and now - started >= float(duration_s):
                 break
-            # A sampler is normally started after the workers, so "all gone" ends
-            # it; it also ends on the first sample when the pid file was already
-            # stale.  When no pid was ever visible it keeps sampling until killed,
-            # because a worker may still be exec'ing.
-            if seen_any and last_live == 0:
+            # A static-pid sampler ends when "all gone" (it may also end on the
+            # first sample when the pid file was already stale).  A dynamic
+            # supervisor-backed sampler keeps waiting for a restart.
+            if end_on_empty and seen_any and last_live == 0:
                 break
             sleep(max(0.0, float(interval_s)))
     finally:
@@ -1370,21 +1486,33 @@ def aggregate_env_resources(run: str | os.PathLike[str], start: float,
     total_ms = 0.0
     nodes: list[dict[str, Any]] = []
     workers = 0
+    coverage_ratios: list[float] = []
     for node, (_stamp, path, value) in sorted(newest.items()):
         measured = env_cpu_ms_in_window(
             {"samples": _resource_samples(value, path)}, start, end)
         pids = value.get("pids") or []
-        workers += len(pids)
-        entry = {"node": node, "path": str(path), "pids": len(pids),
+        coverage = value.get("coverage") or {}
+        slots = coverage.get("expected_pids") if isinstance(coverage, dict) else None
+        slots = int(slots) if isinstance(slots, int) and slots > 0 else len(pids)
+        workers += slots
+        ratio = coverage.get("ratio") if isinstance(coverage, dict) else None
+        ratio = float(ratio) if isinstance(ratio, (int, float)) else None
+        if ratio is not None:
+            coverage_ratios.append(ratio)
+        entry = {"node": node, "path": str(path), "pids": len(pids), "slots": slots,
                  "cpu_ms": (measured or {}).get("cpu_ms"),
                  "start_unix": (measured or {}).get("window_start_unix"),
-                 "end_unix": (measured or {}).get("window_end_unix")}
+                 "end_unix": (measured or {}).get("window_end_unix"),
+                 "coverage_ratio": ratio}
         nodes.append(entry)
         if measured is not None:
             total_ms += measured["cpu_ms"]
+    coverage_ratio = min(coverage_ratios) if coverage_ratios else None
+    complete = (bool(nodes) and all(node["cpu_ms"] is not None for node in nodes)
+                and (coverage_ratio is None or coverage_ratio >= 0.99))
     return {"cpu_ms": total_ms, "nodes": nodes, "workers": workers,
             "source": "proc_stat_worker_cpu" if total_ms > 0 else None,
-            "complete": bool(nodes) and all(node["cpu_ms"] is not None for node in nodes)}
+            "coverage_ratio": coverage_ratio, "complete": complete}
 
 
 # ---------------------------------------------------------------------------
@@ -1402,9 +1530,15 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
     run = Path(run)
     stamp = time.time() if now is None else float(now)
     socket = _as_run_path(rl6.get("socket_path"), run, "dhr1.sock")
+    transport = str(rl6.get("transport", "unix"))
+    tcp_bind = str(rl6.get("tcp_bind") or "").strip()
+    tcp_port = int(rl6.get("tcp_port") or 0)
+    endpoint = (_tcp_uri(tcp_bind, tcp_port) if transport == "tcp"
+                else str(socket))
     publish = _as_run_path(rl6.get("publish_dir"), run, "published")
     shard = _as_run_path(rl6.get("shard_dir"), run, "shards")
     ready_file = run / "rl6-inference-ready"
+    listening_file = run / "rl6-inference-listening"
     policy_version = None
     policy_mtime = None
     latest = publish / "latest.json"
@@ -1452,8 +1586,11 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
         "schema": RL6_HEALTH_SCHEMA, "t": stamp, "ok": not fatal,
         "fatal": fatal,
         "inference": {"ready": ready_file.is_file(), "rc": inference_rc,
-                      "socket": socket.exists(),
-                      "control": Path(f"{socket}.control").exists()},
+                      "transport": transport, "endpoint": endpoint,
+                      "socket": (socket.exists() if transport == "unix" else None),
+                      "control": (Path(f"{socket}.control").exists()
+                                  if transport == "unix" else None),
+                      "listening": listening_file.is_file()},
         "policy": {"version": policy_version, "latest_mtime": policy_mtime},
         "shards": {"pages": len(pages), "bytes": shard_bytes},
         "workers": {"reported": len(worker_rc), "failed": failed_workers},
@@ -1462,16 +1599,43 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
     }
 
 
+def learner_successful_td_rows(learner: dict[str, Any] | None) -> int | None:
+    """Successful optimizer-step TD rows from the live ``rl6_runner`` summary.
+
+    ``Rl6LiveTrainer.total_rows`` advances only when ``step_ppo`` actually took
+    the optimizer step, so a KL-gated skip and a failed step contribute no row.
+    A distillation warm start is auxiliary: only its following PPO ``rows``
+    count as TD rows.  ``None`` means the summary did not carry the fact.
+    """
+    if not isinstance(learner, dict):
+        return None
+    ppo = learner.get("ppo")
+    if isinstance(ppo, dict):
+        value = ppo.get("rows")
+        if type(value) is int and value >= 0:
+            return value
+        return None
+    mode = str(learner.get("mode", "ppo"))
+    if mode in ("distill", "distill_5m", "initialize_only"):
+        return 0
+    value = learner.get("rows")
+    if type(value) is int and value >= 0:
+        return value
+    return None
+
+
 def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *,
                              wall_seconds: float | None = None) -> dict[str, Any]:
     """Measured concurrent facts a completed run actually produced.
 
-    The three real sources are the DHR1 ``CommitAck Delivered`` count, the
-    ``/proc/<pid>/stat`` worker CPU written by each ``rl6-direct-env`` node and
-    the ``/sys/class/net`` NIC byte delta.  A missing field stays null and
-    ``kind`` is not ``measured_concurrent_1i2t``; the benchmark then reports
-    PROJECTED_ONLY_NOT_ADMITTED instead of admitting a synthetic run.  Nothing
-    here is estimated from inference-application byte counts.
+    The real sources are the live ``rl6_runner`` successful optimizer-step TD
+    row count (the system numerator), the independent DHR1 ``CommitAck
+    Delivered`` denominator, the ``/proc/<pid>/stat`` worker CPU written by each
+    ``rl6-direct-env`` node and the ``/sys/class/net`` NIC byte delta.  A
+    missing field stays null and ``kind`` is not ``measured_concurrent_1i2t``;
+    the benchmark then reports PROJECTED_ONLY_NOT_ADMITTED instead of admitting
+    a synthetic run.  Nothing here is estimated from inference-application byte
+    counts.
     """
     run = Path(run)
     shard = _as_run_path(rl6.get("shard_dir"), run, "shards")
@@ -1516,8 +1680,10 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
         except (OSError, ValueError, KeyError, TypeError):
             fallback_wall = None
     elapsed = learner.get("elapsed_seconds") if isinstance(learner, dict) else None
-    training_rate = (float(learner.get("rows", 0)) / float(elapsed)
-                     if isinstance(elapsed, (int, float)) and elapsed else None)
+    td_rows = learner_successful_td_rows(learner)
+    training_rate = (float(td_rows) / float(elapsed)
+                     if td_rows and isinstance(elapsed, (int, float)) and elapsed
+                     else None)
     commits = inference.get("commits_acked")
     commits = int(commits) if isinstance(commits, int) and commits > 0 else None
     window_seconds = window["seconds"] if window else None
@@ -1525,6 +1691,17 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
         float(elapsed) if isinstance(elapsed, (int, float)) and elapsed else fallback_wall)
     committed_rate = (float(commits) / float(rate_seconds)
                       if commits and rate_seconds else None)
+    # The system numerator is *successful optimizer-step TD rows in the same
+    # gpu.sh window*, never the CommitAck count.  CommitAck keeps its own
+    # denominator/rate and the TD conversion ratio is explicit.
+    commit_ack_per_s = (float(commits) / float(window_seconds)
+                        if commits and window_seconds else None)
+    successful_td_per_s = (float(td_rows) / float(window_seconds)
+                           if td_rows is not None and window_seconds else None)
+    commit_ack_rows_per_hour = (commit_ack_per_s * 3600.0
+                                if commit_ack_per_s is not None else None)
+    td_conversion_ratio = (float(td_rows) / commits
+                           if td_rows is not None and commits else None)
     env_resources = aggregate_env_resources(
         run, window["start_unix"], window["end_unix"]) if window else {
             "cpu_ms": 0.0, "nodes": [], "workers": 0, "source": None,
@@ -1539,6 +1716,9 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
         measured_env_cores = int(rl6["env_cores"])
     sources = {
         "committed_rows": ("dhr1_commit_ack" if commits else None),
+        "successful_optimizer_td_rows": (
+            "rl6_runner summary rows in gpu.sh window"
+            if successful_td_per_s is not None else None),
         "env_core_ms": env_resources.get("source"),
         "nic": nic["source"] if nic else None,
         "training_rows_per_second": ("learner summary" if training_rate else None),
@@ -1547,11 +1727,23 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
     evidence: dict[str, Any] = {
         "schema": RL6_EVIDENCE_SCHEMA,
         "kind": "projected_measured_partial",
+        # The reference denominator (successful optimizer-step TD rows) and the
+        # independent CommitAck denominator, all in the exact same window.
+        "window_seconds": window_seconds,
+        "successful_optimizer_td_rows": td_rows,
+        "successful_optimizer_td_rows_per_second": successful_td_per_s,
+        "commit_ack_delivered": commits,
+        "commit_ack_per_s": commit_ack_per_s,
+        "commit_ack_rows_per_hour": commit_ack_rows_per_hour,
+        "td_conversion_ratio": td_conversion_ratio,
+        # Backwards-compatible alias of the CommitAck rate (never the TD rate).
         "committed_rows_per_second": committed_rate,
         "env_core_ms": env_core_ms,
         "env_cpu_source": env_resources.get("source"),
         "env_cores": measured_env_cores,
         "env_workers": env_resources.get("workers") or 0,
+        "env_coverage_ratio": env_resources.get("coverage_ratio"),
+        "env_coverage_complete": bool(env_resources.get("complete")),
         "env_nodes": len(env_resources.get("nodes") or []),
         "nic_interface": nic["interface"] if nic else interface,
         "nic_rx_bytes_per_s": nic["rx_bytes_per_s"] if nic else None,
@@ -1570,9 +1762,12 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
             "shard_bytes": page_bytes,
             "wire_bytes": inference.get("wire_bytes"),
             "commits_acked": commits,
+            "successful_optimizer_td_rows": td_rows,
+            "td_conversion_ratio": td_conversion_ratio,
             "rows_forwarded": inference.get("rows_forwarded")},
     }
-    required = ("committed_rows_per_second", "env_core_ms",
+    required = ("window_seconds", "successful_optimizer_td_rows",
+                "commit_ack_delivered", "commit_ack_per_s", "env_core_ms",
                 "nic_peak_dir_bytes_per_s", "training_rows_per_second")
     presence = True
     for name in required:
@@ -1581,7 +1776,8 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
             presence = False
             break
     real_sources = bool(
-        window and env_resources.get("source") and env_resources.get("complete")
+        window and successful_td_per_s is not None and commit_ack_per_s is not None
+        and env_resources.get("source") and env_resources.get("complete")
         and nic and evidence["nic_counter_source"] == "sysfs_delta")
     if presence and real_sources:
         evidence["kind"] = "measured_concurrent_1i2t"

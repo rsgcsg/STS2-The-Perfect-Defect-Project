@@ -19,6 +19,7 @@ import json
 import math
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import threading
@@ -29,14 +30,6 @@ from pathlib import Path
 
 import pytest
 import torch
-from test_p1_v3_contract import (
-    combat_observation,
-    event_observation,
-    map_observation,
-    select_observation,
-    shop_observation,
-)
-
 from stpd.p1.fast_aggregator import Dhr1Aggregator
 from stpd.p1.inference_service import rl6_dhr1_parser
 from stpd.p1.rl6_inference import (
@@ -61,10 +54,13 @@ from stpd.p1.v3.transport import (
     REQUEST_HEADER_BYTES,
     RESPONSE_HEADER,
     RESPONSE_HEADER_BYTES,
+    AsyncDhr1TcpClient,
     AsyncDhr1UnixClient,
     CommitAckPayload,
     Dhr1ProtocolError,
     Dhr1Receipt,
+    Dhr1TcpClient,
+    Dhr1TcpServer,
     Dhr1UnixClient,
     Dhr1UnixServer,
     DirectReceiptStatus,
@@ -75,6 +71,7 @@ from stpd.p1.v3.transport import (
     encode_commit_ack_request,
     encode_request,
     encode_response,
+    parse_dhr1_endpoint,
     read_commit_ack,
     read_request,
     read_response,
@@ -88,6 +85,13 @@ from stpd.rl.rl6_checkpoint import (
     Rl6WeightPublisher,
 )
 from stpd.rl.rl6_heads import OUTCOME_CLASSES
+from test_p1_v3_contract import (
+    combat_observation,
+    event_observation,
+    map_observation,
+    select_observation,
+    shop_observation,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 DIRECT_HOST = ROOT / "components" / "direct-host"
@@ -364,6 +368,108 @@ def test_sync_stream_roundtrip() -> None:
     receipt = read_response(response_stream)
     assert receipt.status is DirectReceiptStatus.Delivered
     assert (receipt.action_index, receipt.receipt_id, receipt.detail) == (1, 2, "ok")
+
+
+def test_parse_dhr1_endpoint_accepts_unix_and_tcp_spellings() -> None:
+    bare = parse_dhr1_endpoint("/tmp/dhr1.sock")
+    assert bare.is_unix and bare.path == Path("/tmp/dhr1.sock")
+    assert bare.uri == "unix:///tmp/dhr1.sock"
+    unix = parse_dhr1_endpoint("unix:///tmp/dhr1.sock")
+    assert (unix.scheme, unix.path) == (bare.scheme, bare.path)
+    tcp = parse_dhr1_endpoint("tcp://127.0.0.1:7000")
+    assert tcp.is_tcp and tcp.host == "127.0.0.1" and tcp.port == 7000
+    assert tcp.uri == "tcp://127.0.0.1:7000"
+    v6 = parse_dhr1_endpoint("tcp://[::1]:7000")
+    assert v6.host == "::1" and v6.port == 7000
+    for bad, code in (("tcp://127.0.0.1", "port"),
+                      ("tcp://:7000", "host"),
+                      ("tcp://127.0.0.1:7000/path", "path"),
+                      ("tcp://user:pass@127.0.0.1:7000", "credentials"),
+                      ("unix://host/tmp/x.sock", "host part"),
+                      ("http://127.0.0.1:7000", "scheme"),
+                      ("", "required")):
+        with pytest.raises(Dhr1ProtocolError, match=code):
+            parse_dhr1_endpoint(bad)
+
+
+def test_tcp_server_client_decide_and_commit_ack_loopback() -> None:
+    ack = CommitAckPayload(
+        receipt_id=77, commit_status=DirectReceiptStatus.Delivered, terminal=True,
+        outcome_class=3, ascension=10, combat=True, reward=-1.0, hp_target=9.5,
+        episode_id=0xAA, step_index=5, next_flags=0x0004)
+    seen: list[tuple[str, int, int, int]] = []
+
+    def handler(request: object) -> Dhr1Receipt:
+        if request.is_commit_ack:  # type: ignore[attr-defined]
+            decoded = read_commit_ack(request)  # type: ignore[arg-type]
+            seen.append(("ack", decoded.receipt_id, request.snapshot_id,  # type: ignore[attr-defined]
+                         request.control_token))  # type: ignore[attr-defined]
+            return Dhr1Receipt(DirectReceiptStatus.Delivered, 0, decoded.receipt_id)
+        seen.append(("decide", 0, request.snapshot_id,  # type: ignore[attr-defined]
+                     request.control_token))  # type: ignore[attr-defined]
+        return Dhr1Receipt(DirectReceiptStatus.Delivered, 2, 99)
+
+    async def scenario() -> None:
+        server = Dhr1TcpServer("127.0.0.1", 0, handler)
+        await server.start()
+        assert server.bound_port and server.bound_port > 0
+        port = int(server.bound_port)
+        try:
+            def exchange() -> tuple[Dhr1Receipt, int]:
+                with Dhr1TcpClient("127.0.0.1", port, timeout_s=30.0) as client:
+                    assert client._socket is not None
+                    nodelay = client._socket.getsockopt(
+                        socket.IPPROTO_TCP, socket.TCP_NODELAY)
+                    return client.exchange(b"row", 11, 12), nodelay
+
+            receipt, nodelay = await asyncio.to_thread(exchange)
+            assert receipt.status is DirectReceiptStatus.Delivered
+            assert (receipt.action_index, receipt.receipt_id) == (2, 99)
+            # Darwin/BSD report the enabled flag as a non-zero value.
+            assert nodelay
+            async with AsyncDhr1TcpClient(
+                    f"tcp://127.0.0.1:{port}") as client:
+                receipt = await client.send_commit_ack(
+                    ack, next_snapshot_id=88, control_token=99)
+                assert receipt.receipt_id == ack.receipt_id
+                assert client.request_count == 1
+        finally:
+            stats = await server.close()
+        assert stats["requests"] == 2
+        assert stats["decisions"] == 1 and stats["commit_acks"] == 1
+        assert stats["connections"] == 2
+
+    asyncio.run(scenario())
+    assert seen == [("decide", 0, 11, 12), ("ack", ack.receipt_id, 88, 99)]
+
+
+def test_tcp_server_rejects_a_malformed_commit_ack_fail_closed() -> None:
+    calls: list[object] = []
+
+    def handler(request: object) -> Dhr1Receipt:
+        calls.append(request)
+        return Dhr1Receipt(DirectReceiptStatus.Delivered, 0, 0)
+
+    async def scenario() -> None:
+        async with Dhr1TcpServer("127.0.0.1", 0, handler) as server:
+            assert server.bound_port
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", int(server.bound_port))
+            writer.write(encode_request(b"x" * (COMMIT_ACK_BYTES - 1), 0, 0,
+                                        flags=DHR1_MSG_COMMIT_ACK))
+            await writer.drain()
+            header = await reader.readexactly(RESPONSE_HEADER_BYTES)
+            status, action, receipt_id, detail_len = decode_response_header(header)
+            assert status is DirectReceiptStatus.EnvCrash
+            assert action == 0 and receipt_id == 0
+            detail = (await reader.readexactly(detail_len)).decode()
+            assert "dhr1_commit_ack_length" in detail
+            assert server.stats["protocol_errors"] == 1
+            writer.close()
+            await writer.wait_closed()
+
+    asyncio.run(scenario())
+    assert calls == []
 
 
 def test_commit_ack_payload_is_exactly_48_bytes_and_rejects_reserved() -> None:
@@ -793,6 +899,34 @@ def test_dhr1_aggregator_bridges_worker_to_runtime(
     runtime.close()
 
 
+def test_dhr1_aggregator_serves_a_native_tcp_endpoint(
+        tmp_path: Path, python_frames: dict[str, bytes]) -> None:
+    runtime = _runtime(tmp_path, max_batch_rows=2)
+
+    async def scenario() -> None:
+        aggregator = Dhr1Aggregator(runtime, "tcp://127.0.0.1:0")
+        await aggregator.start()
+        assert aggregator.port and aggregator.port > 0
+        try:
+            def exchange() -> Dhr1Receipt:
+                with Dhr1TcpClient("127.0.0.1", int(aggregator.port),
+                                   timeout_s=30.0) as client:
+                    return client.exchange(python_frames["map"], 21, 22)
+
+            receipt = await asyncio.to_thread(exchange)
+            assert receipt.status is DirectReceiptStatus.Delivered
+            stats = aggregator.stats()
+            assert stats["endpoint"] == f"tcp://127.0.0.1:{aggregator.port}"
+            assert stats["runtime"]["rows"] == 1
+        finally:
+            report = await aggregator.close()
+        assert report["server"]["requests"] == 1
+        assert report["endpoint"].startswith("tcp://127.0.0.1:")
+
+    asyncio.run(scenario())
+    runtime.close()
+
+
 def test_dhr1_cli_defaults_to_gpu_zero_and_requires_shards() -> None:
     namespace = rl6_dhr1_parser().parse_args(
         ["--socket", "/tmp/dhr1.sock", "--shard-dir", "/tmp/dhr1-shards"])
@@ -800,8 +934,15 @@ def test_dhr1_cli_defaults_to_gpu_zero_and_requires_shards() -> None:
     assert namespace.model == "MFast-256"
     assert namespace.max_batch_rows == 256
     assert namespace.policy_version == 0
+    listen = rl6_dhr1_parser().parse_args(
+        ["--listen", "tcp://0.0.0.0:7000", "--shard-dir", "/tmp/dhr1-shards"])
+    assert listen.listen == "tcp://0.0.0.0:7000" and listen.socket is None
     with pytest.raises(SystemExit):
         rl6_dhr1_parser().parse_args(["--socket", "/tmp/dhr1.sock"])
+    with pytest.raises(SystemExit):
+        rl6_dhr1_parser().parse_args([
+            "--socket", "/tmp/dhr1.sock", "--listen", "tcp://0.0.0.0:7000",
+            "--shard-dir", "/tmp/dhr1-shards"])
 
 
 # ---------------------------------------------------------------------------

@@ -134,6 +134,8 @@ def test_plan_wires_the_three_roles_with_one_shared_contract(tmp_path):
     assert learner["cards"] == [1, 2]
     assert inference["readiness"]["kind"] == "unix_socket"
     assert inference["readiness"]["ready_file"].endswith("rl6-inference-ready")
+    assert option(inference["command"], "--ready-file").endswith(
+        "rl6-inference-listening")
 
     command = inference["command"]
     assert "stpd.p1.inference_service" in command and "rl6-dhr1" in command
@@ -170,6 +172,9 @@ def test_plan_wires_the_three_roles_with_one_shared_contract(tmp_path):
     assert environment["env"]["STS2_DIRECT_HOST"] == "1"
     assert environment["env"]["STS2_HEADLESS_DIRECT_VOCAB"] == contract["vocab_path"]
     assert environment["env"]["STS2_DIRECT_SOCKET"] == inference["readiness"]["path"]
+    # Continuous in-process episodes: the worker does not exit after one game.
+    assert environment["env"]["STS2_HEADLESS_DIRECT_MAX_EPISODES"] == "0"
+    assert environment["env"]["STS2_DIRECT_MAX_EPISODES"] == "0"
     for worker_command in environment["worker_commands"]:
         assert any("Sts2Headless.dll" in part for part in worker_command)
         assert "taskset" in worker_command
@@ -205,20 +210,34 @@ def test_plan_wires_the_three_roles_with_one_shared_contract(tmp_path):
     assert launch.commands(via_launch)["gpu"][-1].endswith("/harness/gpu.sh")
 
 
-def test_tcp_transport_uses_a_bridge_and_a_local_unix_socket(tmp_path):
+def test_tcp_transport_is_native_through_the_worker_endpoint(tmp_path):
     plan = rl6_plan(tmp_path, ["rl6.transport=tcp", "rl6.tcp_bind=relay",
                                "rl6.tcp_port=7000", "rl6.workers_per_node=8"])
-    assert plan["tcp"] == {"bind": "relay", "host": "relay", "port": 7000}
+    assert plan["tcp"] == {"bind": "relay", "host": "relay", "port": 7000,
+                           "endpoint": "tcp://relay:7000",
+                           "dial": "tcp://relay:7000"}
     assert plan["env_workers_per_node"] == 8
     assert plan["env_nodes"] == 38 and plan["env_cores"] == 304
+    inference = role(plan, rl6_launch.RL6_ROLE_INFERENCE)
+    assert inference["readiness"]["kind"] == "tcp"
+    assert inference["readiness"]["endpoint"] == "tcp://relay:7000"
+    assert "--socket" in inference["command"]
+    assert option(inference["command"], "--socket") == "tcp://relay:7000"
+    assert "bridge" not in inference
     environment = role(plan, rl6_launch.RL6_ROLE_ENV)
-    assert environment["env"]["STS2_HEADLESS_DIRECT_SOCKET"] == "$TMPDIR/rl6-dhr1.sock"
-    bridge = role(plan, rl6_launch.RL6_ROLE_INFERENCE)["bridge"]
-    assert bridge["server"][-4:] == ["--listen-tcp", "relay:7000",
-                                     "--connect-unix", str(plan["paths"]["socket"])]
-    assert "--listen-unix" in bridge["client"]
+    assert environment["env"]["STS2_HEADLESS_DIRECT_SOCKET"] == "tcp://relay:7000"
+    assert environment["env"]["STS2_DIRECT_SOCKET"] == "tcp://relay:7000"
     checks = {item["name"]: item for item in plan["checks"]}
     assert checks["transport.tcp"]["ok"] and checks["portability"]["ok"]
+    assert checks["inference.tcp-endpoint"]["ok"]
+    assert not any("bridge" in json.dumps(item) for item in plan["roles"])
+    # A site-provided literal address is a job input, not a hardcoded host: the
+    # portability check allows exactly the configured endpoint and no other IP.
+    literal = rl6_plan(tmp_path, ["rl6.transport=tcp", "rl6.tcp_bind=10.20.30.40",
+                                  "rl6.tcp_host=10.20.30.41", "rl6.tcp_port=7000"])
+    literal_checks = {item["name"]: item for item in literal["checks"]}
+    assert literal["tcp"]["dial"] == "tcp://10.20.30.41:7000"
+    assert literal_checks["portability"]["ok"]
     with pytest.raises(rl6_launch.Rl6PlanError, match="tcp_bind"):
         rl6_plan(tmp_path, ["rl6.transport=tcp", "rl6.tcp_port=7000"])
 
@@ -530,7 +549,8 @@ def test_measured_evidence_wires_proc_and_sys_files_into_the_benchmark(tmp_path)
         "runtime": {"commits_acked": 100, "rows_forwarded": 120,
                     "wire_bytes": 10**12}}))
     (run / "learner-summary.json").write_text(json.dumps({
-        "rows": 80, "elapsed_seconds": 100.0}))
+        "schema": "stpd/rl6-run-1", "mode": "ppo", "rows": 80,
+        "elapsed_seconds": 100.0, "steps": 4, "optimizer_step": 4}))
     config = {"env_cores": 304, "workers_per_node": 8}
     evidence = rl6_launch.measured_system_evidence(run, config)
     assert evidence["kind"] == "measured_concurrent_1i2t"
@@ -546,6 +566,17 @@ def test_measured_evidence_wires_proc_and_sys_files_into_the_benchmark(tmp_path)
     # The application's wire_bytes/wall estimate never becomes the NIC rate.
     assert evidence["ethernet_bytes_per_second"] == pytest.approx(10_000_000.0)
     assert evidence["training_rows_per_second"] == pytest.approx(0.8)
+    # The system numerator is successful optimizer-step TD rows in the exact
+    # window; CommitAck is a separate denominator and the conversion is explicit.
+    assert evidence["window_seconds"] == pytest.approx(100.0)
+    assert evidence["successful_optimizer_td_rows"] == 80
+    assert evidence["successful_optimizer_td_rows_per_second"] == pytest.approx(0.8)
+    assert evidence["commit_ack_delivered"] == 100
+    assert evidence["commit_ack_per_s"] == pytest.approx(1.0)
+    assert evidence["commit_ack_rows_per_hour"] == pytest.approx(3600.0)
+    assert evidence["td_conversion_ratio"] == pytest.approx(0.8)
+    assert evidence["sources"]["successful_optimizer_td_rows"] == (
+        "rl6_runner summary rows in gpu.sh window")
     assert evidence["sources"]["nic"] == "sysfs_net_statistics"
 
     command = rl6_launch.benchmark_command(
@@ -570,6 +601,78 @@ def test_measured_evidence_wires_proc_and_sys_files_into_the_benchmark(tmp_path)
     assert partial["kind"] != "measured_concurrent_1i2t"
     assert partial["env_core_ms"] is None
     assert partial["nic_peak_dir_bytes_per_s"] is None
+    assert partial["successful_optimizer_td_rows_per_second"] is None
+
+
+def test_learner_td_rows_exclude_distillation_and_kl_skipped_rows(tmp_path):
+    # `total_rows` advances only on a stepped optimizer update, so the runner's
+    # produced `rows` already excludes a KL-gated skip; the distillation warm
+    # start is auxiliary and must not enter the TD numerator.
+    assert rl6_launch.learner_successful_td_rows({"mode": "ppo", "rows": 70}) == 70
+    assert rl6_launch.learner_successful_td_rows({
+        "mode": "distill_then_ppo", "rows": 5_000_120,
+        "distillation": {"rows": 5_000_000}, "ppo": {"rows": 120}}) == 120
+    assert rl6_launch.learner_successful_td_rows(
+        {"mode": "initialize_only", "rows": 0}) == 0
+    assert rl6_launch.learner_successful_td_rows(None) is None
+    assert rl6_launch.learner_successful_td_rows({"steps": 3}) is None
+
+
+def test_worker_supervisor_pid_directory_follows_restarts(tmp_path):
+    slots = tmp_path / "rl6-worker-pids.d"
+    slots.mkdir()
+    (slots / "p0.json").write_text(json.dumps({"slot": 0, "pid": 101}))
+    (slots / "p1.json").write_text(json.dumps({"slot": 1, "pid": 202}))
+    assert rl6_launch.read_worker_pids(slots) == [101, 202]
+    (slots / "p1.json").write_text(json.dumps({"slot": 1, "pid": 303}))
+    assert rl6_launch.read_worker_pids(slots) == [101, 303]
+    (slots / "p1.json").write_text(json.dumps({"slot": 1, "pid": 0,
+                                               "active": False}))
+    assert rl6_launch.read_worker_pids(slots) == [101]
+    (slots / "broken.json").write_text("{not json")
+    assert rl6_launch.read_worker_pids(slots) == [101]
+
+
+def test_dynamic_pid_sampler_covers_a_restarted_worker(tmp_path):
+    proc = tmp_path / "proc"
+    _fake_stat(proc, 101, 20, 0)
+    state = {"pid": 101, "clock": 100.0}
+
+    def provider():
+        return [state["pid"]]
+
+    def clock() -> float:
+        state["clock"] += 1.0
+        return state["clock"]
+
+    def advance(_snapshot) -> None:
+        if state["clock"] < 101.5:
+            _fake_stat(proc, 101, 20, 0)
+        else:
+            # The slot restarted: a new pid with its own cumulative clock.
+            state["pid"] = 202
+            _fake_stat(proc, 202, 5, 0)
+
+    summary = rl6_launch.sample_proc_group_cpu(
+        [], pid_provider=provider, expected_pids=1, interval_s=0.0,
+        duration_s=3.0, proc_root=proc, tick_hz=100, clock=clock,
+        sleep=lambda _seconds: None, on_sample=advance)
+    assert summary["pids"] == [101, 202]
+    assert summary["cpu_ms"] == pytest.approx(250.0)
+    assert summary["coverage"]["expected_pids"] == 1
+    assert summary["coverage"]["ratio"] == pytest.approx(1.0)
+    assert summary["coverage"]["complete"] is True
+
+
+def test_env_sh_supervises_workers_and_keeps_the_pid_list_live():
+    script = (FASTCHAIN / "env.sh").read_text()
+    assert "rl6-worker-supervisor" in script
+    assert "rl6-worker-pids.d" in script
+    assert "STS2_HEADLESS_DIRECT_MAX_EPISODES=0" in script
+    assert "rl6-tcp-bridge" not in script
+    gpu = (FASTCHAIN / "gpu.sh").read_text()
+    assert "rl6-tcp-bridge" not in gpu
+    assert "FC_RL6_LISTENING_FILE" in gpu
 
 
 def _load_stage1():
@@ -594,6 +697,7 @@ def test_stage1_probe_cli_parses_all_reusable_options(tmp_path):
     assert defaults.episodes == 3
     assert defaults.shadow_parity is False
     assert defaults.profile_subphases is False
+    assert defaults.require_relic_choice is False
     assert defaults.output_json is None
 
     output = tmp_path / "out.json"
@@ -603,8 +707,10 @@ def test_stage1_probe_cli_parses_all_reusable_options(tmp_path):
         "--episodes", "7", "--output-json", str(output),
         "--output-md", str(tmp_path / "out.md"), "--timeout", "12.5",
         "--seed-prefix", "SEED", "--extended-seed-prefix", "EXT",
-        "--character", "Defect", "--ascension", "10", "--skip-load-save"])
+        "--character", "Defect", "--ascension", "10", "--skip-load-save",
+        "--require-relic-choice"])
     assert parsed.mode == "all" and parsed.episodes == 7
+    assert parsed.require_relic_choice is True
     assert parsed.shadow_parity is True and parsed.profile_subphases is True
     assert parsed.output_json == str(output)
     assert parsed.seed_prefix == "SEED" and parsed.extended_seed_prefix == "EXT"
@@ -615,6 +721,30 @@ def test_stage1_probe_cli_parses_all_reusable_options(tmp_path):
         parser.parse_args(["--mode", "nope", "--dotnet", "d", "--artifact", "a",
                            "--vocab", "v"])
     assert probe.main([]) == 2  # missing game inputs fail closed, not with a traceback
+
+
+def test_stage1_probe_relic_choice_is_opt_in_but_treasure_relic_is_required():
+    probe = _load_stage1()
+    report = {"summary": {"routes": {
+        "deck_card_select": 1, "shop": 1, "relic_choice": 0,
+        "deck_upgrade_select": 1, "potion_belt": 1, "treasure_relic": 1,
+        "load_save": 1}, "invalid_save_preserved": 1}}
+    # v0.111.0 has no reachable standalone relic_choice screen: it does not fail.
+    assert probe.probe_missing_routes(report, mode="extended") == []
+    assert probe.probe_missing_routes(
+        report, mode="extended", require_relic_choice=True) == ["relic_choice"]
+    # The chest route that actually exists stays strictly required.
+    no_treasure = {"summary": {**report["summary"],
+                               "routes": {**report["summary"]["routes"],
+                                          "treasure_relic": 0}}}
+    assert probe.probe_missing_routes(no_treasure, mode="extended") == [
+        "treasure_relic"]
+    no_invalid = {"summary": {**report["summary"],
+                              "routes": dict(report["summary"]["routes"]),
+                              "invalid_save_preserved": 0}}
+    assert "invalid_save_preserved" in probe.probe_missing_routes(
+        no_invalid, mode="extended")
+    assert probe.probe_missing_routes(report, mode="core") == []
 
 
 def test_stage1_probe_reads_fake_proc_and_sys_trees(tmp_path):
@@ -772,21 +902,37 @@ def test_site_nic_interface_and_ncu_evidence_reach_the_rl6_job_env(tmp_path):
         'shared_fs_prefixes = ["/scratch", "/home", "/data"]',
         'shared_fs_prefixes = ["/scratch", "/home", "/data"]\n'
         'nic_interface = "eth9"\n'
-        'ncu_dram_json = "/scratch/USER/ncu.json"')
+        'ncu_dram_json = "/scratch/USER/ncu.json"\n'
+        'rl6_transport = "tcp"\n'
+        'rl6_tcp_bind = "10.20.30.40"\n'
+        'rl6_tcp_host = "10.20.30.41"\n'
+        'rl6_tcp_port = 7000')
     site_path = tmp_path / "site.toml"
     site_path.write_text(raw)
     loaded = run_profile.load_site(site_path)
     assert loaded["nic_interface"] == "eth9"
     assert loaded["ncu_dram_json"] == "/scratch/USER/ncu.json"
+    assert loaded["rl6_transport"] == "tcp"
+    assert loaded["rl6_tcp_bind"] == "10.20.30.40"
+    assert loaded["rl6_tcp_host"] == "10.20.30.41"
+    assert loaded["rl6_tcp_port"] == 7000
 
     site = site_dict(tmp_path)
     site["nic_interface"] = "eth9"
     site["ncu_dram_json"] = "/scratch/USER/ncu.json"
+    site.update({"rl6_transport": "tcp", "rl6_tcp_bind": "10.20.30.40",
+                 "rl6_tcp_host": "10.20.30.41", "rl6_tcp_port": 7000})
     plan = rl6_launch.build_rl6_launch_plan(
         run_profile.load_profile(PROFILE), site, Path(site["work_root"]) / "run-rl6")
+    assert plan["transport"] == "tcp"
+    environment = role(plan, rl6_launch.RL6_ROLE_ENV)
+    assert environment["env"]["STS2_HEADLESS_DIRECT_SOCKET"] == (
+        "tcp://10.20.30.41:7000")
     job_env = launch.job_env(plan).splitlines()
     assert "export FC_RL6_NIC_INTERFACE=eth9" in job_env
     assert "export FC_RL6_NCU_DRAM_JSON=/scratch/USER/ncu.json" in job_env
+    assert "export FC_RL6_DIAL_SOCKET=tcp://10.20.30.41:7000" in job_env
+    assert "export FC_RL6_TCP_ENDPOINT=tcp://10.20.30.40:7000" in job_env
 
 
 def test_stage1_probe_action_policy_covers_core_and_extended_routes():
@@ -837,6 +983,10 @@ def test_stage1_probe_action_policy_covers_core_and_extended_routes():
     assert probe.choose_action(
         scene="relic_choice", kinds=["select.pick", "select.skip"],
         labels=["relic", "skip"], arm=0, extended=True, state={}) == 0
+    # The reachable v0.111.0 chest decision takes its native relic action.
+    assert probe.choose_action(
+        scene="treasure_relic", kinds=["native.treasure_relic", "native.treasure_skip"],
+        labels=["relic", "skip"], arm=1, extended=True, state={}) == 0
     state = {}
     assert probe.choose_action(
         scene="deck_upgrade_select", kinds=["select.pick", "select.confirm"],

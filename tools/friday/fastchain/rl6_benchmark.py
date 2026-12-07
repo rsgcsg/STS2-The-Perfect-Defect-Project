@@ -13,7 +13,9 @@ schema, no JSON round trip):
    ``allreduce_ms``, ``snapshot_ms``, ``opt_ms``).  ``ddp`` is launched under
    ``torchrun --nproc_per_node=2`` and reports the real per-rank process group.
 3. ``all`` -- the ``1i+2t`` system audit: the sustained rows/h of the split
-   layout is the measured DHR1 CommitAck ``Delivered`` rate; the hardware
+   layout is the measured successful optimizer-step TD row count divided by
+   the same steady window (CommitAck ``Delivered`` is kept as an independent
+   denominator, never the numerator); the hardware
    Roofline is ``max(GPU Compute MFU, ncu HBM, real 10GbE NIC)`` against the
    ``target_roofline_pct = 80`` hard target.  Env CPU is reported explicitly as
    a *supply* diagnostic: it can never satisfy the hardware gate, and when it
@@ -706,15 +708,18 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
 
     ``passed=True`` needs all of:
 
-    1. ``evidence_kind == "measured_concurrent_1i2t"`` with a real CommitAck
-       delivered rate, ``/proc`` worker ``env_core_ms``, real ``/sys/class/net``
-       NIC counters, a real multi-rank DDP training measurement and measured
-       Nsight Compute DRAM counters from both gates;
+    1. ``evidence_kind == "measured_concurrent_1i2t"`` with a real
+       successful-optimizer-TD row count in the exact window (plus the
+       independent CommitAck delivered count), ``/proc`` worker ``env_core_ms``,
+       real ``/sys/class/net`` NIC counters, a real multi-rank DDP training
+       measurement and measured Nsight Compute DRAM counters from both gates;
     2. ``hardware_roofline_util_pct = max(gpu_compute_mfu_pct,
        gpu_hbm_ncu_util_pct, nic_10gbe_util_pct) >= 80`` -- Env CPU can never
        satisfy the hardware gate, it is reported only as a supply diagnostic;
-    3. ``system_rows_per_hour >= reference_rows_per_hour`` (100M), so a
-       starved/broken setup that happens to reach 80% of one bound is refused.
+    3. ``system_rows_per_hour = successful_optimizer_td_rows / window_seconds
+       * 3600 >= reference_rows_per_hour`` (100M), so a starved/broken setup
+       that happens to reach 80% of one bound, or a high CommitAck rate with
+       KL-skipped/failed optimizer steps, is refused.
 
     When Env CPU is at/above the target while the hardware Roofline is below it,
     the verdict is ``CPU_STARVING_GPU`` and the exact additional fast cores (or
@@ -738,7 +743,10 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
     env_cpu_counters = bool(
         _required_number(supplied.get("env_core_ms")) is not None
         and env_cpu_source in ("proc_stat", "proc_stat_worker_cpu", "/proc", "proc"))
-    required = ("committed_rows_per_second", "env_core_ms",
+    # The reference denominator is the successful optimizer-step TD row count;
+    # CommitAck is an independent denominator and never the system numerator.
+    required = ("successful_optimizer_td_rows", "window_seconds",
+                "commit_ack_delivered", "env_core_ms",
                 "nic_peak_dir_bytes_per_s", "training_rows_per_second")
     measured = {name: _required_number(supplied.get(name)) for name in required}
     if measured["nic_peak_dir_bytes_per_s"] is None and nic_counters:
@@ -771,15 +779,48 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         reasons.append("env_core_ms was not measured from /proc worker CPU")
     if not nic_counters:
         reasons.append("NIC bytes were not measured from /sys/class/net counters")
+    commit_ack_delivered = None
+    commit_ack_per_second = None
+    commit_ack_rows_per_hour = None
+    successful_td_rows = None
+    successful_td_per_second = None
+    td_conversion_ratio = None
+    # Both rates are derived, never accepted as hand-entered evidence:
+    #   successful TD rows/h = successful_optimizer_td_rows / window_seconds * 3600
+    #   CommitAck/s          = commit_ack_delivered / window_seconds
+    # The two denominators are independent, and the conversion ratio is explicit.
+    successful_td_rows = (int(round(float(measured["successful_optimizer_td_rows"])))
+                          if measured["successful_optimizer_td_rows"] is not None
+                          else None)
+    commit_ack_delivered = (int(round(float(measured["commit_ack_delivered"])))
+                            if measured["commit_ack_delivered"] is not None
+                            else None)
+    window_seconds = measured["window_seconds"]
+    if successful_td_rows is not None and window_seconds:
+        successful_td_per_second = float(successful_td_rows) / window_seconds
+    else:
+        successful_td_per_second = None
+    if commit_ack_delivered is not None and window_seconds:
+        commit_ack_per_second = float(commit_ack_delivered) / window_seconds
+        commit_ack_rows_per_hour = commit_ack_per_second * 3600.0
+    else:
+        commit_ack_per_second = None
+        commit_ack_rows_per_hour = None
+    td_conversion_ratio = (float(successful_td_rows) / commit_ack_delivered
+                           if successful_td_rows is not None
+                           and commit_ack_delivered else None)
     if admitted:
-        assert measured["committed_rows_per_second"] is not None
-        system_per_second = float(measured["committed_rows_per_second"])
+        assert successful_td_per_second is not None
+        if successful_td_rows > commit_ack_delivered:
+            admitted = False
+            reasons.append("successful optimizer TD rows exceed CommitAck delivered")
         ethernet_measured = float(measured["nic_peak_dir_bytes_per_s"] or 0.0)
         wire_bytes = float(profile.get("wire_bytes_per_row")
                            or inference.get("wire_bytes_per_row", 0.0) or 4096.0)
-        if ethernet_measured + 1e-9 < system_per_second * wire_bytes:
+        if ethernet_measured + 1e-9 < commit_ack_per_second * wire_bytes:
             admitted = False
-            reasons.append("measured NIC bytes/s is below the claimed committed rate")
+            reasons.append("measured NIC bytes/s is below the claimed CommitAck rate")
+        system_per_second = successful_td_per_second
     else:
         system_per_second = min(inference_per_second, training_per_second)
         ethernet_measured = None
@@ -897,6 +938,13 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         "fallback_model_arch": profile.get("fallback_model", "mfast_192"),
         "system_rows_per_second": system_per_second,
         "system_rows_per_hour": system_per_hour,
+        "window_seconds": window_seconds,
+        "successful_optimizer_td_rows": successful_td_rows,
+        "successful_optimizer_td_rows_per_second": successful_td_per_second,
+        "commit_ack_delivered": commit_ack_delivered,
+        "commit_ack_per_s": commit_ack_per_second,
+        "commit_ack_rows_per_hour": commit_ack_rows_per_hour,
+        "td_conversion_ratio": td_conversion_ratio,
         "inference_rows_per_hour": inference["rows_per_hour"],
         "training_rows_per_hour_two_cards": (
             float(measured["training_rows_per_second"]) * 3600.0
@@ -925,8 +973,10 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         "reference_is_baseline_only": True,
         "reference_is_required_floor": True,
         "reference_cleared": reference_cleared,
-        "reference_note": ("100M successful TD rows/h is the required admission floor; "
-                           "the hard target is the 80% hardware Roofline. Both must hold."),
+        "reference_note": ("100M successful optimizer-step TD rows/h (not CommitAck/h, "
+                           "which is reported separately) is the required admission "
+                           "floor; the hard target is the 80% hardware Roofline. Both "
+                           "must hold."),
         "reference_attainment_pct": (100.0 * system_per_hour / reference
                                      if reference > 0 else 0.0),
         "hardware_roofline_util_pct": hardware_roofline,
@@ -1022,7 +1072,19 @@ def _render_markdown(report: dict[str, Any]) -> str:
         lines += [
             "## Gate 3 - 1i+2t Roofline audit",
             "",
-            f"- system rate: **{gate3['system_rows_per_hour']:,.0f} rows/h**",
+            (f"- system rate (successful optimizer-step TD rows): "
+             f"**{gate3['system_rows_per_hour']:,.0f} rows/h**"),
+            (f"- successful optimizer TD rows: "
+             f"{gate3.get('successful_optimizer_td_rows') or 0:,} "
+             f"({gate3.get('successful_optimizer_td_rows_per_second') or 0:,.1f}/s)"),
+            (f"- CommitAck denominator (independent): "
+             f"{gate3.get('commit_ack_delivered') or 0:,} delivered; "
+             f"{gate3.get('commit_ack_per_s') or 0:,.1f}/s; "
+             f"{gate3.get('commit_ack_rows_per_hour') or 0:,.0f} rows/h"),
+            (f"- TD conversion ratio (successful TD / CommitAck): "
+             f"{gate3.get('td_conversion_ratio'):.4f}"
+             if gate3.get('td_conversion_ratio') is not None else
+             "- TD conversion ratio (successful TD / CommitAck): n/a"),
             f"- verdict: **{gate3['verdict']}**",
             (f"- evidence: `{gate3['evidence_kind']}`; HBM counters: "
              f"{gate3['admission']['hbm_counters']}; /proc env CPU: "
@@ -1308,6 +1370,19 @@ def main(argv: list[str] | None = None) -> int:
             "cpu_starving_gpu": (gate3["cpu_starving_gpu"]
                                  if gate3 is not None else None),
             "system_rows_per_hour": (gate3["system_rows_per_hour"]
+                                    if gate3 is not None else None),
+            "successful_optimizer_td_rows": (gate3.get("successful_optimizer_td_rows")
+                                             if gate3 is not None else None),
+            "successful_optimizer_td_rows_per_second": (
+                gate3.get("successful_optimizer_td_rows_per_second")
+                if gate3 is not None else None),
+            "commit_ack_delivered": (gate3.get("commit_ack_delivered")
+                                     if gate3 is not None else None),
+            "commit_ack_per_s": (gate3.get("commit_ack_per_s")
+                                 if gate3 is not None else None),
+            "commit_ack_rows_per_hour": (gate3.get("commit_ack_rows_per_hour")
+                                         if gate3 is not None else None),
+            "td_conversion_ratio": (gate3.get("td_conversion_ratio")
                                     if gate3 is not None else None),
             "reference_rows_per_hour": report["targets"]["reference_rows_per_hour"],
         }, indent=2, sort_keys=True))

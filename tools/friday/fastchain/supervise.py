@@ -247,6 +247,14 @@ class Chain:
         # RL6 is opt-in: every branch below is a no-op for an RL5 profile.
         self.rl6 = self.knobs.get("rl6") if isinstance(
             self.knobs.get("rl6"), dict) else None
+        if self.rl6:
+            # The private site profile owns real cross-node transport values;
+            # they override the portable profile's unix default here too, so
+            # health/benchmark read the same endpoint the launch plan used.
+            for key in ("transport", "tcp_bind", "tcp_host", "tcp_port"):
+                value = self.site.get(f"rl6_{key}")
+                if value not in (None, ""):
+                    self.rl6[key] = value
         self.checkpoints = checkpoints or self.peer_checkpoints
         self.spawn = spawn or (lambda cmd, log: subprocess.Popen(
             cmd, stdout=log.open("a"), stderr=subprocess.STDOUT, start_new_session=True))
@@ -1178,6 +1186,14 @@ class Chain:
             "env_core_ms": evidence.get("env_core_ms"),
             "env_cores": evidence.get("env_cores"),
             "env_workers": evidence.get("env_workers"),
+            "successful_optimizer_td_rows": evidence.get(
+                "successful_optimizer_td_rows"),
+            "successful_optimizer_td_rows_per_second": evidence.get(
+                "successful_optimizer_td_rows_per_second"),
+            "commit_ack_delivered": evidence.get("commit_ack_delivered"),
+            "commit_ack_per_s": evidence.get("commit_ack_per_s"),
+            "commit_ack_rows_per_hour": evidence.get("commit_ack_rows_per_hour"),
+            "td_conversion_ratio": evidence.get("td_conversion_ratio"),
             "nic_interface": evidence.get("nic_interface"),
             "nic_peak_dir_bytes_per_s": evidence.get("nic_peak_dir_bytes_per_s"),
             "projected_fallback": projected,
@@ -1192,6 +1208,12 @@ class Chain:
                                    "hardware_roofline_util_pct"),
                                "env_cpu_util_pct": gate3.get("env_cpu_util_pct"),
                                "cpu_starving_gpu": gate3.get("cpu_starving_gpu"),
+                               "system_rows_per_hour": gate3.get(
+                                   "system_rows_per_hour"),
+                               "successful_optimizer_td_rows_per_second": gate3.get(
+                                   "successful_optimizer_td_rows_per_second"),
+                               "commit_ack_per_s": gate3.get("commit_ack_per_s"),
+                               "td_conversion_ratio": gate3.get("td_conversion_ratio"),
                                "target_roofline_pct": (report.get("targets") or {}).get(
                                    "target_roofline_pct")})
             except (OSError, ValueError):

@@ -739,6 +739,13 @@ OPTIONAL_SITE_KEYS: dict[str, Callable[[Any], str | None]] = {
     # Exported Nsight Compute DRAM counters (stpd/rl6-ncu-dram-1); the HBM gate
     # refuses admission when this is empty/missing.
     "ncu_dram_json": _str_or_empty,
+    # RL6 cross-node transport, kept in the private site profile (never the
+    # portable recipe): the GPU-side bind address, the env-side dial host and
+    # the port.  Absent = the profile's `unix` default.
+    "rl6_transport": _choice("unix", "tcp"),
+    "rl6_tcp_bind": _str_or_empty,
+    "rl6_tcp_host": _str_or_empty,
+    "rl6_tcp_port": _int(0),
 }
 
 

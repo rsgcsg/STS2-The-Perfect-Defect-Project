@@ -27,9 +27,10 @@
 #   launch.py --profile tools/friday/fastchain/rl6-100m.toml --dry-run
 #   launch.py submit RUNTAG --profile tools/friday/fastchain/rl6-100m.toml \
 #       --site SITE.toml --cards 3 --card-type CARD [--shadow-parity|--no-shadow-parity]
-# `--set rl6.transport=tcp rl6.tcp_bind=... rl6.tcp_port=...` uses the
-# Unix-to-TCP bridge on the GPU node and a TCP-to-Unix bridge on each env node;
-# the default `unix` transport uses the shared run directory's DHR1 socket.
+# `--set rl6.transport=tcp rl6.tcp_bind=... rl6.tcp_port=... rl6.tcp_host=...`
+# serves the native DHR1 protocol directly on a TCP endpoint; each env worker
+# dials that endpoint itself (no proxy/local socket).  The default `unix`
+# transport uses the shared run directory's DHR1 socket.
 schema = "spireagent/friday-fastchain-profile-1"
 base = "rl5-fastchain.toml"
 

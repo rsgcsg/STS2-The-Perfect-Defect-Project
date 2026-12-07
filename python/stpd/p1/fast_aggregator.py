@@ -614,7 +614,7 @@ class NodeAggregator:
 
 
 class Dhr1Aggregator:
-    """Opt-in RL6 bridge: ``DHR1`` Unix workers -> :class:`Rl6InferenceRuntime`.
+    """Opt-in RL6 bridge: ``DHR1`` workers -> :class:`Rl6InferenceRuntime`.
 
     The RL5 :class:`NodeAggregator` above keeps its JSON fast-env link and
     ``rl-inference-4`` service path untouched.  This bridge is the binary
@@ -625,13 +625,19 @@ class Dhr1Aggregator:
     the row natively; the runtime's ``require_commit_ack`` mode decides whether
     a Decide row may be written before that ack.
 
+    ``endpoint`` accepts the same spellings as
+    :func:`stpd.p1.v3.transport.parse_dhr1_endpoint`: a Unix path (the default),
+    ``unix:///path`` or a native cross-node ``tcp://host:port``.  A TCP
+    endpoint is served directly by :class:`Dhr1TcpServer`; no proxy or local
+    Unix socket is created.
+
     The runtime owns batching, CUDA graphs, weight reloads, CommitAck
     finalization and the asynchronous shard writer; this class only owns the
-    listening socket and its lifetime.
+    listening endpoint and its lifetime.
     """
 
     def __init__(self, runtime: Rl6InferenceRuntime,
-                 socket_path: str | os.PathLike[str], *,
+                 endpoint: str | os.PathLike[str], *,
                  max_frame_bytes: int | None = None,
                  max_detail_bytes: int | None = None,
                  max_connections: int = 256,
@@ -639,7 +645,9 @@ class Dhr1Aggregator:
         from .v3.transport import (
             MAX_DETAIL_BYTES,
             MAX_FRAME_BYTES,
+            Dhr1TcpServer,
             Dhr1UnixServer,
+            parse_dhr1_endpoint,
         )
 
         if not hasattr(runtime, "handle_request"):
@@ -648,18 +656,37 @@ class Dhr1Aggregator:
         # Live serving finalizes only on a native CommitAck; the bridge owns no
         # policy of its own and simply reports/relays the runtime's mode.
         self.require_commit_ack = bool(getattr(runtime, "require_commit_ack", True))
-        self.socket_path = os.fspath(socket_path)
-        self._server = Dhr1UnixServer(
-            self.socket_path, runtime.handle_request,
-            max_frame_bytes=MAX_FRAME_BYTES if max_frame_bytes is None
-            else max_frame_bytes,
-            max_detail_bytes=MAX_DETAIL_BYTES if max_detail_bytes is None
-            else max_detail_bytes,
-            max_connections=max_connections,
-            run_handler_in_thread=run_handler_in_thread)
+        self.endpoint = parse_dhr1_endpoint(endpoint)
+        self.socket_path = os.fspath(endpoint)
+        options = {
+            "max_frame_bytes": (MAX_FRAME_BYTES if max_frame_bytes is None
+                                else max_frame_bytes),
+            "max_detail_bytes": (MAX_DETAIL_BYTES if max_detail_bytes is None
+                                 else max_detail_bytes),
+            "max_connections": max_connections,
+            "run_handler_in_thread": run_handler_in_thread,
+        }
+        if self.endpoint.is_tcp:
+            self._server = Dhr1TcpServer(
+                self.endpoint.host, self.endpoint.port,
+                runtime.handle_request, **options)
+        else:
+            assert self.endpoint.path is not None
+            self._server = Dhr1UnixServer(
+                self.endpoint.path, runtime.handle_request, **options)
+
+    @property
+    def port(self) -> int | None:
+        """The real TCP port after an ephemeral bind (``None`` on Unix)."""
+        return getattr(self._server, "bound_port", None)
 
     async def start(self) -> None:
         await self._server.start()
+        bound = getattr(self._server, "bound_port", None)
+        if self.endpoint.is_tcp and bound:
+            self.endpoint = type(self.endpoint)(
+                scheme="tcp", raw=f"tcp://{self.endpoint.host}:{int(bound)}",
+                host=self.endpoint.host, port=int(bound))
 
     async def serve_forever(self) -> None:
         await self._server.serve_forever()
@@ -676,10 +703,12 @@ class Dhr1Aggregator:
         else:
             report = self.runtime.stats()
         return {"server": server, "runtime": report,
+                "endpoint": self.endpoint.uri,
                 "require_commit_ack": self.require_commit_ack}
 
     def stats(self) -> dict[str, Any]:
         return {"server": dict(self._server.stats),
+                "endpoint": self.endpoint.uri,
                 "runtime": self.runtime.stats(),
                 "require_commit_ack": self.require_commit_ack}
 
@@ -692,7 +721,7 @@ class Dhr1Aggregator:
 
 
 def serve_dhr1_aggregator(runtime: Rl6InferenceRuntime,
-                          socket_path: str | os.PathLike[str], *,
+                          endpoint: str | os.PathLike[str], *,
                           stop: threading.Event | None = None,
                           poll_seconds: float = 0.2,
                           max_connections: int = 256) -> dict[str, Any]:
@@ -701,7 +730,7 @@ def serve_dhr1_aggregator(runtime: Rl6InferenceRuntime,
         raise ValueError("poll_seconds must be positive")
 
     async def run() -> dict[str, Any]:
-        aggregator = Dhr1Aggregator(runtime, socket_path,
+        aggregator = Dhr1Aggregator(runtime, endpoint,
                                     max_connections=max_connections)
         await aggregator.start()
         try:

@@ -73,11 +73,8 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   rl6_cleanup() { rc=$?; echo $rc > "$RUN/gpu-rc"; kill "${BG[@]}" 2>/dev/null; }
   trap rl6_cleanup EXIT
   trap 'exit 143' TERM; trap 'exit 129' HUP; trap 'exit 130' INT
-  BR=""
-  if [ "$FC_RL6_TRANSPORT" = tcp ]; then
-    $PY -u $H/roles.py rl6-tcp-bridge --listen-tcp "$FC_RL6_TCP_BIND:$FC_RL6_TCP_PORT" --connect-unix "$FC_RL6_SOCKET" > $RUN/rl6-bridge-server.log 2>&1 &
-    BR=$!; BG+=($BR)
-  fi
+  # Direct native DHR1 serving: a Unix socket for a shared run directory or a
+  # real tcp:// listen endpoint for cross-node workers.  There is no bridge.
   # Real /sys/class/net counters for the hardware Roofline gate.  The learner
   # window below is the exact interval the summarizer intersects them with.
   NIC_IF=${FC_RL6_NIC_INTERFACE:-${FC_SITE_NIC_INTERFACE:-}}
@@ -86,9 +83,14 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   CUDA_VISIBLE_DEVICES=$SVCG $PY -u $H/roles.py rl6-inference "$RUN" > $RUN/rl6-inference.log 2>&1 &
   IP=$!; BG+=($IP)
   READY=0; T0=$(date +%s); LIMIT=${FC_RL6_READY_TIMEOUT_S%.*}; [ -n "$LIMIT" ] || LIMIT=300
+  LISTENING=${FC_RL6_LISTENING_FILE:-$RUN/rl6-inference-listening}
   while :; do
     rl6_alive $IP || break
-    if [ -S "$FC_RL6_SOCKET" ] && { [ "$FC_RL6_TRANSPORT" != tcp ] || grep -q '"ready"' $RUN/rl6-bridge-server.log 2>/dev/null; }; then READY=1; break; fi
+    if [ "$FC_RL6_TRANSPORT" = tcp ]; then
+      [ -s "$LISTENING" ] && { READY=1; break; }
+    else
+      [ -S "$FC_RL6_SOCKET" ] && { READY=1; break; }
+    fi
     [ $(( $(date +%s) - T0 )) -ge $LIMIT ] && break
     sleep 1
   done
@@ -121,8 +123,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   wait $IP 2>/dev/null; IRC=$?
   [ $KILLED = 1 ] && IRC=0  # a hung shutdown after a clean window is not a training failure
   echo "rl6 inference exit=$IRC killed=$KILLED $(date -Is)"
-  if [ -n "$BR" ]; then kill -TERM $BR 2>/dev/null; wait $BR 2>/dev/null; fi
-  rm -f "$FC_RL6_READY_FILE"
+  rm -f "$FC_RL6_READY_FILE" "$LISTENING"
   BRC=0
   if [ "${FC_RL6_BENCHMARK:-0}" = 1 ] && [ $LRC = 0 ] && [ $IRC = 0 ]; then
     # The env nodes write their /proc CPU snapshots every sample; wait (bounded)

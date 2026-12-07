@@ -24,8 +24,15 @@ and a Python aggregator can share the same socket without a JSON step.
 
 ``read_request``/``write_response`` and their ``asyncio`` counterparts accept
 any binary stream, so the same bytes run over a Unix-domain socket or TCP.
-:class:`Dhr1UnixServer` and :class:`Dhr1UnixClient` are the lightweight
-Unix-domain defaults used by the live inference service.
+:class:`Dhr1UnixServer` / :class:`Dhr1UnixClient` are the Unix-domain defaults
+used by the live inference service; :class:`Dhr1TcpServer` /
+:class:`Dhr1TcpClient` / :class:`AsyncDhr1TcpClient` speak the exact same
+framing directly across nodes, with ``TCP_NODELAY`` and no proxy hop.
+
+:func:`parse_dhr1_endpoint` accepts the three endpoint spellings the Friday
+topology uses: ``unix:///absolute/path``, a bare ``/absolute/path`` and
+``tcp://host:port``.  A TCP endpoint is carried to the native host as-is; the
+harness never invents a host or resolves a site address itself.
 """
 from __future__ import annotations
 
@@ -41,6 +48,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 MAGIC = b"DHR1"
 VERSION = 1
@@ -68,6 +76,134 @@ REQUEST_HEADER = struct.Struct("<4sHHIQQI")
 RESPONSE_HEADER = struct.Struct("<4sHBBHHQI")
 
 _READ_CHUNK = 256 * 1024
+
+DHR1_ENDPOINT_SCHEMES = ("unix", "tcp")
+
+
+@dataclass(frozen=True)
+class Dhr1Endpoint:
+    """One parsed DHR1 listener/dial endpoint.
+
+    ``scheme == "unix"`` carries ``path`` and empty ``host``/``port``;
+    ``scheme == "tcp"`` carries ``host``/``port`` and no path.  ``raw`` is the
+    operator's original spelling (never a resolved address).
+    """
+
+    scheme: str
+    raw: str
+    path: Path | None = None
+    host: str = ""
+    port: int = 0
+
+    @property
+    def is_tcp(self) -> bool:
+        return self.scheme == "tcp"
+
+    @property
+    def is_unix(self) -> bool:
+        return self.scheme == "unix"
+
+    @property
+    def uri(self) -> str:
+        """The canonical URI for this endpoint."""
+        if self.is_tcp:
+            host = f"[{self.host}]" if ":" in self.host else self.host
+            return f"tcp://{host}:{self.port}"
+        assert self.path is not None
+        return (f"unix://{self.path}" if self.path.is_absolute()
+                else str(self.path))
+
+    def __str__(self) -> str:
+        return self.uri
+
+
+def parse_dhr1_endpoint(endpoint: str | os.PathLike[str]) -> Dhr1Endpoint:
+    """Parse ``unix:///path``, ``/path`` or ``tcp://host:port`` fail-closed.
+
+    A bare path is always a Unix-domain path (the backward-compatible default).
+    A scheme we do not own, a missing TCP port, a Unix URI with a host part or a
+    credential/query/fragment is refused rather than silently reinterpreted.
+    """
+    try:
+        text = os.fspath(endpoint)
+    except TypeError as error:
+        raise Dhr1ProtocolError("dhr1_endpoint", "endpoint must be a string or path") \
+            from error
+    if not isinstance(text, str):
+        raise Dhr1ProtocolError("dhr1_endpoint", "endpoint must decode to a string")
+    if not text:
+        raise Dhr1ProtocolError("dhr1_endpoint", "endpoint is required")
+    if "\x00" in text:
+        raise Dhr1ProtocolError("dhr1_endpoint", "endpoint contains NUL")
+    if "://" not in text:
+        if text.startswith(("tcp:", "unix:")):
+            raise Dhr1ProtocolError(
+                "dhr1_endpoint", f"endpoint {text!r} needs a // scheme separator")
+        return Dhr1Endpoint(scheme="unix", raw=text, path=Path(text))
+    try:
+        parsed = urlsplit(text)
+    except ValueError as error:
+        raise Dhr1ProtocolError("dhr1_endpoint", f"invalid endpoint {text!r}") from error
+    scheme = parsed.scheme.lower()
+    if scheme not in DHR1_ENDPOINT_SCHEMES:
+        raise Dhr1ProtocolError(
+            "dhr1_endpoint", f"unsupported endpoint scheme {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise Dhr1ProtocolError("dhr1_endpoint", "endpoint may not carry credentials")
+    if parsed.query or parsed.fragment:
+        raise Dhr1ProtocolError(
+            "dhr1_endpoint", "endpoint may not carry a query or fragment")
+    if scheme == "unix":
+        if parsed.netloc:
+            raise Dhr1ProtocolError(
+                "dhr1_endpoint",
+                "unix endpoints are unix:///absolute/path (no host part)")
+        if not parsed.path:
+            raise Dhr1ProtocolError("dhr1_endpoint", "unix endpoint path is empty")
+        return Dhr1Endpoint(scheme="unix", raw=text,
+                            path=Path(unquote(parsed.path)))
+    # tcp
+    if parsed.path not in ("", "/"):
+        raise Dhr1ProtocolError(
+            "dhr1_endpoint", "tcp endpoint is tcp://host:port (no path)")
+    try:
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as error:
+        raise Dhr1ProtocolError("dhr1_endpoint", f"invalid tcp endpoint {text!r}") \
+            from error
+    if not host:
+        raise Dhr1ProtocolError("dhr1_endpoint", "tcp endpoint needs a host")
+    if port is None:
+        raise Dhr1ProtocolError("dhr1_endpoint", "tcp endpoint needs a port")
+    if not 0 <= int(port) < 1 << 16:
+        raise Dhr1ProtocolError("dhr1_endpoint", f"invalid tcp port {port!r}")
+    return Dhr1Endpoint(scheme="tcp", raw=text, host=host, port=int(port))
+
+
+def _tcp_target(host: str, port: int | None) -> tuple[str, int]:
+    """Resolve the ``(host, port)`` constructor pair or one ``tcp://`` URI."""
+    if port is None:
+        parsed = parse_dhr1_endpoint(host)
+        if not parsed.is_tcp:
+            raise Dhr1ProtocolError(
+                "dhr1_endpoint", "a TCP client needs tcp://host:port")
+        if parsed.port <= 0:
+            raise Dhr1ProtocolError(
+                "dhr1_endpoint", "a TCP client needs a real port")
+        return parsed.host, parsed.port
+    if not isinstance(host, str) or not host:
+        raise Dhr1ProtocolError("dhr1_endpoint", "tcp host is required")
+    if type(port) is not int or not 0 < port < 1 << 16:
+        raise Dhr1ProtocolError("dhr1_endpoint", f"invalid tcp port {port!r}")
+    return host, port
+
+
+def _tcp_nodelay(sock: Any) -> None:
+    """Set TCP_NODELAY on an IPv4/IPv6 data socket (never on a Unix one)."""
+    if getattr(sock, "family", None) not in (socket.AF_INET, socket.AF_INET6):
+        return
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
 class DirectReceiptStatus(IntEnum):
@@ -583,16 +719,18 @@ def _validate_server_request(request: Dhr1Request) -> None:
         "dhr1_flags", f"unsupported DHR1 message flags {request.header.flags:#06x}")
 
 
-class Dhr1UnixServer:
-    """A small Unix-socket DHR1 server.
+class _Dhr1StreamServer:
+    """Shared DHR1 connection loop for Unix-domain and TCP listeners.
 
     ``handler`` receives one validated :class:`Dhr1Request` and returns a
     :class:`Dhr1Receipt` (or an awaitable of one).  A synchronous handler such
     as ``Rl6InferenceRuntime.handle_request`` runs in the default executor by
     default, so one slow inference call never blocks other connections.
+    Framing, status dispatch, malformed-request rejection and error replies are
+    identical for every transport; only the listen call differs.
     """
 
-    def __init__(self, socket_path: str | os.PathLike[str], handler: Dhr1Handler, *,
+    def __init__(self, handler: Dhr1Handler, *,
                  max_frame_bytes: int = MAX_FRAME_BYTES,
                  max_detail_bytes: int = MAX_DETAIL_BYTES,
                  max_connections: int = 256, backlog: int = 128,
@@ -601,7 +739,6 @@ class Dhr1UnixServer:
             raise TypeError("DHR1 server handler must be callable")
         if type(max_connections) is not int or max_connections <= 0:
             raise ValueError("DHR1 max_connections must be positive")
-        self.socket_path = Path(socket_path)
         self.handler = handler
         self.max_frame_bytes = max_frame_bytes
         self.max_detail_bytes = max_detail_bytes
@@ -617,15 +754,16 @@ class Dhr1UnixServer:
         self._closed = False
         self._started = False
 
+    async def _open(self) -> asyncio.AbstractServer:
+        raise NotImplementedError
+
+    async def _cleanup(self) -> None:
+        """Transport-specific teardown (a Unix listener unlinks its path)."""
+
     async def start(self) -> None:
         if self._server is not None:
             return
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            if self.socket_path.exists():
-                self.socket_path.unlink()
-        self._server = await asyncio.start_unix_server(
-            self._client, path=str(self.socket_path), backlog=self.backlog)
+        self._server = await self._open()
         self._closed = False
         self._started = True
 
@@ -640,6 +778,12 @@ class Dhr1UnixServer:
         if task is not None:
             self._connections.add(task)
         self.stats["connections"] += 1
+        peer_socket = writer.get_extra_info("socket")
+        if peer_socket is not None:
+            with contextlib.suppress(AttributeError, OSError):
+                if getattr(peer_socket, "family", None) in (socket.AF_INET,
+                                                             socket.AF_INET6):
+                    peer_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
             async with self._semaphore:
                 while not self._closed:
@@ -721,12 +865,43 @@ class Dhr1UnixServer:
             task.cancel()
         if self._connections:
             await asyncio.gather(*self._connections, return_exceptions=True)
-        if self._started and self.socket_path.exists():
-            with contextlib.suppress(OSError):
-                self.socket_path.unlink()
+        await self._cleanup()
         self._started = False
         self._server = None
         return dict(self.stats)
+
+
+class Dhr1UnixServer(_Dhr1StreamServer):
+    """A small Unix-socket DHR1 server (the default local transport)."""
+
+    def __init__(self, socket_path: str | os.PathLike[str], handler: Dhr1Handler, *,
+                 max_frame_bytes: int = MAX_FRAME_BYTES,
+                 max_detail_bytes: int = MAX_DETAIL_BYTES,
+                 max_connections: int = 256, backlog: int = 128,
+                 run_handler_in_thread: bool = True) -> None:
+        super().__init__(
+            handler, max_frame_bytes=max_frame_bytes,
+            max_detail_bytes=max_detail_bytes, max_connections=max_connections,
+            backlog=backlog, run_handler_in_thread=run_handler_in_thread)
+        self.socket_path = Path(socket_path)
+
+    @property
+    def endpoint(self) -> Dhr1Endpoint:
+        return Dhr1Endpoint(scheme="unix", raw=str(self.socket_path),
+                            path=self.socket_path)
+
+    async def _open(self) -> asyncio.AbstractServer:
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            if self.socket_path.exists():
+                self.socket_path.unlink()
+        return await asyncio.start_unix_server(
+            self._client, path=str(self.socket_path), backlog=self.backlog)
+
+    async def _cleanup(self) -> None:
+        if self._started and self.socket_path.exists():
+            with contextlib.suppress(OSError):
+                self.socket_path.unlink()
 
     async def __aenter__(self) -> Dhr1UnixServer:
         await self.start()
@@ -736,16 +911,80 @@ class Dhr1UnixServer:
         await self.close()
 
 
+class Dhr1TcpServer(_Dhr1StreamServer):
+    """A native cross-node TCP DHR1 server (no proxy, no local socket).
 
-class Dhr1UnixClient:
-    """Synchronous Unix-socket DHR1 client, matching ``DirectBinaryTransport``."""
+    Accepts either ``Dhr1TcpServer(host, port, handler)``,
+    ``Dhr1TcpServer("tcp://host:port", handler)`` or the keyword form
+    ``Dhr1TcpServer(host, port, handler=...)``.  ``port=0`` binds an ephemeral
+    port; ``bound_port`` then names the real one.  Every accepted connection
+    gets ``TCP_NODELAY`` and the exact Unix-server framing/validation loop.
+    """
 
-    def __init__(self, socket_path: str | os.PathLike[str], *,
-                 timeout_s: float = 5.0, max_frame_bytes: int = MAX_FRAME_BYTES,
+    def __init__(self, host: str, port: int = 0,
+                 handler: Dhr1Handler | None = None, *,
+                 max_frame_bytes: int = MAX_FRAME_BYTES,
+                 max_detail_bytes: int = MAX_DETAIL_BYTES,
+                 max_connections: int = 256, backlog: int = 128,
+                 run_handler_in_thread: bool = True) -> None:
+        if handler is None and callable(port):
+            handler = port  # Dhr1TcpServer("tcp://host:port", handler)
+            port = 0
+        if not isinstance(host, str) or not host:
+            raise Dhr1ProtocolError("dhr1_endpoint", "tcp host is required")
+        if "://" in host:
+            parsed = parse_dhr1_endpoint(host)
+            if not parsed.is_tcp:
+                raise Dhr1ProtocolError(
+                    "dhr1_endpoint", "Dhr1TcpServer needs a tcp:// endpoint")
+            if port not in (0, None):
+                raise Dhr1ProtocolError(
+                    "dhr1_endpoint", "a tcp:// endpoint already carries its port")
+            host, port = parsed.host, parsed.port
+        if type(port) is not int or not 0 <= port < 1 << 16:
+            raise Dhr1ProtocolError("dhr1_endpoint", f"invalid tcp port {port!r}")
+        if handler is None:
+            raise TypeError("DHR1 server handler must be callable")
+        super().__init__(
+            handler, max_frame_bytes=max_frame_bytes,
+            max_detail_bytes=max_detail_bytes, max_connections=max_connections,
+            backlog=backlog, run_handler_in_thread=run_handler_in_thread)
+        self.host = host
+        self.requested_port = port
+        self.bound_port: int | None = None
+
+    @property
+    def endpoint(self) -> Dhr1Endpoint:
+        return Dhr1Endpoint(scheme="tcp", raw=f"tcp://{self.host}:"
+                            f"{self.bound_port or self.requested_port}",
+                            host=self.host,
+                            port=int(self.bound_port or self.requested_port))
+
+    async def _open(self) -> asyncio.AbstractServer:
+        server = await asyncio.start_server(
+            self._client, host=self.host, port=self.requested_port,
+            backlog=self.backlog)
+        sockets = server.sockets or []
+        if sockets:
+            self.bound_port = int(sockets[0].getsockname()[1])
+        return server
+
+    async def __aenter__(self) -> Dhr1TcpServer:
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+
+class _Dhr1SyncClient:
+    """Shared synchronous client loop: one request, one 24-byte response."""
+
+    def __init__(self, *, timeout_s: float = 5.0,
+                 max_frame_bytes: int = MAX_FRAME_BYTES,
                  max_detail_bytes: int = MAX_DETAIL_BYTES) -> None:
         if timeout_s <= 0:
             raise ValueError("DHR1 client timeout must be positive")
-        self.socket_path = Path(socket_path)
         self.timeout_s = float(timeout_s)
         self.max_frame_bytes = max_frame_bytes
         self.max_detail_bytes = max_detail_bytes
@@ -753,16 +992,14 @@ class Dhr1UnixClient:
         self._reader: Any = None
         self.request_count = 0
 
+    def _connect_socket(self) -> socket.socket:
+        raise NotImplementedError
+
     def connect(self) -> None:
         if self._socket is not None:
             return
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock = self._connect_socket()
         sock.settimeout(self.timeout_s)
-        try:
-            sock.connect(str(self.socket_path))
-        except BaseException:
-            sock.close()
-            raise
         self._socket = sock
         self._reader = sock.makefile("rb", buffering=0)
 
@@ -805,7 +1042,7 @@ class Dhr1UnixClient:
         if sock is not None:
             sock.close()
 
-    def __enter__(self) -> Dhr1UnixClient:
+    def __enter__(self) -> _Dhr1SyncClient:
         self.connect()
         return self
 
@@ -813,24 +1050,81 @@ class Dhr1UnixClient:
         self.close()
 
 
-class AsyncDhr1UnixClient:
-    """``asyncio`` Unix-socket client for callers already in an event loop."""
+class Dhr1UnixClient(_Dhr1SyncClient):
+    """Synchronous Unix-socket DHR1 client, matching ``DirectBinaryTransport``."""
 
     def __init__(self, socket_path: str | os.PathLike[str], *,
-                 max_frame_bytes: int = MAX_FRAME_BYTES,
+                 timeout_s: float = 5.0, max_frame_bytes: int = MAX_FRAME_BYTES,
                  max_detail_bytes: int = MAX_DETAIL_BYTES) -> None:
+        super().__init__(timeout_s=timeout_s, max_frame_bytes=max_frame_bytes,
+                         max_detail_bytes=max_detail_bytes)
         self.socket_path = Path(socket_path)
+
+    def _connect_socket(self) -> socket.socket:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout_s)
+        try:
+            sock.connect(str(self.socket_path))
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+
+    def __enter__(self) -> Dhr1UnixClient:
+        self.connect()
+        return self
+
+
+class Dhr1TcpClient(_Dhr1SyncClient):
+    """Synchronous TCP DHR1 client with ``TCP_NODELAY``.
+
+    ``Dhr1TcpClient("host", port)`` and ``Dhr1TcpClient("tcp://host:port")``
+    are equivalent; both exchange the exact same bytes as the Unix client.
+    """
+
+    def __init__(self, host: str, port: int | None = None, *,
+                 timeout_s: float = 5.0, max_frame_bytes: int = MAX_FRAME_BYTES,
+                 max_detail_bytes: int = MAX_DETAIL_BYTES) -> None:
+        super().__init__(timeout_s=timeout_s, max_frame_bytes=max_frame_bytes,
+                         max_detail_bytes=max_detail_bytes)
+        self.host, self.port = _tcp_target(host, port)
+        self.endpoint = Dhr1Endpoint(scheme="tcp", raw=f"tcp://{self.host}:"
+                                     f"{self.port}", host=self.host, port=self.port)
+
+    def _connect_socket(self) -> socket.socket:
+        sock = socket.create_connection((self.host, self.port),
+                                        timeout=self.timeout_s)
+        try:
+            _tcp_nodelay(sock)
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+
+    def __enter__(self) -> Dhr1TcpClient:
+        self.connect()
+        return self
+
+
+class _AsyncDhr1Client:
+    """Shared ``asyncio`` client loop for Unix-domain and TCP streams."""
+
+    def __init__(self, *, max_frame_bytes: int = MAX_FRAME_BYTES,
+                 max_detail_bytes: int = MAX_DETAIL_BYTES) -> None:
         self.max_frame_bytes = max_frame_bytes
         self.max_detail_bytes = max_detail_bytes
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self.request_count = 0
 
+    async def _open_stream(self) -> tuple[asyncio.StreamReader,
+                                          asyncio.StreamWriter]:
+        raise NotImplementedError
+
     async def connect(self) -> None:
         if self._writer is not None:
             return
-        self._reader, self._writer = await asyncio.open_unix_connection(
-            str(self.socket_path))
+        self._reader, self._writer = await self._open_stream()
 
     async def exchange(self, frame: bytes | bytearray | memoryview, snapshot_id: int,
                        control_token: int, *, flags: int = 0) -> Dhr1Receipt:
@@ -871,12 +1165,60 @@ class AsyncDhr1UnixClient:
             with contextlib.suppress(ConnectionError, OSError):
                 await writer.wait_closed()
 
-    async def __aenter__(self) -> AsyncDhr1UnixClient:
+    async def __aenter__(self) -> _AsyncDhr1Client:
         await self.connect()
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
+
+
+class AsyncDhr1UnixClient(_AsyncDhr1Client):
+    """``asyncio`` Unix-socket client for callers already in an event loop."""
+
+    def __init__(self, socket_path: str | os.PathLike[str], *,
+                 max_frame_bytes: int = MAX_FRAME_BYTES,
+                 max_detail_bytes: int = MAX_DETAIL_BYTES) -> None:
+        super().__init__(max_frame_bytes=max_frame_bytes,
+                         max_detail_bytes=max_detail_bytes)
+        self.socket_path = Path(socket_path)
+
+    async def _open_stream(self) -> tuple[asyncio.StreamReader,
+                                          asyncio.StreamWriter]:
+        return await asyncio.open_unix_connection(str(self.socket_path))
+
+    async def __aenter__(self) -> AsyncDhr1UnixClient:
+        await self.connect()
+        return self
+
+
+class AsyncDhr1TcpClient(_AsyncDhr1Client):
+    """``asyncio`` TCP DHR1 client with ``TCP_NODELAY``."""
+
+    def __init__(self, host: str, port: int | None = None, *,
+                 max_frame_bytes: int = MAX_FRAME_BYTES,
+                 max_detail_bytes: int = MAX_DETAIL_BYTES) -> None:
+        super().__init__(max_frame_bytes=max_frame_bytes,
+                         max_detail_bytes=max_detail_bytes)
+        self.host, self.port = _tcp_target(host, port)
+        self.endpoint = Dhr1Endpoint(scheme="tcp", raw=f"tcp://{self.host}:"
+                                     f"{self.port}", host=self.host, port=self.port)
+
+    async def _open_stream(self) -> tuple[asyncio.StreamReader,
+                                          asyncio.StreamWriter]:
+        reader, writer = await asyncio.open_connection(self.host, self.port)
+        peer_socket = writer.get_extra_info("socket")
+        if peer_socket is not None:
+            with contextlib.suppress(AttributeError, OSError):
+                if getattr(peer_socket, "family", None) in (socket.AF_INET,
+                                                             socket.AF_INET6):
+                    peer_socket.setsockopt(
+                        socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return reader, writer
+
+    async def __aenter__(self) -> AsyncDhr1TcpClient:
+        await self.connect()
+        return self
 
 
 __all__ = [
@@ -893,13 +1235,17 @@ __all__ = [
     "RESPONSE_HEADER",
     "RESPONSE_HEADER_BYTES",
     "VERSION",
+    "AsyncDhr1TcpClient",
     "AsyncDhr1UnixClient",
     "CommitAckPayload",
+    "Dhr1Endpoint",
     "Dhr1Handler",
     "Dhr1ProtocolError",
     "Dhr1Receipt",
     "Dhr1Request",
     "Dhr1RequestHeader",
+    "Dhr1TcpClient",
+    "Dhr1TcpServer",
     "Dhr1UnixClient",
     "Dhr1UnixServer",
     "DirectReceiptStatus",
@@ -915,6 +1261,7 @@ __all__ = [
     "encode_commit_ack_request",
     "encode_request",
     "encode_response",
+    "parse_dhr1_endpoint",
     "read_commit_ack",
     "read_request",
     "read_response",
