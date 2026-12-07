@@ -551,10 +551,11 @@ def test_measured_evidence_wires_proc_and_sys_files_into_the_benchmark(tmp_path)
                     "wire_bytes": 10**12}}))
     (run / "learner-summary.json").write_text(json.dumps({
         "schema": "stpd/rl6-run-1", "mode": "ppo", "rows": 80,
-        "elapsed_seconds": 100.0, "steps": 4, "optimizer_step": 4}))
+        "elapsed_seconds": 100.0, "steps": 4, "optimizer_step": 4, "ppo_epochs": 4}))
     config = {"env_cores": 304, "workers_per_node": 8}
     evidence = rl6_launch.measured_system_evidence(run, config)
     assert evidence["kind"] == "measured_concurrent_1i2t"
+    assert evidence["ppo_epochs"] == 4
     assert evidence["committed_rows_per_second"] == pytest.approx(1.0)
     assert evidence["env_core_ms"] == pytest.approx(100.0)
     assert evidence["env_cpu_source"] == "proc_stat_worker_cpu"

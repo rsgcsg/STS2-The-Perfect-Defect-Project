@@ -1888,6 +1888,7 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
         # The reference denominator (successful optimizer-step TD rows) and the
         # independent CommitAck denominator, all in the exact same window.
         "window_seconds": window_seconds,
+        "ppo_epochs": _non_negative_int(learner.get("ppo_epochs")),
         "successful_optimizer_td_rows": td_rows,
         "successful_optimizer_td_rows_per_second": successful_td_per_s,
         "commit_ack_delivered": commits,
