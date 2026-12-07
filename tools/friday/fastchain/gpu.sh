@@ -100,6 +100,16 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   fi
   echo "$(date -Is)" > "$FC_RL6_READY_FILE"
   echo "rl6 inference ready $(date -Is): $FC_RL6_SOCKET"
+  # A visible page is the writer's commit point: its rollout sidecar is
+  # already in place. Let a cold env array produce one before starting DDP.
+  T0=$(date +%s)
+  while ! compgen -G "$FC_RL6_SHARD_DIR/*.p1v3page" >/dev/null; do
+    if ! rl6_alive "$IP" || [ -e "$RUN/STOP" ] || [ $(( $(date +%s) - T0 )) -ge "$LIMIT" ]; then
+      stop_once "rl6 learner startup: no committed shard"
+      exit 6
+    fi
+    sleep 1
+  done
   date +%s.%N > "$RUN/rl6-window-start"
   env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
   LP=$!; BG+=($LP)

@@ -6,7 +6,6 @@ from dataclasses import replace
 
 import pytest
 import torch
-
 from stpd.p1.rl6_forward import (
     BucketSpec,
     CudaGraphBucketRunner,
@@ -424,6 +423,10 @@ def test_unknown_definition_text_is_active_only_when_requested():
     forward_loss(active, text).backward()
     assert model.text_projection.weight.grad is not None
     assert model.text_projection.weight.grad.abs().sum() > 0
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        autocast_output = model(text)
+    assert autocast_output.scores.dtype is torch.float32
+    assert bool(torch.isfinite(autocast_output.scores[text.action_valid]).all())
 
 
 def test_token_budget_packing_reaches_256_rows_and_keeps_long_tail_whole():

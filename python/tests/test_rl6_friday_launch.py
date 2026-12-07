@@ -226,6 +226,7 @@ def test_tcp_transport_is_native_through_the_worker_endpoint(tmp_path):
     assert "bridge" not in inference
     environment = role(plan, rl6_launch.RL6_ROLE_ENV)
     assert environment["env"]["STS2_HEADLESS_DIRECT_SOCKET"] == "tcp://relay:7000"
+    assert environment["env"]["STS2_HEADLESS_DIRECT_NO_CONTROL"] == "1"
     assert environment["env"]["STS2_DIRECT_SOCKET"] == "tcp://relay:7000"
     checks = {item["name"]: item for item in plan["checks"]}
     assert checks["transport.tcp"]["ok"] and checks["portability"]["ok"]

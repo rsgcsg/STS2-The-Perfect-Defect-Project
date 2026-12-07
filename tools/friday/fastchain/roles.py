@@ -766,6 +766,7 @@ def rl6_inference() -> int:
             "--vocabulary", os.environ["FC_RL6_VOCAB_PATH"],
             "--model", os.environ["FC_RL6_SERVICE_MODEL"],
             "--max-batch-rows", str(rl6_int("FC_RL6_MAX_BATCH_ROWS", 256)),
+            "--max-connections", str(rl6_int("FC_RL6_MAX_CONNECTIONS", 256)),
             "--poll-interval-s", str(rl6_number("FC_RL6_POLL_INTERVAL_S", 2.0)),
             "--device", "cuda:0",
             "--report", str(RUN / "rl6-inference-report.json")]
@@ -971,6 +972,9 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
         "STS2_DIRECT_VOCAB": os.environ["FC_RL6_VOCAB_PATH"],
         "STS2_DIRECT_MAX_EPISODES": str(rl6_int("FC_RL6_DIRECT_MAX_EPISODES", 0)),
     })
+    if transport == "tcp":
+        # The optional local reset/load listener accepts a Unix path only.
+        env["STS2_HEADLESS_DIRECT_NO_CONTROL"] = "1"
     command = [str(dotnet), str(dll)]
     if rl6_int("FC_RL6_NUMA_PINNING", 0) and shutil.which("numactl"):
         numa_nodes = max(1, rl6_int("FC_RL6_NUMA_NODES", 2))

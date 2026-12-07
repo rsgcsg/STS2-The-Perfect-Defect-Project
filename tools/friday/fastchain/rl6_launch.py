@@ -243,6 +243,7 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
                INFERENCE_FLAGS["vocab_path"], str(paths["vocab_path"]),
                INFERENCE_FLAGS["model"], service_model(arch),
                INFERENCE_FLAGS["max_batch_rows"], str(int(paths["max_batch_rows"])),
+               "--max-connections", str(int(paths["max_connections"])),
                INFERENCE_FLAGS["poll_interval_s"], _number(paths["poll_interval_s"]),
                INFERENCE_FLAGS["device"], "cuda:0",
                INFERENCE_FLAGS["report"], str(run / "rl6-inference-report.json")]
@@ -417,6 +418,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "publish_dir": _inside_run(rl6.get("publish_dir"), run, "published"),
         "checkpoint_dir": _inside_run(rl6.get("checkpoint_dir"), run, "checkpoints"),
         "vocab_path": vocab_path,
+        "max_connections": max(256, 2 * env_nodes * workers_per_node),
         "max_batch_rows": int(rl6.get("max_batch_rows")
                               or rl6.get("microbatch_rows", 256)),
         "poll_interval_s": float(rl6.get("poll_seconds", 2.0)),
@@ -503,6 +505,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "RL6_WORKER_RESTART_MAX": str(RL6_WORKER_RESTART_MAX),
     }
     if transport == "tcp":
+        env["STS2_HEADLESS_DIRECT_NO_CONTROL"] = "1"
         readiness = {"kind": "tcp", "endpoint": inference_endpoint,
                      "host": tcp_bind, "port": tcp_port,
                      "dial": env_endpoint,
@@ -750,6 +753,7 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_WORKER_RESTART_MAX": RL6_WORKER_RESTART_MAX,
         "FC_RL6_WORKER_RESTART_BACKOFF_S": RL6_WORKER_RESTART_BACKOFF_S,
         "FC_RL6_ENV_WORKERS_PER_NODE": plan["env_workers_per_node"],
+        "FC_RL6_MAX_CONNECTIONS": max(256, 2 * plan["env_cores"]),
         "FC_RL6_ENV_NODES": plan["env_nodes"],
         # The measured NIC interface: an operator-configured site value wins,
         # otherwise the sampler auto-detects the default-route interface.

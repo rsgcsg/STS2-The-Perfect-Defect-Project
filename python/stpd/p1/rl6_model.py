@@ -598,7 +598,7 @@ class Rl6MFast(nn.Module):
             self.text_encoder_calls += 1
             vectors = self._encode_text(text_ids, text_valid)
             tokens = tokens.reshape(batch_size * length, cfg.d_model).index_add(
-                0, text_owner, vectors).view(batch_size, length, cfg.d_model)
+                0, text_owner, vectors.to(tokens.dtype)).view(batch_size, length, cfg.d_model)
         global_token = self.global_base + self.global_numbers(
             batch.global_nums, batch.global_mask)
         return torch.cat((global_token[:, None], tokens), dim=1)
