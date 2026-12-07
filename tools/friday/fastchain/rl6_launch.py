@@ -1646,14 +1646,14 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
     rows = 0
     page_bytes = 0
     try:
-        from stpd.p1.v3.batch import ColumnarWirePage
+        from stpd.p1.v3.batch import open_page
     except Exception:  # noqa: BLE001 - telemetry must never break a chain
-        ColumnarWirePage = None  # type: ignore[assignment]
+        open_page = None  # type: ignore[assignment]
     for page_path in sorted(shard.glob("*.p1v3page")) if shard.is_dir() else []:
         try:
             page_bytes += page_path.stat().st_size
-            if ColumnarWirePage is not None:
-                with ColumnarWirePage.open(page_path) as page:
+            if open_page is not None:
+                with open_page(page_path) as page:
                     rows += int(page.row_count)
         except Exception:  # noqa: BLE001 - a half-written page is skipped
             continue
