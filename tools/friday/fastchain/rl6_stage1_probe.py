@@ -322,22 +322,22 @@ def choose_action(*, scene: str, kinds: list[str], labels: list[str], arm: int,
 
     def pick_or_confirm() -> int | None:
         if state.get("selection_pick_done"):
-            confirm = index_of("select.confirm", "upgrade.confirm", "card.confirm",
-                               "relic.confirm")
+            confirm = index_of("select.confirm", "upgrade.confirm", "deck.confirm",
+                               "card.confirm", "relic.confirm", "deck.preview")
             if confirm is not None:
                 state["selection_pick_done"] = False
                 return confirm
-        pick = index_of("select.pick", "upgrade.choose", "card.select",
-                        "card.choose", "relic.choose", "native.relic_choose")
+        pick = index_of("select.pick", "upgrade.choose", "deck.select_card",
+                        "card.select", "card.choose", "relic.choose", "native.relic_choose")
         if pick is not None:
             state["selection_pick_done"] = True
             return pick
-        return index_of("select.confirm", "upgrade.confirm", "card.confirm",
-                        "relic.confirm")
+        return index_of("select.confirm", "upgrade.confirm", "deck.confirm",
+                        "card.confirm", "relic.confirm", "deck.preview")
 
     lowered = scene.casefold()
     if "combat" in lowered:
-        if extended and index_of("combat.use_potion") is not None:
+        if extended and state.get("potion_belt_full") and index_of("combat.use_potion") is not None:
             limit = max(1, int(state.get("potions_bought", 0) or 0))
             if int(state.get("potions_used", 0) or 0) < limit:
                 state["potions_used"] = int(state.get("potions_used", 0) or 0) + 1
@@ -346,6 +346,7 @@ def choose_action(*, scene: str, kinds: list[str], labels: list[str], arm: int,
         if preferred is not None:
             return preferred
     if lowered in ("map_select", "map", "map_room"):
+        state["shop_opened"] = False
         if extended and labels:
             ranks = ("shop", "treasure", "rest", "unknown", "event", "monster",
                      "elite", "boss")
@@ -356,8 +357,15 @@ def choose_action(*, scene: str, kinds: list[str], labels: list[str], arm: int,
             return min(range(len(kinds)), key=rank)
         return min(arm, len(kinds) - 1)
     if lowered in ("shop", "shop_room"):
-        buy = index_of("shop.buy", "native.shop_buy_potion", "native.shop_buy") \
-            or (labelled("potion") if extended else None)
+        buy = index_of("native.shop_buy_potion")
+        if buy is None and extended:
+            buy = next((i for i, kind in enumerate(kinds)
+                        if kind in ("shop.buy", "native.shop_buy")
+                        and i < len(labels) and "potion" in labels[i]), None)
+        open_shop = index_of("native.shop_open")
+        if extended and open_shop is not None and not state.get("shop_opened"):
+            state["shop_opened"] = True
+            return open_shop
         leave = index_of("shop.leave", "native.shop_close", "native.leave_room")
         if extended and buy is not None \
                 and int(state.get("shop_purchases", 0) or 0) < 3:
@@ -369,6 +377,10 @@ def choose_action(*, scene: str, kinds: list[str], labels: list[str], arm: int,
             return leave
         if buy is not None:
             return buy
+    if lowered == "card_reward":
+        card = index_of("select.pick", "reward.take_card")
+        if card is not None:
+            return card
     if lowered in ("reward_set", "reward", "card_reward", "rewards"):
         if extended:
             for index, label in enumerate(labels):
@@ -421,6 +433,7 @@ def choose_action(*, scene: str, kinds: list[str], labels: list[str], arm: int,
 
 
 def _protocol() -> dict[str, Any]:
+    from stpd.p1.v3.schema import TriState  # noqa: PLC0415
     from stpd.p1.v3.transport import (  # noqa: PLC0415 - lazy/portable
         Dhr1Receipt,
         Dhr1UnixServer,
@@ -432,7 +445,7 @@ def _protocol() -> dict[str, Any]:
     return {"Dhr1Receipt": Dhr1Receipt, "Dhr1UnixServer": Dhr1UnixServer,
             "DirectReceiptStatus": DirectReceiptStatus,
             "read_commit_ack": read_commit_ack, "Vocabulary": Vocabulary,
-            "unpack_wire_row": unpack_wire_row}
+            "unpack_wire_row": unpack_wire_row, "TriState": TriState}
 
 
 def _pinned_command(dotnet: str, artifact: str, cpus: int | None) -> list[str]:
@@ -458,6 +471,7 @@ async def run_episode(*, socket_path: Path, seed: str, mode: str, arm: int,
     protocol = _protocol()
     vocabulary = protocol["Vocabulary"].loads(vocab_path.read_bytes())
     direct = protocol["DirectReceiptStatus"]
+    value_state = protocol["TriState"].VALUE
     receipt_type = protocol["Dhr1Receipt"]
     scenes: Counter[str] = Counter()
     actions: Counter[str] = Counter()
@@ -477,6 +491,9 @@ async def run_episode(*, socket_path: Path, seed: str, mode: str, arm: int,
     control_writer: Any = None
     control_start: float | None = None
     control_summary: dict[str, Any] | None = None
+    invalid_save: dict[str, Any] | None = None
+    control_identity: tuple[int, int] | None = None
+    control_invalid = False
     host: Any = None
     clock: ProcessCpuClock | None = None
     last_cpu: float | None = None
@@ -485,6 +502,7 @@ async def run_episode(*, socket_path: Path, seed: str, mode: str, arm: int,
         nonlocal last_cpu, pending_id, commit_mark, terminal, clock, failure
         nonlocal current_scene, previous_digest, repeat, control_reader
         nonlocal control_writer, control_start, control_summary
+        nonlocal invalid_save, control_invalid, control_identity
         if clock is None:
             clock = ProcessCpuClock(host.pid)
             last_cpu = clock.now_ms()
@@ -495,18 +513,23 @@ async def run_episode(*, socket_path: Path, seed: str, mode: str, arm: int,
                 return receipt_type(direct.EnvCrash, 0, 0, failure)
             now = clock.now_ms()
             cost = max(0.0, now - float(last_cpu or now))
-            costs.append(cost)
-            scene_costs[current_scene].append(cost)
-            action_costs[state.get("last_action", "unspecified")].append(cost)
+            if ack.commit_status == direct.Delivered:
+                costs.append(cost)
+                scene_costs[current_scene].append(cost)
+                action_costs[state.get("last_action", "unspecified")].append(cost)
             last_cpu = now
             acks[ack.commit_status.name] += 1
             if ack.terminal:
                 terminal = ack
-            if save is not None and commit_mark == 1 and control_reader is None:
+            if (save is not None and commit_mark in (1, 2)
+                    and control_reader is None and not ack.terminal):
+                control_invalid = commit_mark == 2
+                control_identity = (request.snapshot_id, request.control_token)
+                payload = "{}" if control_invalid else save
                 control_reader, control_writer = await asyncio.open_unix_connection(
                     str(socket_path) + ".control")
                 control_start = clock.now_ms()
-                control_writer.write((json.dumps({"cmd": "load_save", "json": save})
+                control_writer.write((json.dumps({"cmd": "load_save", "json": payload})
                                       + "\n").encode())
                 await control_writer.drain()
                 await asyncio.sleep(0.02)
@@ -516,11 +539,18 @@ async def run_episode(*, socket_path: Path, seed: str, mode: str, arm: int,
             if control_reader is not None:
                 raw = await asyncio.wait_for(control_reader.readline(), 2.0)
                 reply = json.loads(raw)
-                control_summary = {
-                    "accepted": reply.get("ok") is True,
-                    "cpu_ms_until_next_request": max(
-                        0.0, clock.now_ms() - float(control_start or clock.now_ms())),
-                    "reply": _scrub(json.dumps(reply, sort_keys=True))}
+                if control_invalid:
+                    invalid_save = {
+                        "rejected": reply.get("ok") is False,
+                        "identity_preserved": control_identity == (
+                            request.snapshot_id, request.control_token),
+                    }
+                else:
+                    control_summary = {
+                        "accepted": reply.get("ok") is True,
+                        "cpu_ms_until_next_request": max(
+                            0.0, clock.now_ms() - float(control_start or clock.now_ms())),
+                        "reply": _scrub(json.dumps(reply, sort_keys=True))}
                 control_writer.close()
                 await control_writer.wait_closed()
                 control_reader = control_writer = None
@@ -528,6 +558,15 @@ async def run_episode(*, socket_path: Path, seed: str, mode: str, arm: int,
             scene = str(row.texts.text(int(row.scene.family_ref[0]))) or "unspecified"
             current_scene = scene
             scenes[scene] += 1
+            if len(row.player.max_potions) and int(row.player.max_potions_state[0]) == value_state:
+                capacity = int(row.player.max_potions[0])
+                occupied = {
+                    int(slot) for slot, valid in zip(
+                        row.potions.slot, row.potions.slot_state, strict=True)
+                    if int(valid) == value_state
+                }
+                if capacity > 0 and len(occupied) == capacity:
+                    state["potion_belt_full"] = True
             digest = (row.header.observation_sha256, row.header.catalog_sha256)
             repeat = repeat + 1 if digest == previous_digest else 0
             previous_digest = digest
@@ -598,10 +637,15 @@ async def run_episode(*, socket_path: Path, seed: str, mode: str, arm: int,
             try:
                 raw = await asyncio.wait_for(control_reader.readline(), 1.0)
                 reply = json.loads(raw)
-                control_summary = {"accepted": reply.get("ok") is True,
-                                   "reply": _scrub(json.dumps(reply, sort_keys=True))}
+                if control_invalid:
+                    invalid_save = {"rejected": reply.get("ok") is False,
+                                    "identity_preserved": False}
+                else:
+                    control_summary = {"accepted": reply.get("ok") is True,
+                                       "reply": _scrub(json.dumps(reply, sort_keys=True))}
             except (TimeoutError, ValueError):
-                control_summary = {"accepted": None, "reply": "unavailable"}
+                if not control_invalid:
+                    control_summary = {"accepted": None, "reply": "unavailable"}
             control_writer.close()
             await control_writer.wait_closed()
             control_reader = control_writer = None
@@ -614,6 +658,7 @@ async def run_episode(*, socket_path: Path, seed: str, mode: str, arm: int,
     stderr_text = (stderr or b"").decode(errors="replace")
     native_events: list[dict[str, Any]] = []
     parity: dict[str, Any] | None = None
+    native_profile: dict[str, Any] | None = None
     for line in stdout_text.splitlines():
         try:
             item = json.loads(line)
@@ -621,6 +666,9 @@ async def run_episode(*, socket_path: Path, seed: str, mode: str, arm: int,
             continue
         if not isinstance(item, dict) or item.get("type") not in ("direct_exit", "error"):
             continue
+        embedded = item.get("profile")
+        if isinstance(embedded, dict) and embedded.get("schema") == "sts2.direct-profile-1":
+            native_profile = embedded
         native_events.append({
             "type": item.get("type"),
             "status": _scrub(str(item.get("status") or "")),
@@ -659,12 +707,15 @@ async def run_episode(*, socket_path: Path, seed: str, mode: str, arm: int,
                       "step_index": terminal.step_index} if terminal else None),
         "parity": parity,
         "load_save": control_summary,
+        "invalid_save": invalid_save,
+        "native_profile": native_profile,
         "server_stats": server_stats,
         "acks": dict(acks),
         "scenes": dict(scenes),
         "actions": dict(actions),
         "states": {"shop_opened": bool(state.get("shop_opened")),
                    "potions_bought": int(state.get("potions_bought", 0) or 0),
+                   "potion_belt_full": bool(state.get("potion_belt_full")),
                    "upgrade_chosen": bool(state.get("upgrade_chosen"))},
         "cpu": {
             "source": cpu_clock_source,
@@ -761,11 +812,19 @@ def build_report(*, mode: str, episodes: list[dict[str, Any]], options: dict[str
             routes["relic_choice"] += 1
         if "deck_upgrade_select" in scenes_seen:
             routes["deck_upgrade_select"] += 1
-        if int((episode.get("states") or {}).get("potions_bought", 0)) >= 3:
+        if (episode.get("states") or {}).get("potion_belt_full"):
             routes["potion_belt"] += 1
         load_save = episode.get("load_save") or {}
         if load_save.get("accepted") is True:
             routes["load_save"] += 1
+    profiles: dict[str, dict[str, int | float]] = {}
+    profile_columns = ("count", "total_cpu_ms", "capture_ms", "preview_ms", "markov_ms",
+                       "encode_ms", "commit_ms", "settle_ms", "alloc_kb")
+    for episode in episodes:
+        for bucket in (episode.get("native_profile") or {}).get("verbs", []):
+            totals = profiles.setdefault(bucket["verb"], dict.fromkeys(profile_columns, 0))
+            for metric in profile_columns:
+                totals[metric] += bucket[metric]
     return {
         "schema": PROBE_SCHEMA,
         "generated_at": datetime.now(UTC).isoformat(),
@@ -790,6 +849,11 @@ def build_report(*, mode: str, episodes: list[dict[str, Any]], options: dict[str
             "action_core_ms": actions,
             "subphase_core_ms": _stats_dict(subphases),
             "routes": routes,
+            "native_profile_by_verb": dict(sorted(profiles.items())),
+            "invalid_save_preserved": sum(
+                (episode.get("invalid_save") or {}).get("rejected") is True
+                and (episode.get("invalid_save") or {}).get("identity_preserved") is True
+                for episode in episodes),
             "save_generated": save_generated,
         },
     }
@@ -845,6 +909,16 @@ def render_markdown(report: dict[str, Any]) -> str:
                   "| --- | ---: | ---: | ---: | ---: |"]
         lines += [row(name, stats)
                   for name, stats in summary["subphase_core_ms"].items()]
+    profiles = summary.get("native_profile_by_verb") or {}
+    if profiles:
+        columns = ("count", "total_cpu_ms", "capture_ms", "preview_ms", "markov_ms",
+                   "encode_ms", "commit_ms", "settle_ms", "alloc_kb")
+        lines += ["", "## Native subphase totals by verb", "",
+                  "| verb | " + " | ".join(columns) + " |",
+                  "| --- |" + " ---: |" * len(columns)]
+        lines += ["| " + name + " | " + " | ".join(
+            str(values[key]) if key == "count" else f"{values[key]:.3f}"
+            for key in columns) + " |" for name, values in profiles.items()]
     lines += ["", "## Extended routes", "",
               "| route | episodes covered |", "| --- | ---: |"]
     lines += [f"| {name} | {count} |"
@@ -990,7 +1064,24 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(work, ignore_errors=True)
     report = build_report(mode=args.mode, episodes=episodes, options=options,
                           started_at=started_at, save_generated=save_generated)
-    report["passed"] = bool(episodes) and all(ep["closed"] for ep in episodes)
+    coverage = report["summary"]["routes"]
+    missing_routes = sorted(
+        name for name, count in coverage.items()
+        if "extended" in _modes(args.mode) and count == 0
+        and (name != "load_save" or not args.skip_load_save))
+    if ("extended" in _modes(args.mode) and not args.skip_load_save
+            and report["summary"]["invalid_save_preserved"] == 0):
+        missing_routes.append("invalid_save_preserved")
+    terminal_verified = all(
+        (episode.get("parity") or {}).get("reward_matches") is True
+        and (episode.get("parity") or {}).get("outcome_matches") is True
+        and (not args.shadow_parity or (
+            (episode.get("parity") or {}).get("shadow_parity") is True
+            and (episode.get("parity") or {}).get("shadow_compared", 0) > 0))
+        for episode in episodes)
+    report["missing_routes"] = missing_routes
+    report["passed"] = (bool(episodes) and all(ep["closed"] for ep in episodes)
+                        and terminal_verified and not missing_routes)
     json_path = md_path = None
     if args.output_json:
         json_path = Path(args.output_json)
@@ -1012,7 +1103,7 @@ def main(argv: list[str] | None = None) -> int:
             "json": str(json_path),
             "markdown": str(md_path) if md_path else None,
         }, indent=1, sort_keys=True))
-    return 0
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":  # pragma: no cover - operator entry point

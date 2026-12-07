@@ -693,6 +693,13 @@ def test_stage1_probe_parses_subphases_and_renders_a_markdown_table():
                                    "combat.end_turn": [4.0]},
         },
         "subphases": parsed,
+        "native_profile": {
+            "schema": "sts2.direct-profile-1",
+            "verbs": [{"verb": "combat.play_card", "count": 3, "total_cpu_ms": 5.5,
+                       "capture_ms": 1.0, "preview_ms": 0.2, "markov_ms": 0.1,
+                       "encode_ms": 0.3, "commit_ms": 4.0, "settle_ms": 0.4,
+                       "alloc_kb": 1024.5}],
+        },
     }
     report = probe.build_report(
         mode="core", episodes=[episode],
@@ -700,6 +707,8 @@ def test_stage1_probe_parses_subphases_and_renders_a_markdown_table():
                  "dotnet": "dotnet", "artifact": "Sts2Headless.dll",
                  "vocab": "p1v3_vocab_v1.json"},
         started_at="2026-12-07T00:00:00Z", save_generated=None)
+    native = report["summary"]["native_profile_by_verb"]["combat.play_card"]
+    assert native["count"] == 3 and native["alloc_kb"] == pytest.approx(1024.5)
     assert report["schema"] == probe.PROBE_SCHEMA
     assert report["summary"]["episodes"] == 1
     assert report["summary"]["completed"] == 1
@@ -787,8 +796,8 @@ def test_stage1_probe_action_policy_covers_core_and_extended_routes():
     assert probe.choose_action(
         scene="combat", kinds=["combat.play_card", "combat.end_turn"],
         labels=["strike", "end turn"], arm=0, extended=False, state=state) == 0
-    # The extended policy uses a potion when it has one, then plays cards.
-    state = {"potions_bought": 1}
+    # The extended policy first observes a full belt, then uses a potion.
+    state = {"potions_bought": 1, "potion_belt_full": True}
     assert probe.choose_action(
         scene="combat", kinds=["combat.play_card", "combat.use_potion",
                                "combat.end_turn"],
@@ -799,7 +808,11 @@ def test_stage1_probe_action_policy_covers_core_and_extended_routes():
                                "combat.end_turn"],
         labels=["strike", "potion", "end"], arm=0, extended=True, state=state) == 0
 
-    # shop: three buys (the full potion belt), then leave.
+    assert probe.choose_action(
+        scene="combat", kinds=["combat.play_card", "combat.use_potion"],
+        labels=["strike", "potion"], arm=0, extended=True, state={"potions_bought": 2}) == 0
+
+    # Shop purchases guide probe routing. The wire observation qualifies a full belt.
     state = {}
     for _ in range(3):
         assert probe.choose_action(
