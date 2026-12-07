@@ -44,10 +44,12 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -58,7 +60,7 @@ import torch
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel
 
-from stpd.p1.rl6_forward import BucketSpec
+from stpd.p1.rl6_forward import BucketSpec, enable_torch_compile
 from stpd.p1.rl6_model import (
     Rl6GpuBatch,
     Rl6MFast,
@@ -99,6 +101,7 @@ from stpd.rl.rl6_trainer import (
     Rl6TrainConfig,
     rl6_distill_step,
     rl6_ppo_step,
+    rl6_ppo_step_accumulated,
 )
 
 RL6_RUN_SCHEMA = "stpd/rl6-live-run-1"
@@ -615,12 +618,21 @@ class Rl6TrainingBatch:
     rows: int
     decode_ms: float = 0.0
     page_ids: tuple[str, ...] = ()
+    pin_memory: bool = False
+
+    @property
+    def pinned(self) -> bool:
+        """True when every CPU tensor was allocated in pinned host memory."""
+        return self.pin_memory
 
     def to(self, device: torch.device | str) -> Rl6TrainingBatch:
         target = torch.device(device)
+        # Pinned (or already-device) tensors copy asynchronously on CUDA; a CPU
+        # target stays a plain synchronous copy.
+        non_blocking = target.type == "cuda"
 
         def move(value: Tensor | None) -> Tensor | None:
-            return None if value is None else value.to(target)
+            return None if value is None else value.to(target, non_blocking=non_blocking)
 
         targets = replace(
             self.targets,
@@ -637,6 +649,163 @@ class Rl6TrainingBatch:
             outcome_soft=move(self.targets.outcome_soft),
         )
         return replace(self, batch=self.batch.to(target), targets=targets)
+
+
+@dataclass
+class Rl6PrefetchJob:
+    """One submitted batch and its one-slot result channel (ordered results)."""
+
+    indices: tuple[int, ...]
+    _slot: queue.Queue[tuple[bool, Any]] = field(
+        default_factory=lambda: queue.Queue(maxsize=1))
+
+    def result(self, timeout: float | None = None) -> Rl6TrainingBatch:
+        try:
+            ok, payload = self._slot.get(timeout=timeout)
+        except queue.Empty as error:  # pragma: no cover - only on a hung decode
+            raise Rl6RunnerError("rl6_prefetch_timeout", str(len(self.indices))) from error
+        if not ok:
+            raise payload
+        return cast(Rl6TrainingBatch, payload)
+
+
+class Rl6BatchPrefetcher:
+    """Bounded background decode/pack so ``decode_ms`` overlaps GPU compute.
+
+    ``maxsize`` jobs may be in flight (the work queue is the bound); workers call
+    ``dataset.batch(..., pin_memory=...)`` and put each result in the job's own
+    one-slot channel, so the consumer still receives batches in submission order
+    and a decode failure surfaces at ``job.result()`` instead of hanging.
+    """
+
+    def __init__(self, dataset: Rl6ShardDataset, *, workers: int = 2,
+                 maxsize: int = 4, pin_memory: bool = False,
+                 name: str = "rl6-prefetch") -> None:
+        if not isinstance(dataset, Rl6ShardDataset):
+            raise TypeError("Rl6BatchPrefetcher requires an Rl6ShardDataset")
+        if type(workers) is not int or not 1 <= workers <= 8:
+            raise Rl6RunnerError("rl6_invalid_prefetch_workers", repr(workers))
+        if type(maxsize) is not int or maxsize <= 0:
+            raise Rl6RunnerError("rl6_invalid_prefetch_queue", repr(maxsize))
+        self.dataset = dataset
+        self.workers = workers
+        self.pin_memory = bool(pin_memory)
+        self.maxsize = maxsize
+        self._work: queue.Queue[Rl6PrefetchJob | None] = queue.Queue(maxsize=maxsize)
+        self._threads = [threading.Thread(target=self._worker, daemon=True,
+                                          name=f"{name}-{index}")
+                         for index in range(workers)]
+        self._closed = False
+        self._jobs = 0
+        for thread in self._threads:
+            thread.start()
+
+    @property
+    def submitted(self) -> int:
+        return self._jobs
+
+    def submit(self, indices: Sequence[int]) -> Rl6PrefetchJob:
+        if self._closed:
+            raise Rl6RunnerError("rl6_prefetcher_closed")
+        job = Rl6PrefetchJob(tuple(int(index) for index in indices))
+        self._jobs += 1
+        self._work.put(job)
+        return job
+
+    def map(self, groups: Sequence[Sequence[int]],
+            *, timeout: float | None = None
+            ) -> list[Rl6TrainingBatch]:
+        """Submit every group, then collect in submission order."""
+        return self.collect(self.submit_many(groups), timeout=timeout)
+
+    def submit_many(self, groups: Sequence[Sequence[int]]
+                    ) -> list[Rl6PrefetchJob]:
+        return [self.submit(group) for group in groups]
+
+    @staticmethod
+    def collect(jobs: Sequence[Rl6PrefetchJob], *,
+                timeout: float | None = None) -> list[Rl6TrainingBatch]:
+        return [job.result(timeout=timeout) for job in jobs]
+
+    def _worker(self) -> None:
+        while True:
+            job = self._work.get()
+            if job is None:
+                return
+            try:
+                prepared = self.dataset.batch(list(job.indices),
+                                              pin_memory=self.pin_memory)
+            except BaseException as error:  # noqa: BLE001 - re-raised on the consumer
+                job._slot.put((False, error))
+                continue
+            job._slot.put((True, prepared))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        deadline = time.monotonic() + 5.0
+        for _ in self._threads:
+            while True:
+                try:
+                    self._work.put(None, timeout=0.05)
+                    break
+                except queue.Full:
+                    if time.monotonic() >= deadline:
+                        break
+        for thread in self._threads:
+            thread.join(timeout=5.0)
+
+    def __enter__(self) -> Rl6BatchPrefetcher:
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+
+def _live_microbatch_groups(local: Sequence[int], offset: int, *,
+                            accumulation: int, microbatch: int) -> list[list[int]]:
+    """Deterministic microbatch index groups for one live optimizer step.
+
+    Every rank owns a disjoint strided slice (``local``); the modulo wrapper only
+    repeats this rank's own rows when the slice is shorter than one step, which
+    keeps every rank's collective count identical without borrowing a peer's
+    rows.
+    """
+    return [
+        [local[((offset * accumulation + micro) * microbatch + item) % len(local)]
+         for item in range(microbatch)]
+        for micro in range(accumulation)
+    ]
+
+
+def _pin_training_batch(prepared: Rl6TrainingBatch) -> Rl6TrainingBatch:
+    """Pin every CPU tensor of a training microbatch (CUDA builds only)."""
+    if not torch.cuda.is_available():
+        return prepared
+
+    def pin(value: Tensor | None) -> Tensor | None:
+        if value is None or value.device.type != "cpu":
+            return value
+        return value.pin_memory()
+
+    targets = replace(
+        prepared.targets,
+        actions=pin(prepared.targets.actions),
+        old_logp=pin(prepared.targets.old_logp),
+        advantages=pin(prepared.targets.advantages),
+        outcome_classes=pin(prepared.targets.outcome_classes),
+        hp_targets=pin(prepared.targets.hp_targets),
+        policy_mask=pin(prepared.targets.policy_mask),
+        terminal_mask=pin(prepared.targets.terminal_mask),
+        td_mask=pin(prepared.targets.td_mask),
+        hp_mask=pin(prepared.targets.hp_mask),
+        noncombat=pin(prepared.targets.noncombat),
+        outcome_soft=pin(prepared.targets.outcome_soft),
+    )
+    fields = {name: pin(value) for name, value in prepared.batch.__dict__.items()}
+    return replace(prepared, batch=replace(prepared.batch, **fields), targets=targets,
+                   pin_memory=True)
 
 
 @dataclass
@@ -1017,17 +1186,25 @@ class Rl6ShardDataset:
         self._catalog[index] = value
         return value
 
-    def batch(self, indices: Sequence[int], *, device: str | torch.device = "cpu"
-              ) -> Rl6TrainingBatch:
-        """Decode/pack the selected rows into one microbatch (all CPU first)."""
+    def batch(self, indices: Sequence[int], *, device: str | torch.device = "cpu",
+              pin_memory: bool = False) -> Rl6TrainingBatch:
+        """Decode/pack the selected rows into one microbatch (all CPU first).
+
+        The fast path hands the page's raw ``memoryview`` frames straight to
+        ``wire_rows_to_gpu_batch(verify_digests=False)`` instead of caching a
+        decoded ``P1v3Row`` per row: ``ColumnarWirePage`` already verified the
+        page SHA-256/CRC-32 when it was opened, so the per-row digest re-check is
+        redundant work on the decode hot path (and the merged fast decoder keys
+        off the raw frames).
+        """
         chosen = [self.rows[index] for index in indices]
         if not chosen:
             raise Rl6RunnerError("rl6_empty_batch")
         started = time.perf_counter()
-        decoded = [self.decoded_row(row.page_index, row.page_row) for row in chosen]
+        frames = [self._pages[row.page_index].row(row.page_row) for row in chosen]
         batch = wire_rows_to_gpu_batch(
-            decoded, self.bucket_spec, config=self.model_config,
-            vocabulary=self._vocabulary, verify_digests=True, validate=False)
+            frames, self.bucket_spec, config=self.model_config,
+            vocabulary=self._vocabulary, verify_digests=False, validate=False)
         decode_ms = (time.perf_counter() - started) * 1000.0
         if batch.batch_size != len(chosen):
             raise Rl6RunnerError("rl6_batch_row_count_mismatch")
@@ -1089,8 +1266,11 @@ class Rl6ShardDataset:
             outcome_soft=soft,
         )
         page_ids = tuple(self.page_ids[row.page_index] for row in chosen)
-        return Rl6TrainingBatch(batch=batch, targets=targets, rows=len(chosen),
-                                decode_ms=decode_ms, page_ids=page_ids)
+        prepared = Rl6TrainingBatch(batch=batch, targets=targets, rows=len(chosen),
+                                    decode_ms=decode_ms, page_ids=page_ids)
+        if pin_memory:
+            prepared = _pin_training_batch(prepared)
+        return prepared
 
     def close(self) -> None:
         for page in self._pages:
@@ -1194,16 +1374,21 @@ class Rl6LiveShardSource:
         self.poll_cycles = 0
         self._finalized: dict[str, Path] = {}
         self._known_paths: set[Path] = set()
+        self._ingested_paths: set[Path] = set()
 
     @property
     def pages_consumed(self) -> int:
         return len(self.consumed_page_ids)
 
-    def refresh(self) -> tuple[Rl6ShardDataset | None, list[int]]:
-        """One scan; returns ``(dataset, new_row_indices)`` (``[]`` = nothing new)."""
-        self.poll_cycles += 1
+    @property
+    def page_paths(self) -> list[str]:
+        """The finalized page list in deterministic ingest order (rank 0 view)."""
+        return [str(path) for path in self._finalized.values()]
+
+    def _scan(self) -> None:
+        """Discover newly finalized pages and remember their deterministic path."""
         if not self.root.is_dir():
-            return self.dataset, []
+            return
         for path in sorted({*self.root.glob("*.p1v3"),
                             *self.root.glob("*.p1v3page")}):
             if path in self._known_paths or not path.is_file():
@@ -1227,13 +1412,26 @@ class Rl6LiveShardSource:
                 continue
             self._finalized[sidecar.page_id] = path
             self._known_paths.add(path)
-        new_ids = [page_id for page_id in self._finalized
-                   if page_id not in self.consumed_page_ids]
-        if not new_ids:
+
+    def _ingest_paths(self, page_paths: Sequence[str | os.PathLike[str]]
+                      ) -> tuple[Rl6ShardDataset | None, list[int]]:
+        """Rebuild over exactly ``page_paths`` and report the unconsumed rows.
+
+        Deterministic on every rank: the caller (rank 0) broadcasts the finalized
+        page list, and every rank rebuilds the same dataset, so episode assembly
+        and the new-row index list are identical before ranks take their strided
+        slices.  Transient "successor not landed yet" errors defer the whole
+        round consistently instead of partially consuming a page.
+        """
+        paths = [Path(path) for path in page_paths]
+        if not paths:
+            return self.dataset, []
+        path_set = set(paths)
+        if self.dataset is not None and path_set <= self._ingested_paths:
             return self.dataset, []
         try:
             dataset = Rl6ShardDataset(
-                list(self._finalized.values()), vocabulary=self.vocabulary,
+                paths, vocabulary=self.vocabulary,
                 model_config=self.model_config, bucket_spec=self.bucket_spec,
                 advantage=self.advantage, verify_pages=self.verify_pages,
                 require_committed=self.require_committed)
@@ -1246,15 +1444,30 @@ class Rl6LiveShardSource:
                               "rl6_empty_dataset"):
                 return self.dataset, []
             raise
+        new_ids = [page_id for page_id in dataset.page_ids
+                   if page_id not in self.consumed_page_ids]
         new_set = set(new_ids)
         new_indices = [index for index, row in enumerate(dataset.rows)
                        if dataset.page_ids[row.page_index] in new_set]
         previous = self.dataset
         self.dataset = dataset
+        self._ingested_paths = path_set
         self.consumed_page_ids.update(new_ids)
         if previous is not None:
             previous.close()
         return dataset, new_indices
+
+    def refresh(self) -> tuple[Rl6ShardDataset | None, list[int]]:
+        """One scan; returns ``(dataset, new_row_indices)`` (``[]`` = nothing new)."""
+        self.poll_cycles += 1
+        self._scan()
+        return self._ingest_paths(list(self._finalized.values()))
+
+    def ingest(self, page_paths: Sequence[str | os.PathLike[str]]
+               ) -> tuple[Rl6ShardDataset | None, list[int]]:
+        """Ingest rank 0's broadcast page list on a non-zero rank (no local scan)."""
+        self.poll_cycles += 1
+        return self._ingest_paths(page_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1280,6 +1493,14 @@ class Rl6LiveConfig:
     problem_replay_weight: float = 2.0
     sync_timing: bool = True
     threads: int = 0
+    # Production throughput knobs.  Every default preserves the previous
+    # correctness-first path so existing unit tests stay bit-for-bit identical.
+    compile_model: bool = False
+    grad_accum_steps: int = 1
+    freeze_text_encoder: bool = False
+    async_publish: bool = True
+    prefetch_workers: int = 0
+    pin_memory: bool = False
 
     def __post_init__(self) -> None:
         if self.model_arch not in RL6_MODEL_ARCHES:
@@ -1300,6 +1521,16 @@ class Rl6LiveConfig:
             raise Rl6RunnerError("rl6_invalid_threads")
         if self.problem_replay_weight <= 0:
             raise Rl6RunnerError("rl6_invalid_problem_replay_weight")
+        if type(self.grad_accum_steps) is not int or self.grad_accum_steps < 1:
+            raise Rl6RunnerError("rl6_invalid_grad_accum_steps",
+                                 repr(self.grad_accum_steps))
+        if type(self.prefetch_workers) is not int or not 0 <= self.prefetch_workers <= 8:
+            raise Rl6RunnerError("rl6_invalid_prefetch_workers",
+                                 repr(self.prefetch_workers))
+        for name in ("compile_model", "freeze_text_encoder", "async_publish",
+                     "pin_memory"):
+            if not isinstance(getattr(self, name), bool):
+                raise Rl6RunnerError(f"rl6_invalid_{name}", repr(getattr(self, name)))
 
 
 def _ddp_view_class(model_class: type[torch.nn.Module]) -> type[torch.nn.Module]:
@@ -1349,9 +1580,10 @@ class Rl6LiveTrainer:
         self.module = Rl6MFast(model_config_for_arch(config.model_arch))
         self.model_config = self.module.config
         self.model_arch = arch_for_config(self.model_config)
-        self.optimizer = torch.optim.AdamW(
-            self.module.parameter_groups(self.train_config.learning_rate,
-                                         self.train_config.head_lr))
+        if config.freeze_text_encoder:
+            self.module.freeze_text_encoder_for_closed_vocab()
+        self.optimizer = self._build_optimizer(
+            self.module, self.train_config, self.device)
         self._check_head_lr_uncoupled()
         self.head_lr_at_step_zero = float(self.optimizer.param_groups[1]["lr"])
         self.optimizer_step = 0
@@ -1364,7 +1596,16 @@ class Rl6LiveTrainer:
         self._last_telemetry: dict[str, Any] = {}
         self.publisher: Rl6WeightPublisher | None = None
         self._distributed = False
+        self.compiled = False
+        self.static_graph_primes = 0
+        self._frozen_parameters: tuple[str, ...] = ()
+        if config.freeze_text_encoder:
+            self._frozen_parameters = tuple(
+                name for name, parameter in self.module.named_parameters()
+                if not parameter.requires_grad)
         self.module.to(self.device)
+        # EMA is a plain deepcopy of the eager module; compile is applied in
+        # place afterwards so the shadow model keeps ordinary tensor storage.
         self.ema = copy.deepcopy(self.module).eval()
         for parameter in self.ema.parameters():
             parameter.requires_grad_(False)
@@ -1376,6 +1617,9 @@ class Rl6LiveTrainer:
             # A torchrun launcher with world_size=1 still needs a clean rank.
             self.world_size = 1
             self.rank = 0
+        if config.compile_model:
+            self.compiled = enable_torch_compile(
+                self.module, enabled=True, device=self.device, mode="default")
         self.optimizer.register_step_pre_hook(self._step_pre_hook)
         self.optimizer.register_step_post_hook(self._step_post_hook)
         self.cooling_state: dict[str, Any] = {
@@ -1402,6 +1646,23 @@ class Rl6LiveTrainer:
                 expected_contract=self.contract)
 
     # -- construction helpers -------------------------------------------
+    @staticmethod
+    def _build_optimizer(module: Rl6MFast, train: Rl6TrainConfig,
+                         device: torch.device) -> torch.optim.Optimizer:
+        """AdamW with the CUDA fused kernel, falling back to the portable path.
+
+        ``fused=True`` merges the parameter update into one CUDA kernel per
+        group (the A100 optimizer slice of the step).  A CPU device or a torch
+        build without the fused kernel keeps the exact previous AdamW.
+        """
+        groups = module.parameter_groups(train.learning_rate, train.head_lr)
+        if device.type == "cuda":
+            try:
+                return torch.optim.AdamW(groups, fused=True)
+            except (RuntimeError, TypeError, ValueError):
+                pass
+        return torch.optim.AdamW(groups)
+
     @staticmethod
     def _resolve_device(config: Rl6LiveConfig) -> torch.device:
         if config.device == "cuda":
@@ -1444,13 +1705,16 @@ class Rl6LiveTrainer:
             raise Rl6RunnerError("rl6_process_group_rank_mismatch",
                                  f"{actual_rank}/{actual_world}")
         device_ids = [self.local_rank] if self.device.type == "cuda" else None
-        # The text encoder is intentionally unused when every definition is
-        # known, so DDP must tolerate unused parameters rather than abort the
-        # second backwards pass.
+        # With a closed vocabulary the frozen text encoder is excluded from the
+        # reducer, so every remaining parameter participates in every forward:
+        # `find_unused_parameters=False` (plus the static graph) removes DDP's
+        # per-backward Python graph traversal.  An open vocabulary keeps the
+        # tolerant traversal because the text fallback is genuinely data dependent.
+        frozen = bool(self.config.freeze_text_encoder)
         self.ddp = DistributedDataParallel(
             self.module, device_ids=device_ids,
             output_device=(self.local_rank if device_ids is not None else None),
-            find_unused_parameters=True)
+            find_unused_parameters=not frozen, static_graph=frozen)
         try:
             self.ddp.__class__ = _ddp_view_class(Rl6MFast)
             self.model = self.ddp
@@ -1534,7 +1798,15 @@ class Rl6LiveTrainer:
         if checkpoint.policy_version == self.published_version:
             raise Rl6CheckpointError("rl6_version_already_published",
                                      str(checkpoint.policy_version))
-        record = self.publisher.publish(checkpoint, milestone=milestone)
+        # Weight hot-reload publication must never stall training: a non-milestone
+        # version is handed to the publisher's async writer when it offers one
+        # (the milestone path stays synchronous so a resumable artifact exists).
+        if (self.config.async_publish and not milestone
+                and hasattr(self.publisher, "publish_weights_async")):
+            record = self.publisher.publish_weights_async(  # type: ignore[attr-defined]
+                checkpoint, milestone=milestone)
+        else:
+            record = self.publisher.publish(checkpoint, milestone=milestone)
         self.published_version = checkpoint.policy_version
         return record
 
@@ -1562,12 +1834,20 @@ class Rl6LiveTrainer:
     def _update_ema(self) -> None:
         decay = float(self.train_config.ema_decay)
         targets = dict(self.ema.named_parameters())
+        shadow: list[Tensor] = []
+        live: list[Tensor] = []
         with torch.no_grad():
             for name, parameter in self.module.named_parameters():
                 target = targets.get(name)
                 if target is None or target.shape != parameter.shape:
                     raise Rl6RunnerError("rl6_ema_parameter_mismatch", name)
-                target.mul_(decay).add_(parameter.detach(), alpha=1.0 - decay)
+                shadow.append(target.detach())
+                live.append(parameter.detach())
+            # Vectorised EMA: two fused kernels for the whole model instead of
+            # one mul_ + one add_ launch per parameter (~150 Python-loop launches).
+            if shadow:
+                torch._foreach_mul_(shadow, decay)
+                torch._foreach_add_(shadow, live, alpha=1.0 - decay)
             buffers = dict(self.ema.named_buffers())
             for name, buffer in self.module.named_buffers():
                 destination = buffers.get(name)
@@ -1587,22 +1867,82 @@ class Rl6LiveTrainer:
                                         rows=batch.batch_size)
         raise TypeError("step_ppo requires Rl6TrainingBatch or (Rl6GpuBatch, Rl6PpoTargets)")
 
+    @classmethod
+    def _unpack_many(
+            cls, shard_batch: Rl6TrainingBatch | tuple[Rl6GpuBatch, Rl6PpoTargets]
+            | Rl6GpuBatch | Sequence[Rl6TrainingBatch
+                                     | tuple[Rl6GpuBatch, Rl6PpoTargets]],
+            targets: Rl6PpoTargets | None = None) -> list[Rl6TrainingBatch]:
+        """Accept one microbatch, the two-tuple contract, or a list for accumulation."""
+        if isinstance(shard_batch, tuple) and len(shard_batch) == 2 \
+                and isinstance(shard_batch[0], Rl6GpuBatch) \
+                and isinstance(shard_batch[1], Rl6PpoTargets):
+            return [cls._unpack(shard_batch)]
+        if isinstance(shard_batch, Sequence) and not isinstance(
+                shard_batch, (str, bytes, Rl6TrainingBatch, Rl6GpuBatch)):
+            return [cls._unpack(item) for item in shard_batch]
+        if isinstance(shard_batch, Rl6GpuBatch) and targets is not None:
+            shard_batch = (shard_batch, targets)
+        return [cls._unpack(shard_batch)]
+
+    def _prime_static_graph(self, batch: Rl6GpuBatch) -> bool:
+        """Consume DDP's one-shot static-graph first-iteration all-reduce.
+
+        ``static_graph=True`` routes the very first backward through DDP's
+        delayed-all-reduce sink.  That sink is attached on the first *forward*
+        even inside ``no_sync()``, so a first accumulated step would reduce the
+        first microbatch before the later ones accumulate.  One zero-loss
+        forward/backward with gradient synchronization primes the sink; the
+        gradients are zeroed immediately and no optimizer step runs.
+        """
+        ddp = self.ddp
+        if ddp is None or not getattr(ddp, "static_graph", False):
+            return False
+        if getattr(ddp, "_static_graph_delay_allreduce_enqueued", True):
+            return False
+        context = (torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                   if self.device.type == "cuda" else contextlib.nullcontext())
+        with context:
+            self.optimizer.zero_grad(set_to_none=True)
+            output = self.model(batch)
+            scores = output.scores.float().masked_fill(~batch.action_valid, 0.0)
+            logits = output.outcome_logits.float()
+            logits = torch.where(torch.isfinite(logits), logits,
+                                 torch.zeros_like(logits))
+            probe = scores.sum() + logits.sum() + output.hp.float().sum()
+            (probe * 0.0).backward()
+        self.static_graph_primes += 1
+        self.optimizer.zero_grad(set_to_none=True)
+        return True
+
     def step_ppo(self, shard_batch: Rl6TrainingBatch | tuple[Rl6GpuBatch, Rl6PpoTargets]
-                 | Rl6GpuBatch,
+                 | Rl6GpuBatch
+                 | Sequence[Rl6TrainingBatch | tuple[Rl6GpuBatch, Rl6PpoTargets]],
                  targets: Rl6PpoTargets | None = None, *, publish: bool = False,
                  milestone: bool | None = None, elapsed_seconds: float = 0.0
                  ) -> dict[str, Any]:
-        """One E2 PPO update over one packed microbatch; no host sync inside it."""
-        if isinstance(shard_batch, Rl6GpuBatch) and targets is not None:
-            shard_batch = (shard_batch, targets)
-        prepared = self._unpack(shard_batch)
-        if prepared.rows > self.train_config.microbatch_rows:
-            raise Rl6RunnerError("rl6_batch_exceeds_microbatch_rows")
+        """One E2 PPO update over one microbatch or an accumulated sequence.
+
+        A sequence of ``K`` microbatches is one optimizer step: DDP all-reduces
+        only on the final microbatch's backward and the KL gate runs once over
+        the summed numerator/count.
+        """
+        prepared = self._unpack_many(shard_batch, targets)
+        if not prepared:
+            raise Rl6RunnerError("rl6_empty_microbatch_sequence")
+        for item in prepared:
+            if item.rows != item.batch.batch_size:
+                raise Rl6RunnerError("rl6_batch_row_count_mismatch",
+                                     f"{item.rows}!={item.batch.batch_size}")
+            if item.rows > self.train_config.microbatch_rows:
+                raise Rl6RunnerError("rl6_batch_exceeds_microbatch_rows")
         self._last_opt_ms = 0.0
         self._last_allreduce_ms = 0.0
         h2d_began = time.perf_counter()
-        moved = prepared.to(self.device)
+        moved = [item.to(self.device) for item in prepared]
         h2d_ms = (time.perf_counter() - h2d_began) * 1000.0
+        rows = sum(item.rows for item in moved)
+        decode_ms = sum(item.decode_ms for item in moved)
         self._sync()
         update_began = time.perf_counter()
         # A100 BF16 trunk stream (the model's strict-FP32 score head and outcome
@@ -1610,28 +1950,40 @@ class Rl6LiveTrainer:
         # is slower and is not the roofline the benchmark projects.
         context = (torch.autocast(device_type="cuda", dtype=torch.bfloat16)
                    if self.device.type == "cuda" else contextlib.nullcontext())
+        if len(moved) > 1:
+            self._prime_static_graph(moved[0].batch)
         with context:
-            diagnostics = rl6_ppo_step(
-                self.model, self.optimizer, None, moved.batch, moved.targets,
-                self.train_config, update=self.optimizer_step,
-                elapsed_seconds=elapsed_seconds, validate_batch=False)
+            if len(moved) == 1:
+                diagnostics = rl6_ppo_step(
+                    self.model, self.optimizer, None, moved[0].batch,
+                    moved[0].targets, self.train_config,
+                    update=self.optimizer_step, elapsed_seconds=elapsed_seconds,
+                    validate_batch=False, validate_targets=False)
+            else:
+                diagnostics = rl6_ppo_step_accumulated(
+                    self.model, self.optimizer, None,
+                    [(item.batch, item.targets) for item in moved],
+                    self.train_config, update=self.optimizer_step,
+                    elapsed_seconds=elapsed_seconds, validate_batch=False,
+                    validate_targets=False)
         self._sync()
         update_ms = (time.perf_counter() - update_began) * 1000.0
         stepped = bool(diagnostics.get("stepped"))
         if stepped:
             self._update_ema()
             self.optimizer_step += 1
-            self.total_rows += moved.rows
+            self.total_rows += rows
             self.policy_version = self.optimizer_step
         snapshot_ms = 0.0
         if publish and stepped and self.policy_version > self.published_version:
             began = time.perf_counter()
             self.publish(milestone=milestone)
             snapshot_ms = (time.perf_counter() - began) * 1000.0
-        rows_per_second = moved.rows / (update_ms / 1000.0) if update_ms > 0 else 0.0
+        rows_per_second = rows / (update_ms / 1000.0) if update_ms > 0 else 0.0
         telemetry = self._telemetry(
-            diagnostics, moved, update_ms=update_ms, decode_ms=prepared.decode_ms,
-            h2d_ms=h2d_ms, snapshot_ms=snapshot_ms, rows_per_second=rows_per_second)
+            diagnostics, rows=rows, decode_ms=decode_ms, update_ms=update_ms,
+            h2d_ms=h2d_ms, snapshot_ms=snapshot_ms,
+            rows_per_second=rows_per_second, grad_accum_steps=len(moved))
         self._last_telemetry = telemetry
         return telemetry
 
@@ -1654,7 +2006,7 @@ class Rl6LiveTrainer:
                 moved.outcome_targets, moved.hp_targets, config=self.train_config,
                 ema=None, outcome_mask=moved.outcome_mask, hp_mask=moved.hp_mask,
                 update=self.optimizer_step, elapsed_seconds=elapsed_seconds,
-                validate_batch=False)
+                validate_batch=False, validate_targets=False)
         self._sync()
         update_ms = (time.perf_counter() - update_began) * 1000.0
         if bool(diagnostics.get("stepped")):
@@ -1702,16 +2054,17 @@ class Rl6LiveTrainer:
         self._last_telemetry = telemetry
         return telemetry
 
-    def _telemetry(self, diagnostics: dict[str, Any], moved: Rl6TrainingBatch, *,
-                   update_ms: float, decode_ms: float, h2d_ms: float,
-                   snapshot_ms: float, rows_per_second: float) -> dict[str, Any]:
+    def _telemetry(self, diagnostics: dict[str, Any], *, rows: int, decode_ms: float,
+                   update_ms: float, h2d_ms: float, snapshot_ms: float,
+                   rows_per_second: float, grad_accum_steps: int = 1
+                   ) -> dict[str, Any]:
         opt_ms = self._last_opt_ms
         allreduce_ms = self._last_allreduce_ms
         clip_frac = (float(diagnostics.get("clip_low_fraction", 0.0))
                      + float(diagnostics.get("clip_high_fraction", 0.0)))
         return {
             "mode": "ppo",
-            "rows": moved.rows,
+            "rows": rows,
             "rows_per_second": rows_per_second,
             "rows_per_hour": rows_per_second * 3600.0,
             "update_ms": update_ms,
@@ -1744,11 +2097,35 @@ class Rl6LiveTrainer:
             "lr_head": float(diagnostics.get("lr_head", 0.0)),
             "head_lr_decoupled": bool(diagnostics.get("head_lr_decoupled", False)),
             "head_lr_at_step_zero": self.head_lr_at_step_zero,
-            "microbatch_rows": moved.rows,
+            "microbatch_rows": rows // max(1, grad_accum_steps),
+            "grad_accum_steps": grad_accum_steps,
+            "rows_per_optimizer_step": rows,
+            "no_sync_microbatches": int(diagnostics.get("no_sync_microbatches", 0)),
+            "allreduce_per_optimizer_step": int(
+                diagnostics.get("allreduce_per_optimizer_step", 0)),
+            "compiled": bool(self.compiled),
             "world_size": self.world_size,
         }
 
     # -- loops -----------------------------------------------------------
+    def _prefetcher(self, dataset: Rl6ShardDataset) -> Rl6BatchPrefetcher | None:
+        if not self.config.prefetch_workers:
+            return None
+        return Rl6BatchPrefetcher(
+            dataset, workers=self.config.prefetch_workers, maxsize=4,
+            pin_memory=self.config.pin_memory or self.device.type == "cuda")
+
+    def _distributed_row_counts(self, local_rows: int,
+                                local_successful: int) -> tuple[int, int]:
+        """Sum processed / successful optimizer-step rows across all DDP ranks."""
+        if not (self._distributed and _distributed_initialized()
+                and self.world_size > 1):
+            return local_rows, local_successful
+        packed = torch.tensor([local_rows, local_successful], dtype=torch.int64,
+                              device=self.device)
+        torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
+        return int(packed[0].item()), int(packed[1].item())
+
     def run(self, *, dataset: Rl6ShardDataset, rows: int | None = None,
             steps: int | None = None, wall_seconds: float | None = None,
             publish_every: int | None = None, seed: int = 1,
@@ -1763,29 +2140,58 @@ class Rl6LiveTrainer:
         # Dataset indices stay global; rebuild the mapping for sampled positions.
         global_indices = [indices[index] for index in buffer.epoch(shuffle=False)]
         target_rows = rows if rows is not None else self.train_config.dataset_rows
+        accumulation = max(1, self.config.grad_accum_steps)
+        rows_per_step = self.train_config.microbatch_rows * accumulation
         max_steps = (steps if steps is not None else
-                     max(1, math.ceil(target_rows / self.train_config.microbatch_rows)))
+                     max(1, math.ceil(target_rows / rows_per_step)))
         every = publish_every or self.config.publish_every
         began = time.monotonic()
         start_rows = self.total_rows
         history: list[dict[str, Any]] = []
         step = 0
-        while step < max_steps:
-            if wall_seconds is not None and time.monotonic() - began >= wall_seconds:
-                break
-            sampled = buffer.sample(self.train_config.microbatch_rows)
-            batch = dataset.batch([global_indices[index] for index in sampled],
-                                  device="cpu")
-            telemetry = self.step_ppo(
-                batch, publish=(self.rank == 0 and self.publisher is not None
-                                and (self.policy_version + 1) % every == 0),
-                elapsed_seconds=time.monotonic() - began)
-            history.append(telemetry)
-            if progress is not None and self.rank == 0:
-                progress(telemetry)
-            step += 1
+        prefetcher = self._prefetcher(dataset)
+
+        def next_groups() -> list[list[int]]:
+            return [
+                [global_indices[index] for index in
+                 buffer.sample(self.train_config.microbatch_rows)]
+                for _ in range(accumulation)
+            ]
+
+        pending: list[Rl6PrefetchJob] | None = (
+            prefetcher.submit_many(next_groups()) if prefetcher is not None else None)
+        try:
+            while step < max_steps:
+                if wall_seconds is not None and time.monotonic() - began >= wall_seconds:
+                    break
+                if pending is not None:
+                    batches = prefetcher.collect(pending) if prefetcher is not None \
+                        else []
+                    pending = None
+                else:
+                    batches = [dataset.batch(group, pin_memory=self.config.pin_memory)
+                               for group in next_groups()]
+                # Submit the next step before this one trains, so the worker
+                # threads decode it while the GPU runs the current step.
+                if (prefetcher is not None and step + 1 < max_steps
+                        and (wall_seconds is None
+                             or time.monotonic() - began < wall_seconds)):
+                    pending = prefetcher.submit_many(next_groups())
+                telemetry = self.step_ppo(
+                    batches, publish=(self.rank == 0 and self.publisher is not None
+                                      and (self.policy_version + 1) % every == 0),
+                    elapsed_seconds=time.monotonic() - began)
+                history.append(telemetry)
+                if progress is not None and self.rank == 0:
+                    progress(telemetry)
+                step += 1
+        finally:
+            if prefetcher is not None:
+                prefetcher.close()
         elapsed = time.monotonic() - began
         produced = self.total_rows - start_rows
+        global_rows, global_successful = self._distributed_row_counts(
+            produced, produced)
         summary = {
             "schema": RL6_RUN_SCHEMA,
             "mode": "ppo",
@@ -1795,13 +2201,22 @@ class Rl6LiveTrainer:
             "rank": self.rank,
             "steps": step,
             "rows": produced,
+            "rows_per_rank": produced,
+            "global_rows": global_rows,
+            "successful_optimizer_td_rows": global_successful,
             "elapsed_seconds": elapsed,
             "rows_per_hour": (produced / elapsed * 3600.0) if elapsed > 0 else 0.0,
+            "global_rows_per_hour": ((global_rows / elapsed * 3600.0)
+                                     if elapsed > 0 else 0.0),
             "mfu_pct": (mfu_percent(self.model_arch, produced / elapsed, self.world_size)
                         if elapsed > 0 else 0.0),
             "policy_version": self.policy_version,
             "optimizer_step": self.optimizer_step,
             "total_rows": self.total_rows,
+            "grad_accum_steps": accumulation,
+            "grad_accumulated": accumulation > 1,
+            "compiled": bool(self.compiled),
+            "prefetch_workers": int(self.config.prefetch_workers),
             "head_lr_at_step_zero": self.head_lr_at_step_zero,
             "head_lr_decoupled": True,
             "advantage": asdict(self.config.advantage),
@@ -1830,6 +2245,14 @@ class Rl6LiveTrainer:
         Newly finalized pages are ingested once (deduplicated by ``page_id``);
         already consumed pages still participate in episode assembly, so a page
         that adds a later step or the terminal row repairs the assembled target.
+
+        Under DDP only rank 0 scans the directory.  It broadcasts
+        ``{"stop", "page_paths", "new_rows", "error"}`` every poll; every rank
+        rebuilds the identical dataset from the broadcast path list, verifies the
+        same new-row count, and only then takes its ``rank % world_size`` strided
+        slice.  Each round therefore executes the exact same number of collectives
+        on every rank (a short final slice is wrapped, never dropped), which is
+        what keeps a live, uneven shard stream from deadlocking.
         """
         if source is None:
             source = Rl6LiveShardSource(
@@ -1839,47 +2262,146 @@ class Rl6LiveTrainer:
                 require_committed=True)
         target = (target_rows if target_rows is not None
                   else self.train_config.dataset_rows)
+        accumulation = max(1, self.config.grad_accum_steps)
+        microbatch = self.train_config.microbatch_rows
+        rows_per_step = microbatch * accumulation
         max_steps = (steps if steps is not None
-                     else max(1, math.ceil(target / self.train_config.microbatch_rows)))
+                     else max(1, math.ceil(target / rows_per_step)))
         every = publish_every or self.config.publish_every
+        distributed = bool(self._distributed and _distributed_initialized()
+                           and self.world_size > 1)
         began = time.monotonic()
         start_rows = self.total_rows
         history: list[dict[str, Any]] = []
         step = 0
         idle_polls = 0
         dataset = source.dataset
-        while step < max_steps:
-            elapsed = time.monotonic() - began
-            if wall_seconds is not None and elapsed >= wall_seconds:
-                break
-            dataset, new_indices = source.refresh()
-            if not new_indices:
-                idle_polls += 1
-                if wall_seconds is None and idle_polls >= 1:
-                    break
-                time.sleep(max(0.0, min(poll_seconds,
-                                        (wall_seconds - elapsed)
-                                        if wall_seconds is not None else poll_seconds)))
-                continue
-            idle_polls = 0
-            generator = torch.Generator().manual_seed(seed + self.rank + step)
-            order = [new_indices[index] for index in
-                     torch.randperm(len(new_indices), generator=generator).tolist()]
-            for offset in range(0, len(order), self.train_config.microbatch_rows):
-                chunk = order[offset:offset + self.train_config.microbatch_rows]
-                batch = dataset.batch(chunk, device="cpu")
-                telemetry = self.step_ppo(
-                    batch, publish=(self.rank == 0 and self.publisher is not None
-                                    and (self.policy_version + 1) % every == 0),
-                    elapsed_seconds=time.monotonic() - began)
-                history.append(telemetry)
-                if progress is not None and self.rank == 0:
-                    progress(telemetry)
-                step += 1
-                if step >= max_steps:
-                    break
+        prefetcher: Rl6BatchPrefetcher | None = None
+        prefetcher_dataset: Rl6ShardDataset | None = None
+        try:
+            while step < max_steps:
+                elapsed = time.monotonic() - began
+                timed_out = wall_seconds is not None and elapsed >= wall_seconds
+                new_indices: list[int] = []
+                if distributed:
+                    payload: dict[str, Any] = {
+                        "stop": bool(timed_out), "page_paths": None,
+                        "new_rows": None, "error": None}
+                    if self.rank == 0:
+                        try:
+                            if not timed_out:
+                                dataset, new_indices = source.refresh()
+                            payload = {
+                                "stop": bool(timed_out),
+                                "page_paths": source.page_paths,
+                                "new_rows": len(new_indices),
+                                "error": None,
+                            }
+                        except BaseException as error:  # noqa: BLE001
+                            # Never leave the peers waiting on a broadcast that
+                            # this rank will not reach: report, then fail all.
+                            payload = {"stop": True, "page_paths": source.page_paths,
+                                       "new_rows": None, "error": repr(error)}
+                    box: list[dict[str, Any]] = [payload]
+                    torch.distributed.broadcast_object_list(box, src=0)
+                    payload = box[0]
+                    if payload["error"] is not None:
+                        raise Rl6RunnerError("rl6_live_rank_zero_failed",
+                                             str(payload["error"]))
+                    if payload["stop"]:
+                        break
+                    ingest_error: str | None = None
+                    if self.rank != 0:
+                        try:
+                            dataset, new_indices = source.ingest(
+                                payload["page_paths"] or [])
+                        except BaseException as error:  # noqa: BLE001
+                            ingest_error = repr(error)
+                            new_indices = []
+                    mismatch = torch.tensor(
+                        [1 if (ingest_error is not None
+                               or len(new_indices) != payload["new_rows"]) else 0],
+                        dtype=torch.int64, device=self.device)
+                    torch.distributed.all_reduce(
+                        mismatch, op=torch.distributed.ReduceOp.MAX)
+                    if int(mismatch.item()):
+                        raise Rl6RunnerError(
+                            "rl6_live_shard_view_mismatch",
+                            ingest_error or f"rank 0 saw {payload['new_rows']} new rows")
+                else:
+                    if timed_out:
+                        break
+                    dataset, new_indices = source.refresh()
+                if not new_indices or dataset is None:
+                    idle_polls += 1
+                    if wall_seconds is None and idle_polls >= 1:
+                        break
+                    time.sleep(max(0.0, min(
+                        poll_seconds,
+                        (wall_seconds - elapsed) if wall_seconds is not None
+                        else poll_seconds)))
+                    continue
+                idle_polls = 0
+                if prefetcher is not None and prefetcher_dataset is not dataset:
+                    prefetcher.close()
+                    prefetcher = None
+                if prefetcher is None:
+                    prefetcher = self._prefetcher(dataset)
+                    prefetcher_dataset = dataset
+                # The permutation is deliberately rank-independent: every rank
+                # shuffles the same new-row list and then takes its own strided
+                # slice, so the slices stay disjoint (a rank-dependent seed would
+                # let two ranks draw the same row from different permutations).
+                generator = torch.Generator().manual_seed(seed + step)
+                shuffled = [new_indices[index] for index in torch.randperm(
+                    len(new_indices), generator=generator).tolist()]
+                local = shuffled[self.rank::self.world_size] or shuffled
+                # Identical on every rank: ceil(global_new_rows / world / step).
+                round_steps = min(
+                    max_steps - step,
+                    max(1, math.ceil(len(new_indices)
+                                     / (self.world_size * rows_per_step))))
+                pending_jobs: list[Rl6PrefetchJob] = (
+                    prefetcher.submit_many(_live_microbatch_groups(
+                        local, 0, accumulation=accumulation,
+                        microbatch=microbatch))
+                    if prefetcher is not None else [])
+                for local_step in range(round_steps):
+                    if pending_jobs:
+                        batches = prefetcher.collect(pending_jobs) if prefetcher \
+                            is not None else []
+                        pending_jobs = []
+                    else:
+                        batches = [dataset.batch(group,
+                                                 pin_memory=self.config.pin_memory)
+                                   for group in _live_microbatch_groups(
+                                       local, local_step,
+                                       accumulation=accumulation,
+                                       microbatch=microbatch)]
+                    # Decode the next step while this one trains.
+                    if prefetcher is not None and local_step + 1 < round_steps:
+                        pending_jobs = prefetcher.submit_many(
+                            _live_microbatch_groups(
+                                local, local_step + 1,
+                                accumulation=accumulation, microbatch=microbatch))
+                    telemetry = self.step_ppo(
+                        batches,
+                        publish=(self.rank == 0 and self.publisher is not None
+                                 and (self.policy_version + 1) % every == 0),
+                        elapsed_seconds=time.monotonic() - began)
+                    history.append(telemetry)
+                    if progress is not None and self.rank == 0:
+                        progress(telemetry)
+                    step += 1
+                    if step >= max_steps:
+                        break
+        finally:
+            if prefetcher is not None:
+                prefetcher.close()
         elapsed = time.monotonic() - began
         produced = self.total_rows - start_rows
+        global_rows, global_successful = self._distributed_row_counts(
+            produced, produced)
         summary = {
             "schema": RL6_RUN_SCHEMA,
             "mode": "ppo",
@@ -1889,13 +2411,22 @@ class Rl6LiveTrainer:
             "rank": self.rank,
             "steps": step,
             "rows": produced,
+            "rows_per_rank": produced,
+            "global_rows": global_rows,
+            "successful_optimizer_td_rows": global_successful,
             "elapsed_seconds": elapsed,
             "rows_per_hour": (produced / elapsed * 3600.0) if elapsed > 0 else 0.0,
+            "global_rows_per_hour": ((global_rows / elapsed * 3600.0)
+                                     if elapsed > 0 else 0.0),
             "mfu_pct": (mfu_percent(self.model_arch, produced / elapsed, self.world_size)
                         if elapsed > 0 else 0.0),
             "policy_version": self.policy_version,
             "optimizer_step": self.optimizer_step,
             "total_rows": self.total_rows,
+            "grad_accum_steps": accumulation,
+            "grad_accumulated": accumulation > 1,
+            "compiled": bool(self.compiled),
+            "prefetch_workers": int(self.config.prefetch_workers),
             "head_lr_at_step_zero": self.head_lr_at_step_zero,
             "head_lr_decoupled": True,
             "advantage": asdict(self.config.advantage),
@@ -1906,6 +2437,7 @@ class Rl6LiveTrainer:
                 "pages_consumed": source.pages_consumed,
                 "poll_cycles": source.poll_cycles,
                 "dedupe_key": "page_id",
+                "ddp_rank_zero_broadcast": distributed,
             },
             "replay_problem_weight": self.config.problem_replay_weight,
             "published_version": self.published_version,
@@ -2480,6 +3012,12 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         problem_replay_weight=float(rl6.get("problem_replay_weight", 2.0)),
         sync_timing=bool(rl6.get("sync_timing", True)),
         threads=int(getattr(config, "threads", 1)),
+        compile_model=bool(rl6.get("compile_model", rl6.get("compile", False))),
+        grad_accum_steps=int(rl6.get("grad_accum_steps", 1)),
+        freeze_text_encoder=bool(rl6.get("freeze_text_encoder", False)),
+        async_publish=bool(rl6.get("async_publish", True)),
+        prefetch_workers=int(rl6.get("prefetch_workers", 0)),
+        pin_memory=bool(rl6.get("pin_memory", False)),
     )
 
 
@@ -2592,10 +3130,16 @@ def _default_run_dir(prefix: str) -> Path:
 
 
 def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
+    # A live directory is scanned continuously when the operator asks for it or
+    # gives a wall-clock budget; `--shard-root` alone keeps the one-shot static
+    # dataset the offline CLI has always used.
+    live = bool(args.shard_root) and bool(args.live or args.wall_seconds > 0)
+    dataset = None
     if args.shard_root:
         vocabulary = _load_vocabulary(args.vocab_path)
-        dataset = Rl6ShardDataset.from_directory(
-            args.shard_root, vocabulary=vocabulary, require_committed=True)
+        if not live:
+            dataset = Rl6ShardDataset.from_directory(
+                args.shard_root, vocabulary=vocabulary, require_committed=True)
     else:
         fixture = write_fixture_run(_default_run_dir("rl6-ppo-"), rows=args.fixture_rows,
                                     page_size=args.microbatch_rows)
@@ -2610,12 +3154,23 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         rank=int(os.environ.get("RANK", "0")),
         publish_dir=args.publish_dir, publish_every=args.publish_every,
         milestone_every=args.milestone_every, keep_recent=args.keep_recent,
+        compile_model=args.compile_model,
+        grad_accum_steps=args.grad_accum_steps,
+        freeze_text_encoder=args.freeze_text_encoder,
+        prefetch_workers=args.prefetch_workers,
+        pin_memory=bool(args.pin_memory and args.device == "cuda"),
         advantage=Rl6AdvantageConfig(
             norm=args.advantage_norm, gae_lambda=args.gae_lambda,
             combat_end_kappa=args.combat_end_kappa))
     trainer = Rl6LiveTrainer(config, vocabulary=vocabulary)
     if args.checkpoint:
         trainer.restore(_load_checkpoint_for_cli(args.checkpoint, trainer))
+    if live:
+        return trainer.run_live(
+            shard_root=args.shard_root, vocabulary=vocabulary,
+            target_rows=args.rows, steps=args.steps or None,
+            wall_seconds=args.wall_seconds or None, seed=args.seed)
+    assert dataset is not None
     return trainer.run(dataset=dataset, rows=args.rows, steps=args.steps or None,
                        wall_seconds=args.wall_seconds or None, seed=args.seed)
 
@@ -2691,6 +3246,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--wall-seconds", type=float, default=0.0)
     parser.add_argument("--shard-root", type=str, default=None)
+    parser.add_argument("--live", action="store_true",
+                        help="rescan the shard directory and train newly finalized "
+                             "pages (rank 0 owns the scan under DDP)")
+    parser.add_argument("--grad-accum-steps", type=int, default=1,
+                        help="microbatches per optimizer step (8-32k global rows)")
+    parser.add_argument("--compile", dest="compile_model", action="store_true",
+                        help="torch.compile the trunk on CUDA (graceful no-op on CPU)")
+    parser.add_argument("--prefetch-workers", type=int, default=2,
+                        help="background decode/pack worker threads (0 = synchronous)")
+    parser.add_argument("--pin-memory", action="store_true",
+                        help="pin CPU microbatches for async H2D on CUDA")
+    parser.add_argument("--freeze-text-encoder", action="store_true",
+                        help="closed vocabulary: freeze the text encoder and run DDP "
+                             "with find_unused_parameters=False, static_graph=True")
     parser.add_argument("--vocab-path", type=str,
                         default=str(Path(__file__).resolve().parents[3]
                                     / RL6_DEFAULT_VOCAB_PATH))
@@ -2748,6 +3317,7 @@ __all__ = [
     "RL6_SIDECAR_SCHEMAS",
     "TEN_GIGABIT_BYTES_PER_S",
     "Rl6AdvantageConfig",
+    "Rl6BatchPrefetcher",
     "Rl6DatasetRow",
     "Rl6DistillBatch",
     "Rl6FixtureRun",
@@ -2755,6 +3325,7 @@ __all__ = [
     "Rl6LiveShardSource",
     "Rl6LiveTrainer",
     "Rl6PpoTargets",
+    "Rl6PrefetchJob",
     "Rl6ReplayBuffer",
     "Rl6RolloutRow",
     "Rl6RolloutSidecar",

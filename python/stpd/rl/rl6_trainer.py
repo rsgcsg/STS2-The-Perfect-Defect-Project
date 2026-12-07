@@ -27,7 +27,9 @@ produced by ``Rl6MFast.parameter_groups``.
 """
 from __future__ import annotations
 
+import contextlib
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from typing import Any, cast
 
@@ -317,15 +319,20 @@ class Rl6PpoTargets:
         return (torch.ones(batch.batch_size, dtype=torch.bool, device=self.hp_targets.device)
                 if self.hp_mask is None else self.hp_mask)
 
-    def noncombat_rows(self, batch: Rl6GpuBatch) -> Tensor:
-        """Public domain flag: explicit, else the bridge's scene-family feature."""
+    def noncombat_rows(self, batch: Rl6GpuBatch, *, validate: bool = True) -> Tensor:
+        """Public domain flag: explicit, else the bridge's scene-family feature.
+
+        ``validate=False`` keeps the zero-sync live path: the scene-family mask
+        was already checked when the page was assembled, so the GPU step must not
+        call ``bool((present == 1).all())`` again.
+        """
         if self.noncombat is not None:
             return self.noncombat
         if batch.global_nums is None or batch.global_mask is None:
             raise ValueError("rl6_ppo_targets_need_noncombat_rows")
         family = batch.global_nums[:, GLOBAL_SCENE_FAMILY_INDEX]
         present = batch.global_mask[:, GLOBAL_SCENE_FAMILY_INDEX]
-        if not bool((present == 1).all()):
+        if validate and not bool((present == 1).all()):
             raise ValueError("rl6_ppo_targets_need_noncombat_rows")
         return family.long() != int(SceneFamily.COMBAT)
 
@@ -354,11 +361,18 @@ def _update_ema(ema: nn.Module | None, model: nn.Module, decay: float) -> None:
         raise ValueError("rl6_ema_must_be_a_separate_model")
     targets = dict(ema.named_parameters())
     with torch.no_grad():
+        live: list[Tensor] = []
+        shadow: list[Tensor] = []
         for name, parameter in model.named_parameters():
             target = targets.get(name)
             if target is None or target.shape != parameter.shape:
                 raise ValueError(f"rl6_ema_parameter_mismatch:{name}")
-            target.detach().mul_(decay).add_(parameter.detach(), alpha=1.0 - decay)
+            shadow.append(target.detach())
+            live.append(parameter.detach())
+        # One fused kernel per op instead of ~150 Python-loop launches.
+        if shadow:
+            torch._foreach_mul_(shadow, decay)
+            torch._foreach_add_(shadow, live, alpha=1.0 - decay)
         buffers = dict(ema.named_buffers())
         for name, buffer in model.named_buffers():
             buffer_target = buffers.get(name)
@@ -368,28 +382,54 @@ def _update_ema(ema: nn.Module | None, model: nn.Module, decay: float) -> None:
 
 def _policy_diagnostics(probability: Tensor, valid: Tensor, weights: Tensor,
                         policy_rows: Tensor, noncombat: Tensor) -> dict[str, Tensor]:
-    """Detached domain-split telemetry (all tensors, one host transfer later)."""
+    """Detached domain telemetry as raw sums, so one pack can form ratios.
+
+    Returning numerators/denominators (instead of already-divided ratios) lets
+    multi-microbatch accumulation sum them on the GPU and divide once, matching
+    the single-batch value without any extra host synchronization.
+    """
     policy = weights > 0
     top_p = probability.detach().amax(-1)
     high = top_p > 0.99
     combat_rows = policy & ~noncombat
     noncombat_rows = policy & noncombat
     return {
-        "combat_top_p_gt_99": (high & combat_rows).sum().float()
-        / combat_rows.sum().clamp_min(1).float(),
-        "noncombat_top_p_gt_99": (high & noncombat_rows).sum().float()
-        / noncombat_rows.sum().clamp_min(1).float(),
+        "combat_top_p_gt_99_num": (high & combat_rows).sum().float(),
+        "combat_top_p_gt_99_den": combat_rows.sum().float(),
+        "noncombat_top_p_gt_99_num": (high & noncombat_rows).sum().float(),
+        "noncombat_top_p_gt_99_den": noncombat_rows.sum().float(),
         "combat_rows": combat_rows.sum().float(),
         "noncombat_rows": noncombat_rows.sum().float(),
-        "policy_rows": policy_rows.float(),
-        "top_p_mean": (top_p * policy).sum() / policy_rows.clamp_min(1),
-        "catalog_size_mean": (valid.sum(-1).float() * policy).sum()
-        / policy_rows.clamp_min(1),
+        "top_p_sum": (top_p * policy).sum().float(),
+        "catalog_size_sum": (valid.sum(-1).float() * policy).sum().float(),
+        "policy_rows_sum": policy_rows.float(),
     }
 
 
 def _scalar(value: Tensor | float | int) -> float:
     return float(value.detach()) if isinstance(value, Tensor) else float(value)
+
+
+def _pack_float_scalars(values: dict[str, Tensor]) -> dict[str, float]:
+    """One packed GPU->CPU copy for every diagnostic scalar.
+
+    Each value is widened to float64 before the stack (an exact widening from
+    float32), so the returned Python floats are bit-identical to the previous
+    individual ``float(tensor)`` calls while the step performs exactly one D2H
+    synchronization after ``optimizer.step()``.
+    """
+    if not values:
+        return {}
+    names = list(values)
+    packed = torch.stack([value.detach().double().reshape(()) for value in values.values()])
+    scalars = packed.to("cpu").tolist()
+    return dict(zip(names, scalars, strict=True))
+
+
+def _distributed_world_size() -> int:
+    if (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return int(torch.distributed.get_world_size())
+    return 1
 
 
 def _synchronized_kl_gate(approx_kl: Tensor, policy_rows: Tensor, target_kl: float
@@ -403,8 +443,7 @@ def _synchronized_kl_gate(approx_kl: Tensor, policy_rows: Tensor, target_kl: flo
     """
     numerator = approx_kl.detach().to(torch.float64)
     count = policy_rows.detach().to(torch.float64)
-    if (torch.distributed.is_available() and torch.distributed.is_initialized()
-            and torch.distributed.get_world_size() > 1):
+    if _distributed_world_size() > 1:
         packed = torch.stack((numerator, count))
         torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
         numerator, count = packed[0], packed[1]
@@ -413,44 +452,52 @@ def _synchronized_kl_gate(approx_kl: Tensor, policy_rows: Tensor, target_kl: flo
     return value, float(count), gate
 
 
-def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
-                 ema: nn.Module | None, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
-                 config: Rl6TrainConfig, *, update: int = 0,
-                 elapsed_seconds: float = 0.0, value_config: Tensor | None = None,
-                 validate_batch: bool = False) -> dict[str, Any]:
-    """One E2-style PPO optimizer step; returns detached diagnostics.
+@dataclass
+class _PpoLossState:
+    """One microbatch's exact E2 loss plus the raw sums a pack can aggregate."""
 
-    The policy term is the symmetric clipped surrogate over the rows selected by
-    ``targets.policy_mask``; entropy is ``H/lnK`` (or raw nats), the noncombat
-    barrier uses the same floored log-probabilities as the RL5 loss, and the
-    value term is the 53-class outcome loss split into TD and terminal rows plus
-    the HP Huber term. A soft ``outcome_soft`` target supplies the TD rows;
-    terminal rows always use the hard ``outcome_classes`` label. Illegal classes
-    are masked before ``log_softmax`` so they receive zero probability and zero
-    gradient. When the measured pre-step KL exceeds ``config.target_kl`` the step
-    is skipped (``stepped=False``) and the model/EMA are untouched.
+    loss: Tensor
+    policy_component: Tensor
+    policy_loss: Tensor
+    value_loss: Tensor
+    terminal_loss: Tensor
+    hp_loss: Tensor
+    barrier: Tensor
+    entropy_nats: Tensor
+    entropy_normalized: Tensor
+    approx_kl: Tensor
+    clipped_low: Tensor
+    clipped_high: Tensor
+    correct_labeled: Tensor
+    labeled_rows: Tensor
+    policy_rows: Tensor
+    td_rows: Tensor
+    terminal_rows: Tensor
+    hp_rows: Tensor
+    domain: dict[str, Tensor]
+
+
+def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
+                    config: Rl6TrainConfig, *, validate_batch: bool,
+                    validate_targets: bool, value_config: Tensor | None
+                    ) -> _PpoLossState:
+    """Compute one microbatch's frozen RL6 PPO loss (no host synchronization).
+
+    ``validate_targets=False`` is the live-loop contract: ``Rl6ShardDataset``
+    already validated actions/classes/soft masses on the CPU before the H2D
+    copy, so the GPU step must not re-run any ``bool(tensor.any())`` check.
     """
-    if not isinstance(model, Rl6MFast):
-        raise TypeError("rl6_ppo_step requires an Rl6MFast model")
-    if not isinstance(config, Rl6TrainConfig):
-        raise TypeError("rl6_ppo_step requires an Rl6TrainConfig")
-    if not isinstance(targets, Rl6PpoTargets):
-        raise TypeError("rl6_ppo_step requires Rl6PpoTargets")
-    if batch.batch_size > config.microbatch_rows:
-        raise ValueError("rl6_batch_exceeds_microbatch_rows")
-    _check_optimizer_partition(model, optimizer)
     if validate_batch:
         batch.validate(model.config)
-    targets.validate(batch, config)
+    if validate_targets:
+        targets.validate(batch, config)
     device = next(model.parameters()).device
     if batch.entity_kind.device != device:
         raise ValueError("rl6_batch_device_mismatch")
-
     rows = batch.batch_size
     valid = batch.action_valid
-    if not bool(valid.any(-1).all()):
+    if validate_targets and not bool(valid.any(-1).all()):
         raise ValueError("rl6_ppo_rows_without_legal_actions")
-    optimizer.zero_grad(set_to_none=True)
     output = model(batch, value_config=value_config, validate=False)
     scores = output.scores
     logp = scores.float().masked_fill(~valid, -torch.inf).log_softmax(-1)
@@ -479,7 +526,7 @@ def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
     entropy = (entropy_normalized if config.entropy_normalization == "ln_k"
                else entropy_nats)
     policy_component = policy_loss - config.entropy_coef * entropy
-    noncombat = targets.noncombat_rows(batch)
+    noncombat = targets.noncombat_rows(batch, validate=validate_targets)
     barrier = scores.new_zeros(())
     if config.noncombat_log_barrier_coef:
         barrier_logp = barrier_log_probabilities(scores, logp, probability, valid)
@@ -507,11 +554,11 @@ def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
     if targets.outcome_soft is not None:
         weights_soft = targets.outcome_soft.detach().float().masked_fill(~legal, 0.0)
         soft_mass = weights_soft.sum(-1, keepdim=True)
-        if bool((td_mask & (soft_mass[:, 0] <= 0)).any()):
+        if validate_targets and bool((td_mask & (soft_mass[:, 0] <= 0)).any()):
             raise ValueError("rl6_targets_outcome_soft_has_no_legal_mass")
         weights_soft = weights_soft / soft_mass.clamp_min(1.0e-12)
-        safe_logp = outcome_logp.masked_fill(~legal, 0.0)
-        soft_ce = -(weights_soft * safe_logp).sum(-1)
+        safe_soft_logp = outcome_logp.masked_fill(~legal, 0.0)
+        soft_ce = -(weights_soft * safe_soft_logp).sum(-1)
         td_ce = torch.where(td_mask, soft_ce, torch.zeros_like(soft_ce))
     else:
         td_ce = torch.where(td_mask, hard_ce, torch.zeros_like(hard_ce))
@@ -536,29 +583,113 @@ def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
             soft_class = targets.outcome_soft.masked_fill(~legal, -torch.inf).argmax(-1)
             target_class = torch.where(td_mask, soft_class, classes)
         correct = (outcome_logits.argmax(-1) == target_class)
-        accuracy = ((correct & labeled).sum().float()
-                    / labeled.sum().clamp_min(1).float())
+        correct_labeled = (correct & labeled).sum().float()
+        labeled_rows = labeled.sum().float()
         domain = _policy_diagnostics(probability, valid, weights, policy_rows,
                                      noncombat)
-    approx_kl_value, global_policy_rows, gate = _synchronized_kl_gate(
-        approx_kl, policy_rows.float(), float(config.target_kl))
+    return _PpoLossState(
+        loss=loss, policy_component=policy_component, policy_loss=policy_loss,
+        value_loss=value_loss, terminal_loss=terminal_loss, hp_loss=hp_loss,
+        barrier=barrier, entropy_nats=entropy_nats,
+        entropy_normalized=entropy_normalized, approx_kl=approx_kl,
+        clipped_low=clipped_low.sum().float(), clipped_high=clipped_high.sum().float(),
+        correct_labeled=correct_labeled, labeled_rows=labeled_rows,
+        policy_rows=policy_rows.float(), td_rows=td_mask.sum().float(),
+        terminal_rows=terminal_mask.sum().float(), hp_rows=hp_mask.sum().float(),
+        domain=domain)
+
+
+def _ppo_diagnostics(state: _PpoLossState, *, global_policy_rows: float | None,
+                     approx_kl_value: float | None) -> dict[str, Tensor]:
+    """The float tensor diagnostics of one PPO step, packed by the caller."""
+    denom = state.policy_rows.double().clamp_min(1.0)
+    device = state.policy_rows.device
+    domain = state.domain
+    return {
+        "loss": state.loss,
+        "policy_loss": state.policy_loss,
+        "value_loss": state.value_loss,
+        "terminal_loss": state.terminal_loss,
+        "hp_loss": state.hp_loss,
+        "barrier_loss": state.barrier,
+        "entropy_nats": state.entropy_nats,
+        "entropy_normalized": state.entropy_normalized,
+        "approx_kl": (state.approx_kl.double() / denom if approx_kl_value is None
+                      else torch.tensor(approx_kl_value, dtype=torch.float64,
+                                        device=device)),
+        "clip_low_fraction": state.clipped_low.double() / denom,
+        "clip_high_fraction": state.clipped_high.double() / denom,
+        "outcome_accuracy": (state.correct_labeled
+                             / state.labeled_rows.clamp_min(1)),
+        "policy_rows": (torch.tensor(global_policy_rows, dtype=torch.float64,
+                                     device=device)
+                        if global_policy_rows is not None
+                        else state.policy_rows.double()),
+        "combat_top_p_gt_99": (domain["combat_top_p_gt_99_num"]
+                               / domain["combat_top_p_gt_99_den"].clamp_min(1)),
+        "noncombat_top_p_gt_99": (domain["noncombat_top_p_gt_99_num"]
+                                  / domain["noncombat_top_p_gt_99_den"].clamp_min(1)),
+        "combat_rows": domain["combat_rows"],
+        "noncombat_rows": domain["noncombat_rows"],
+        "top_p_mean": domain["top_p_sum"] / domain["policy_rows_sum"].clamp_min(1),
+        "catalog_size_mean": (domain["catalog_size_sum"]
+                              / domain["policy_rows_sum"].clamp_min(1)),
+    }
+
+
+def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
+                 ema: nn.Module | None, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
+                 config: Rl6TrainConfig, *, update: int = 0,
+                 elapsed_seconds: float = 0.0, value_config: Tensor | None = None,
+                 validate_batch: bool = False, validate_targets: bool = True
+                 ) -> dict[str, Any]:
+    """One E2-style PPO optimizer step; returns detached diagnostics.
+
+    The policy term is the symmetric clipped surrogate over the rows selected by
+    ``targets.policy_mask``; entropy is ``H/lnK`` (or raw nats), the noncombat
+    barrier uses the same floored log-probabilities as the RL5 loss, and the
+    value term is the 53-class outcome loss split into TD and terminal rows plus
+    the HP Huber term. A soft ``outcome_soft`` target supplies the TD rows;
+    terminal rows always use the hard ``outcome_classes`` label. Illegal classes
+    are masked before ``log_softmax`` so they receive zero probability and zero
+    gradient. When the measured pre-step KL exceeds ``config.target_kl`` the step
+    is skipped (``stepped=False``) and the model/EMA are untouched.
+
+    ``validate_targets=False`` is the live trainer's zero-sync contract: the shard
+    dataset validated the same targets on the CPU before H2D, so the GPU step
+    performs no ``bool(tensor.any())``/``.item()`` synchronization before
+    ``backward``.  All scalar diagnostics are packed into one D2H copy *after*
+    ``optimizer.step()`` (and after ``clip_grad_norm_``).
+    """
+    if not isinstance(model, Rl6MFast):
+        raise TypeError("rl6_ppo_step requires an Rl6MFast model")
+    if not isinstance(config, Rl6TrainConfig):
+        raise TypeError("rl6_ppo_step requires an Rl6TrainConfig")
+    if not isinstance(targets, Rl6PpoTargets):
+        raise TypeError("rl6_ppo_step requires Rl6PpoTargets")
+    if batch.batch_size > config.microbatch_rows:
+        raise ValueError("rl6_batch_exceeds_microbatch_rows")
+    _check_optimizer_partition(model, optimizer)
+    device = next(model.parameters()).device
+    if batch.entity_kind.device != device:
+        raise ValueError("rl6_batch_device_mismatch")
+    rows = batch.batch_size
+    optimizer.zero_grad(set_to_none=True)
+    state = _ppo_loss_state(
+        model, batch, targets, config, validate_batch=validate_batch,
+        validate_targets=validate_targets, value_config=value_config)
+    target_kl = float(config.target_kl)
+    if target_kl > 0:
+        approx_kl_value, global_policy_rows, gate = _synchronized_kl_gate(
+            state.approx_kl, state.policy_rows, target_kl)
+    else:
+        # No gate decision is needed: skip the all-reduce and its host sync.
+        approx_kl_value, global_policy_rows, gate = None, None, False
     lr_actor, lr_head = (float(optimizer.param_groups[0]["lr"]),
                          float(optimizer.param_groups[1]["lr"]))
     diagnostics: dict[str, Any] = {
-        "loss": _scalar(loss),
-        "policy_loss": _scalar(policy_loss),
-        "value_loss": _scalar(value_loss),
-        "terminal_loss": _scalar(terminal_loss),
-        "hp_loss": _scalar(hp_loss),
-        "barrier_loss": _scalar(barrier),
-        "entropy_nats": _scalar(entropy_nats),
-        "entropy_normalized": _scalar(entropy_normalized),
-        "approx_kl": approx_kl_value,
-        "clip_low_fraction": _scalar(clipped_low.sum()) / max(_scalar(policy_rows), 1.0),
-        "clip_high_fraction": _scalar(clipped_high.sum()) / max(_scalar(policy_rows), 1.0),
-        "outcome_accuracy": _scalar(accuracy),
         "rows": rows,
-        "target_kl": float(config.target_kl),
+        "target_kl": target_kl,
         "kl_gate_triggered": gate,
         "stepped": False,
         "grad_norm": 0.0,
@@ -566,30 +697,201 @@ def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
         "lr_head": lr_head,
         "head_lr_decoupled": math.isclose(lr_head, float(config.head_lr), rel_tol=1e-9),
         "entropy_normalization": config.entropy_normalization,
+        "kl_synchronized": bool(_distributed_world_size() > 1),
+        "kl_sync_skipped_target_zero": bool(
+            _distributed_world_size() > 1 and target_kl == 0),
+        "validate_targets": bool(validate_targets),
     }
-    for name in ("combat_top_p_gt_99", "noncombat_top_p_gt_99"):
-        diagnostics[name] = _scalar(domain[name])
-    for name in ("combat_rows", "noncombat_rows", "policy_rows", "top_p_mean",
-                 "catalog_size_mean"):
-        diagnostics[name] = _scalar(domain[name])
-    # The gate's denominator is the global one; report the same number every rank
-    # used for the decision rather than the rank-local domain count.
-    diagnostics["policy_rows"] = global_policy_rows
-    diagnostics["kl_synchronized"] = bool(
-        torch.distributed.is_available() and torch.distributed.is_initialized()
-        and torch.distributed.get_world_size() > 1)
     if gate:
         optimizer.zero_grad(set_to_none=True)
+        diagnostics.update(_pack_float_scalars(
+            _ppo_diagnostics(state, global_policy_rows=global_policy_rows,
+                             approx_kl_value=approx_kl_value)))
         return diagnostics
     rates = config.apply_learning_rates(optimizer, update,
                                         elapsed_seconds=elapsed_seconds)
-    loss.backward()
+    state.loss.backward()
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
     optimizer.step()
     _update_ema(ema, model, float(config.ema_decay))
+    packed = _ppo_diagnostics(state, global_policy_rows=global_policy_rows,
+                              approx_kl_value=approx_kl_value)
+    packed["grad_norm"] = grad_norm.detach().reshape(())
+    diagnostics.update(_pack_float_scalars(packed))
     diagnostics.update({
         "stepped": True,
-        "grad_norm": _scalar(grad_norm),
+        "lr_actor": float(rates[0]),
+        "lr_head": float(rates[1]),
+        "head_lr_decoupled": math.isclose(float(rates[1]), float(config.head_lr),
+                                          rel_tol=1e-9),
+    })
+    return diagnostics
+
+
+def rl6_ppo_step_accumulated(
+        model: Rl6MFast, optimizer: torch.optim.Optimizer, ema: nn.Module | None,
+        microbatches: Sequence[tuple[Rl6GpuBatch, Rl6PpoTargets]],
+        config: Rl6TrainConfig, *, update: int = 0, elapsed_seconds: float = 0.0,
+        value_config: Tensor | None = None, validate_batch: bool = False,
+        validate_targets: bool = True) -> dict[str, Any]:
+    """One optimizer step over ``K`` microbatches (the 8k/16k/32k PPO recipe).
+
+    Under DDP every microbatch except the last is backwarded inside
+    ``model.no_sync()``, so the reducer performs exactly one gradient AllReduce
+    per optimizer step instead of one per 256-row microbatch.  The KL numerator
+    and policy-row count are summed on the GPU, so there is still exactly one
+    synchronized gate decision before one ``clip_grad_norm_`` / ``optimizer.step``
+    / EMA update.
+
+    Each microbatch loss is weighted by its share of the global denominator
+    (policy rows, TD rows, terminal rows, HP rows), which makes the accumulated
+    gradient and loss equal to one step over the concatenated microbatches.
+    A single-element call is delegated to :func:`rl6_ppo_step` for exact parity.
+    """
+    items = list(microbatches)
+    if not items:
+        raise ValueError("rl6_ppo_step_accumulated_requires_microbatches")
+    if len(items) == 1:
+        return rl6_ppo_step(
+            model, optimizer, ema, items[0][0], items[0][1], config,
+            update=update, elapsed_seconds=elapsed_seconds,
+            value_config=value_config, validate_batch=validate_batch,
+            validate_targets=validate_targets)
+    if not isinstance(model, Rl6MFast):
+        raise TypeError("rl6_ppo_step requires an Rl6MFast model")
+    if not isinstance(config, Rl6TrainConfig):
+        raise TypeError("rl6_ppo_step requires an Rl6TrainConfig")
+    for batch, targets in items:
+        if not isinstance(batch, Rl6GpuBatch) or not isinstance(targets, Rl6PpoTargets):
+            raise TypeError("rl6_ppo_step_accumulated requires (Rl6GpuBatch, "
+                            "Rl6PpoTargets) microbatches")
+        if batch.batch_size > config.microbatch_rows:
+            raise ValueError("rl6_batch_exceeds_microbatch_rows")
+    _check_optimizer_partition(model, optimizer)
+    device = next(model.parameters()).device
+    total_rows = 0
+    policy_total = torch.zeros((), device=device)
+    td_total = torch.zeros((), device=device)
+    terminal_total = torch.zeros((), device=device)
+    hp_total = torch.zeros((), device=device)
+    for batch, targets in items:
+        if batch.entity_kind.device != device:
+            raise ValueError("rl6_batch_device_mismatch")
+        total_rows += batch.batch_size
+        policy_total = policy_total + targets.policy_mask_or_default(
+            batch).sum().float()
+        td_total = td_total + targets.td_mask_or_empty(batch).sum().float()
+        terminal_total = terminal_total + targets.terminal_mask_or_empty(
+            batch).sum().float()
+        hp_total = hp_total + targets.hp_mask_or_default(batch).sum().float()
+    optimizer.zero_grad(set_to_none=True)
+    accumulation: dict[str, Tensor] = {}
+    losses: list[Tensor] = []
+    distributed = _distributed_world_size() > 1 and hasattr(model, "no_sync")
+    for index, (batch, targets) in enumerate(items):
+        state = _ppo_loss_state(
+            model, batch, targets, config, validate_batch=validate_batch,
+            validate_targets=validate_targets, value_config=value_config)
+        policy_scale = state.policy_rows / policy_total.clamp_min(1.0)
+        td_scale = state.td_rows / td_total.clamp_min(1.0)
+        terminal_scale = state.terminal_rows / terminal_total.clamp_min(1.0)
+        hp_scale = state.hp_rows / hp_total.clamp_min(1.0)
+        loss = (state.policy_component * policy_scale
+                + config.value_coef * state.value_loss * td_scale
+                + config.terminal_coef * state.terminal_loss * terminal_scale
+                + config.hp_coef * state.hp_loss * hp_scale)
+        losses.append(loss.detach())
+        sync = (model.no_sync() if distributed and index < len(items) - 1
+                else contextlib.nullcontext())
+        with sync:
+            loss.backward()
+        terms = {
+            "policy_component": state.policy_component * policy_scale,
+            "policy_loss": state.policy_loss * policy_scale,
+            "value_loss": state.value_loss * td_scale,
+            "terminal_loss": state.terminal_loss * terminal_scale,
+            "hp_loss": state.hp_loss * hp_scale,
+            "barrier": state.barrier * policy_scale,
+            "entropy_nats": state.entropy_nats * policy_scale,
+            "entropy_normalized": state.entropy_normalized * policy_scale,
+            "approx_kl": state.approx_kl,
+            "clipped_low": state.clipped_low,
+            "clipped_high": state.clipped_high,
+            "correct_labeled": state.correct_labeled,
+            "labeled_rows": state.labeled_rows,
+            "policy_rows": state.policy_rows,
+            "td_rows": state.td_rows,
+            "terminal_rows": state.terminal_rows,
+            "hp_rows": state.hp_rows,
+        }
+        for name, value in terms.items():
+            previous = accumulation.get(name)
+            accumulation[name] = value.detach().clone() if previous is None \
+                else previous + value.detach()
+        for name, value in state.domain.items():
+            previous = accumulation.get(f"domain_{name}")
+            accumulation[f"domain_{name}"] = value.detach().clone() if previous is None \
+                else previous + value.detach()
+    target_kl = float(config.target_kl)
+    if target_kl > 0:
+        approx_kl_value, global_policy_rows, gate = _synchronized_kl_gate(
+            accumulation["approx_kl"], accumulation["policy_rows"], target_kl)
+    else:
+        approx_kl_value, global_policy_rows, gate = None, None, False
+    lr_actor, lr_head = (float(optimizer.param_groups[0]["lr"]),
+                         float(optimizer.param_groups[1]["lr"]))
+    diagnostics: dict[str, Any] = {
+        "rows": total_rows,
+        "microbatches": len(items),
+        "target_kl": target_kl,
+        "kl_gate_triggered": gate,
+        "stepped": False,
+        "grad_norm": 0.0,
+        "lr_actor": lr_actor,
+        "lr_head": lr_head,
+        "head_lr_decoupled": math.isclose(lr_head, float(config.head_lr), rel_tol=1e-9),
+        "entropy_normalization": config.entropy_normalization,
+        "kl_synchronized": bool(_distributed_world_size() > 1),
+        "kl_sync_skipped_target_zero": bool(
+            _distributed_world_size() > 1 and target_kl == 0),
+        "validate_targets": bool(validate_targets),
+        "grad_accum_steps": len(items),
+        "no_sync_microbatches": (len(items) - 1) if distributed else 0,
+        # One gradient all-reduce per optimizer step, whether DDP's reducer does
+        # it on the final backward or the explicit pre-step hook does it.
+        "allreduce_per_optimizer_step": 1 if _distributed_world_size() > 1 else 0,
+    }
+    domain = {name[len("domain_"):]: value
+              for name, value in accumulation.items() if name.startswith("domain_")}
+    state = _PpoLossState(
+        loss=torch.stack(losses).sum(),
+        policy_component=accumulation["policy_component"],
+        policy_loss=accumulation["policy_loss"], value_loss=accumulation["value_loss"],
+        terminal_loss=accumulation["terminal_loss"], hp_loss=accumulation["hp_loss"],
+        barrier=accumulation["barrier"], entropy_nats=accumulation["entropy_nats"],
+        entropy_normalized=accumulation["entropy_normalized"],
+        approx_kl=accumulation["approx_kl"], clipped_low=accumulation["clipped_low"],
+        clipped_high=accumulation["clipped_high"],
+        correct_labeled=accumulation["correct_labeled"],
+        labeled_rows=accumulation["labeled_rows"],
+        policy_rows=accumulation["policy_rows"], td_rows=accumulation["td_rows"],
+        terminal_rows=accumulation["terminal_rows"], hp_rows=accumulation["hp_rows"],
+        domain=domain)
+    packed = _ppo_diagnostics(state, global_policy_rows=global_policy_rows,
+                              approx_kl_value=approx_kl_value)
+    if gate:
+        optimizer.zero_grad(set_to_none=True)
+        diagnostics.update(_pack_float_scalars(packed))
+        return diagnostics
+    rates = config.apply_learning_rates(optimizer, update,
+                                        elapsed_seconds=elapsed_seconds)
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
+    optimizer.step()
+    _update_ema(ema, model, float(config.ema_decay))
+    packed["grad_norm"] = grad_norm.detach().reshape(())
+    diagnostics.update(_pack_float_scalars(packed))
+    diagnostics.update({
+        "stepped": True,
         "lr_actor": float(rates[0]),
         "lr_head": float(rates[1]),
         "head_lr_decoupled": math.isclose(float(rates[1]), float(config.head_lr),
@@ -608,7 +910,8 @@ def rl6_distill_step(student: Rl6MFast, optimizer: torch.optim.Optimizer,
                      outcome_mask: Tensor | None = None,
                      hp_mask: Tensor | None = None,
                      update: int = 0, elapsed_seconds: float = 0.0,
-                     validate_batch: bool = False) -> dict[str, Any]:
+                     validate_batch: bool = False,
+                     validate_targets: bool = True) -> dict[str, Any]:
     """One short policy-distillation optimizer step on the complete catalog.
 
     The policy loss is ``weight * KL(teacher_probs^T || student_probs^T)`` with
@@ -618,6 +921,10 @@ def rl6_distill_step(student: Rl6MFast, optimizer: torch.optim.Optimizer,
     same supervised CE/Huber losses on ``outcome_targets`` / ``hp_targets``;
     ``teacher_probs`` is never read by either value head.  The supervised terms
     reuse :attr:`Rl6TrainConfig.value_coef` / :attr:`Rl6TrainConfig.hp_coef`.
+
+    ``validate_targets=False`` skips the GPU ``bool(...)``/``allclose`` checks
+    (the shard dataset already validated the same values on CPU) and defers every
+    scalar diagnostic into one packed D2H copy after ``optimizer.step()``.
     """
     if not isinstance(student, Rl6MFast):
         raise TypeError("rl6_distill_step requires an Rl6MFast student")
@@ -634,18 +941,19 @@ def rl6_distill_step(student: Rl6MFast, optimizer: torch.optim.Optimizer,
         raise ValueError("rl6_batch_device_mismatch")
     rows = batch.batch_size
     valid = batch.action_valid
-    if not bool(valid.any(-1).all()):
+    if validate_targets and not bool(valid.any(-1).all()):
         raise ValueError("rl6_distill_rows_without_legal_actions")
     if teacher_probs.shape != valid.shape:
         raise ValueError("rl6_teacher_shape_mismatch")
     teacher = teacher_probs.detach().float()
-    if not bool(torch.isfinite(teacher).all()) or bool((teacher < 0).any()):
-        raise ValueError("rl6_teacher_probs_must_be_finite_and_nonnegative")
-    if bool((teacher.masked_select(~valid) > 0).any()):
-        raise ValueError("rl6_teacher_mass_on_an_illegal_action")
-    mass = teacher.masked_fill(~valid, 0.0).sum(-1)
-    if not bool(torch.allclose(mass, torch.ones_like(mass), atol=1.0e-5)):
-        raise ValueError("rl6_teacher_probs_must_sum_to_one_over_the_catalog")
+    if validate_targets:
+        if not bool(torch.isfinite(teacher).all()) or bool((teacher < 0).any()):
+            raise ValueError("rl6_teacher_probs_must_be_finite_and_nonnegative")
+        if bool((teacher.masked_select(~valid) > 0).any()):
+            raise ValueError("rl6_teacher_mass_on_an_illegal_action")
+        mass = teacher.masked_fill(~valid, 0.0).sum(-1)
+        if not bool(torch.allclose(mass, torch.ones_like(mass), atol=1.0e-5)):
+            raise ValueError("rl6_teacher_probs_must_sum_to_one_over_the_catalog")
     chosen_temperature = (float(train_config.distill_temperature)
                           if temperature is None else float(temperature))
     if not 2.0 <= chosen_temperature <= 4.0:
@@ -675,9 +983,10 @@ def rl6_distill_step(student: Rl6MFast, optimizer: torch.optim.Optimizer,
     if outcome_targets.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
         raise ValueError("rl6_distill_outcome_targets_must_be_integer")
     classes = outcome_targets.long()
-    if bool((classes < 0).any()) or bool((classes >= OUTCOME_CLASSES).any()):
+    if validate_targets and (bool((classes < 0).any()) or bool(
+            (classes >= OUTCOME_CLASSES).any())):
         raise ValueError("rl6_distill_outcome_class_out_of_range")
-    if not bool(torch.isfinite(hp_targets).all()):
+    if validate_targets and not bool(torch.isfinite(hp_targets).all()):
         raise ValueError("rl6_distill_hp_targets_not_finite")
     legal = legal_outcome_mask_batch(
         batch.ascension if batch.ascension is not None
@@ -686,10 +995,11 @@ def rl6_distill_step(student: Rl6MFast, optimizer: torch.optim.Optimizer,
         else torch.zeros(rows, dtype=torch.long, device=classes.device),
         batch.bosses_cleared if batch.bosses_cleared is not None
         else torch.zeros(rows, dtype=torch.long, device=classes.device),
-        device=classes.device, validate=True)
-    selected = legal.gather(1, classes[:, None])[:, 0]
-    if not bool(selected.all()):
-        raise ValueError("rl6_distill_outcome_class_illegal_at_progress")
+        device=classes.device, validate=validate_targets)
+    if validate_targets:
+        selected = legal.gather(1, classes[:, None])[:, 0]
+        if not bool(selected.all()):
+            raise ValueError("rl6_distill_outcome_class_illegal_at_progress")
 
     student_out = student(batch, validate=False)
     scores = student_out.scores
@@ -713,8 +1023,9 @@ def rl6_distill_step(student: Rl6MFast, optimizer: torch.optim.Optimizer,
     loss = (distill_loss + train_config.value_coef * outcome_loss
             + train_config.hp_coef * hp_loss)
     with torch.no_grad():
-        accuracy = ((student_out.outcome_logits.argmax(-1) == classes) & mask).sum().float() \
-            / mask.sum().clamp_min(1).float()
+        correct_outcome = ((student_out.outcome_logits.argmax(-1) == classes) & mask)
+        outcome_rows = mask.sum().float()
+        accuracy = correct_outcome.sum().float() / outcome_rows.clamp_min(1).float()
         teacher_entropy = -(torch.special.xlogy(teacher_scaled, teacher_scaled)).sum(-1).mean()
     optimizer.zero_grad(set_to_none=True)
     rates = train_config.apply_learning_rates(optimizer, update,
@@ -728,29 +1039,35 @@ def rl6_distill_step(student: Rl6MFast, optimizer: torch.optim.Optimizer,
     if not isinstance(score_layer, nn.Linear):
         raise TypeError("rl6_score_head_is_not_linear")
     if score_layer.weight.grad is not None:
-        score_grad = _scalar(score_layer.weight.grad.abs().sum())
+        score_grad = score_layer.weight.grad.abs().sum()
     else:
-        score_grad = 0.0
+        score_grad = torch.zeros((), device=batch_device)
+    packed = _pack_float_scalars({
+        "loss": loss,
+        "student_kl": student_kl,
+        "distill_loss": distill_loss,
+        "outcome_loss": outcome_loss,
+        "hp_loss": hp_loss,
+        "teacher_entropy": teacher_entropy,
+        "outcome_accuracy": accuracy,
+        "outcome_rows": outcome_rows,
+        "hp_rows": target_mask.sum().float(),
+        "grad_norm": grad_norm.detach().reshape(()),
+        "score_head_grad": score_grad,
+    })
     return {
-        "loss": _scalar(loss),
-        "student_kl": _scalar(student_kl),
-        "distill_loss": _scalar(distill_loss),
-        "outcome_loss": _scalar(outcome_loss),
-        "hp_loss": _scalar(hp_loss),
-        "teacher_entropy": _scalar(teacher_entropy),
-        "outcome_accuracy": _scalar(accuracy),
+        **packed,
+        "outcome_rows": int(packed["outcome_rows"]),
+        "hp_rows": int(packed["hp_rows"]),
         "temperature": chosen_temperature,
         "distill_weight": chosen_weight,
         "rows": rows,
-        "outcome_rows": int(mask.sum()),
-        "hp_rows": int(target_mask.sum()),
-        "grad_norm": _scalar(grad_norm),
-        "score_head_grad": score_grad,
         "lr_actor": float(rates[0]),
         "lr_head": float(rates[1]),
         "head_lr_decoupled": math.isclose(float(rates[1]), float(train_config.head_lr),
                                           rel_tol=1e-9),
         "stepped": True,
+        "validate_targets": bool(validate_targets),
     }
 
 
@@ -759,4 +1076,5 @@ __all__ = [
     "Rl6TrainConfig",
     "rl6_distill_step",
     "rl6_ppo_step",
+    "rl6_ppo_step_accumulated",
 ]

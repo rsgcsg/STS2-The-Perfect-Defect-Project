@@ -39,11 +39,34 @@ from stpd.rl.rl6_heads import (
     legal_outcome_mask_batch,
 )
 
+# A fixed-size position/default buffer: slicing it is a view, so a captured CUDA
+# graph or a compiled forward no longer launches an ``arange``/``ones`` kernel
+# for the common bucketed shapes.  Longer exact-tail scenes fall back to a real
+# allocation (never truncated).
+_DEFAULT_POSITION_BUFFER = 4096
+
 
 def _small_init(module: nn.Module) -> None:
     """Small embedding init; linears keep PyTorch's default (needed for gradients)."""
     if isinstance(module, nn.Embedding):
         nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+
+def _attention_mask(valid: Tensor, dtype: torch.dtype) -> Tensor:
+    """A broadcast SDPA key mask: ``0`` participates, ``-inf`` is padding.
+
+    On CUDA this is one additive float mask built once per forward and reused by
+    every layer (SDPA's memory-efficient kernel consumes a broadcast float mask
+    directly, and ``torch.compile`` fuses its construction).  The boolean path on
+    CPU/MPS is an exact view: padded keys receive the same ``-inf`` weight, so
+    masked/padded tokens are mathematically identical on both paths.
+    """
+    if valid.device.type != "cuda":
+        return valid[:, None, None, :]
+    return torch.where(
+        valid[:, None, None, :],
+        torch.zeros((), dtype=dtype, device=valid.device),
+        torch.full((), float("-inf"), dtype=dtype, device=valid.device))
 
 
 @dataclass(frozen=True)
@@ -447,7 +470,7 @@ class _Rl6Layer(nn.Module):
         return cast(Tensor, self.down(F.silu(gate) * up))
 
     def forward(self, value: Tensor, valid: Tensor, positions: Tensor,
-                pos_mask: Tensor) -> Tensor:
+                pos_mask: Tensor, attn_mask: Tensor | None = None) -> Tensor:
         batch, length, _ = value.shape
         hidden = self.norm1(value)
         query, key, val = self.qkv(hidden).view(
@@ -455,9 +478,11 @@ class _Rl6Layer(nn.Module):
         if self.use_rope:
             query = _rope(query, positions, pos_mask, self.rope_inverse)
             key = _rope(key, positions, pos_mask, self.rope_inverse)
+        if attn_mask is None:
+            attn_mask = _attention_mask(valid, query.dtype)
         attended = F.scaled_dot_product_attention(
             query.transpose(1, 2), key.transpose(1, 2), val.transpose(1, 2),
-            attn_mask=valid[:, None, None, :],
+            attn_mask=attn_mask,
             dropout_p=self.dropout if self.training else 0.0)
         attended = attended.transpose(1, 2).reshape(batch, length, self.width)
         value = value + self.output(attended)
@@ -489,15 +514,18 @@ class _Rl6CrossLayer(nn.Module):
             self.gate_up = nn.Linear(self.width, 2 * config.ffn_dim)
             self.down = nn.Linear(config.ffn_dim, self.width)
 
-    def forward(self, action: Tensor, scene: Tensor, valid: Tensor) -> Tensor:
+    def forward(self, action: Tensor, scene: Tensor, valid: Tensor,
+                attn_mask: Tensor | None = None) -> Tensor:
         batch, actions, _ = action.shape
         keys = scene.shape[1]
         query = self.query(self.norm_query(action)).view(
             batch, actions, self.n_heads, self.head_dim).transpose(1, 2)
         key, value = self.key_value(self.norm_scene(scene)).view(
             batch, keys, 2, self.n_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        if attn_mask is None:
+            attn_mask = _attention_mask(valid, query.dtype)
         attended = F.scaled_dot_product_attention(
-            query, key, value, attn_mask=valid[:, None, None, :],
+            query, key, value, attn_mask=attn_mask,
             dropout_p=self.dropout if self.training else 0.0)
         attended = attended.transpose(1, 2).reshape(batch, actions, self.width)
         action = action + self.output(attended)
@@ -520,6 +548,19 @@ class Rl6ForwardOutput:
     outcome_logits: Tensor
     hp: Tensor
     pooled: Tensor
+
+
+# DDP's static-graph first-iteration sink flattens the forward output with
+# ``torch.utils._pytree``; a plain dataclass is a single opaque leaf there, which
+# disconnects the sink from autograd and silently skips that first all-reduce.
+# Registering the output as a pytree node keeps ``find_unused_parameters`` /
+# ``static_graph`` reductions attached to the actual output tensors.
+try:  # pragma: no cover - registration has no data-dependent branch
+    from torch.utils import _pytree as _torch_pytree
+
+    _torch_pytree.register_dataclass(Rl6ForwardOutput)
+except (ImportError, RuntimeError, ValueError):
+    pass
 
 
 class Rl6MFast(nn.Module):
@@ -557,6 +598,15 @@ class Rl6MFast(nn.Module):
                       ffn_dim=cfg.text_ffn, ffn_type="gelu")
             for _ in range(cfg.text_layers)])
         self.text_projection = nn.Linear(cfg.text_width, cfg.d_model)
+        # Hot-path constants: registered (not persistent, so `state_dict` keys and
+        # checkpoints are unchanged) instead of re-allocating per forward.
+        self.register_buffer(
+            "flag_bit_shifts", torch.arange(cfg.num_flag_bits, dtype=torch.long),
+            persistent=False)
+        self.register_buffer(
+            "entity_positions_default", torch.arange(_DEFAULT_POSITION_BUFFER,
+                                                     dtype=torch.long),
+            persistent=False)
         # Runtime diagnostic only (no state, no gradient): 0 when no text fallback.
         self.text_encoder_calls = 0
         self.apply(_small_init)
@@ -565,16 +615,42 @@ class Rl6MFast(nn.Module):
             self.text_token.weight[0].zero_()
 
     def _flag_vectors(self, flags: Tensor) -> Tensor:
-        bits = torch.arange(self.config.num_flag_bits, device=flags.device)
-        values = ((flags.unsqueeze(-1) >> bits) & 1).to(self.flag_bits.weight.dtype)
+        values = ((flags.unsqueeze(-1) >> self.flag_bit_shifts) & 1).to(
+            self.flag_bits.weight.dtype)
         return cast(Tensor, values @ self.flag_bits.weight)
+
+    def _default_positions(self, rows: int, length: int, *, device: torch.device
+                           ) -> Tensor:
+        """``arange(length)`` as a slice/expand of the registered buffer."""
+        if length <= self.entity_positions_default.numel():
+            return self.entity_positions_default[:length].expand(rows, length)
+        return torch.arange(length, device=device, dtype=torch.long).expand(rows, length)
+
+    def freeze_text_encoder_for_closed_vocab(self) -> tuple[str, ...]:
+        """Freeze the unknown-definition text encoder for a closed vocabulary.
+
+        When every definition is known, ``text_ids`` is never present and the
+        encoder receives no gradient.  Freezing its parameters lets DDP run with
+        ``find_unused_parameters=False`` (and ``static_graph=True``), removing the
+        per-backward Python graph traversal that dominated the A100 step time.
+        Returns the frozen parameter names for the caller's audit trail.
+        """
+        frozen: list[str] = []
+        for module in (self.text_token, self.text_layers, self.text_projection):
+            for name, parameter in module.named_parameters():
+                parameter.requires_grad_(False)
+                prefix = ("text_token" if module is self.text_token else
+                          "text_layers" if module is self.text_layers
+                          else "text_projection")
+                frozen.append(prefix if not name else f"{prefix}.{name}")
+        return tuple(frozen)
 
     def _encode_text(self, ids: Tensor, valid: Tensor) -> Tensor:
         rows, length = ids.shape
         vectors = self.text_token(ids)
         vectors = vectors + _sinusoidal_positions(
             length, self.config.text_width, device=ids.device, dtype=vectors.dtype)
-        positions = torch.arange(length, device=ids.device).expand(rows, length)
+        positions = self._default_positions(rows, length, device=ids.device)
         for layer in self.text_layers:
             vectors = layer(vectors, valid, positions, valid)
         denominator = valid.sum(1, keepdim=True).clamp(min=1)
@@ -649,7 +725,7 @@ class Rl6MFast(nn.Module):
             torch.ones(batch_size, 1, dtype=torch.bool, device=device),
             batch.scene_valid), dim=1)
         if batch.entity_pos is None:
-            positions = torch.arange(length, device=device).expand(batch_size, length)
+            positions = self._default_positions(batch_size, length, device=device)
         else:
             positions = batch.entity_pos.to(device=device, dtype=torch.long)
         if batch.pos_mask is None:
@@ -661,9 +737,14 @@ class Rl6MFast(nn.Module):
             torch.zeros(batch_size, 1, dtype=torch.long, device=device), positions), dim=1)
         ordered = torch.cat((
             torch.zeros(batch_size, 1, dtype=torch.bool, device=device), ordered), dim=1)
+        # Build the broadcast key mask once and reuse it in every scene/cross
+        # layer: on CUDA that is one fused additive tensor, on CPU an exact view.
+        mask_dtype = (torch.get_autocast_dtype(device.type)
+                      if torch.is_autocast_enabled(device.type) else tokens.dtype)
+        attention_mask = _attention_mask(scene_valid, mask_dtype)
         hidden = tokens
         for layer in self.layers:
-            hidden = layer(hidden, scene_valid, positions, ordered)
+            hidden = layer(hidden, scene_valid, positions, ordered, attention_mask)
         entity_hidden = hidden[:, 1:]
         denominator = scene_valid.sum(1, keepdim=True).clamp(min=1)
         pooled = (hidden * scene_valid.unsqueeze(-1)).sum(1) / denominator
@@ -674,7 +755,7 @@ class Rl6MFast(nn.Module):
         action = action + self._gather_roles(
             entity_hidden, batch.action_dst_idx, self.absent_target)
         for layer in self.cross_layers:
-            action = layer(action, hidden, scene_valid)
+            action = layer(action, hidden, scene_valid, attention_mask)
         features = torch.cat((
             action, pooled[:, None, :].expand(-1, actions, -1)), dim=-1)
         scores = self.score_actions(features)

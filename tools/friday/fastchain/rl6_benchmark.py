@@ -5,13 +5,19 @@ Three gates, each measured on a real immutable ``ColumnarWirePage`` fixture
 encoded through the production ``stpd/p1-v3-wire-1`` codec (no private test
 schema, no JSON round trip):
 
-1. ``inference`` -- single-card throughput, queue-bounded latency, eager vs
-   bucketed CUDA-graph parity (``max|dlogp| <= 1e-4``) and GPU compute + HBM
-   Roofline utilisation.
+1. ``inference`` -- single-card steady throughput (bucketed CUDA-graph replay
+   with capture strictly before the timed loop and one sync per loop boundary;
+   eager is reported beside it), queue-bounded latency, eager/graph parity
+   (``max|dlogp| <= 1e-4``) and GPU compute + HBM Roofline utilisation.
+   ``--use-compile`` adds a ``torch.compile`` comparison.
 2. ``train`` / ``ddp`` -- MFast fwd+bwd throughput, exact MFU, HBM Roofline and
    the step breakdown (``decode_ms``, ``h2d_ms``, ``fwd_bwd_ms``,
    ``allreduce_ms``, ``snapshot_ms``, ``opt_ms``).  ``ddp`` is launched under
-   ``torchrun --nproc_per_node=2`` and reports the real per-rank process group.
+   ``torchrun --nproc_per_node=2`` and reports the real per-rank process group;
+   counted rows are all-reduced, so ``per_rank_rows_per_second`` and
+   ``global_rows_per_second`` are both reported and MFU is never halved.
+   ``--grad-accum-steps``, ``--compile``, ``--freeze-text-encoder`` and
+   ``--prefetch-workers`` measure the production 8-32k global-batch step.
 3. ``all`` -- the ``1i+2t`` system audit: the sustained rows/h of the split
    layout is the measured successful optimizer-step TD row count divided by
    the same steady window (CommitAck ``Delivered`` is kept as an independent
@@ -31,8 +37,12 @@ CUDA (real A100 measurements).  A projected CPU/isolated single-rank report is
 committed rows/s, ``/proc`` worker ``env_core_ms``, real ``/sys/class/net`` NIC
 bytes, multi-rank training rows/s and Nsight Compute DRAM counters, otherwise
 it returns ``passed=False`` with ``verdict="PROJECTED_ONLY_NOT_ADMITTED"`` and
-the CLI exits non-zero (except for an explicit
-``--allow-projected-exit-zero`` local smoke).  Emits ``rl6-benchmark.json`` and
+an explicit ``ERR_NVGPUCTRPERM`` cluster-permission reason honestly waives the
+HBM counter requirement (``gpu_hbm_ncu_util_pct`` stays ``None``; Compute MFU or
+the real NIC must still carry the Roofline).  Without that reason a missing ncu
+block still refuses with ``HBM_COUNTERS_REQUIRED``.  The CLI exits non-zero
+(except for an explicit ``--allow-projected-exit-zero`` local smoke).  Emits
+``rl6-benchmark.json`` and
 ``rl6-benchmark.md`` under ``--output-dir``.
 
     python tools/friday/fastchain/rl6_benchmark.py --mode all --device cpu --rows 8
@@ -86,6 +96,7 @@ from stpd.rl.rl6_runner import (
     RL6_CANONICAL_SCENE_LEN,
     TEN_GIGABIT_BYTES_PER_S,
     Rl6AdvantageConfig,
+    Rl6BatchPrefetcher,
     Rl6LiveConfig,
     Rl6LiveTrainer,
     Rl6RunnerError,
@@ -288,11 +299,52 @@ def _model_bytes(model: Rl6MFast) -> int:
                    for parameter in model.parameters()))
 
 
+def _time_batches(call: Any, batches: list[Rl6GpuBatch],
+                  device: torch.device) -> tuple[float, list[float]]:
+    """Steady multi-batch timing with one sync per boundary.
+
+    CUDA-event timestamps bracket each batch, so per-batch latency is exact even
+    though the loop only synchronizes once before and once after the full
+    multi-batch stream (the old harness synchronized twice *per batch*, which
+    serialized the queue and reported launch latency as model throughput).
+    """
+    if not batches:
+        return 0.0, []
+    _sync(device)
+    if device.type == "cuda":
+        starts = [torch.cuda.Event(enable_timing=True) for _ in batches]
+        ends = [torch.cuda.Event(enable_timing=True) for _ in batches]
+        began = time.perf_counter()
+        for start, end, batch in zip(starts, ends, batches, strict=True):
+            start.record()
+            call(batch)
+            end.record()
+        _sync(device)
+        elapsed = time.perf_counter() - began
+        return elapsed, [float(start.elapsed_time(end))
+                         for start, end in zip(starts, ends, strict=True)]
+    began = time.perf_counter()
+    latencies: list[float] = []
+    for batch in batches:
+        started = time.perf_counter()
+        call(batch)
+        latencies.append((time.perf_counter() - started) * 1000.0)
+    return time.perf_counter() - began, latencies
+
+
 def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
                        microbatch: int, queue_depth: int, target_pct: float,
-                       hbm_evidence: dict[str, Any] | None = None
+                       hbm_evidence: dict[str, Any] | None = None,
+                       use_compile: bool = False
                        ) -> dict[str, Any]:
-    """Gate 1: single-card inference throughput, latency, parity, roofline."""
+    """Gate 1: single-card inference throughput, latency, parity, roofline.
+
+    The headline throughput is the production steady path: bucketed CUDA-graph
+    replay on CUDA (warm-up + capture strictly before the timed multi-batch
+    loop, one sync before and after the whole loop) and eager on CPU.  An eager
+    number is always reported beside it, and ``--use-compile`` adds a
+    ``torch.compile`` comparison without disturbing either measurement.
+    """
     device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise Rl6RunnerError("rl6_benchmark_cuda_unavailable")
@@ -307,31 +359,69 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     batches = [wire_rows_to_gpu_batch(chunk, vocabulary=vocabulary, device="cpu")
                for chunk in chunks]
     batches = [batch.to(device) for batch in batches]
+    total_rows = sum(batch.batch_size for batch in batches)
     torch.manual_seed(7)
     model = Rl6MFast(config).to(device).eval()
     # A100 inference is a BF16 stream (the strict-FP32 score head disables
     # autocast internally); CPU keeps FP32 because autocast there is slower and
     # is not the roofline this report projects.
     precision = precision_scope(device, True)
-    with torch.no_grad(), precision:
-        model(batches[0])
-    _sync(device)
-    latencies: list[float] = []
-    total_rows = 0
-    began = time.perf_counter()
-    with torch.no_grad(), precision:
-        for batch in batches:
+
+    def measure(call: Any, *, label: str) -> dict[str, Any]:
+        with torch.no_grad(), precision:
+            for batch in batches:  # warm-up every shape before timing
+                call(batch)
+        _sync(device)
+        with torch.no_grad(), precision:
+            elapsed, latencies = _time_batches(call, batches, device)
+        rate = total_rows / elapsed if elapsed > 0 else 0.0
+        return {
+            "label": label,
+            "elapsed_seconds": elapsed,
+            "rows_per_second": rate,
+            "rows_per_hour": rate * 3600.0,
+            "latency_ms_p50": _percentile(latencies, 0.50),
+            "latency_ms_p95": _percentile(latencies, 0.95),
+        }
+
+    eager = measure(lambda batch: model(batch), label="eager")
+    graph: dict[str, Any] | None = None
+    runner: CudaGraphBucketRunner | None = None
+    if device.type == "cuda":
+        runner = CudaGraphBucketRunner(model)
+        try:
+            with torch.no_grad(), precision:
+                for batch in batches:
+                    runner.run(batch, clone=True)  # capture before timing
             _sync(device)
-            started = time.perf_counter()
-            model(batch)
-            _sync(device)
-            latencies.append((time.perf_counter() - started) * 1000.0)
-            total_rows += batch.batch_size
-    elapsed = time.perf_counter() - began
-    rows_per_second = total_rows / elapsed if elapsed > 0 else 0.0
-    p95 = _percentile(latencies, 0.95) / 1000.0
+            graph = measure(lambda batch: runner.run(batch, clone=True),
+                            label="cuda_graph")
+            graph["graph_captures"] = runner.captures
+            graph["graph_replays"] = runner.replays
+        except (RuntimeError, ValueError) as error:  # pragma: no cover - CUDA only
+            graph = {"label": "cuda_graph", "error": str(error)}
+    compile_result: dict[str, Any] = {
+        "enabled": False, "label": "torch_compile",
+        "reason": "not_requested" if not use_compile else "cpu"}
+    if use_compile and device.type == "cuda":  # pragma: no cover - CUDA only
+        try:
+            compiled = torch.compile(model, mode="default")
+            compile_result = {**measure(lambda batch: compiled(batch),
+                                        label="torch_compile"),
+                              "enabled": True, "reason": None}
+        except Exception as error:  # noqa: BLE001 - fallback is the contract
+            compile_result = {"enabled": False, "label": "torch_compile",
+                              "reason": f"{type(error).__name__}: {error}"}
+    chosen_name = "cuda_graph" if graph is not None and "rows_per_second" in graph \
+        else "eager"
+    chosen = graph if chosen_name == "cuda_graph" else eager
+    assert chosen is not None
+    rows_per_second = float(chosen["rows_per_second"])
+    latencies_p50 = float(chosen["latency_ms_p50"])
+    latencies_p95 = float(chosen["latency_ms_p95"])
+    p95_seconds = latencies_p95 / 1000.0
     batch_rows = batches[0].batch_size if batches else microbatch
-    queue_bound = (queue_depth * batch_rows / p95) if p95 > 0 else 0.0
+    queue_bound = (queue_depth * batch_rows / p95_seconds) if p95_seconds > 0 else 0.0
     # The A100 projection streams BF16 weights regardless of the host dtype.
     model_bytes = int(analytical_parameter_count(config)) * 2
     scene_len, action_len = batches[0].scene_len, batches[0].action_len
@@ -348,16 +438,18 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     analytical_hbm_util = 100.0 * rows_per_second * inference_bytes / A100_HBM_BYTES_PER_S
     parity: dict[str, Any]
     try:
-        runner = CudaGraphBucketRunner(model)
+        parity_runner = runner or CudaGraphBucketRunner(model)
         with precision_scope(device, True):
-            report = check_zero_lag_logp_parity(model, _BucketRunnerModule(runner), batches[0])
+            report = check_zero_lag_logp_parity(model, _BucketRunnerModule(parity_runner),
+                                                batches[0])
         parity = {
-            "passed": device.type != "cuda" or (runner.captures > 0 and runner.replays > 0),
+            "passed": device.type != "cuda" or (
+                parity_runner.captures > 0 and parity_runner.replays > 0),
             "max_abs_logp_delta": float(report["max_abs_logp_delta"]),
             "greedy_agreement": float(report["greedy_agreement"]),
-            "mode": ("cuda_graph" if runner.captures else "eager_fallback"),
-            "graph_captures": runner.captures,
-            "graph_replays": runner.replays,
+            "mode": ("cuda_graph" if parity_runner.captures else "eager_fallback"),
+            "graph_captures": parity_runner.captures,
+            "graph_replays": parity_runner.replays,
             "tolerance": 1e-4,
         }
     except ValueError as error:
@@ -372,12 +464,22 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
         "rows": total_rows,
         "microbatch_rows": batch_rows,
         "batches": len(batches),
-        "elapsed_seconds": elapsed,
+        "elapsed_seconds": chosen["elapsed_seconds"],
         "rows_per_second": rows_per_second,
         "rows_per_hour": rows_per_second * 3600.0,
+        "throughput_backend": chosen_name,
+        "eager_rows_per_second": float(eager["rows_per_second"]),
+        "eager_rows_per_hour": float(eager["rows_per_hour"]),
+        "cuda_graph_rows_per_second": (None if graph is None
+                                       else graph.get("rows_per_second")),
+        "compile_rows_per_second": (compile_result.get("rows_per_second")
+                                    if compile_result.get("enabled") else None),
+        "eager": eager,
+        "cuda_graph": graph,
+        "torch_compile": compile_result,
         "decode_ms": decode_ms,
-        "latency_ms_p50": _percentile(latencies, 0.50),
-        "latency_ms_p95": _percentile(latencies, 0.95),
+        "latency_ms_p50": latencies_p50,
+        "latency_ms_p95": latencies_p95,
         "queue_depth": queue_depth,
         "queue_bounded_rows_per_second": queue_bound,
         "queue_bounded_rows_per_hour": queue_bound * 3600.0,
@@ -411,11 +513,38 @@ def _slice_indices(indices: list[int], start: int, count: int) -> list[int]:
     return [indices[(start + offset) % len(indices)] for offset in range(count)]
 
 
+def _all_rank_rows(local_rows: int, device: torch.device) -> int:
+    """Sum a per-rank row count over the process group (the DDP MFU numerator).
+
+    Rank 0's local count is only one rank's share of the optimizer step; using it
+    as the whole DDP rate threw away ``world_size - 1`` ranks and halved the
+    reported MFU on the 2-card Friday layout.
+    """
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1):
+        return local_rows
+    packed = torch.tensor([local_rows], dtype=torch.int64, device=device)
+    torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
+    return int(packed[0].item())
+
+
 def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatch: int,
                       steps: int, world_size: int, rank: int, target_pct: float,
                       ddp_requested: bool, optimizer_rows: int | None = None,
-                      hbm_evidence: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Gate 2 (single card or DDP): throughput, exact MFU, HBM and breakdown."""
+                      hbm_evidence: dict[str, Any] | None = None,
+                      grad_accum_steps: int = 1, compile_model: bool = False,
+                      freeze_text_encoder: bool = False,
+                      prefetch_workers: int = 0,
+                      pin_memory: bool = False) -> dict[str, Any]:
+    """Gate 2 (single card or DDP): throughput, exact MFU, HBM and breakdown.
+
+    ``grad_accum_steps`` runs the production accumulated-step path (``K``
+    microbatches, one DDP AllReduce, one optimizer step), ``compile_model`` and
+    ``freeze_text_encoder`` enable the CUDA fast path, and ``prefetch_workers``
+    overlaps the shard decode/pack with the GPU step.  DDP accounting is global:
+    counted rows are summed across ranks before rows/s, MFU and HBM utilisation,
+    and both the per-rank and global rates are reported.
+    """
     device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise Rl6RunnerError("rl6_benchmark_cuda_unavailable")
@@ -425,6 +554,9 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         raise Rl6RunnerError("rl6_benchmark_ddp_requires_cuda")
     if ddp_requested and world_size == 1 and device.type == "cuda":
         raise Rl6RunnerError("rl6_benchmark_ddp_requires_torchrun_nproc_per_node_2")
+    if type(grad_accum_steps) is not int or grad_accum_steps < 1:
+        raise Rl6RunnerError("rl6_benchmark_invalid_grad_accum_steps",
+                             repr(grad_accum_steps))
     fixture_root = Path(tempfile.mkdtemp(prefix="rl6-bench-train-"))
     fixture = write_fixture_run(fixture_root, rows=max(rows, 64), page_size=64)
     dataset = fixture.dataset()
@@ -434,27 +566,61 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
                              target_kl=0.0),
         device=device_name, seed=11, world_size=world_size, rank=rank,
         publish_dir=None, publish_every=1, sync_timing=True, threads=0,
+        grad_accum_steps=grad_accum_steps, compile_model=compile_model,
+        freeze_text_encoder=freeze_text_encoder,
+        prefetch_workers=prefetch_workers,
+        pin_memory=bool(pin_memory or device.type == "cuda"),
         advantage=Rl6AdvantageConfig(norm="by_combat", combat_end_kappa=0.5))
     trainer = Rl6LiveTrainer(config, vocabulary=fixture.vocabulary)
     indices = dataset.rank_indices(rank, world_size)
     measured_steps = max(1, steps)
     history: list[dict[str, Any]] = []
     wall_ms: list[float] = []
-    for step in range(measured_steps + 1):  # first step is a warm-up
-        chunk = _slice_indices(indices, step * microbatch, microbatch)
-        started = time.perf_counter()
-        prepared = dataset.batch(chunk)
-        telemetry = trainer.step_ppo(prepared)
-        wall_ms.append((time.perf_counter() - started) * 1000.0)
-        if step > 0:
-            history.append(telemetry)
+    prefetcher = (Rl6BatchPrefetcher(dataset, workers=prefetch_workers, maxsize=4,
+                                     pin_memory=config.pin_memory)
+                  if prefetch_workers else None)
+
+    def groups_at(offset: int) -> list[list[int]]:
+        return [_slice_indices(indices, (offset * grad_accum_steps + micro) * microbatch,
+                               microbatch)
+                for micro in range(grad_accum_steps)]
+
+    pending: list[Any] = (prefetcher.submit_many(groups_at(0))
+                          if prefetcher is not None else [])
+    last_prepared = None
+    try:
+        for step in range(measured_steps + 1):  # first step is a warm-up
+            started = time.perf_counter()
+            if pending:
+                batches = prefetcher.collect(pending) if prefetcher is not None else []
+                pending = []
+            else:
+                batches = [dataset.batch(group, pin_memory=config.pin_memory)
+                           for group in groups_at(step)]
+            last_prepared = batches[-1]
+            if prefetcher is not None and step + 1 <= measured_steps:
+                pending = prefetcher.submit_many(groups_at(step + 1))
+            telemetry = trainer.step_ppo(batches)
+            wall_ms.append((time.perf_counter() - started) * 1000.0)
+            if step > 0:
+                history.append(telemetry)
+    finally:
+        if prefetcher is not None:
+            prefetcher.close()
+    if last_prepared is None:  # pragma: no cover - microbatch >= 1 always
+        raise Rl6RunnerError("rl6_benchmark_no_training_batch")
     if not history:
         history.append(telemetry)
     counted_rows = sum(int(entry["rows"]) for entry in history)
+    global_counted_rows = _all_rank_rows(counted_rows, device)
     update_seconds = sum(float(entry["update_ms"]) for entry in history) / 1000.0
     wall_seconds = sum(wall_ms[1:]) / 1000.0
     rows_per_second = counted_rows / update_seconds if update_seconds > 0 else 0.0
+    global_rows_per_second = (global_counted_rows / update_seconds
+                              if update_seconds > 0 else 0.0)
     e2e_rows_per_second = counted_rows / wall_seconds if wall_seconds > 0 else 0.0
+    e2e_global_rows_per_second = (global_counted_rows / wall_seconds
+                                  if wall_seconds > 0 else 0.0)
     snapshot_started = time.perf_counter()
     checkpoint = trainer.snapshot()
     snapshot_ms = (time.perf_counter() - snapshot_started) * 1000.0
@@ -469,9 +635,9 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         # repeated benchmark/test runs cannot fill the host temp volume.
         shutil.rmtree(publish_root, ignore_errors=True)
     model_bytes = int(analytical_parameter_count(trainer.model_config)) * 2
-    scene_len = prepared.batch.scene_len
-    action_len = prepared.batch.action_len
-    rows_per_optimizer_step = max(1, int(optimizer_rows or microbatch))
+    scene_len = last_prepared.batch.scene_len
+    action_len = last_prepared.batch.action_len
+    rows_per_optimizer_step = max(1, int(optimizer_rows or microbatch * grad_accum_steps))
     training_bytes = _training_bytes_per_row(
         trainer.model_config, model_bytes, microbatch, scene_len, action_len,
         rows_per_optimizer_step=rows_per_optimizer_step)
@@ -480,12 +646,13 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     computing_flops = shape_flops_per_row(
         model_arch, scene_len, action_len, forward_and_backward=True)
     compute_util = mfu_percent_at_shape(
-        model_arch, rows_per_second, world_size, scene_len, action_len)
+        model_arch, global_rows_per_second, world_size, scene_len, action_len)
     evidence = _hbm_evidence(hbm_evidence, analytical_bytes_per_row=training_bytes)
     admitted_bytes = (float(evidence["dram_bytes_per_row"]) if evidence["admitted"]
                       else training_bytes)
-    hbm_util = 100.0 * rows_per_second * admitted_bytes / (A100_HBM_BYTES_PER_S * world_size)
-    analytical_hbm_util = (100.0 * rows_per_second * training_bytes
+    hbm_util = (100.0 * global_rows_per_second * admitted_bytes
+                / (A100_HBM_BYTES_PER_S * world_size))
+    analytical_hbm_util = (100.0 * global_rows_per_second * training_bytes
                            / (A100_HBM_BYTES_PER_S * world_size))
     breakdown = {
         "decode_ms": _mean([float(entry["decode_ms"]) for entry in history]),
@@ -508,16 +675,28 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "rank": rank,
         "ddp_active": bool(trainer.ddp is not None),
         "ddp_requested": bool(ddp_requested),
-        "rows": counted_rows,
+        "rows": global_counted_rows,
+        "rows_per_rank": counted_rows,
+        "counted_rows": counted_rows,
+        "global_counted_rows": global_counted_rows,
         "measured_steps": len(history),
         "microbatch_rows": microbatch,
-        "rows_per_second": rows_per_second,
-        "rows_per_hour": rows_per_second * 3600.0,
-        "e2e_rows_per_second": e2e_rows_per_second,
-        "e2e_rows_per_hour": e2e_rows_per_second * 3600.0,
+        "grad_accum_steps": grad_accum_steps,
+        "rows_per_optimizer_step": microbatch * grad_accum_steps,
+        "compiled": bool(trainer.compiled),
+        "freeze_text_encoder": bool(freeze_text_encoder),
+        "prefetch_workers": int(prefetch_workers),
+        "per_rank_rows_per_second": rows_per_second,
+        "global_rows_per_second": global_rows_per_second,
+        "rows_per_second": global_rows_per_second,
+        "rows_per_hour": global_rows_per_second * 3600.0,
+        "per_rank_rows_per_hour": rows_per_second * 3600.0,
+        "e2e_rows_per_second": e2e_global_rows_per_second,
+        "e2e_rows_per_hour": e2e_global_rows_per_second * 3600.0,
+        "e2e_per_rank_rows_per_second": e2e_rows_per_second,
         "mfu_pct": compute_util,
         "e2e_mfu_pct": mfu_percent_at_shape(
-            model_arch, e2e_rows_per_second, world_size, scene_len, action_len),
+            model_arch, e2e_global_rows_per_second, world_size, scene_len, action_len),
         "hbm_util_pct": hbm_util,
         "analytical_hbm_util_pct": analytical_hbm_util,
         "tightest_util_pct": max(compute_util, hbm_util),
@@ -703,7 +882,8 @@ def _starvation_diagnostics(*, env_cpu_util_pct: float,
 
 def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
                     profile: dict[str, Any],
-                    evidence: dict[str, Any] | None = None) -> dict[str, Any]:
+                    evidence: dict[str, Any] | None = None,
+                    ncu_unavailable_reason: str | None = None) -> dict[str, Any]:
     """Gate 3: the ``1i+2t`` hardware Roofline audit and CPU supply diagnostics.
 
     ``passed=True`` needs all of:
@@ -721,6 +901,17 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
        that happens to reach 80% of one bound, or a high CommitAck rate with
        KL-skipped/failed optimizer steps, is refused.
 
+    Honest ``ERR_NVGPUCTRPERM``: Friday's cluster policy denies non-admin Nsight
+    Compute hardware counters.  An explicit ``unavailable_reason`` of
+    ``ERR_NVGPUCTRPERM`` (argument or system-evidence field) records
+    ``hbm_evidence = {"kind": "ncu_unavailable_cluster_perm", "admitted": False}``,
+    keeps ``gpu_hbm_ncu_util_pct = None`` (no fabricated HBM percentage) and
+    waives the counter requirement, so the gate can still be admitted on the
+    remaining *measured* hard requirements (real concurrent 1i+2t, no CPU
+    starvation, Compute MFU / NIC >= 80%, >= 100M successful TD rows/h).  An
+    omitted ``ncu`` block without a reason still refuses with
+    ``HBM_COUNTERS_REQUIRED``.
+
     When Env CPU is at/above the target while the hardware Roofline is below it,
     the verdict is ``CPU_STARVING_GPU`` and the exact additional fast cores (or
     the target ``env_core_ms`` at the current cores) are reported.
@@ -733,6 +924,15 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
     training_per_second = float(training["rows_per_hour"]) / 3600.0 * (2.0 / world)
     supplied = evidence or {}
     evidence_kind = str(supplied.get("kind", "projected"))
+    reason = (str(ncu_unavailable_reason).strip() if ncu_unavailable_reason
+              else "")
+    if not reason:
+        for key in ("ncu_unavailable_reason", "unavailable_reason"):
+            value = supplied.get(key)
+            if isinstance(value, str) and value.strip():
+                reason = value.strip()
+                break
+    permission_blocked = reason.upper() == "ERR_NVGPUCTRPERM"
     nic_peak = _required_number(supplied.get("nic_peak_dir_bytes_per_s"))
     if nic_peak is None:
         nic_peak = _required_number(supplied.get("ethernet_bytes_per_second"))
@@ -763,6 +963,31 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
     hbm_counters = bool(
         inference.get("hbm_evidence", {}).get("admitted")
         and training.get("hbm_evidence", {}).get("admitted"))
+    hbm_waived = bool(permission_blocked and not hbm_counters)
+    if hbm_counters:
+        hbm_evidence: dict[str, Any] = {
+            "kind": "measured_ncu_dram",
+            "admitted": True,
+            "source": "inference_and_training_gate",
+        }
+    elif permission_blocked:
+        hbm_evidence = {
+            "kind": "ncu_unavailable_cluster_perm",
+            "admitted": False,
+            "unavailable_reason": "ERR_NVGPUCTRPERM",
+            "metrics": ["dram__bytes_read.sum", "dram__bytes_write.sum"],
+            "note": ("the cluster denies non-admin Nsight Compute hardware counters; "
+                     "no HBM percentage is fabricated and the Compute/NIC bounds "
+                     "must carry the measured Roofline"),
+        }
+    else:
+        hbm_evidence = {
+            "kind": "analytical_estimate",
+            "admitted": False,
+            "unavailable_reason": reason or None,
+            "analytical_bytes_per_row": _required_number(
+                training.get("admitted_bytes_per_row")),
+        }
     admitted = (evidence_kind == "measured_concurrent_1i2t"
                 and not missing and multi_rank_training and gpu_measured)
     reasons: list[str] = []
@@ -773,7 +998,7 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         reasons.append("training gate did not measure a real multi-rank run")
     if not gpu_measured:
         reasons.append("GPU gates were not measured on CUDA")
-    if not hbm_counters:
+    if not hbm_counters and not hbm_waived:
         reasons.append("Nsight Compute DRAM counters are missing")
     if not env_cpu_counters:
         reasons.append("env_core_ms was not measured from /proc worker CPU")
@@ -905,7 +1130,7 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         verdict = "PROJECTED_ONLY_NOT_ADMITTED"
     elif starvation["detected"]:
         verdict = "CPU_STARVING_GPU"
-    elif not hbm_counters:
+    elif not hbm_counters and not hbm_waived:
         verdict = "HBM_COUNTERS_REQUIRED"
     elif hardware_roofline < target:
         verdict = "MEASURED_BELOW_TARGET"
@@ -952,6 +1177,9 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
             else training["rows_per_hour"] * (2.0 / world)),
         "evidence_kind": evidence_kind,
         "verdict": verdict,
+        "hbm_evidence": hbm_evidence,
+        "ncu_unavailable_reason": reason or None,
+        "ncu_counters_waived": hbm_waived,
         "admission": {
             "evidence_kind": evidence_kind,
             "admitted": admitted,
@@ -960,13 +1188,16 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
             "multi_rank_training": multi_rank_training,
             "gpu_measured": gpu_measured,
             "hbm_counters": hbm_counters,
+            "hbm_counters_waived": hbm_waived,
+            "ncu_unavailable_reason": reason or None,
             "env_cpu_counters": env_cpu_counters,
             "nic_counters": nic_counters,
             "hardware_sources": {name: bool(value) for name, value in measured_hardware.items()},
             "reasons": reasons,
             "note": ("a projected or isolated single-rank run, a missing ncu DRAM "
-                     "counter, an estimated NIC rate or an env_cpu-only saturation "
-                     "can never admit the 1i+2t hardware Roofline gate"),
+                     "counter without an ERR_NVGPUCTRPERM cluster-permission reason, "
+                     "an estimated NIC rate or an env_cpu-only saturation can never "
+                     "admit the 1i+2t hardware Roofline gate"),
         },
         "target_roofline_pct": target,
         "reference_rows_per_hour": reference,
@@ -1027,8 +1258,13 @@ def _render_markdown(report: dict[str, Any]) -> str:
             "",
             "| metric | value |",
             "| --- | --- |",
-            f"| rows/s | {gate1['rows_per_second']:,.1f} |",
+            (f"| rows/s | {gate1['rows_per_second']:,.1f} "
+             f"(`{gate1.get('throughput_backend', 'eager')}`) |"),
             f"| rows/h | {gate1['rows_per_hour']:,.0f} |",
+            (f"| eager / cuda-graph / compile rows/s | "
+             f"{gate1.get('eager_rows_per_second', 0.0):,.1f} / "
+             f"{(gate1.get('cuda_graph_rows_per_second') or 0.0):,.1f} / "
+             f"{(gate1.get('compile_rows_per_second') or 0.0):,.1f} |"),
             (f"| latency p50 / p95 (ms) | {gate1['latency_ms_p50']:.2f} / "
             f"{gate1['latency_ms_p95']:.2f} |"),
             f"| queue-bounded rows/h | {gate1['queue_bounded_rows_per_hour']:,.0f} |",
@@ -1052,8 +1288,16 @@ def _render_markdown(report: dict[str, Any]) -> str:
             "| metric | value |",
             "| --- | --- |",
             f"| world size | {gate2['world_size']} |",
-            f"| rows/s | {gate2['rows_per_second']:,.1f} |",
-            f"| rows/h | {gate2['rows_per_hour']:,.0f} |",
+            (f"| global rows/s (all ranks) | "
+             f"{gate2['rows_per_second']:,.1f} |"),
+            (f"| per-rank rows/s | {gate2['per_rank_rows_per_second']:,.1f} |"),
+            f"| rows/h (global) | {gate2['rows_per_hour']:,.0f} |",
+            (f"| grad-accum microbatches / rows-per-step | "
+             f"{gate2.get('grad_accum_steps', 1)} / {gate2['rows_per_optimizer_step']} |"),
+            (f"| compiled / frozen text encoder / prefetch workers | "
+             f"{gate2.get('compiled', False)} / "
+             f"{gate2.get('freeze_text_encoder', False)} / "
+             f"{gate2.get('prefetch_workers', 0)} |"),
             f"| MFU | {gate2['mfu_pct']:.1f}% |",
             f"| HBM util | {gate2['hbm_util_pct']:.1f}% |",
             (f"| HBM evidence | {gate2['hbm_evidence']['kind']} "
@@ -1090,6 +1334,10 @@ def _render_markdown(report: dict[str, Any]) -> str:
              f"{gate3['admission']['hbm_counters']}; /proc env CPU: "
              f"{gate3['admission']['env_cpu_counters']}; /sys NIC: "
              f"{gate3['admission']['nic_counters']}"),
+            (f"- Nsight Compute: **{gate3['ncu_unavailable_reason']}** (cluster "
+             f"permission; no HBM percentage is claimed, Compute/NIC carry the "
+             f"Roofline)" if gate3.get("ncu_counters_waived") else
+             "- Nsight Compute: DRAM counters measured/were required"),
             (f"- hardware Roofline (Compute / ncu HBM / 10GbE NIC): "
              f"**{gate3['hardware_roofline_util_pct']:.1f}%** "
              f"({gate3['hardware_tightest_bound']})"),
@@ -1170,6 +1418,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rows", type=int, default=32,
                         help="rows per measured gate batch (default 32; smoke-safe)")
     parser.add_argument("--microbatch-rows", type=int, default=DEFAULT_MICROBATCH_ROWS)
+    parser.add_argument("--grad-accum-steps", type=int, default=1,
+                        help="microbatches per optimizer step (Gate 2 accumulation)")
+    parser.add_argument("--use-compile", action="store_true",
+                        help="also benchmark torch.compile against eager/CUDA graph")
+    parser.add_argument("--compile", dest="compile_model", action="store_true",
+                        help="run Gate 2 training through torch.compile (CUDA)")
+    parser.add_argument("--freeze-text-encoder", action="store_true",
+                        help="closed vocabulary: freeze the text encoder (DDP "
+                             "find_unused_parameters=False, static_graph=True)")
+    parser.add_argument("--prefetch-workers", type=int, default=0,
+                        help="Gate 2 background decode/pack workers (0 = synchronous)")
+    parser.add_argument("--pin-memory", action="store_true",
+                        help="pin Gate 2 microbatches for async H2D")
     parser.add_argument("--queue-depth", type=int, default=4)
     parser.add_argument("--train-steps", type=int, default=2)
     parser.add_argument("--output-dir", type=str, default=None)
@@ -1196,6 +1457,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--measured-training-rows-per-second", type=float, default=None)
     parser.add_argument("--ncu-dram-json", type=str, default=None,
                         help="exported Nsight Compute DRAM counters (HBM gate evidence)")
+    parser.add_argument("--ncu-unavailable-reason", type=str, default=None,
+                        help="explicit reason ncu counters are absent; "
+                             "ERR_NVGPUCTRPERM waives the HBM-counter gate honestly")
     parser.add_argument("--allow-projected-exit-zero", action="store_true",
                         help="explicit local CPU dry-run only: exit 0 although the "
                              "projected gate is not admitted")
@@ -1234,6 +1498,12 @@ def main(argv: list[str] | None = None) -> int:
         ncu_path = (args.ncu_dram_json or os.environ.get("FC_RL6_NCU_DRAM_JSON")
                     or os.environ.get("FC_SITE_NCU_DRAM_JSON") or None)
         ncu = load_ncu_evidence(ncu_path)
+        ncu_unavailable_reason = (
+            args.ncu_unavailable_reason
+            or (ncu or {}).get("unavailable_reason")
+            or os.environ.get("FC_RL6_NCU_UNAVAILABLE_REASON") or None)
+        if ncu_unavailable_reason is not None:
+            ncu_unavailable_reason = str(ncu_unavailable_reason)
         evidence: dict[str, Any] | None = None
         if args.system_evidence:
             source = Path(args.system_evidence)
@@ -1270,6 +1540,11 @@ def main(argv: list[str] | None = None) -> int:
                 "ethernet_bytes_per_second": nic_peak,
                 "training_rows_per_second": args.measured_training_rows_per_second,
             }
+        if evidence is not None and ncu_unavailable_reason is None:
+            relayed = (evidence.get("unavailable_reason")
+                       or evidence.get("ncu_unavailable_reason"))
+            if isinstance(relayed, str) and relayed.strip():
+                ncu_unavailable_reason = relayed.strip()
         optimizer_rows = (int(profile["batch_rows"])
                           if profile.get("gradient_accumulation")
                           else args.microbatch_rows)
@@ -1279,7 +1554,8 @@ def main(argv: list[str] | None = None) -> int:
                 model_arch=model_arch, device_name=args.device, rows=args.rows,
                 microbatch=args.microbatch_rows, queue_depth=args.queue_depth,
                 target_pct=target,
-                hbm_evidence=(ncu or {}).get("inference"))
+                hbm_evidence=(ncu or {}).get("inference"),
+                use_compile=args.use_compile)
         if args.mode in ("train", "ddp", "all"):
             training = run_training_gate(
                 model_arch=model_arch, device_name=args.device, rows=args.rows,
@@ -1287,7 +1563,12 @@ def main(argv: list[str] | None = None) -> int:
                 world_size=world, rank=rank, target_pct=target,
                 ddp_requested=args.mode == "ddp",
                 optimizer_rows=optimizer_rows,
-                hbm_evidence=(ncu or {}).get("training"))
+                hbm_evidence=(ncu or {}).get("training"),
+                grad_accum_steps=args.grad_accum_steps,
+                compile_model=args.compile_model,
+                freeze_text_encoder=args.freeze_text_encoder,
+                prefetch_workers=args.prefetch_workers,
+                pin_memory=args.pin_memory)
             if rank == 0:
                 gates["gate2_training"] = training
         if rank != 0:
@@ -1295,7 +1576,8 @@ def main(argv: list[str] | None = None) -> int:
         if "gate1_inference" in gates and "gate2_training" in gates:
             gates["gate3_roofline"] = run_system_gate(
                 inference=gates["gate1_inference"], training=gates["gate2_training"],
-                profile=profile, evidence=evidence)
+                profile=profile, evidence=evidence,
+                ncu_unavailable_reason=ncu_unavailable_reason)
         gate3 = gates.get("gate3_roofline")
         # With a complete 1i+2t audit, the report's pass fact is the hardware
         # Roofline gate itself; the isolated gate1/gate2 micro-benchmarks keep
@@ -1343,6 +1625,9 @@ def main(argv: list[str] | None = None) -> int:
             "gates": gates,
             "system_evidence": evidence,
             "ncu_dram_evidence": bool(ncu),
+            "ncu_unavailable_reason": ncu_unavailable_reason,
+            "ncu_counters_waived": bool(
+                gate3 is not None and gate3.get("ncu_counters_waived")),
             "passed": overall,
             "verdict": (gate3["verdict"] if gate3 is not None
                         else ("ADMITTED" if overall else "PROJECTED_ONLY_NOT_ADMITTED")),
@@ -1385,6 +1670,9 @@ def main(argv: list[str] | None = None) -> int:
             "td_conversion_ratio": (gate3.get("td_conversion_ratio")
                                     if gate3 is not None else None),
             "reference_rows_per_hour": report["targets"]["reference_rows_per_hour"],
+            "ncu_unavailable_reason": ncu_unavailable_reason,
+            "ncu_counters_waived": bool(
+                gate3 is not None and gate3.get("ncu_counters_waived")),
         }, indent=2, sort_keys=True))
         if overall:
             return 0

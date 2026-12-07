@@ -7,8 +7,10 @@ so a row is never truncated. `CudaGraphBucketRunner` captures and replays
 static-shape graphs on CUDA for common buckets with pre-allocated buffers and
 falls back transparently to eager on CPU, while gradients are enabled, for
 dynamic long-tail shapes or when unknown-definition text makes shapes data
-dependent. `check_zero_lag_logp_parity` is the same-weight gate over the full
-valid action set.
+dependent. `enable_torch_compile` optionally compiles the same model in place on
+CUDA (fusing RMSNorm/RoPE/SwiGLU/tables and the flag projection) and is a no-op
+on CPU or when Dynamo rejects the module. `check_zero_lag_logp_parity` is the
+same-weight gate over the full valid action set.
 """
 from __future__ import annotations
 
@@ -35,6 +37,34 @@ def precision_scope(device: torch.device | str, use_bf16: bool
     if use_bf16 and torch.device(device).type == "cuda":
         return torch.amp.autocast("cuda", dtype=torch.bfloat16)
     return contextlib.nullcontext()
+
+
+def enable_torch_compile(model: nn.Module, *, enabled: bool = False,
+                         device: torch.device | str | None = None,
+                         mode: str = "default") -> bool:
+    """Compile ``model`` in place on CUDA; a harmless no-op everywhere else.
+
+    The A100 step is dominated by hundreds of tiny kernels (RMSNorm, RoPE,
+    SwiGLU, ``_NumericTables``, ``_flag_vectors``).  ``torch.compile`` fuses
+    them without changing parameter shapes, ``state_dict`` keys or the strict
+    FP32 score head.  Compilation is attempted only on CUDA and failure falls
+    back to eager (returns ``False``) so a CPU test or a torch build without
+    Dynamo keeps the exact previous path.
+    """
+    if not enabled:
+        return False
+    target = torch.device(device) if device is not None else None
+    if target is not None and target.type != "cuda":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    if not hasattr(torch, "compile") or not hasattr(model, "compile"):
+        return False
+    try:
+        model.compile(mode=mode)
+    except (RuntimeError, TypeError, ValueError):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -301,6 +331,19 @@ class CudaGraphBucketRunner:
         return Rl6ForwardOutput(
             scores=output.scores.clone(), outcome_logits=output.outcome_logits.clone(),
             hp=output.hp.clone(), pooled=output.pooled.clone())
+
+    def run_many(self, batches: Sequence[Rl6GpuBatch], *,
+                 value_config: Tensor | None = None, validate: bool = False,
+                 clone: bool = True) -> list[Rl6ForwardOutput]:
+        """Replay a multi-batch stream through the same runner.
+
+        The steady-throughput Gate 1 loop submits every ``256/512/1024``-row
+        bucket here: the first occurrence of a shape captures, later ones replay
+        with no host synchronization inside the loop.
+        """
+        return [self.run(batch, value_config=value_config, validate=validate,
+                         clone=clone)
+                for batch in batches]
 
 
 def check_zero_lag_logp_parity(model_a: nn.Module, model_b: nn.Module,

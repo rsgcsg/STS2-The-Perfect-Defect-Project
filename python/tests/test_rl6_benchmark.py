@@ -1,0 +1,255 @@
+"""Sprint 4C: benchmark-gate accounting and the honest ERR_NVGPUCTRPERM waiver.
+
+Gate 2 must divide a *global* DDP row count by the card count (the old code used
+rank 0's local rows against ``world_size`` cards, halving the reported MFU).
+Gate 3 must admit a real 1i+2t run when Nsight Compute counters are blocked
+cluster-wide with ``ERR_NVGPUCTRPERM`` -- with no fabricated HBM percentage --
+and must keep refusing when the reason is absent, the Compute/NIC Roofline is
+below target, the CPU starves the GPU, or the 100M rows/h floor is missed.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+from stpd.rl.rl6_runner import mfu_percent_at_shape
+
+ROOT = Path(__file__).resolve().parents[2]
+FASTCHAIN = ROOT / "tools" / "friday" / "fastchain"
+BENCHMARK = FASTCHAIN / "rl6_benchmark.py"
+ARCH = "mfast_256"
+SCENE, ACTION = 128, 32
+
+
+def _benchmark():
+    sys.path.insert(0, str(FASTCHAIN))
+    try:
+        return __import__("rl6_benchmark")
+    finally:
+        sys.path.remove(str(FASTCHAIN))
+
+
+def _profile() -> dict:
+    return {
+        "target_roofline_pct": 80.0, "reference_rows_per_hour": 1e8,
+        "env_cores": 304.0, "target_env_core_ms": 5.0,
+        "continue_past_80_if_high_roi": True, "fallback_model": "mfast_192",
+        "wire_bytes_per_row": 4096.0,
+    }
+
+
+def _gates(rate: float, utilization: float, *, world: int = 2,
+           hbm_admitted: bool = True):
+    """Inference/training gate dicts whose Compute MFU is ``utilization``."""
+    capacity = rate / utilization
+    inference = {
+        "model_arch": ARCH, "rows_per_second": rate,
+        "rows_per_hour": rate * 3600.0,
+        "computing_flops_per_row": 312.0e12 / capacity,
+        "inference_bytes_per_row": 1.0e6, "admitted_bytes_per_row": 1.0e6,
+        "wire_bytes_per_row": 4096.0, "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": ("measured_ncu_dram" if hbm_admitted
+                                  else "analytical_estimate"),
+                         "admitted": hbm_admitted},
+    }
+    training = {
+        "model_arch": ARCH, "rows_per_second": rate,
+        "rows_per_hour": rate * 3600.0, "world_size": world,
+        "ddp_active": True,
+        "computing_flops_per_row": world * 312.0e12 / capacity,
+        "training_bytes_per_row": 1.0e7, "admitted_bytes_per_row": 1.0e7,
+        "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": ("measured_ncu_dram" if hbm_admitted
+                                  else "analytical_estimate"),
+                         "admitted": hbm_admitted},
+    }
+    return inference, training
+
+
+def _evidence(rate: float, *, rows: int | None = None,
+              core_ms: float = 0.5, cores: int = 304) -> dict:
+    delivered = rows if rows is not None else int(rate * 3600.0)
+    nic = rate * 4096.0 * 1.1
+    return {
+        "kind": "measured_concurrent_1i2t",
+        "window_seconds": 3600.0,
+        "successful_optimizer_td_rows": delivered,
+        "commit_ack_delivered": delivered,
+        "committed_rows_per_second": rate,
+        "env_core_ms": core_ms,
+        "env_cpu_source": "proc_stat_worker_cpu",
+        "env_cores": cores,
+        "nic_interface": "eth0",
+        "nic_counter_source": "sysfs_delta",
+        "nic_peak_dir_bytes_per_s": nic,
+        "nic_rx_bytes_per_s": nic,
+        "nic_tx_bytes_per_s": 1.0e6,
+        "training_rows_per_second": rate,
+    }
+
+
+def test_gate2_ddp_global_rows_fix_the_two_times_mfu_undercount():
+    benchmark = _benchmark()
+    per_rank_rate = 90_000.0
+    # The old accounting: rank-0 rate against two cards -> half the true MFU.
+    old = mfu_percent_at_shape(ARCH, per_rank_rate, 2, SCENE, ACTION)
+    global_rate = per_rank_rate * 2
+    fixed = mfu_percent_at_shape(ARCH, global_rate, 2, SCENE, ACTION)
+    assert fixed == pytest.approx(2.0 * old, rel=1e-12)
+    # Global rows over both cards equal one card's full utilisation; the
+    # all-reduce helper must return exactly the summed local count.
+    assert benchmark._all_rank_rows(1_000, torch.device("cpu")) == 1_000
+
+
+def test_gate2_cpu_reports_both_rates_and_runs_accumulation(tmp_path):
+    benchmark = _benchmark()
+    report = benchmark.run_training_gate(
+        model_arch="mfast_192", device_name="cpu", rows=8, microbatch=4,
+        steps=1, world_size=1, rank=0, target_pct=80.0, ddp_requested=False,
+        grad_accum_steps=2, prefetch_workers=2)
+    assert report["grad_accum_steps"] == 2
+    assert report["rows_per_optimizer_step"] == 8
+    assert report["rows"] == report["rows_per_rank"] == report["global_counted_rows"]
+    assert report["rows_per_second"] == pytest.approx(
+        report["global_rows_per_second"])
+    assert report["per_rank_rows_per_second"] == pytest.approx(
+        report["global_rows_per_second"])
+    assert report["mfu_pct"] >= 0.0
+    assert report["passed"] is False  # CPU projection is never admitted
+    assert report["compiled"] is False
+
+
+def test_gate3_err_nvgpuctrperm_admits_on_measured_compute_without_hbm():
+    benchmark = _benchmark()
+    rate = 180_000_000.0 / 3600.0
+    inference, training = _gates(rate, 0.83, hbm_admitted=False)
+    report = benchmark.run_system_gate(
+        inference=inference, training=training, profile=_profile(),
+        evidence=_evidence(rate, rows=180_000_000),
+        ncu_unavailable_reason="ERR_NVGPUCTRPERM")
+    assert report["verdict"] == "ADMITTED"
+    assert report["passed"] is True
+    assert report["gpu_hbm_ncu_util_pct"] is None
+    assert report["hardware_tightest_bound"] == "gpu_compute_mfu_pct"
+    assert report["hardware_roofline_util_pct"] == pytest.approx(83.0)
+    assert report["hbm_evidence"]["kind"] == "ncu_unavailable_cluster_perm"
+    assert report["hbm_evidence"]["admitted"] is False
+    assert report["hbm_evidence"]["unavailable_reason"] == "ERR_NVGPUCTRPERM"
+    assert report["ncu_counters_waived"] is True
+    assert report["admission"]["hbm_counters_waived"] is True
+    assert report["admission"]["hbm_counters"] is False
+    assert report["admission"]["reasons"] == []
+    assert "HBM" not in report["verdict"]
+    # No HBM percentage appears in the Roofline max.
+    assert report["hardware_roofline_util_pct"] == max(
+        report["gpu_compute_mfu_pct"],
+        report["nic_10gbe_util_pct"] or 0.0)
+
+
+def test_gate3_err_nvgpuctrperm_still_refuses_low_target_starvation_and_floor():
+    benchmark = _benchmark()
+    # Compute below 80% with the 100M floor cleared: measured, but below target.
+    rate = 180_000_000.0 / 3600.0
+    inference, training = _gates(rate, 0.60, hbm_admitted=False)
+    low = benchmark.run_system_gate(
+        inference=inference, training=training, profile=_profile(),
+        evidence=_evidence(rate, rows=180_000_000),
+        ncu_unavailable_reason="ERR_NVGPUCTRPERM")
+    assert low["verdict"] == "MEASURED_BELOW_TARGET"
+    assert low["passed"] is False
+    assert low["ncu_counters_waived"] is True
+
+    # 83% of a small hardware bound but only 20M successful TD rows/h.
+    slow_rate = 20_000_000.0 / 3600.0
+    inference, training = _gates(slow_rate, 0.83, hbm_admitted=False)
+    slow = benchmark.run_system_gate(
+        inference=inference, training=training, profile=_profile(),
+        evidence=_evidence(slow_rate, rows=20_000_000),
+        ncu_unavailable_reason="ERR_NVGPUCTRPERM")
+    assert slow["verdict"] == "REFERENCE_BASELINE_NOT_CLEARED"
+    assert slow["reference_cleared"] is False
+    assert slow["passed"] is False
+
+    # The exact CPU-starvation trap: env_cpu at 95% while the GPU is at 20%.
+    starved_rate = 20_000_000.0 / 3600.0
+    inference, training = _gates(starved_rate, 0.20, hbm_admitted=False)
+    core_ms = 0.95 * 64.0 * 1000.0 / starved_rate
+    starved = benchmark.run_system_gate(
+        inference=inference, training=training,
+        profile={**_profile(), "env_cores": 64.0},
+        evidence=_evidence(starved_rate, rows=20_000_000, core_ms=core_ms,
+                           cores=64),
+        ncu_unavailable_reason="ERR_NVGPUCTRPERM")
+    assert starved["verdict"] == "CPU_STARVING_GPU"
+    assert starved["cpu_starving_gpu"] is True
+    assert starved["passed"] is False
+
+
+def test_gate3_missing_reason_without_ncu_still_requires_hbm_counters():
+    benchmark = _benchmark()
+    rate = 180_000_000.0 / 3600.0
+    inference, training = _gates(rate, 0.83, hbm_admitted=False)
+    report = benchmark.run_system_gate(
+        inference=inference, training=training, profile=_profile(),
+        evidence=_evidence(rate, rows=180_000_000))
+    assert report["verdict"] == "HBM_COUNTERS_REQUIRED"
+    assert report["passed"] is False
+    assert report["gpu_hbm_ncu_util_pct"] is None
+    assert "Nsight Compute DRAM counters are missing" in \
+        report["admission"]["reasons"]
+    assert report["ncu_counters_waived"] is False
+
+    # The evidence blob can carry the reason instead of the CLI argument.
+    relayed = benchmark.run_system_gate(
+        inference=inference, training=training, profile=_profile(),
+        evidence={**_evidence(rate, rows=180_000_000),
+                  "unavailable_reason": "ERR_NVGPUCTRPERM"})
+    assert relayed["verdict"] == "ADMITTED"
+    assert relayed["ncu_counters_waived"] is True
+
+
+def test_gate1_cpu_reports_eager_throughput_and_compile_fallback():
+    benchmark = _benchmark()
+    report = benchmark.run_inference_gate(
+        model_arch="mfast_192", device_name="cpu", rows=4, microbatch=2,
+        queue_depth=2, target_pct=80.0, use_compile=True)
+    assert report["throughput_backend"] == "eager"
+    assert report["rows_per_second"] > 0.0
+    assert report["eager_rows_per_second"] == pytest.approx(
+        report["rows_per_second"])
+    assert report["cuda_graph"] is None
+    assert report["torch_compile"]["enabled"] is False
+    assert report["torch_compile"]["reason"] == "cpu"
+    assert report["eager_graph_parity"]["passed"] is True
+    assert report["latency_ms_p95"] > 0.0
+
+
+def test_benchmark_cli_ncu_unavailable_reason_reaches_gate3(tmp_path):
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(ROOT / "python"), str(FASTCHAIN), env.get("PYTHONPATH", "")])
+    output = tmp_path / "bench"
+    completed = subprocess.run(
+        [sys.executable, str(BENCHMARK), "--mode", "all", "--device", "cpu",
+         "--model", "mfast_192", "--rows", "2", "--microbatch-rows", "2",
+         "--train-steps", "1", "--ncu-unavailable-reason", "ERR_NVGPUCTRPERM",
+         "--output-dir", str(output), "--allow-projected-exit-zero"],
+        capture_output=True, text=True, env=env, timeout=600, check=False)
+    assert completed.returncode == 0, completed.stderr
+    summary = json.loads(completed.stdout)
+    assert summary["ncu_unavailable_reason"] == "ERR_NVGPUCTRPERM"
+    assert summary["ncu_counters_waived"] is True
+    assert summary["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
+    report = json.loads((output / "rl6-benchmark.json").read_text())
+    gate3 = report["gates"]["gate3_roofline"]
+    assert gate3["ncu_counters_waived"] is True
+    assert gate3["hbm_evidence"]["kind"] == "ncu_unavailable_cluster_perm"
+    assert gate3["gpu_hbm_ncu_util_pct"] is None
+    # A CPU projection is still refused even with the counter waiver.
+    assert gate3["admission"]["admitted"] is False
+    assert gate3["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
