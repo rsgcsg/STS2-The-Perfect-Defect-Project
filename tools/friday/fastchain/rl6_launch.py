@@ -1976,7 +1976,6 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
     elif ncu_unavailable_reason:
         command += ["--ncu-unavailable-reason", str(ncu_unavailable_reason)]
     if ddp:
-        torchrun = Path(interpreter).with_name("torchrun")
-        command = [str(torchrun) if torchrun.exists() else "torchrun",
-                   f"--nproc_per_node={int(nproc_per_node)}", "--standalone", *command]
+        command = [interpreter, "-m", "torch.distributed.run",
+                   f"--nproc_per_node={int(nproc_per_node)}", "--standalone", *command[1:]]
     return command

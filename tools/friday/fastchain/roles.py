@@ -841,11 +841,10 @@ def rl6_learner() -> int:
     """GPU 1+2: torchrun --nproc_per_node=2 -m stpd.rl.rl6_runner."""
     from rl6_launch import learner_execution_flags
 
-    torchrun_path = Path(sys.executable).with_name("torchrun")
-    torchrun = str(torchrun_path) if torchrun_path.exists() else "torchrun"
     mode = os.environ.get("FC_RL6_MODE", "ppo")
     config = rl6_config()
-    argv = [torchrun, "--nproc_per_node=2", "--standalone", "-m", "stpd.rl.rl6_runner",
+    argv = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node=2",
+            "--standalone", "-m", "stpd.rl.rl6_runner",
             "--mode", mode,
             "--model", os.environ["FC_RL6_MODEL_ARCH"],
             "--device", "cuda",

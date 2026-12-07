@@ -249,7 +249,9 @@ class CudaGraphBucketRunner:
         self.capture_failures = 0
 
     def _padded_batch_size(self, rows: int) -> int:
-        if not self.batch_buckets:
+        # Below the smallest bucket BF16 kernels can choose a different
+        # accumulation path after padding, which breaks score parity.
+        if not self.batch_buckets or rows < self.batch_buckets[0]:
             return rows
         for bucket in self.batch_buckets:
             if rows <= bucket:

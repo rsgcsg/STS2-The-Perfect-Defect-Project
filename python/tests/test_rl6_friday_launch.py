@@ -586,7 +586,7 @@ def test_measured_evidence_wires_proc_and_sys_files_into_the_benchmark(tmp_path)
     ddp = rl6_launch.benchmark_command(
         PROFILE, run / "bench", run / "evidence.json", device="cuda", rows=8,
         ddp=True)
-    assert ddp[0].endswith("torchrun") or ddp[0] == "torchrun"
+    assert ddp[:3] == [sys.executable, "-m", "torch.distributed.run"]
     assert "--nproc_per_node=2" in ddp and "--standalone" in ddp
     assert ddp[ddp.index("--system-evidence") + 1] == str(run / "evidence.json")
     assert ddp[ddp.index("--device") + 1] == "cuda"
