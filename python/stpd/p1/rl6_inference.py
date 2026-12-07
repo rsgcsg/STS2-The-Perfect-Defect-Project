@@ -553,13 +553,16 @@ class Rl6InferenceRuntime:
                 "policy_version must increase on a weight reload")
         replacement = Rl6MFast(self.config)
         replacement.load_state_dict(_normalise_state_dict(state_dict), strict=True)
-        _move_model(replacement, self.device)
         runner = self._new_runner(replacement)
         parity: dict[str, Any] | None = None
-        probe = self._probe
-        if probe is not None:
-            parity = self._bucket_parity(replacement, runner, probe)
+        # CUDA graph capture rejects CUDA operations on other threads in the
+        # same context. The publisher's parity probe and the serving forward
+        # must both hold this lock for their device work.
         with self._model_lock:
+            _move_model(replacement, self.device)
+            probe = self._probe
+            if probe is not None:
+                parity = self._bucket_parity(replacement, runner, probe)
             self.model = replacement
             self.runner = runner
             self.policy_version = policy_version
