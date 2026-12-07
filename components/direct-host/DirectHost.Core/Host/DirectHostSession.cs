@@ -102,7 +102,28 @@ public sealed class DirectHostSession : IDisposable
     public DirectHostProfile? Profile => _profile;
     public ulong VocabVersion => _vocab.VersionToken;
     public int LoadMapSaveCount { get; private set; }
+    public int EpisodesStarted { get; private set; } = 1;
     public bool Faulted => _faulted;
+
+    /// <summary>
+    /// Begin the next episode on the same in-process bridge and persistent
+    /// transport.  The bridge rotates its snapshot/control identity and episode
+    /// id; the session drops the previous episode's rendered-intent ring.  No
+    /// socket reconnect or process respawn happens here.
+    /// </summary>
+    public void ResetEpisode()
+    {
+        ThrowIfDisposed();
+        if (_faulted)
+        {
+            throw new DirectHostSessionException("session_faulted",
+                "a previous request isolated an environment crash");
+        }
+        _bridge.Reset();
+        IntentHistory.Clear();
+        LoadMapSaveCount = 0;
+        EpisodesStarted++;
+    }
 
     public DirectStepOutcome Step()
     {

@@ -28,6 +28,7 @@ public sealed class DirectHostSessionTests
         public int CommitCount { get; private set; }
         public int LoadCount { get; private set; }
         public int ResetCount { get; private set; }
+        public ulong EpisodeId { get; private set; } = 1;
         public bool RefuseCommit { get; set; }
         public bool RefuseSave { get; set; }
         public string LastLoadSaveError { get; private set; } = string.Empty;
@@ -103,7 +104,9 @@ public sealed class DirectHostSessionTests
         public void Reset()
         {
             ResetCount++;
+            EpisodeId++;
             SnapshotId++;
+            ControlToken++;
         }
 
         public IReadOnlyList<NativeRenderedIntent> RenderedIntents() => _intents;
@@ -144,6 +147,52 @@ public sealed class DirectHostSessionTests
         Assert.Equal(session.VocabVersion, header.VocabVersion);
         Assert.Equal(new[] { 0x1111_2222_3333_4444UL }, server.Snapshots());
         Assert.Equal(new[] { 0x5555_6666_7777_8888UL }, server.Tokens());
+    }
+
+    [Fact]
+    public void MultiEpisodeLoopReusesOneTransportAndRotatesEpisodeId()
+    {
+        var path = SocketPath();
+        using var server = new UnixTestServer(path, 2,
+            (_, _) => Receipt(DirectReceiptStatus.Delivered, 0));
+        var bridge = new TestBridge("combat");
+        using var transport = new DirectBinaryTransport(path);
+        using var writer = new P1v3WireWriter();
+        using var session = new DirectHostSession(bridge, transport, writer,
+            DefVocab.Standard());
+        var episodeIds = new List<ulong>();
+        for (var episode = 0; episode < 2; episode++)
+        {
+            bridge.Facts = new DirectCommitFacts(true, 49, true, 1f, 10f,
+                bridge.EpisodeId, (ulong)(episode + 1));
+            var outcome = session.Step();
+            Assert.True(outcome.Terminal);
+            Assert.Equal(DirectReceiptStatus.Delivered, outcome.Status);
+            episodeIds.Add(bridge.EpisodeId);
+            if (episode == 0)
+            {
+                session.ResetEpisode();
+                Assert.Equal(2, session.EpisodesStarted);
+                Assert.Equal(1, bridge.ResetCount);
+            }
+        }
+        Assert.Equal(new[] { 1UL, 2UL }, episodeIds);
+        Assert.Equal(2, server.Requests);
+        Assert.Equal(2, server.CommitAcks);
+        Assert.Equal(1, server.Connections);
+        var frames = server.Frames();
+        Assert.Equal(2, frames.Length);
+        var snapshots = server.Snapshots();
+        var tokens = server.Tokens();
+        Assert.NotEqual(snapshots[0], snapshots[1]);
+        Assert.NotEqual(tokens[0], tokens[1]);
+        var acks = server.CommitAckPayloads()
+            .Select(payload => DirectBinaryProtocol.ReadCommitAckPayload(payload))
+            .ToArray();
+        Assert.Equal(2, acks.Length);
+        Assert.Equal(new[] { 1UL, 2UL }, acks.Select(ack => ack.EpisodeId).ToArray());
+        Assert.All(acks, ack => Assert.True(ack.Terminal));
+        Assert.Equal(4, transport.RequestCount); // two decisions + two acks
     }
 
     [Fact]

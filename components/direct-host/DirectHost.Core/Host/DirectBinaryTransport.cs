@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 
@@ -54,31 +55,87 @@ public sealed class DirectBinaryProtocolException : DirectHostSessionException
 }
 
 /// <summary>
-/// Length-prefixed binary Unix-domain-socket client.  One request is
+/// Length-prefixed binary DHR1 client for Unix-domain sockets and cross-node
+/// TCP.  One request is
 /// <c>magic|version|flags|frame_len|snapshot_id|control_token|reserved</c>
 /// followed by the exact P1v3 row bytes.  The response carries the only
 /// decision output: a status, an action index and a receipt id.
 /// </summary>
 public sealed class DirectBinaryTransport : IDisposable
 {
+    private enum EndpointKind
+    {
+        Unix,
+        Tcp,
+    }
+
+    private readonly EndpointKind _kind;
     private readonly string _socketPath;
+    private readonly string _host;
+    private readonly int _port;
     private readonly int _timeoutMs;
     private Socket? _socket;
     private NetworkStream? _stream;
     private byte[] _request = Array.Empty<byte>();
     private byte[] _responseHeader = Array.Empty<byte>();
 
-    public DirectBinaryTransport(string socketPath, int timeoutMs = 5000)
+    /// <summary>
+    /// Accepts a Unix socket path (<c>/path/to.sock</c> or
+    /// <c>unix:///path/to.sock</c>) or a cross-node TCP endpoint
+    /// (<c>tcp://host:port</c>).  The wire contract is identical on both: the
+    /// 32-byte DHR1 header, 48-byte CommitAck and 24-byte response header.
+    /// </summary>
+    public DirectBinaryTransport(string endpoint, int timeoutMs = 5000)
     {
-        if (string.IsNullOrWhiteSpace(socketPath))
+        if (string.IsNullOrWhiteSpace(endpoint))
         {
-            throw new ArgumentException("socket path is required", nameof(socketPath));
+            throw new ArgumentException("endpoint is required", nameof(endpoint));
         }
-        _socketPath = socketPath;
         _timeoutMs = timeoutMs;
+        if (endpoint.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
+        {
+            var authority = endpoint["tcp://".Length..];
+            if (authority.Length == 0 || authority.Contains('/'))
+            {
+                throw new ArgumentException("tcp endpoint must be tcp://host:port",
+                    nameof(endpoint));
+            }
+            var split = authority.LastIndexOf(':');
+            if (split <= 0 || split == authority.Length - 1)
+            {
+                throw new ArgumentException("tcp endpoint must name host and port",
+                    nameof(endpoint));
+            }
+            _host = authority[..split].Trim('[', ']');
+            if (!int.TryParse(authority[(split + 1)..], out _port)
+                || _port is < 1 or > 65535)
+            {
+                throw new ArgumentException("tcp port is outside 1..65535", nameof(endpoint));
+            }
+            _kind = EndpointKind.Tcp;
+            _socketPath = string.Empty;
+        }
+        else
+        {
+            _socketPath = endpoint.StartsWith("unix://", StringComparison.OrdinalIgnoreCase)
+                ? endpoint["unix://".Length..]
+                : endpoint;
+            if (_socketPath.Length == 0)
+            {
+                throw new ArgumentException("unix socket path is required", nameof(endpoint));
+            }
+            _kind = EndpointKind.Unix;
+            _host = string.Empty;
+            _port = 0;
+        }
     }
 
     public int RequestCount { get; private set; }
+
+    public bool IsTcp => _kind == EndpointKind.Tcp;
+
+    public string Endpoint => _kind == EndpointKind.Tcp
+        ? $"tcp://{_host}:{_port}" : _socketPath;
 
     public void Connect()
     {
@@ -86,14 +143,23 @@ public sealed class DirectBinaryTransport : IDisposable
         {
             return;
         }
-        var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-        {
-            SendTimeout = _timeoutMs,
-            ReceiveTimeout = _timeoutMs,
-        };
+        var socket = _kind == EndpointKind.Tcp
+            ? ConnectTcp()
+            : new Socket(AddressFamily.Unix, SocketType.Stream,
+                ProtocolType.Unspecified);
+        socket.SendTimeout = _timeoutMs;
+        socket.ReceiveTimeout = _timeoutMs;
         try
         {
-            socket.Connect(new UnixDomainSocketEndPoint(_socketPath));
+            if (_kind == EndpointKind.Tcp)
+            {
+                // TCP_NODELAY keeps one frame/one response from waiting on Nagle.
+                socket.NoDelay = true;
+            }
+            else
+            {
+                socket.Connect(new UnixDomainSocketEndPoint(_socketPath));
+            }
             _socket = socket;
             _stream = new NetworkStream(socket, ownsSocket: true);
         }
@@ -102,6 +168,40 @@ public sealed class DirectBinaryTransport : IDisposable
             socket.Dispose();
             throw;
         }
+    }
+
+    private Socket ConnectTcp()
+    {
+        IPAddress[] addresses;
+        try
+        {
+            addresses = IPAddress.TryParse(_host, out var literal)
+                ? new[] { literal } : Dns.GetHostAddresses(_host);
+        }
+        catch (SocketException error)
+        {
+            throw new IOException($"tcp host resolution failed: {_host}", error);
+        }
+        foreach (var address in addresses)
+        {
+            var socket = new Socket(address.AddressFamily, SocketType.Stream,
+                ProtocolType.Tcp)
+            {
+                NoDelay = true,
+                SendTimeout = _timeoutMs,
+                ReceiveTimeout = _timeoutMs,
+            };
+            try
+            {
+                socket.Connect(new IPEndPoint(address, _port));
+                return socket;
+            }
+            catch
+            {
+                socket.Dispose();
+            }
+        }
+        throw new IOException($"tcp endpoint unreachable: {_host}:{_port}");
     }
 
     public DirectReceipt Exchange(ReadOnlySpan<byte> frame, ulong snapshotId,

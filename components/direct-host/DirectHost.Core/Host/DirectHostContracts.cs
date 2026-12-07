@@ -114,6 +114,13 @@ public sealed class RenderIntentRing
     }
 
     /// <summary>Oldest to newest.</summary>
+    public void Clear()
+    {
+        Array.Clear(_items);
+        _next = 0;
+        _count = 0;
+    }
+
     public NativeIntentRecord[] ToArray()
     {
         var result = new NativeIntentRecord[_count];

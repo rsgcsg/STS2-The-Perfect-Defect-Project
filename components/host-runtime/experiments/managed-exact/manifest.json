@@ -19,12 +19,15 @@
   "source_patch": "patches/sts2-cli-d11aa88-v01110.patch",
   "rl6_direct_host": {
     "schema": "sts2.headless/managed-direct-host-series-1",
-    "status": "source_admitted_unbuilt_exact_identity_pending",
+    "status": "source_admitted_local_built_measured_unqualified",
     "base_source_patch": "patches/sts2-cli-d11aa88-v01110.patch",
     "base_source_patch_sha256": "67afbf315a823d9626e2eb7c271b1c9b24006a06c0bfc588921ee214739ecf02",
     "stack_patch": "patches/sts2-cli-rl6-direct-host-v1.patch",
-    "stack_patch_sha256": "e8610800c6caeaf94bf0bc9dec4b3c8eb37f420dccedab8ebdcebfb3dd87bdea",
-    "apply_order": ["base", "stack"],
+    "stack_patch_sha256": "d72bf54b3fcc5d4771d61fb3f2a01f18d34918a1ce577b21e4a02cefc0268826",
+    "apply_order": [
+      "base",
+      "stack"
+    ],
     "base_git_revision": "d11aa883b582dd68bd39b331f3370746b30d447e",
     "wire_contract": "stpd/p1-v3-wire-1",
     "direct_host_core": "components/direct-host/DirectHost.Core",
@@ -41,12 +44,19 @@
       "socket_env": "STS2_HEADLESS_DIRECT_SOCKET",
       "vocab_env": "STS2_HEADLESS_DIRECT_VOCAB",
       "selftest_env": "STS2_HEADLESS_DIRECT_SELFTEST",
-      "control_suffix": ".control"
+      "control_suffix": ".control",
+      "max_episodes_env": "STS2_HEADLESS_DIRECT_MAX_EPISODES",
+      "tcp_endpoint_scheme": "tcp://host:port"
     },
     "shadow_parity": {
       "sample_every": 64,
       "fail_closed": true,
-      "compares": ["catalog_digest", "action_count", "encoded_wire_bytes"]
+      "compares": [
+        "catalog_digest",
+        "action_count",
+        "encoded_wire_bytes",
+        "observation_digest"
+      ]
     },
     "fairness_guards": {
       "status_whitelist": "CardPlayStartedEntry only",
@@ -57,33 +67,48 @@
       "hidden_state_exports": "none (no move_id, draw order, shuffle seed, RNG state, private relic totals)"
     },
     "measured": {
-      "scope": "local exact v0.111.0 sts2.dll, Apple Silicon, Release, shadow parity enabled, extended DHR1 probe arm 1 with RL6_DIRECT_PROFILE=1 (one terminal episode, 122 delivered requests)",
-      "stack_patch_sha256": "e8610800c6caeaf94bf0bc9dec4b3c8eb37f420dccedab8ebdcebfb3dd87bdea",
-      "seed": "RL6ENG05",
-      "steps": 122,
-      "core_ms_mean": 4.591,
-      "alloc_kb": 85935,
-      "shadow_samples": 2,
-      "shadow_compared": 2,
+      "scope": "local exact v0.111.0 sts2.dll, Apple Silicon, Release, shadow parity enabled, final core+extended probe run (327 delivered requests: 116 core + 211 extended) with RL6_DIRECT_PROFILE=1",
+      "stack_patch_sha256": "d72bf54b3fcc5d4771d61fb3f2a01f18d34918a1ce577b21e4a02cefc0268826",
+      "seed": "RL6ENG01 + RL6EXT01",
+      "steps": 327,
+      "core_ms_mean": 4.878,
+      "alloc_kb": 122974,
+      "shadow_samples": 6,
+      "shadow_compared": 6,
       "verb_means_ms": {
-        "combat.play_card": 2.977,
-        "combat.end_turn": 3.843,
-        "map.move": 16.579,
-        "reward": 5.709,
-        "event": 2.076,
-        "select": 2.417,
-        "terminal": 52.892
+        "combat.play_card": 1.629,
+        "combat.end_turn": 0.67,
+        "map.move": 5.457,
+        "reward": 3.214,
+        "event": 0.59,
+        "select": 2.372,
+        "terminal": 0.728
       },
-      "note": "Local profile only: no Linux admission, qualified artifact, or training-speed claim. map.move includes cold room/encounter entry; terminal includes native run finalization. The extended route also completed the load_save arm (accepted:1, 200 steps) and deck_card_select arms with zero shadow drift."
+      "note": "Local profile only: no Linux admission, qualified artifact, or training-speed claim. capture_ms for map.move/reward_set still includes native room-entry/reward-generation settle owned by the game. The requested 5-8x capture / 80% allocation target was not met; combat capture fell about 34% and combat allocation about 37%.",
+      "core_arm_mean": 4.566,
+      "extended_arm_mean": 5.049,
+      "verb_alloc_kb": {
+        "combat.play_card": 525,
+        "combat.end_turn": 727,
+        "map.move": 797,
+        "reward": 152,
+        "select": 639
+      },
+      "before_core_ms_mean": 5.735,
+      "before_extended_ms_mean": 5.923,
+      "before_combat_capture_ms": 2.444,
+      "before_combat_alloc_kb": 832,
+      "before_native_profile_alloc_kb": 166952
     },
     "verification": {
       "series_script": "components/host-runtime/experiments/managed-exact/verify-direct-host-series.mjs",
-      "direct_host_tests": "dotnet test components/direct-host/ -c Release --nologo",
-      "native_selftest": "STS2_HEADLESS_DIRECT=1 STS2_HEADLESS_DIRECT_SELFTEST=80 STS2_HEADLESS_DIRECT_AUTO_ACTION=0 STS2_HEADLESS_DIRECT_SEED=<seed> dotnet src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
+      "direct_host_tests": "dotnet test components/direct-host/ -c Release --nologo (109 tests, including TCP loopback and multi-episode session loop)",
+      "native_selftest": "STS2_HEADLESS_DIRECT=1 STS2_HEADLESS_DIRECT_MAX_EPISODES=2 STS2_HEADLESS_DIRECT_SELFTEST=... (single process, persistent DHR1 socket)"
     },
     "non_claims": [
-      "No new prepared candidate artifact SHA/MVID is claimed; the stack patch is source-admitted and must be prepared/built on the exact tuple before runtime qualification.",
-      "The historical self-test measured elapsed time. Full-run CPU mean needs separate evidence.",
+      "No new prepared candidate artifact SHA/MVID is claimed; the stack patch is source-admitted and locally built on the exact v0.111.0 tuple before runtime measurement.",
+      "The local Apple-Silicon probe is not Linux admission, a qualified artifact, or a training-speed claim.",
+      "The S3-A typed hot path does not reach the requested 5-8x capture or 80% allocation reduction; measured local reductions are reported verbatim.",
       "Static fairness guards and shadow parity do not replace the Node golden path or exact-game native gates.",
       "No Windows build admission is claimed for the stack patch."
     ]

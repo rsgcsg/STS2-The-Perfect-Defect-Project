@@ -20,6 +20,8 @@ public sealed class PatchIntegrityTests
         "src/Sts2Headless/NativeDirectMemo.cs",
         "src/Sts2Headless/NativeDirectMode.cs",
         "src/Sts2Headless/NativeDirectProjection.cs",
+        "src/Sts2Headless/NativeDirectTypedCapture.cs",
+        "src/Sts2Headless/NativeDirectTypedProjection.cs",
         "src/Sts2Headless/Sts2NativeBridge.cs",
     };
 

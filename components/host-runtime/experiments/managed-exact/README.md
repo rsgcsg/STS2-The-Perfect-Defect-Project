@@ -75,6 +75,84 @@ still includes cold native room/encounter entry and `terminal` includes native
 run finalization. No new prepared artifact SHA/MVID, Windows admission,
 cross-host qualification or Human evidence is claimed for this stack.
 
+### S3-A typed hot path, continuous episodes and TCP DHR1
+
+The S3-A stack keeps the legacy `Dictionary<string, object?>` capture only for
+cold surfaces and for the 1-in-64 shadow oracle. The hot direct decisions
+(`combat_play`, `map_select`, `reward_set`, `deck_upgrade_select` and
+`deck_card_select`) are captured into `NativeTypedState` and written by
+`NativeTypedProjector`; no public object graph, `PlayerSummary` deck copy or
+`MapReadProjection` graph is built there. Static card faces are cached by the
+game's own public card state, hand faces include the owner's visible modifiers
+and the card's dynamic-variable state, player relics/orbs and status text are
+cached by public state, and the map topology is read as typed nodes with one
+travelable-destination capture per frame. The legacy projector remains the
+byte-exact oracle: `STS2_HEADLESS_DIRECT_SELFTEST` with default shadow enabled
+and an explicit every-frame run covered 148 consecutive comparisons with zero
+observation/catalog drift after the change.
+
+On the local exact Apple Silicon v0.111.0 `sts2.dll` (SHA-256
+`9cb4f1ad8c9f284aa8fec3122ffd6d780bbf543d875c817abdd12ff63fbf12b4`), one
+extended and one core probe run with `--shadow-parity --profile-subphases`
+measured:
+
+| probe | before (legacy hot path) | after (typed hot path) |
+|---|---:|---:|
+| core mean core·ms | 5.735 | 4.566 |
+| extended mean core·ms | 5.923 | 5.049 |
+| both arms, 327 delivered | — | 4.878 |
+| `combat.play_card` capture ms | 2.444 | 1.629 |
+| `combat.play_card` alloc KiB | 832 | 525 |
+| `map.move` capture ms | 7.310 | 5.457 |
+| `reward` capture ms | 3.200 | 3.214 |
+| `select` capture ms | 2.314 | 2.372 |
+| native profile alloc KiB | 166,952 | 122,974 |
+
+The card-face/allocation target is not fully met: combat capture fell by about
+34% and its allocation by about 37%, not the requested 5–8×/80%. `map.move`
+and `reward_set` capture still include native room-entry/reward-generation
+settle that the Host does not own; the typed `NativeTypedMapProjector` row
+build itself measured about 0.29 ms in the self-test. These are local
+Apple-Silicon numbers, not Linux admission or a training-speed claim.
+
+`STS2_HEADLESS_DIRECT_MAX_EPISODES` controls the worker lifetime:
+`1` (default) preserves the single-episode probe/test behavior, `0` runs until
+SIGTERM/control stop, and `N > 1` runs N episodes in one process. After the
+terminal CommitAck the worker calls the in-process `DirectHostSession.ResetEpisode()`,
+rotates the bridge episode id/snapshot/control token, clears the rendered-intent
+ring, and starts the next run on the **same** `DHR1` connection and OS PID. The
+first episode keeps the configured seed; later episodes append the episode index
+(`base_seed + index`), and an unseeded run keeps native random seeding. A
+two-episode real local run produced terminal acks for episode ids `1` and `2`
+with seeds `RL6MULTI` and `RL6MULTI1`, return code 0, and one persistent socket.
+
+`DirectBinaryTransport` accepts a Unix socket path, `unix:///path/to.sock`, or a
+cross-node `tcp://host:port` endpoint. TCP uses `TCP_NODELAY`, the same pooled
+`ArrayPool<byte>` request buffer, the unchanged 32-byte request header, 48-byte
+CommitAck payload and 24-byte response header. Loopback xUnit coverage exercises
+Decide, CommitAck, one persistent TCP connection and a reserved response byte
+rejection; TCP is a transport change only and does not alter Host or native
+commit semantics.
+
+### `relic_choice` reachability audit (v0.111.0)
+
+`RelicSelectCmd.FromChooseARelicScreen` is declared exactly once in
+`MegaCrit.Sts2.Core.Commands.RelicSelectCmd` in the exact assembly
+(SHA-256 `9cb4f1ad8c9f284aa8fec3122ffd6d780bbf543d875c817abdd12ff63fbf12b4`,
+MVID `57785517-0b16-42b9-8b36-bad6fb28384b`). Decompiling the complete
+`sts2.dll` (ilspycmd 9.1.0.7988, 3,537 source files) and searching every type
+finds no caller of that method, no caller of `RelicSelectCmd` outside its own
+file, and no caller of `NChooseARelicSelection.ShowScreen` outside
+`RelicSelectCmd` itself; the only references are the method's own async state
+machine and body. There is therefore no reachable Defect A0 event, boss or
+relic path in v0.111.0 that calls `FromChooseARelicScreen`; boss/relic
+acquisition goes through `treasure_relic`, `reward_set` or event choices.
+The base patch's `NativeRelicPresentation` test calls the method directly and
+the stack patch installs a Harmony seam for that test, which is why a direct
+method invocation can be exercised while the production game never reaches it.
+The extended probe still reports `relic_choice:0` and a real chest decision
+`native.treasure_relic`, matching this audit.
+
 The Linux x64 baseline executes the exact x86_64 `sts2.dll` shipped in the
 macOS `v0.111.0/41cef1ea` package. It has its own DLL hash, runtime assembly hash,
 and candidate artifact SHA/MVID; it is not an official Linux game installation.
