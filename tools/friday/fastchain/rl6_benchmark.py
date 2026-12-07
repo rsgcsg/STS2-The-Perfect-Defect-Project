@@ -43,7 +43,6 @@ the CLI exits non-zero (except for an explicit
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import math
 import os
@@ -65,6 +64,7 @@ import torch
 from stpd.p1.rl6_forward import (
     CudaGraphBucketRunner,
     check_zero_lag_logp_parity,
+    precision_scope,
 )
 from stpd.p1.rl6_model import (
     Rl6GpuBatch,
@@ -312,8 +312,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     # A100 inference is a BF16 stream (the strict-FP32 score head disables
     # autocast internally); CPU keeps FP32 because autocast there is slower and
     # is not the roofline this report projects.
-    precision = torch.autocast(device_type="cuda", dtype=torch.bfloat16) \
-        if device.type == "cuda" else contextlib.nullcontext()
+    precision = precision_scope(device, True)
     with torch.no_grad(), precision:
         model(batches[0])
     _sync(device)
@@ -350,9 +349,10 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     parity: dict[str, Any]
     try:
         runner = CudaGraphBucketRunner(model)
-        report = check_zero_lag_logp_parity(model, _BucketRunnerModule(runner), batches[0])
+        with precision_scope(device, True):
+            report = check_zero_lag_logp_parity(model, _BucketRunnerModule(runner), batches[0])
         parity = {
-            "passed": True,
+            "passed": device.type != "cuda" or (runner.captures > 0 and runner.replays > 0),
             "max_abs_logp_delta": float(report["max_abs_logp_delta"]),
             "greedy_agreement": float(report["greedy_agreement"]),
             "mode": ("cuda_graph" if runner.captures else "eager_fallback"),
