@@ -843,6 +843,11 @@ def test_rl6_100m_profile_is_portable_and_pins_the_hard_targets():
             run_profile.load_profile(PROFILE, ["rl6.entry=not_an_entry"])
         with pytest.raises(run_profile.ProfileError, match="unknown rl6 key"):
             run_profile.load_profile(PROFILE, ["rl6.no_such_key=1"])
+        measured = run_profile.load_profile(
+            PROFILE, ["rl6.nic_interface=eth0",
+                      "rl6.ncu_dram_json=/scratch/USER/ncu.json"])
+        assert measured["rl6"]["value"]["nic_interface"] == "eth0"
+        assert measured["rl6"]["value"]["ncu_dram_json"].endswith("ncu.json")
     finally:
         sys.path.remove(str(FASTCHAIN))
     assert profile["score_head_fp32"]["value"] is True
@@ -909,7 +914,7 @@ def test_friday_benchmark_cpu_all_emits_roofline_json_and_markdown(tmp_path):
     assert gate3["tightest_util_pct"] == pytest.approx(
         gate3["bounds"][gate3["tightest_bound"]]["util_pct"])
     assert gate3["gap_to_target_pct"] == pytest.approx(
-        80.0 - gate3["tightest_util_pct"])
+        80.0 - gate3["hardware_roofline_util_pct"])
     assert gate3["system_rows_per_hour"] > 0
     assert gate3["next_bottleneck_headroom"]
     assert gate3["recommendations"]
@@ -1021,6 +1026,12 @@ def test_system_gate_admits_only_a_fully_measured_concurrent_run():
         "kind": "measured_concurrent_1i2t",
         "committed_rows_per_second": 120_000.0,
         "env_core_ms": 0.1,
+        "env_cpu_source": "proc_stat_worker_cpu",
+        "env_cores": 304,
+        "nic_counter_source": "sysfs_delta",
+        "nic_peak_dir_bytes_per_s": 120_000.0 * 4096.0,
+        "nic_rx_bytes_per_s": 120_000.0 * 4096.0,
+        "nic_tx_bytes_per_s": 1.0e6,
         "ethernet_bytes_per_second": 120_000.0 * 4096.0,
         "training_rows_per_second": 120_000.0,
     }
@@ -1030,8 +1041,13 @@ def test_system_gate_admits_only_a_fully_measured_concurrent_run():
     assert report["verdict"] == "ADMITTED"
     assert report["admission"]["admitted"] is True
     assert report["admission"]["hbm_counters"] is True
+    assert report["admission"]["env_cpu_counters"] is True
+    assert report["admission"]["nic_counters"] is True
     assert report["bounds"]["env_cpu"]["evidence"] == "measured_env_core_ms"
     assert report["bounds"]["hbm"]["evidence"] == "measured_ncu_dram"
+    assert report["bounds"]["ethernet"]["evidence"] == "measured_10gbe_sysfs"
+    assert report["hardware_roofline_util_pct"] >= 80.0
+    assert report["env_cpu_util_pct"] < 80.0
 
 
 def test_benchmark_cli_exits_nonzero_when_the_gate_is_not_admitted(tmp_path):
@@ -1148,3 +1164,152 @@ def test_two_rank_gloo_kl_gate_makes_one_synchronized_skip_decision(tmp_path):
         assert result["policy_rows"] == pytest.approx(8.0)
     assert results[0]["approx_kl"] == pytest.approx(results[1]["approx_kl"])
     assert results[0]["approx_kl"] > 0.03
+
+
+def test_cpu_saturation_alone_can_never_pass_the_hardware_roofline_gate():
+    """64 cores at 95% with the GPU at 20% (20M rows/h) is CPU_STARVING_GPU.
+
+    The Env-CPU bound is a supply diagnostic only: it may be the tightest bound,
+    but a saturating CPU cannot stand in for the GPU/NIC hardware Roofline.
+    """
+    benchmark = _fastchain("rl6_benchmark")
+    rate = 20_000_000.0 / 3600.0  # 20M successful TD rows/h
+    hardware_capacity = rate / 0.20
+    core_ms = 0.95 * 64.0 * 1000.0 / rate
+    inference = {
+        "model_arch": "mfast_256", "rows_per_second": rate,
+        "rows_per_hour": rate * 3600.0,
+        "computing_flops_per_row": 312.0e12 / hardware_capacity,
+        "inference_bytes_per_row": 1.0e6, "admitted_bytes_per_row": 1.0e6,
+        "wire_bytes_per_row": 4096.0, "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": "measured_ncu_dram", "admitted": True},
+    }
+    training = {
+        "model_arch": "mfast_256", "rows_per_second": rate,
+        "rows_per_hour": rate * 3600.0, "world_size": 2,
+        "ddp_active": True,
+        "computing_flops_per_row": 2.0 * 312.0e12 / hardware_capacity,
+        "training_bytes_per_row": 1.0e7, "admitted_bytes_per_row": 1.0e7,
+        "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": "measured_ncu_dram", "admitted": True},
+    }
+    profile = {
+        "target_roofline_pct": 80.0, "reference_rows_per_hour": 1e8,
+        "env_cores": 64.0, "target_env_core_ms": 5.0,
+        "continue_past_80_if_high_roi": True, "fallback_model": "mfast_192",
+        "wire_bytes_per_row": 4096.0,
+    }
+    evidence = {
+        "kind": "measured_concurrent_1i2t",
+        "committed_rows_per_second": rate,
+        "env_core_ms": core_ms,
+        "env_cpu_source": "proc_stat_worker_cpu",
+        "env_cores": 64,
+        "nic_counter_source": "sysfs_delta",
+        "nic_peak_dir_bytes_per_s": rate * 4096.0 * 1.2,
+        "nic_rx_bytes_per_s": rate * 4096.0 * 1.2,
+        "nic_tx_bytes_per_s": 1.0e6,
+        "training_rows_per_second": rate,
+    }
+    report = benchmark.run_system_gate(
+        inference=inference, training=training, profile=profile, evidence=evidence)
+    assert report["passed"] is False
+    assert report["verdict"] == "CPU_STARVING_GPU"
+    assert report["hardware_roofline_util_pct"] == pytest.approx(20.0)
+    assert report["env_cpu_util_pct"] == pytest.approx(95.0)
+    assert report["tightest_bound"] == "env_cpu"
+    assert report["hardware_tightest_bound"] == "gpu_compute_mfu_pct"
+    starvation = report["cpu_starvation"]
+    assert starvation["detected"] is True
+    # 80% of the GPU capacity needs 243.2 cores at the measured 10.944 ms/CPU-request;
+    # 64 are installed, so 180 whole additional cores are required.
+    assert starvation["required_fast_cores"] == pytest.approx(243.2, abs=0.01)
+    assert starvation["additional_fast_cores_ceil"] == 180
+    assert starvation["target_env_core_ms_at_current_cores"] == pytest.approx(
+        2.88, abs=0.001)
+    assert any("CPU_STARVING_GPU" in item for item in report["recommendations"])
+
+
+def test_fully_measured_hardware_roofline_at_83pct_passes_180m_rows_per_hour():
+    """A real 1i+2t run with 83% GPU compute/HBM, ncu + /sys NIC + /proc CPU and
+    180M rows/h clears both the hardware ≥80% gate and the 100M reference floor."""
+    benchmark = _fastchain("rl6_benchmark")
+    rate = 180_000_000.0 / 3600.0  # 180M successful TD rows/h
+    hardware_capacity = rate / 0.83
+    inference = {
+        "model_arch": "mfast_256", "rows_per_second": rate,
+        "rows_per_hour": rate * 3600.0,
+        "computing_flops_per_row": 312.0e12 / hardware_capacity,
+        "inference_bytes_per_row": 1.0e6, "admitted_bytes_per_row": 1.0e6,
+        "wire_bytes_per_row": 4096.0, "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": "measured_ncu_dram", "admitted": True},
+    }
+    training = {
+        "model_arch": "mfast_256", "rows_per_second": rate,
+        "rows_per_hour": rate * 3600.0, "world_size": 2,
+        "ddp_active": True,
+        "computing_flops_per_row": 2.0 * 312.0e12 / hardware_capacity,
+        "training_bytes_per_row": 1.0e7, "admitted_bytes_per_row": 1.0e7,
+        "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": "measured_ncu_dram", "admitted": True},
+    }
+    profile = {
+        "target_roofline_pct": 80.0, "reference_rows_per_hour": 1e8,
+        "env_cores": 304.0, "target_env_core_ms": 5.0,
+        "continue_past_80_if_high_roi": True, "fallback_model": "mfast_192",
+        "wire_bytes_per_row": 4096.0,
+    }
+    nic_peak = rate * 4096.0 * 1.1
+    evidence = {
+        "kind": "measured_concurrent_1i2t",
+        "committed_rows_per_second": rate,
+        "env_core_ms": 0.5,
+        "env_cpu_source": "proc_stat_worker_cpu",
+        "env_cores": 304,
+        "nic_interface": "eth0",
+        "nic_counter_source": "sysfs_delta",
+        "nic_peak_dir_bytes_per_s": nic_peak,
+        "nic_rx_bytes_per_s": nic_peak,
+        "nic_tx_bytes_per_s": 1.0e6,
+        "training_rows_per_second": rate,
+    }
+    report = benchmark.run_system_gate(
+        inference=inference, training=training, profile=profile, evidence=evidence)
+    assert report["passed"] is True
+    assert report["verdict"] == "ADMITTED"
+    assert report["hardware_roofline_util_pct"] == pytest.approx(83.0)
+    assert report["hardware_tightest_bound"] == "gpu_compute_mfu_pct"
+    assert report["gpu_hbm_ncu_util_pct"] is not None
+    assert report["nic_10gbe_util_pct"] == pytest.approx(100.0 * nic_peak / 1.25e9)
+    assert report["system_rows_per_hour"] == pytest.approx(180_000_000.0)
+    assert report["reference_cleared"] is True
+    assert report["env_cpu_util_pct"] < 80.0
+    assert report["cpu_starving_gpu"] is False
+    assert report["admission"]["env_cpu_counters"] is True
+    assert report["admission"]["nic_counters"] is True
+
+    # A run at 83% of a smaller hardware bound but below 100M rows/h must not
+    # pass either: clearing the Roofline percentage is not enough on its own.
+    slow_rate = 20_000_000.0 / 3600.0
+    slow_capacity = slow_rate / 0.83
+    slow_inference = dict(
+        inference, rows_per_second=slow_rate, rows_per_hour=slow_rate * 3600.0,
+        computing_flops_per_row=312.0e12 / slow_capacity)
+    slow_training = dict(
+        training, rows_per_second=slow_rate, rows_per_hour=slow_rate * 3600.0,
+        computing_flops_per_row=2.0 * 312.0e12 / slow_capacity)
+    slow_nic = slow_rate * 4096.0 * 1.1
+    slow_evidence = {
+        **evidence,
+        "committed_rows_per_second": slow_rate,
+        "nic_peak_dir_bytes_per_s": slow_nic,
+        "nic_rx_bytes_per_s": slow_nic,
+        "training_rows_per_second": slow_rate,
+    }
+    slow = benchmark.run_system_gate(
+        inference=slow_inference, training=slow_training, profile=profile,
+        evidence=slow_evidence)
+    assert slow["hardware_roofline_util_pct"] == pytest.approx(83.0)
+    assert slow["passed"] is False
+    assert slow["verdict"] == "REFERENCE_BASELINE_NOT_CLEARED"
+    assert slow["reference_cleared"] is False

@@ -62,6 +62,12 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     $PY -u $H/roles.py rl6-direct-env "$RUN" "$NODEIDX" "$p" > $O/p$p.log 2>&1 &
     pids+=($!); idx+=($p)
   done
+  # Real /proc/<pid>/stat CPU across this node's worker PIDs.  The snapshot is
+  # atomically replaced every sample so the post-window benchmark sees measured
+  # env_core_ms even while the last workers are still draining.
+  printf '%s\n' "${pids[@]}" > $O/rl6-worker-pids
+  $PY -u $H/roles.py rl6-env-sampler "$RUN" "$NODEIDX" "$O/rl6-worker-pids" "$O/rl6-env-resources.json" > $O/rl6-resources.log 2>&1 &
+  RES=$!
   drain() { echo "rl6 drain $1 $(date -Is)"; kill -TERM "${pids[@]}" 2>/dev/null; }
   trap "drain slurm_signal" USR1
   trap 'exit 143' TERM
@@ -96,6 +102,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     fi
   done
   kill $WATCH 2>/dev/null
+  kill -TERM $RES 2>/dev/null; wait $RES 2>/dev/null
   [ -n "$BR" ] && { kill -TERM $BR 2>/dev/null; wait $BR 2>/dev/null; }
   STOPTXT=$(cat $RUN/STOP 2>/dev/null)
   if [ $FAIL -ne 0 ] && [ $FAIL_BEFORE_STOP = 0 ] && [[ "$STOPTXT" == "gpu job end"* ]]; then

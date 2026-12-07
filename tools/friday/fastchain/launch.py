@@ -71,7 +71,7 @@ HARNESS = ("roles.py", "preflight.py", "run_profile.py", "layout.py", "readout.p
            "elu_preload.mjs", "tickets.mjs")  # every relative import is shipped (a test pins it)
 # Copied only for an RL6 plan: an RL5 run's frozen harness stays byte-for-byte
 # the same set (zero RL5 regression).
-RL6_HARNESS = ("rl6_launch.py", "rl6_benchmark.py")
+RL6_HARNESS = ("rl6_launch.py", "rl6_benchmark.py", "rl6_stage1_probe.py")
 CANDIDATE_DLL = "src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
 TAG = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 HEARTBEAT_SECONDS = 10.0  # launcher-alive; gpu.sh refuses past launcher_stale_seconds

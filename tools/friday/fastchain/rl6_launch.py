@@ -694,6 +694,14 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_TCP_PORT": (plan["tcp"] or {}).get("port", 0),
         "FC_RL6_ENV_WORKERS_PER_NODE": plan["env_workers_per_node"],
         "FC_RL6_ENV_NODES": plan["env_nodes"],
+        # The measured NIC interface: an operator-configured site value wins,
+        # otherwise the sampler auto-detects the default-route interface.
+        "FC_RL6_NIC_INTERFACE": str(site.get("nic_interface")
+                                    or rl6.get("nic_interface") or ""),
+        # Exported Nsight Compute DRAM counters for the HBM gate; missing means
+        # the benchmark reports HBM_COUNTERS_REQUIRED instead of admitting.
+        "FC_RL6_NCU_DRAM_JSON": str(site.get("ncu_dram_json")
+                                     or rl6.get("ncu_dram_json") or ""),
         "FC_RL6_REQUIRE_COMMIT_ACK": 1,
         "FC_RL6_USE_BF16": 1,
         "FC_RL6_STRICT_FP32_HEAD": int(plan["contract"]["strict_fp32_score_head"]),
@@ -889,6 +897,497 @@ def plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Real Linux resource counters (measured concurrent evidence)
+#
+# `env_core_ms` is the worker process-group CPU time divided by the real DHR1
+# CommitAck `Delivered` count of the same window; the NIC numbers are the real
+# `/sys/class/net/<iface>/statistics/{rx,tx}_bytes` delta.  Neither number is
+# ever inferred from inference-application bytes.  The readers take an explicit
+# root and the sampler takes an injectable clock/reader so a unit test can use a
+# fake ``tmp_path`` tree and macOS can still import this module.
+
+RL6_ENV_RESOURCE_SCHEMA = "spireagent/friday-fastchain-rl6-env-resources-1"
+RL6_NIC_SAMPLE_SCHEMA = "spireagent/friday-fastchain-rl6-nic-samples-1"
+RL6_WINDOW_START = "rl6-window-start"
+RL6_WINDOW_END = "rl6-window-end"
+RL6_ENV_RESOURCE_DEFAULT_INTERVAL_S = 0.5
+RL6_NIC_DEFAULT_INTERVAL_S = 1.0
+# Interfaces that are never the cluster data path.  Auto-detection still prefers
+# the default-route interface and, failing that, the busiest remaining one.
+VIRTUAL_NET_PREFIXES = ("lo", "docker", "veth", "virbr", "br-", "cni", "flannel",
+                        "kube", "tun", "tap", "wg", "tailscale", "zt")
+
+
+def parse_proc_stat_cpu(text: str) -> int | None:
+    """``utime+stime`` clock ticks from one ``/proc/<pid>/stat`` payload.
+
+    Fields 14/15 follow the parenthesised ``comm``; splitting after the last
+    ``)`` keeps a comm that contains spaces or parentheses from shifting them.
+    """
+    close = text.rfind(")")
+    if close < 0:
+        return None
+    fields = text[close + 2:].split()
+    if len(fields) < 13:
+        return None
+    try:
+        return int(fields[11]) + int(fields[12])
+    except (TypeError, ValueError):
+        return None
+
+
+def read_proc_cpu_ticks(pid: int | str, *,
+                        proc_root: str | os.PathLike[str] = "/proc") -> int | None:
+    """One process's cumulative CPU ticks, or None if it is gone/unreadable."""
+    try:
+        text = (Path(proc_root) / str(int(pid)) / "stat").read_text()
+    except (OSError, TypeError, ValueError):
+        return None
+    return parse_proc_stat_cpu(text)
+
+
+def proc_cpu_snapshot(pids: list[int] | tuple[int, ...], *,
+                      proc_root: str | os.PathLike[str] = "/proc") -> dict[int, int]:
+    """Cumulative CPU ticks for every live pid in ``pids`` (missing pids omitted)."""
+    snapshot: dict[int, int] = {}
+    for pid in pids:
+        value = read_proc_cpu_ticks(pid, proc_root=proc_root)
+        if value is not None:
+            snapshot[int(pid)] = value
+    return snapshot
+
+
+def clock_ticks_per_second() -> int:
+    try:
+        return int(os.sysconf("SC_CLK_TCK")) or 100
+    except (AttributeError, OSError, ValueError):
+        return 100
+
+
+def read_pid_file(path: str | os.PathLike[str]) -> list[int]:
+    """PIDs from a whitespace/newline separated file (missing file -> [])."""
+    try:
+        text = Path(path).read_text()
+    except OSError:
+        return []
+    pids: list[int] = []
+    for token in text.split():
+        try:
+            value = int(token)
+        except ValueError:
+            continue
+        if value > 0:
+            pids.append(value)
+    return sorted(set(pids))
+
+
+def write_json_atomic(path: str | os.PathLike[str], value: Any) -> None:
+    """Write one JSON snapshot atomically (a reader never sees a half file)."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n")
+    os.replace(temporary, target)
+
+
+def sample_proc_group_cpu(
+        pids: list[int] | tuple[int, ...], *,
+        interval_s: float = RL6_ENV_RESOURCE_DEFAULT_INTERVAL_S,
+        duration_s: float | None = None,
+        proc_root: str | os.PathLike[str] = "/proc",
+        tick_hz: int | None = None,
+        stop: Any = None,
+        clock: Any = time.time,
+        sleep: Any = time.sleep,
+        on_sample: Any = None,
+        sample_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Sample the summed CPU ticks of ``pids`` until they exit or ``stop`` is set.
+
+    The return value is a self-describing snapshot (schema, pids, per-sample
+    cumulative ``cpu_ms`` and per-worker totals) that an env node writes to its
+    run directory.  ``on_sample`` receives the growing snapshot after every
+    sample so a post-window benchmark can read a complete-enough file even
+    before the sampler has exited.  CPU is only ever read from ``/proc``; a pid
+    that vanishes keeps its last observed value (a lower bound, never a guess).
+    """
+    tick = int(tick_hz or clock_ticks_per_second())
+    pids = sorted({int(pid) for pid in pids if int(pid) > 0})
+    started = float(clock())
+    best: dict[int, int] = {}
+    workers: dict[str, dict[str, Any]] = {}
+    samples: list[dict[str, Any]] = []
+    seen_any = False
+    last_live = len(pids)
+    # A 20 h run produces 144k samples: append them to a JSONL file rather than
+    # rewriting an ever-growing list into the atomic summary every 0.5 s.
+    log_handle = None
+    if sample_path is not None:
+        sample_file = Path(sample_path)
+        sample_file.parent.mkdir(parents=True, exist_ok=True)
+        log_handle = sample_file.open("w")
+
+    def snapshot(now: float) -> dict[str, Any]:
+        return {
+            "schema": RL6_ENV_RESOURCE_SCHEMA,
+            "kind": "env_cpu",
+            "tick_hz": tick,
+            "interval_s": float(interval_s),
+            "pids": list(pids),
+            "started_unix": started,
+            "ended_unix": now,
+            "samples": samples,
+            "cpu_ms": sum(best.values()) * 1000.0 / tick,
+            "workers": workers,
+            "samples_path": str(sample_path) if sample_path is not None else None,
+            "coverage": {"samples": len(samples), "live_pids": last_live,
+                         "expected_pids": len(pids)},
+        }
+
+    try:
+        while True:
+            now = float(clock())
+            current = proc_cpu_snapshot(pids, proc_root=proc_root)
+            if current:
+                seen_any = True
+            for pid, ticks in current.items():
+                best[pid] = max(best.get(pid, 0), ticks)
+                entry = workers.setdefault(str(pid), {"pid": pid, "cpu_ms": 0.0,
+                                                      "first_unix": now, "last_unix": now})
+                entry["cpu_ms"] = best[pid] * 1000.0 / tick
+                entry["last_unix"] = now
+            for pid in pids:
+                if pid not in current and str(pid) in workers:
+                    workers[str(pid)]["exited_unix"] = now
+            last_live = len(current)
+            samples.append({"t": now, "cpu_ms": sum(best.values()) * 1000.0 / tick,
+                            "live_pids": last_live})
+            if log_handle is not None:
+                log_handle.write(json.dumps({"t": now, "cpu_ms": samples[-1]["cpu_ms"]})
+                                 + "\n")
+                log_handle.flush()
+            if on_sample is not None:
+                on_sample(snapshot(now))
+            if stop is not None and getattr(stop, "is_set", lambda: False)():
+                break
+            if duration_s is not None and now - started >= float(duration_s):
+                break
+            # A sampler is normally started after the workers, so "all gone" ends
+            # it; it also ends on the first sample when the pid file was already
+            # stale.  When no pid was ever visible it keeps sampling until killed,
+            # because a worker may still be exec'ing.
+            if seen_any and last_live == 0:
+                break
+            sleep(max(0.0, float(interval_s)))
+    finally:
+        if log_handle is not None:
+            log_handle.close()
+    return snapshot(float(clock()))
+
+
+def read_net_counters(interface: str, *,
+                      sys_root: str | os.PathLike[str] = "/sys/class/net"
+                      ) -> dict[str, Any] | None:
+    """Real rx/tx byte counters for one interface, or None if it is absent."""
+    base = Path(sys_root) / interface / "statistics"
+    try:
+        rx = int((base / "rx_bytes").read_text().strip())
+        tx = int((base / "tx_bytes").read_text().strip())
+    except (OSError, TypeError, ValueError):
+        return None
+    return {"interface": interface, "rx_bytes": rx, "tx_bytes": tx}
+
+
+def _default_route_interface(proc_root: str | os.PathLike[str]) -> str | None:
+    """The interface carrying the IPv4 default route, if one is readable."""
+    try:
+        lines = (Path(proc_root) / "net" / "route").read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        try:
+            flags = int(fields[3], 16)
+        except ValueError:
+            continue
+        if fields[1] == "00000000" and flags & 0x1:
+            return fields[0]
+    return None
+
+
+def detect_network_interface(*, sys_root: str | os.PathLike[str] = "/sys/class/net",
+                             proc_root: str | os.PathLike[str] = "/proc"
+                             ) -> str | None:
+    """The active non-loopback cluster interface (route first, then busiest)."""
+    route = _default_route_interface(proc_root)
+    if route and not route.startswith(VIRTUAL_NET_PREFIXES) \
+            and read_net_counters(route, sys_root=sys_root) is not None:
+        return route
+    root = Path(sys_root)
+    try:
+        names = sorted(path.name for path in root.iterdir() if path.is_dir())
+    except OSError:
+        return None
+    candidates: list[tuple[int, int, str]] = []
+    for name in names:
+        if name.startswith(VIRTUAL_NET_PREFIXES):
+            continue
+        counters = read_net_counters(name, sys_root=sys_root)
+        if counters is None:
+            continue
+        try:
+            speed = int((root / name / "speed").read_text().strip())
+        except (OSError, TypeError, ValueError):
+            speed = 0
+        candidates.append((speed, counters["rx_bytes"] + counters["tx_bytes"], name))
+    if not candidates:
+        return None
+    # A node's 10/25GbE data port normally reports the highest link speed; the
+    # cumulative byte count is the tie-break for equal-speed ports.
+    return max(candidates)[2]
+
+
+def choose_network_interface(configured: str | None = None, *,
+                             sys_root: str | os.PathLike[str] = "/sys/class/net",
+                             proc_root: str | os.PathLike[str] = "/proc"
+                             ) -> str | None:
+    """A configured, present interface, else auto-detection."""
+    if configured and read_net_counters(configured, sys_root=sys_root) is not None:
+        return configured
+    return detect_network_interface(sys_root=sys_root, proc_root=proc_root)
+
+
+def sample_nic_counters(
+        output: str | os.PathLike[str], interface: str | None = None, *,
+        interval_s: float = RL6_NIC_DEFAULT_INTERVAL_S,
+        duration_s: float | None = None,
+        sys_root: str | os.PathLike[str] = "/sys/class/net",
+        proc_root: str | os.PathLike[str] = "/proc",
+        stop: Any = None,
+        clock: Any = time.time,
+        sleep: Any = time.sleep) -> dict[str, Any]:
+    """Append real ``/sys/class/net`` counter samples as JSON lines.
+
+    One header line names the interface and its detection source, then one
+    ``{"t", "rx_bytes", "tx_bytes"}`` line per sample.  The post-window
+    summarizer intersects those lines with the learner window.
+    """
+    chosen = choose_network_interface(interface, sys_root=sys_root,
+                                      proc_root=proc_root)
+    source = ("configured" if interface and chosen == interface
+              else "auto" if chosen else "unavailable")
+    target = Path(output)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    started = float(clock())
+    samples: list[dict[str, Any]] = []
+    with target.open("w") as handle:
+        handle.write(json.dumps({"schema": RL6_NIC_SAMPLE_SCHEMA, "kind": "header",
+                                 "interface": chosen, "detection": source,
+                                 "started_unix": started}) + "\n")
+        handle.flush()
+        while True:
+            now = float(clock())
+            counters = (read_net_counters(chosen, sys_root=sys_root)
+                        if chosen else None)
+            if counters is not None:
+                record = {"t": now, "rx_bytes": counters["rx_bytes"],
+                          "tx_bytes": counters["tx_bytes"]}
+                samples.append({"schema": RL6_NIC_SAMPLE_SCHEMA, **record})
+                handle.write(json.dumps(record) + "\n")
+                handle.flush()
+            if stop is not None and getattr(stop, "is_set", lambda: False)():
+                break
+            if duration_s is not None and now - started >= float(duration_s):
+                break
+            sleep(max(0.0, float(interval_s)))
+    return {"schema": RL6_NIC_SAMPLE_SCHEMA, "kind": "summary",
+            "interface": chosen, "detection": source, "samples": samples,
+            "started_unix": started, "ended_unix": float(clock())}
+
+
+def load_nic_samples(path: str | os.PathLike[str]) -> tuple[str | None, list[dict[str, Any]]]:
+    """Header interface + numeric samples from a NIC JSONL file."""
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return None, []
+    interface = None
+    samples: list[dict[str, Any]] = []
+    for line in lines:
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        if value.get("kind") == "header":
+            interface = value.get("interface")
+            continue
+        try:
+            t = float(value["t"])
+            rx = int(value["rx_bytes"])
+            tx = int(value["tx_bytes"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        samples.append({"t": t, "rx_bytes": rx, "tx_bytes": tx})
+    samples.sort(key=lambda item: item["t"])
+    return interface, samples
+
+
+def summarize_nic_window(samples: list[dict[str, Any]], start: float, end: float,
+                         interface: str | None = None) -> dict[str, Any] | None:
+    """Real byte deltas and rates between the samples bracketing a window."""
+    if len(samples) < 2 or end <= start:
+        return None
+    before = [item for item in samples if item["t"] <= start]
+    after = [item for item in samples if item["t"] >= end]
+    first = before[-1] if before else samples[0]
+    last = after[0] if after else samples[-1]
+    if last["t"] <= first["t"]:
+        return None
+    rx = last["rx_bytes"] - first["rx_bytes"]
+    tx = last["tx_bytes"] - first["tx_bytes"]
+    if rx < 0 or tx < 0:  # a counter reset is not a measurement
+        return None
+    elapsed = last["t"] - first["t"]
+    rx_rate = rx / elapsed
+    tx_rate = tx / elapsed
+    return {
+        "interface": interface,
+        "source": "sysfs_net_statistics",
+        "window_start_unix": first["t"],
+        "window_end_unix": last["t"],
+        "window_seconds": elapsed,
+        "rx_bytes": float(rx),
+        "tx_bytes": float(tx),
+        "rx_bytes_per_s": rx_rate,
+        "tx_bytes_per_s": tx_rate,
+        "peak_dir_bytes_per_s": max(rx_rate, tx_rate),
+        "samples": len(samples),
+    }
+
+
+def measurement_window(run: str | os.PathLike[str]) -> dict[str, Any] | None:
+    """The learner steady window recorded by gpu.sh (epoch-second files)."""
+    root = Path(run)
+    try:
+        start = float((root / RL6_WINDOW_START).read_text().strip())
+        end = float((root / RL6_WINDOW_END).read_text().strip())
+    except (OSError, TypeError, ValueError):
+        return None
+    if end <= start:
+        return None
+    return {"start_unix": start, "end_unix": end, "seconds": end - start,
+            "source": "gpu.sh learner window"}
+
+
+def _first_after(samples: list[dict[str, Any]], moment: float) -> dict[str, Any] | None:
+    for sample in samples:
+        if sample["t"] >= moment:
+            return sample
+    return None
+
+
+def _last_before(samples: list[dict[str, Any]], moment: float) -> dict[str, Any] | None:
+    found = None
+    for sample in samples:
+        if sample["t"] <= moment:
+            found = sample
+        else:
+            break
+    return found
+
+
+def env_cpu_ms_in_window(summary: dict[str, Any], start: float, end: float
+                         ) -> dict[str, Any] | None:
+    """Cumulative CPU ms measured between the samples bracketing a window."""
+    samples = [item for item in summary.get("samples") or []
+               if isinstance(item, dict) and isinstance(item.get("t"), (int, float))
+               and isinstance(item.get("cpu_ms"), (int, float))]
+    samples.sort(key=lambda item: item["t"])
+    if len(samples) < 2:
+        return None
+    first = _last_before(samples, start) or _first_after(samples, start)
+    last = _first_after(samples, end) or _last_before(samples, end)
+    if first is None or last is None or last["t"] <= first["t"]:
+        return None
+    cpu_ms = float(last["cpu_ms"]) - float(first["cpu_ms"])
+    if cpu_ms < 0:
+        return None
+    return {"cpu_ms": cpu_ms, "window_start_unix": first["t"],
+            "window_end_unix": last["t"],
+            "window_seconds": last["t"] - first["t"],
+            "samples": len(samples)}
+
+
+def _resource_samples(value: dict[str, Any], resource_path: Path) -> list[dict[str, Any]]:
+    """Samples from the streamed JSONL, or the inline tail when no file exists."""
+    sample_path = value.get("samples_path")
+    if sample_path:
+        path = Path(str(sample_path))
+        if not path.is_absolute():
+            path = resource_path.parent / path
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            lines = []
+        samples: list[dict[str, Any]] = []
+        for line in lines:
+            try:
+                item = json.loads(line)
+                samples.append({"t": float(item["t"]),
+                                "cpu_ms": float(item["cpu_ms"])})
+            except (KeyError, TypeError, ValueError):
+                continue
+        if samples:
+            samples.sort(key=lambda item: item["t"])
+            return samples
+    return [item for item in value.get("samples") or [] if isinstance(item, dict)]
+
+
+def aggregate_env_resources(run: str | os.PathLike[str], start: float,
+                            end: float) -> dict[str, Any]:
+    """Sum per-node /proc worker CPU over the steady window (latest node wins)."""
+    root = Path(run)
+    newest: dict[int, tuple[float, Path, dict[str, Any]]] = {}
+    for path in sorted(root.glob("env-n*/rl6-env-resources.json")):
+        try:
+            value = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(value, dict) or value.get("schema") != RL6_ENV_RESOURCE_SCHEMA:
+            continue
+        node = value.get("node")
+        if not isinstance(node, int):
+            match = re.search(r"env-n(\d+)", path.parent.name)
+            node = int(match.group(1)) if match else None
+        if node is None:
+            continue
+        stamp = float(value.get("ended_unix") or 0.0)
+        if node not in newest or stamp >= newest[node][0]:
+            newest[node] = (stamp, path, value)
+    total_ms = 0.0
+    nodes: list[dict[str, Any]] = []
+    workers = 0
+    for node, (_stamp, path, value) in sorted(newest.items()):
+        measured = env_cpu_ms_in_window(
+            {"samples": _resource_samples(value, path)}, start, end)
+        pids = value.get("pids") or []
+        workers += len(pids)
+        entry = {"node": node, "path": str(path), "pids": len(pids),
+                 "cpu_ms": (measured or {}).get("cpu_ms"),
+                 "start_unix": (measured or {}).get("window_start_unix"),
+                 "end_unix": (measured or {}).get("window_end_unix")}
+        nodes.append(entry)
+        if measured is not None:
+            total_ms += measured["cpu_ms"]
+    return {"cpu_ms": total_ms, "nodes": nodes, "workers": workers,
+            "source": "proc_stat_worker_cpu" if total_ms > 0 else None,
+            "complete": bool(nodes) and all(node["cpu_ms"] is not None for node in nodes)}
+
+
+# ---------------------------------------------------------------------------
 # Supervise-side telemetry
 
 
@@ -967,9 +1466,12 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
                              wall_seconds: float | None = None) -> dict[str, Any]:
     """Measured concurrent facts a completed run actually produced.
 
-    Never substitutes the profile target for a measurement.  A missing field
-    stays null and `kind` is not `measured_concurrent_1i2t`; the benchmark then
-    reports PROJECTED_ONLY_NOT_ADMITTED instead of admitting a synthetic run.
+    The three real sources are the DHR1 ``CommitAck Delivered`` count, the
+    ``/proc/<pid>/stat`` worker CPU written by each ``rl6-direct-env`` node and
+    the ``/sys/class/net`` NIC byte delta.  A missing field stays null and
+    ``kind`` is not ``measured_concurrent_1i2t``; the benchmark then reports
+    PROJECTED_ONLY_NOT_ADMITTED instead of admitting a synthetic run.  Nothing
+    here is estimated from inference-application byte counts.
     """
     run = Path(run)
     shard = _as_run_path(rl6.get("shard_dir"), run, "shards")
@@ -1006,43 +1508,82 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
         learner = raw.get("summary") or raw
         if learner:
             break
-    wall = wall_seconds
-    if wall is None and (run / "plan.json").is_file():
+    window = measurement_window(run)
+    fallback_wall = wall_seconds
+    if fallback_wall is None and (run / "plan.json").is_file():
         try:
-            wall = float(json.loads((run / "plan.json").read_text())["wall_seconds"])
+            fallback_wall = float(json.loads((run / "plan.json").read_text())["wall_seconds"])
         except (OSError, ValueError, KeyError, TypeError):
-            wall = None
+            fallback_wall = None
     elapsed = learner.get("elapsed_seconds") if isinstance(learner, dict) else None
     training_rate = (float(learner.get("rows", 0)) / float(elapsed)
                      if isinstance(elapsed, (int, float)) and elapsed else None)
-    wire_bytes = inference.get("wire_bytes")
-    committed = rows or inference.get("commits_acked") or None
-    evidence = {
+    commits = inference.get("commits_acked")
+    commits = int(commits) if isinstance(commits, int) and commits > 0 else None
+    window_seconds = window["seconds"] if window else None
+    rate_seconds = window_seconds or (
+        float(elapsed) if isinstance(elapsed, (int, float)) and elapsed else fallback_wall)
+    committed_rate = (float(commits) / float(rate_seconds)
+                      if commits and rate_seconds else None)
+    env_resources = aggregate_env_resources(
+        run, window["start_unix"], window["end_unix"]) if window else {
+            "cpu_ms": 0.0, "nodes": [], "workers": 0, "source": None,
+            "complete": False}
+    env_core_ms = (env_resources["cpu_ms"] / commits
+                   if commits and env_resources.get("source") else None)
+    interface, nic_samples = load_nic_samples(run / "rl6-nic-samples.jsonl")
+    nic = (summarize_nic_window(nic_samples, window["start_unix"], window["end_unix"],
+                                interface=interface) if window else None)
+    measured_env_cores = env_resources.get("workers") or None
+    if measured_env_cores is None and isinstance(rl6.get("env_cores"), (int, float)):
+        measured_env_cores = int(rl6["env_cores"])
+    sources = {
+        "committed_rows": ("dhr1_commit_ack" if commits else None),
+        "env_core_ms": env_resources.get("source"),
+        "nic": nic["source"] if nic else None,
+        "training_rows_per_second": ("learner summary" if training_rate else None),
+        "window": (window["source"] if window else None),
+    }
+    evidence: dict[str, Any] = {
         "schema": RL6_EVIDENCE_SCHEMA,
         "kind": "projected_measured_partial",
-        "committed_rows_per_second": (float(committed) / float(wall)
-                                      if committed and wall else None),
-        "env_core_ms": None,
-        "ethernet_bytes_per_second": (float(wire_bytes) / float(wall)
-                                      if wire_bytes and wall else None),
+        "committed_rows_per_second": committed_rate,
+        "env_core_ms": env_core_ms,
+        "env_cpu_source": env_resources.get("source"),
+        "env_cores": measured_env_cores,
+        "env_workers": env_resources.get("workers") or 0,
+        "env_nodes": len(env_resources.get("nodes") or []),
+        "nic_interface": nic["interface"] if nic else interface,
+        "nic_rx_bytes_per_s": nic["rx_bytes_per_s"] if nic else None,
+        "nic_tx_bytes_per_s": nic["tx_bytes_per_s"] if nic else None,
+        "nic_peak_dir_bytes_per_s": nic["peak_dir_bytes_per_s"] if nic else None,
+        "nic_counter_source": "sysfs_delta" if nic else None,
+        "nic_window_seconds": nic["window_seconds"] if nic else None,
+        # Backwards-compatible alias of the real peak-direction NIC rate.  It is
+        # never the inference application's wire_bytes / wall estimate.
+        "ethernet_bytes_per_second": nic["peak_dir_bytes_per_s"] if nic else None,
         "training_rows_per_second": training_rate,
-        "sources": {
-            "committed_rows": ("shard pages" if rows else
-                               "inference CommitAck count" if inference.get("commits_acked")
-                               else None),
-            "env_core_ms": None,
-            "ethernet_bytes_per_second": ("inference wire_bytes" if wire_bytes else None),
-            "training_rows_per_second": ("learner summary" if training_rate else None),
-        },
+        "window": window,
+        "sources": sources,
         "counts": {"shard_rows": rows, "shard_pages": len(
             sorted(shard.glob("*.p1v3page"))) if shard.is_dir() else 0,
-            "shard_bytes": page_bytes, "wire_bytes": wire_bytes,
-            "commits_acked": inference.get("commits_acked"),
+            "shard_bytes": page_bytes,
+            "wire_bytes": inference.get("wire_bytes"),
+            "commits_acked": commits,
             "rows_forwarded": inference.get("rows_forwarded")},
     }
     required = ("committed_rows_per_second", "env_core_ms",
-                "ethernet_bytes_per_second", "training_rows_per_second")
-    if all(evidence[name] is not None for name in required):
+                "nic_peak_dir_bytes_per_s", "training_rows_per_second")
+    presence = True
+    for name in required:
+        value = evidence.get(name)
+        if type(value) not in (int, float) or not math.isfinite(float(value)) or value <= 0:
+            presence = False
+            break
+    real_sources = bool(
+        window and env_resources.get("source") and env_resources.get("complete")
+        and nic and evidence["nic_counter_source"] == "sysfs_delta")
+    if presence and real_sources:
         evidence["kind"] = "measured_concurrent_1i2t"
     return evidence
 
@@ -1051,13 +1592,29 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
                       output_dir: str | os.PathLike[str],
                       evidence_path: str | os.PathLike[str], *,
                       device: str = "cuda", rows: int = 32,
-                      python: str | None = None) -> list[str]:
-    """The post-window `rl6_benchmark.py` invocation (measured system evidence)."""
-    command = [python or sys.executable, str(HERE / "rl6_benchmark.py"),
+                      python: str | None = None, ddp: bool = False,
+                      nproc_per_node: int = 2,
+                      ncu_dram_json: str | os.PathLike[str] | None = None
+                      ) -> list[str]:
+    """The post-window `rl6_benchmark.py` invocation (measured system evidence).
+
+    On CUDA the training gate must be a real multi-rank DDP measurement, so the
+    command runs under ``torchrun --nproc_per_node=2`` (rank 0 still produces the
+    single report).  The CPU fallback used by ``supervise.py`` stays plain: a
+    gloo-only benchmark may never claim the hardware gate.
+    """
+    interpreter = python or sys.executable
+    command = [interpreter, str(HERE / "rl6_benchmark.py"),
                "--mode", "all", "--device", device,
                "--output-dir", str(output_dir),
                "--system-evidence", str(evidence_path),
                "--rows", str(int(rows)), "--train-steps", "2"]
     if profile:
         command += ["--profile", str(profile)]
+    if ncu_dram_json:
+        command += ["--ncu-dram-json", str(ncu_dram_json)]
+    if ddp:
+        torchrun = Path(interpreter).with_name("torchrun")
+        command = [str(torchrun) if torchrun.exists() else "torchrun",
+                   f"--nproc_per_node={int(nproc_per_node)}", "--standalone", *command]
     return command

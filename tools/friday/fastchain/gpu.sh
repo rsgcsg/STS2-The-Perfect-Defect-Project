@@ -78,6 +78,11 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     $PY -u $H/roles.py rl6-tcp-bridge --listen-tcp "$FC_RL6_TCP_BIND:$FC_RL6_TCP_PORT" --connect-unix "$FC_RL6_SOCKET" > $RUN/rl6-bridge-server.log 2>&1 &
     BR=$!; BG+=($BR)
   fi
+  # Real /sys/class/net counters for the hardware Roofline gate.  The learner
+  # window below is the exact interval the summarizer intersects them with.
+  NIC_IF=${FC_RL6_NIC_INTERFACE:-${FC_SITE_NIC_INTERFACE:-}}
+  $PY -u $H/roles.py rl6-nic-sampler "$RUN" "$RUN/rl6-nic-samples.jsonl" ${NIC_IF:+"$NIC_IF"} > $RUN/rl6-nic-sampler.log 2>&1 &
+  NS=$!; BG+=($NS)
   CUDA_VISIBLE_DEVICES=$SVCG $PY -u $H/roles.py rl6-inference "$RUN" > $RUN/rl6-inference.log 2>&1 &
   IP=$!; BG+=($IP)
   READY=0; T0=$(date +%s); LIMIT=${FC_RL6_READY_TIMEOUT_S%.*}; [ -n "$LIMIT" ] || LIMIT=300
@@ -93,6 +98,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   fi
   echo "$(date -Is)" > "$FC_RL6_READY_FILE"
   echo "rl6 inference ready $(date -Is): $FC_RL6_SOCKET"
+  date +%s.%N > "$RUN/rl6-window-start"
   env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
   LP=$!; BG+=($LP)
   # An inference death mid-window must end the learner, not let it replay a stale buffer.
@@ -104,6 +110,8 @@ if [ "${FC_RL6:-0}" = 1 ]; then
       sleep 5
     done ) & IWATCH=$!; BG+=($IWATCH)
   wait $LP; LRC=$?; kill $IWATCH 2>/dev/null
+  date +%s.%N > "$RUN/rl6-window-end"
+  kill -TERM $NS 2>/dev/null; wait $NS 2>/dev/null
   echo "rl6 learner exit=$LRC $(date -Is)"
   stop_once "gpu job end"
   kill -TERM $IP 2>/dev/null
@@ -117,7 +125,13 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   rm -f "$FC_RL6_READY_FILE"
   BRC=0
   if [ "${FC_RL6_BENCHMARK:-0}" = 1 ] && [ $LRC = 0 ] && [ $IRC = 0 ]; then
-    echo "rl6 post-window benchmark start $(date -Is)"
+    # The env nodes write their /proc CPU snapshots every sample; wait (bounded)
+    # for at least one so the first post-window report is measured, not projected.
+    WAITED=0
+    while [ $WAITED -lt 20 ] && ! ls $RUN/env-n*/rl6-env-resources.json >/dev/null 2>&1; do
+      sleep 1; WAITED=$(( WAITED + 1 ))
+    done
+    echo "rl6 post-window benchmark start $(date -Is) env_resource_wait=${WAITED}s"
     $PY -u $H/roles.py rl6-benchmark "$RUN" || BRC=$?
     echo "rl6 post-window benchmark rc=$BRC $(date -Is)"
   fi

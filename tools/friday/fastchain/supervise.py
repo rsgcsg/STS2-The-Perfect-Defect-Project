@@ -1172,13 +1172,26 @@ class Chain:
             "report": str(report_path) if report_path.is_file() else None,
             "evidence": str(evidence_path) if evidence_path.is_file() else None,
             "evidence_kind": evidence.get("kind"),
+            # The exact measured concurrent numbers the post-window benchmark
+            # receives; `env_core_ms` comes from /proc and the NIC bytes from
+            # /sys/class/net, never from an application-byte estimate.
+            "env_core_ms": evidence.get("env_core_ms"),
+            "env_cores": evidence.get("env_cores"),
+            "env_workers": evidence.get("env_workers"),
+            "nic_interface": evidence.get("nic_interface"),
+            "nic_peak_dir_bytes_per_s": evidence.get("nic_peak_dir_bytes_per_s"),
             "projected_fallback": projected,
             "device": "cpu" if projected else str(self.rl6.get("benchmark_device", "cuda"))}
         if report_path.is_file():
             try:
                 report = json.loads(report_path.read_text())
+                gate3 = (report.get("gates") or {}).get("gate3_roofline") or {}
                 record.update({"passed": report.get("passed"),
                                "verdict": report.get("verdict"),
+                               "hardware_roofline_util_pct": gate3.get(
+                                   "hardware_roofline_util_pct"),
+                               "env_cpu_util_pct": gate3.get("env_cpu_util_pct"),
+                               "cpu_starving_gpu": gate3.get("cpu_starving_gpu"),
                                "target_roofline_pct": (report.get("targets") or {}).get(
                                    "target_roofline_pct")})
             except (OSError, ValueError):

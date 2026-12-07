@@ -733,6 +733,12 @@ OPTIONAL_SITE_KEYS: dict[str, Callable[[Any], str | None]] = {
     "eval_partition": _choice("", "smp", "general", "debug"),
     "eval_constraint": _str_or_empty,
     "trained_start_without_warmup": _bool,
+    # The 10GbE cluster interface measured for the RL6 hardware Roofline gate.
+    # Absent/empty = auto-detect the default-route non-loopback interface.
+    "nic_interface": _str_or_empty,
+    # Exported Nsight Compute DRAM counters (stpd/rl6-ncu-dram-1); the HBM gate
+    # refuses admission when this is empty/missing.
+    "ncu_dram_json": _str_or_empty,
 }
 
 
@@ -938,6 +944,12 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "benchmark_after_window": _bool,
     "benchmark_device": _choice("cpu", "cuda"),
     "benchmark_rows": _int(1),
+    # The 10GbE interface sampled from /sys/class/net; "" = auto-detect.  A
+    # site-level `nic_interface` wins over this profile value.
+    "nic_interface": _str_or_empty,
+    # Exported Nsight Compute DRAM counters (stpd/rl6-ncu-dram-1); the HBM gate
+    # refuses admission when this is empty/missing.
+    "ncu_dram_json": _str_or_empty,
 }
 
 

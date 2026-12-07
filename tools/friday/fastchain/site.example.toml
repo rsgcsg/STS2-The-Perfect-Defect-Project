@@ -32,6 +32,14 @@ env_candidate = "/scratch/USER/fastchain/candidate-int-COMMIT"  # src/Sts2Headle
 gpu_local_tmp = "/tmp"                           # node-local; hot path lives here
 env_tmp_root = "/scratch/USER/fastchain/tmp"
 shared_fs_prefixes = ["/scratch", "/home", "/data"]
+# Optional: the 10GbE cluster interface sampled from
+# /sys/class/net/<iface>/statistics/{rx_bytes,tx_bytes} for the RL6 hardware
+# Roofline gate.  Absent/"" = auto-detect the default-route non-loopback
+# interface on the GPU node.
+# nic_interface = "eth0"
+# Optional: exported Nsight Compute DRAM counters (stpd/rl6-ncu-dram-1) for the
+# real HBM bound; absent = the benchmark reports HBM_COUNTERS_REQUIRED.
+# ncu_dram_json = "/scratch/USER/fastchain/rl6-ncu-dram.json"
 # env and prep jobs start only after the GPU job started (--dependency=after). Under load
 # put them on nodes outside the GPU partition's node set (CLUSTER-QUEUE-DIAG 11-14).
 env_partition = "CPU-PARTITION"

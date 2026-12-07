@@ -972,6 +972,90 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
     os.execvpe(command[0], command, env)
 
 
+def rl6_env_sampler(node_index: int, pid_file: Path, output: Path) -> int:
+    """Per-env-node `/proc/<pid>/stat` sampler for the direct-host workers.
+
+    Writes an atomically replaced JSON snapshot every sample, so the post-window
+    benchmark can read the measured worker CPU even before every env node has
+    reaped its last worker.  The pid file holds the `rl6-direct-env` role PIDs
+    (each one exec's the native Sts2Headless process in place).
+    """
+    import rl6_launch
+
+    pid_file = Path(pid_file)
+    output = Path(output)
+    stop = threading.Event()
+
+    def halt(signum: int, _frame: Any) -> None:
+        del signum
+        stop.set()
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError):
+            signal.signal(signum, halt)
+    pids = rl6_launch.read_pid_file(pid_file)
+    print(json.dumps({"rl6_env_sampler": {"node": node_index, "pids": len(pids),
+                                        "pid_file": str(pid_file),
+                                        "output": str(output)}}), flush=True)
+    if not pids:
+        rl6_launch.write_json_atomic(output, {
+            "schema": rl6_launch.RL6_ENV_RESOURCE_SCHEMA, "kind": "env_cpu",
+            "node": node_index, "pids": [], "samples": [], "cpu_ms": 0.0,
+            "workers": {}, "source": "proc_stat_worker_cpu",
+            "coverage": {"samples": 0, "live_pids": 0, "expected_pids": 0}})
+        return 0
+
+    # Samples stream to JSONL; the atomically replaced summary only keeps a
+    # short tail, so a 20 h run cannot rewrite a growing list every 0.5 s.
+    samples_path = output.with_name("rl6-env-samples.jsonl")
+
+    def publish(snapshot: dict[str, Any]) -> None:
+        snapshot["node"] = node_index
+        snapshot["source"] = "proc_stat_worker_cpu"
+        snapshot["samples_count"] = len(snapshot.get("samples") or [])
+        snapshot["samples"] = list(snapshot.get("samples") or [])[-8:]
+        rl6_launch.write_json_atomic(output, snapshot)
+
+    summary = rl6_launch.sample_proc_group_cpu(
+        pids, interval_s=float(os.environ.get("FC_RL6_CPU_INTERVAL_S",
+                                              rl6_launch.RL6_ENV_RESOURCE_DEFAULT_INTERVAL_S)),
+        stop=stop, on_sample=publish, sample_path=samples_path)
+    summary["node"] = node_index
+    summary["source"] = "proc_stat_worker_cpu"
+    summary["samples_count"] = len(summary.get("samples") or [])
+    summary["samples"] = list(summary.get("samples") or [])[-8:]
+    rl6_launch.write_json_atomic(output, summary)
+    print(json.dumps({"rl6_env_sampler_done": {"node": node_index,
+                                              "cpu_ms": summary.get("cpu_ms"),
+                                              "pids": len(pids)}}), flush=True)
+    return 0
+
+
+def rl6_nic_sampler(output: Path, interface: str | None = None) -> int:
+    """GPU-node `/sys/class/net/<iface>` sampler for the measured 10GbE rate."""
+    import rl6_launch
+
+    stop = threading.Event()
+
+    def halt(signum: int, _frame: Any) -> None:
+        del signum
+        stop.set()
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError):
+            signal.signal(signum, halt)
+    chosen = interface or os.environ.get("FC_RL6_NIC_INTERFACE") or None
+    summary = rl6_launch.sample_nic_counters(
+        Path(output), chosen,
+        interval_s=float(os.environ.get("FC_RL6_NIC_INTERVAL_S",
+                                        rl6_launch.RL6_NIC_DEFAULT_INTERVAL_S)),
+        stop=stop)
+    print(json.dumps({"rl6_nic_sampler_done": {
+        "interface": summary.get("interface"), "samples": len(summary.get("samples") or []),
+        "detection": summary.get("detection")}}), flush=True)
+    return 0
+
+
 def rl6_benchmark() -> int:
     """Post-window Roofline report on the still-allocated cards."""
     # Imported by name (not a sibling-import statement): the RL5 harness copy
@@ -991,10 +1075,21 @@ def rl6_benchmark() -> int:
             profile = str(candidate)
     output = RUN / "rl6-benchmark"
     output.mkdir(parents=True, exist_ok=True)
+    device = os.environ.get("FC_RL6_BENCHMARK_DEVICE", "cuda")
+    if device == "cuda" and os.environ.get("FC_LEARNER_GPUS"):
+        # The post-window benchmark runs after the live inference service has
+        # exited; measure the training gate on the two learner cards with
+        # torchrun, never on the inference card and never single-rank.
+        os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["FC_LEARNER_GPUS"]
+    ncu = (os.environ.get("FC_RL6_NCU_DRAM_JSON")
+           or os.environ.get("FC_SITE_NCU_DRAM_JSON") or None)
+    if ncu and not Path(ncu).is_absolute():
+        ncu = str(RUN / ncu)
     argv = rl6_launch.benchmark_command(
         profile if Path(profile).is_file() else None, output, evidence_path,
-        device=os.environ.get("FC_RL6_BENCHMARK_DEVICE", "cuda"),
-        rows=rl6_int("FC_RL6_BENCHMARK_ROWS", 32), python=sys.executable)
+        device=device, rows=rl6_int("FC_RL6_BENCHMARK_ROWS", 32),
+        python=sys.executable, ddp=device == "cuda",
+        ncu_dram_json=ncu)
     if not Path(profile).is_file():
         print(f"RL6 benchmark profile {profile!r} is not a file; using the built-in "
               "profile defaults", file=sys.stderr, flush=True)
@@ -1111,6 +1206,16 @@ if __name__ == "__main__":
         sys.exit(rl6_tcp_bridge(sys.argv[2:]))
     if MODE in ("rl6-benchmark", "rl6_benchmark"):
         sys.exit(rl6_benchmark())
+    if MODE in ("rl6-env-sampler", "rl6_env_sampler"):
+        if len(sys.argv) < 6:
+            raise SystemExit(f"{MODE} RUN NODE_INDEX PID_FILE OUTPUT")
+        sys.exit(rl6_env_sampler(int(sys.argv[3]), Path(sys.argv[4]),
+                                 Path(sys.argv[5])))
+    if MODE in ("rl6-nic-sampler", "rl6_nic_sampler"):
+        if len(sys.argv) < 4:
+            raise SystemExit(f"{MODE} RUN OUTPUT [INTERFACE]")
+        sys.exit(rl6_nic_sampler(Path(sys.argv[3]),
+                                 sys.argv[4] if len(sys.argv) > 4 else None))
     if MODE == "learner":
         try:
             failed = learner()

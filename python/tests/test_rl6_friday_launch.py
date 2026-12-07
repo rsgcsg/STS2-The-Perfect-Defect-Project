@@ -440,3 +440,414 @@ def test_plan_flags_match_the_real_parsers():
         assert flag in learner, key
     assert "--teacher-json" in learner and "--teacher-dir" not in learner
     assert "--cooling" not in learner  # Cooling v2.1 lives in Rl6TrainConfig
+
+
+# ---------------------------------------------------------------------------
+# Real /proc and /sys counters, measured evidence and the Stage-1 probe
+
+
+def _stat_line(pid: int, utime: int, stime: int,
+               comm: str = "dotnet worker") -> str:
+    # Fields after the parenthesised comm: state ppid ... utime(14) stime(15).
+    return (f"{pid} ({comm}) S 1 1 1 0 -1 0 0 0 0 0 {utime} {stime} "
+            "0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+
+
+def _fake_stat(proc: Path, pid: int, utime: int, stime: int,
+               comm: str = "dotnet worker") -> None:
+    directory = proc / str(pid)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "stat").write_text(_stat_line(pid, utime, stime, comm))
+
+
+def _fake_net(sys_root: Path, interface: str, rx: int, tx: int) -> None:
+    statistics = sys_root / interface / "statistics"
+    statistics.mkdir(parents=True, exist_ok=True)
+    (statistics / "rx_bytes").write_text(f"{rx}\n")
+    (statistics / "tx_bytes").write_text(f"{tx}\n")
+
+
+def test_launch_parses_proc_worker_cpu_and_sys_nic_counters(tmp_path):
+    proc, sys_root = tmp_path / "proc", tmp_path / "sys"
+    _fake_stat(proc, 101, 100, 20)
+    _fake_stat(proc, 202, 50, 5, comm="dotnet (worker)")
+    assert rl6_launch.parse_proc_stat_cpu(_stat_line(7, 100, 20)) == 120
+    assert rl6_launch.read_proc_cpu_ticks(101, proc_root=proc) == 120
+    assert rl6_launch.read_proc_cpu_ticks(202, proc_root=proc) == 55
+    assert rl6_launch.read_proc_cpu_ticks(999, proc_root=proc) is None
+    before = rl6_launch.proc_cpu_snapshot([101, 202], proc_root=proc)
+    _fake_stat(proc, 101, 140, 25)
+    _fake_stat(proc, 202, 60, 5)
+    after = rl6_launch.proc_cpu_snapshot([101, 202], proc_root=proc)
+    assert after[101] - before[101] == 45
+    assert after[202] - before[202] == 10
+
+    _fake_net(sys_root, "lo", 999, 999)
+    _fake_net(sys_root, "eth0", 1_000, 500)
+    _fake_net(sys_root, "ib0", 10, 10)
+    (proc / "net").mkdir()
+    (proc / "net" / "route").write_text(
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+        "eth0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\n")
+    assert rl6_launch.detect_network_interface(
+        sys_root=sys_root, proc_root=proc) == "eth0"
+    assert rl6_launch.choose_network_interface(
+        "ib0", sys_root=sys_root, proc_root=proc) == "ib0"
+    assert rl6_launch.read_net_counters("eth0", sys_root=sys_root) == {
+        "interface": "eth0", "rx_bytes": 1_000, "tx_bytes": 500}
+
+    summary = rl6_launch.summarize_nic_window([
+        {"t": 100.0, "rx_bytes": 1_000, "tx_bytes": 500},
+        {"t": 200.0, "rx_bytes": 1_000 + 1_000_000_000,
+         "tx_bytes": 500 + 200_000_000},
+    ], 100.0, 200.0, interface="eth0")
+    assert summary["rx_bytes_per_s"] == pytest.approx(10_000_000.0)
+    assert summary["tx_bytes_per_s"] == pytest.approx(2_000_000.0)
+    assert summary["peak_dir_bytes_per_s"] == pytest.approx(10_000_000.0)
+
+
+def test_measured_evidence_wires_proc_and_sys_files_into_the_benchmark(tmp_path):
+    run = tmp_path / "run"
+    (run / "env-n0").mkdir(parents=True)
+    (run / "rl6-window-start").write_text("100.0\n")
+    (run / "rl6-window-end").write_text("200.0\n")
+    (run / "env-n0" / "rl6-env-resources.json").write_text(json.dumps({
+        "schema": rl6_launch.RL6_ENV_RESOURCE_SCHEMA, "kind": "env_cpu", "node": 0,
+        "pids": [101, 202], "source": "proc_stat_worker_cpu",
+        "started_unix": 101.0, "ended_unix": 199.0,
+        "samples": [{"t": 101.0, "cpu_ms": 0.0, "live_pids": 2},
+                    {"t": 151.0, "cpu_ms": 5_000.0, "live_pids": 2},
+                    {"t": 199.0, "cpu_ms": 10_000.0, "live_pids": 2}],
+        "cpu_ms": 10_000.0, "workers": {}}))
+    (run / "rl6-nic-samples.jsonl").write_text("\n".join([
+        json.dumps({"schema": rl6_launch.RL6_NIC_SAMPLE_SCHEMA, "kind": "header",
+                    "interface": "eth0", "detection": "auto"}),
+        json.dumps({"t": 100.0, "rx_bytes": 1_000, "tx_bytes": 500}),
+        json.dumps({"t": 200.0, "rx_bytes": 1_000 + 1_000_000_000,
+                    "tx_bytes": 500 + 200_000_000}),
+    ]) + "\n")
+    (run / "rl6-inference-report.json").write_text(json.dumps({
+        "runtime": {"commits_acked": 100, "rows_forwarded": 120,
+                    "wire_bytes": 10**12}}))
+    (run / "learner-summary.json").write_text(json.dumps({
+        "rows": 80, "elapsed_seconds": 100.0}))
+    config = {"env_cores": 304, "workers_per_node": 8}
+    evidence = rl6_launch.measured_system_evidence(run, config)
+    assert evidence["kind"] == "measured_concurrent_1i2t"
+    assert evidence["committed_rows_per_second"] == pytest.approx(1.0)
+    assert evidence["env_core_ms"] == pytest.approx(100.0)
+    assert evidence["env_cpu_source"] == "proc_stat_worker_cpu"
+    assert evidence["env_workers"] == 2
+    assert evidence["nic_interface"] == "eth0"
+    assert evidence["nic_counter_source"] == "sysfs_delta"
+    assert evidence["nic_rx_bytes_per_s"] == pytest.approx(10_000_000.0)
+    assert evidence["nic_tx_bytes_per_s"] == pytest.approx(2_000_000.0)
+    assert evidence["nic_peak_dir_bytes_per_s"] == pytest.approx(10_000_000.0)
+    # The application's wire_bytes/wall estimate never becomes the NIC rate.
+    assert evidence["ethernet_bytes_per_second"] == pytest.approx(10_000_000.0)
+    assert evidence["training_rows_per_second"] == pytest.approx(0.8)
+    assert evidence["sources"]["nic"] == "sysfs_net_statistics"
+
+    command = rl6_launch.benchmark_command(
+        PROFILE, run / "bench", run / "evidence.json", device="cuda", rows=8)
+    assert "--system-evidence" in command and "--device" in command
+    ddp = rl6_launch.benchmark_command(
+        PROFILE, run / "bench", run / "evidence.json", device="cuda", rows=8,
+        ddp=True)
+    assert ddp[0].endswith("torchrun") or ddp[0] == "torchrun"
+    assert "--nproc_per_node=2" in ddp and "--standalone" in ddp
+    assert ddp[ddp.index("--system-evidence") + 1] == str(run / "evidence.json")
+    assert ddp[ddp.index("--device") + 1] == "cuda"
+    with_ncu = rl6_launch.benchmark_command(
+        PROFILE, run / "bench", run / "evidence.json", device="cuda",
+        ncu_dram_json=run / "ncu.json")
+    assert with_ncu[with_ncu.index("--ncu-dram-json") + 1] == str(run / "ncu.json")
+
+    # Without the window (or without the real counter files) the same run is
+    # partial: no measurement is fabricated from the profile.
+    (run / "rl6-window-end").unlink()
+    partial = rl6_launch.measured_system_evidence(run, config)
+    assert partial["kind"] != "measured_concurrent_1i2t"
+    assert partial["env_core_ms"] is None
+    assert partial["nic_peak_dir_bytes_per_s"] is None
+
+
+def _load_stage1():
+    saved_path = list(sys.path)
+    saved = sys.modules.pop("rl6_stage1_probe", None)
+    sys.path.insert(0, str(FASTCHAIN))
+    try:
+        return importlib.import_module("rl6_stage1_probe")
+    finally:
+        sys.modules.pop("rl6_stage1_probe", None)
+        if saved is not None:
+            sys.modules["rl6_stage1_probe"] = saved
+        sys.path[:] = saved_path
+
+
+def test_stage1_probe_cli_parses_all_reusable_options(tmp_path):
+    probe = _load_stage1()
+    parser = probe.build_parser()
+    defaults = parser.parse_args(["--dotnet", "dotnet", "--artifact", "d.dll",
+                                  "--vocab", "v.json"])
+    assert defaults.mode == "core"
+    assert defaults.episodes == 3
+    assert defaults.shadow_parity is False
+    assert defaults.profile_subphases is False
+    assert defaults.output_json is None
+
+    output = tmp_path / "out.json"
+    parsed = parser.parse_args([
+        "--dotnet", "dotnet", "--artifact", "d.dll", "--vocab", "v.json",
+        "--mode", "all", "--shadow-parity", "--profile-subphases",
+        "--episodes", "7", "--output-json", str(output),
+        "--output-md", str(tmp_path / "out.md"), "--timeout", "12.5",
+        "--seed-prefix", "SEED", "--extended-seed-prefix", "EXT",
+        "--character", "Defect", "--ascension", "10", "--skip-load-save"])
+    assert parsed.mode == "all" and parsed.episodes == 7
+    assert parsed.shadow_parity is True and parsed.profile_subphases is True
+    assert parsed.output_json == str(output)
+    assert parsed.seed_prefix == "SEED" and parsed.extended_seed_prefix == "EXT"
+    assert parsed.ascension == 10 and parsed.skip_load_save is True
+    assert probe._modes("all") == ["core", "extended"]
+    assert probe._modes("extended") == ["extended"]
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--mode", "nope", "--dotnet", "d", "--artifact", "a",
+                           "--vocab", "v"])
+    assert probe.main([]) == 2  # missing game inputs fail closed, not with a traceback
+
+
+def test_stage1_probe_reads_fake_proc_and_sys_trees(tmp_path):
+    probe = _load_stage1()
+    proc, sys_root = tmp_path / "proc", tmp_path / "sys"
+    _fake_stat(proc, 11, 1_000, 200)
+    _fake_stat(proc, 12, 50, 50, comm="dotnet worker (native)")
+    assert probe.parse_proc_stat_cpu(_stat_line(11, 1_000, 200)) == 1_200
+    assert probe.read_proc_cpu_ticks(11, proc_root=proc) == 1_200
+    before = {11: probe.read_proc_cpu_ticks(11, proc_root=proc),
+              12: probe.read_proc_cpu_ticks(12, proc_root=proc)}
+    _fake_stat(proc, 11, 1_100, 250)
+    _fake_stat(proc, 12, 60, 55)
+    after = {11: probe.read_proc_cpu_ticks(11, proc_root=proc),
+             12: probe.read_proc_cpu_ticks(12, proc_root=proc)}
+    delta = probe.proc_cpu_delta_ms(before, after, tick_hz=100)
+    assert delta["core_ms"] == pytest.approx(1_650.0)
+    assert delta["ticks"] == {11: 150, 12: 15}
+
+    _fake_net(sys_root, "eth0", 1_000, 2_000)
+    assert probe.read_net_bytes("eth0", sys_root=sys_root) == {
+        "interface": "eth0", "rx_bytes": 1_000, "tx_bytes": 2_000}
+    _fake_net(sys_root, "eth0", 1_000 + 125_000_000, 2_000 + 50_000_000)
+    after_net = probe.read_net_bytes("eth0", sys_root=sys_root)
+    rate = probe.net_bytes_delta(
+        {"interface": "eth0", "rx_bytes": 1_000, "tx_bytes": 2_000},
+        after_net, elapsed_s=0.1)
+    assert rate["rx_bytes_per_s"] == pytest.approx(1.25e9)
+    assert rate["tx_bytes_per_s"] == pytest.approx(5.0e8)
+    assert rate["peak_dir_bytes_per_s"] == pytest.approx(1.25e9)
+    with pytest.raises(ValueError, match="reset"):
+        probe.net_bytes_delta(
+            {"interface": "eth0", "rx_bytes": 10, "tx_bytes": 10},
+            {"interface": "eth0", "rx_bytes": 1, "tx_bytes": 20}, elapsed_s=1.0)
+
+
+def test_stage1_probe_parses_subphases_and_renders_a_markdown_table():
+    probe = _load_stage1()
+    parsed = probe.parse_subphase_lines("\n".join([
+        "[direct-profile] hud=1200us summary=800us",
+        "[direct-frame] capture=30us project=20us",
+        "[direct-commit] action=combat.play_card elapsed=450us",
+        "[direct-commit] action=combat.play_card elapsed=550us",
+        "[direct-commit] action=combat.end_turn elapsed=50us",
+    ]))
+    assert parsed["lines"] == 5
+    assert parsed["phases"]["hud_ms"]["mean"] == pytest.approx(1.2)
+    assert parsed["phases"]["summary_ms"]["mean"] == pytest.approx(0.8)
+    assert parsed["frames"]["capture_ms"]["mean"] == pytest.approx(0.03)
+    assert parsed["commit_wall"]["combat.play_card"]["count"] == 2
+    assert parsed["commit_wall"]["combat.play_card"]["mean"] == pytest.approx(0.5)
+    assert parsed["commit_wall"]["combat.end_turn"]["mean"] == pytest.approx(0.05)
+
+    episode = {
+        "mode": "core", "seed": "RL6ENG01", "closed": True,
+        "timed_out": False, "returncode": 0, "failure": None,
+        "native_events": [], "terminal": {"outcome_class": 49, "reward": 1.0,
+                                          "step_index": 3},
+        "parity": {"terminal": True, "reward_matches": True,
+                   "outcome_matches": True, "shadow_parity": True},
+        "load_save": None, "server_stats": {"decisions": 4},
+        "acks": {"Delivered": 4}, "scenes": {"combat": 4},
+        "actions": {"combat.play_card": 3, "combat.end_turn": 1},
+        "states": {"shop_opened": False, "potions_bought": 0,
+                   "upgrade_chosen": False},
+        "cpu": {
+            "source": "process_cpu_clock", "wall_seconds": 1.0,
+            "delivered_requests": 4, "child_rusage_core_ms": 12.0,
+            "core_ms": probe.cost_stats([1.0, 2.0, 3.0, 4.0]),
+            "per_scene": {"combat": probe.cost_stats([1.0, 2.0, 3.0, 4.0])},
+            "per_action": {"combat.play_card": probe.cost_stats([1.0, 2.0, 3.0]),
+                           "combat.end_turn": probe.cost_stats([4.0])},
+            "raw_core_ms": [1.0, 2.0, 3.0, 4.0],
+            "raw_scene_core_ms": {"combat": [1.0, 2.0, 3.0, 4.0]},
+            "raw_action_core_ms": {"combat.play_card": [1.0, 2.0, 3.0],
+                                   "combat.end_turn": [4.0]},
+        },
+        "subphases": parsed,
+    }
+    report = probe.build_report(
+        mode="core", episodes=[episode],
+        options={"shadow_parity": True, "profile_subphases": True,
+                 "dotnet": "dotnet", "artifact": "Sts2Headless.dll",
+                 "vocab": "p1v3_vocab_v1.json"},
+        started_at="2026-12-07T00:00:00Z", save_generated=None)
+    assert report["schema"] == probe.PROBE_SCHEMA
+    assert report["summary"]["episodes"] == 1
+    assert report["summary"]["completed"] == 1
+    assert report["summary"]["delivered_requests"] == 4
+    assert report["summary"]["cpu_core_ms"]["mean"] == pytest.approx(2.5)
+    assert report["summary"]["cpu_core_ms"]["p95"] == pytest.approx(3.0)
+    assert report["summary"]["scene_core_ms"]["combat"]["count"] == 4
+    assert report["summary"]["action_core_ms"]["combat.play_card"]["count"] == 3
+    assert report["summary"]["subphase_core_ms"]["phases.hud_ms"]["count"] == 1
+    markdown = probe.render_markdown(report)
+    assert "# RL6 Friday Stage-1 Probe" in markdown
+    assert "Per scene (core·ms" in markdown
+    assert "Per action (core·ms" in markdown
+    assert "combat.play_card" in markdown
+    assert "## Sub-phases (ms)" in markdown
+    assert "| route | episodes covered |" in markdown
+    assert "RL6ENG01" in markdown
+
+
+def test_proc_group_cpu_sampler_is_injectable_and_windowed(tmp_path):
+    proc = tmp_path / "proc"
+    _fake_stat(proc, 11, 0, 0)
+    state = {"seen": 0}
+    calls = {"n": 0}
+
+    def clock() -> float:
+        value = 100.0 + calls["n"]
+        calls["n"] += 1
+        return value
+
+    def advance(_snapshot) -> None:
+        state["seen"] += 1
+        _fake_stat(proc, 11, state["seen"] * 10, 0)
+
+    stream = tmp_path / "samples.jsonl"
+    summary = rl6_launch.sample_proc_group_cpu(
+        [11], interval_s=0.0, duration_s=2.0, proc_root=proc, tick_hz=100,
+        clock=clock, sleep=lambda _seconds: None, on_sample=advance,
+        sample_path=stream)
+    assert summary["schema"] == rl6_launch.RL6_ENV_RESOURCE_SCHEMA
+    assert summary["cpu_ms"] > 0.0
+    assert len(summary["samples"]) >= 2
+    assert summary["workers"]["11"]["cpu_ms"] > 0.0
+    assert summary["samples_path"] == str(stream)
+    assert len(stream.read_text().splitlines()) >= 2
+    assert rl6_launch._resource_samples(
+        {"samples_path": str(stream)}, tmp_path / "resource.json")
+    measured = rl6_launch.env_cpu_ms_in_window(summary, 101.5, 102.5)
+    assert measured is not None and measured["cpu_ms"] > 0.0
+
+    # A stale pid file (no worker ever visible) does not invent CPU.
+    empty = rl6_launch.sample_proc_group_cpu(
+        [], interval_s=0.0, duration_s=0.0, proc_root=proc, tick_hz=100,
+        clock=lambda: 200.0, sleep=lambda _seconds: None)
+    assert empty["cpu_ms"] == 0.0
+    assert rl6_launch.env_cpu_ms_in_window(empty, 100.0, 200.0) is None
+
+
+def test_site_nic_interface_and_ncu_evidence_reach_the_rl6_job_env(tmp_path):
+    raw = SITE.read_text().replace(
+        'shared_fs_prefixes = ["/scratch", "/home", "/data"]',
+        'shared_fs_prefixes = ["/scratch", "/home", "/data"]\n'
+        'nic_interface = "eth9"\n'
+        'ncu_dram_json = "/scratch/USER/ncu.json"')
+    site_path = tmp_path / "site.toml"
+    site_path.write_text(raw)
+    loaded = run_profile.load_site(site_path)
+    assert loaded["nic_interface"] == "eth9"
+    assert loaded["ncu_dram_json"] == "/scratch/USER/ncu.json"
+
+    site = site_dict(tmp_path)
+    site["nic_interface"] = "eth9"
+    site["ncu_dram_json"] = "/scratch/USER/ncu.json"
+    plan = rl6_launch.build_rl6_launch_plan(
+        run_profile.load_profile(PROFILE), site, Path(site["work_root"]) / "run-rl6")
+    job_env = launch.job_env(plan).splitlines()
+    assert "export FC_RL6_NIC_INTERFACE=eth9" in job_env
+    assert "export FC_RL6_NCU_DRAM_JSON=/scratch/USER/ncu.json" in job_env
+
+
+def test_stage1_probe_action_policy_covers_core_and_extended_routes():
+    probe = _load_stage1()
+
+    state: dict = {}
+    assert probe.choose_action(
+        scene="combat", kinds=["combat.play_card", "combat.end_turn"],
+        labels=["strike", "end turn"], arm=0, extended=False, state=state) == 0
+    # The extended policy uses a potion when it has one, then plays cards.
+    state = {"potions_bought": 1}
+    assert probe.choose_action(
+        scene="combat", kinds=["combat.play_card", "combat.use_potion",
+                               "combat.end_turn"],
+        labels=["strike", "potion", "end"], arm=0, extended=True, state=state) == 1
+    assert state["potions_used"] == 1
+    assert probe.choose_action(
+        scene="combat", kinds=["combat.play_card", "combat.use_potion",
+                               "combat.end_turn"],
+        labels=["strike", "potion", "end"], arm=0, extended=True, state=state) == 0
+
+    # shop: three buys (the full potion belt), then leave.
+    state = {}
+    for _ in range(3):
+        assert probe.choose_action(
+            scene="shop", kinds=["shop.buy", "shop.leave"],
+            labels=["potion", "leave"], arm=0, extended=True, state=state) == 0
+    assert state["potions_bought"] == 3
+    assert probe.choose_action(
+        scene="shop", kinds=["shop.buy", "shop.leave"],
+        labels=["potion", "leave"], arm=0, extended=True, state=state) == 1
+
+    # deck_card_select: pick then confirm (the generic frozen vocabulary).
+    state = {}
+    assert probe.choose_action(
+        scene="deck_card_select", kinds=["select.pick", "select.skip"],
+        labels=["card", "skip"], arm=0, extended=True, state=state) == 0
+    assert state["selection_pick_done"] is True
+    assert probe.choose_action(
+        scene="deck_card_select", kinds=["select.pick", "select.confirm"],
+        labels=["card", "confirm"], arm=0, extended=True, state=state) == 1
+
+    # relic_choice and deck_upgrade_select use the same selectors.
+    assert probe.choose_action(
+        scene="relic_choice", kinds=["select.pick", "select.skip"],
+        labels=["relic", "skip"], arm=0, extended=True, state={}) == 0
+    state = {}
+    assert probe.choose_action(
+        scene="deck_upgrade_select", kinds=["select.pick", "select.confirm"],
+        labels=["strike", "confirm"], arm=0, extended=True, state=state) == 0
+    assert probe.choose_action(
+        scene="deck_upgrade_select", kinds=["select.pick", "select.confirm"],
+        labels=["strike", "confirm"], arm=0, extended=True, state=state) == 1
+
+    # reward_set prefers the potion reward, then a card.
+    assert probe.choose_action(
+        scene="reward_set", kinds=["reward.take_card", "reward.skip"],
+        labels=["potion", "skip"], arm=0, extended=True, state={}) == 0
+    assert probe.choose_action(
+        scene="reward_set", kinds=["reward.take_card", "reward.skip"],
+        labels=["card", "skip"], arm=0, extended=True, state={}) == 0
+
+    # map_select ranks a shop above a monster; event chooses then continues.
+    assert probe.choose_action(
+        scene="map_select", kinds=["map.move", "map.move"],
+        labels=["monster", "shop"], arm=0, extended=True, state={}) == 1
+    state = {}
+    assert probe.choose_action(
+        scene="event", kinds=["event.choose", "event.continue"],
+        labels=["choose", "continue"], arm=0, extended=True, state=state) == 0
+    assert probe.choose_action(
+        scene="event", kinds=["event.choose", "event.continue"],
+        labels=["choose", "continue"], arm=0, extended=True, state=state) == 1

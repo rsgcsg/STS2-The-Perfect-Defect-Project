@@ -6,13 +6,14 @@
 # directories) stay in the separate site profile, exactly as for the RL5 chain
 # (see site.example.toml); per-run overrides use `--set name=value`.
 #
-# The hard target is the Roofline gate, not a row count: `target_roofline_pct =
-# 80.0` means the tightest hardware bound (Compute / HBM / 10GbE / Env CPU) must
-# reach 80% on the real cards.  `reference_rows_per_hour = 100_000_000` records
-# the historical 100M successful TD rows/h milestone as a reference baseline
-# only; a run that reaches 100M/h while the tightest bound is below 80% has not
-# finished, and `continue_past_80_if_high_roi = true` says Friday keeps pushing
-# while the next bottleneck still has high-ROI headroom.
+# The hard target is the hardware Roofline gate, not a row count:
+# `target_roofline_pct = 80.0` means max(GPU Compute MFU, ncu HBM, real 10GbE
+# NIC) must reach 80% on the real cards; Env CPU is only a supply diagnostic and
+# can never satisfy it.  `reference_rows_per_hour = 100_000_000` is both the
+# historical 100M successful TD rows/h milestone and a required admission floor:
+# a run below 100M/h is refused even if one hardware bound reaches 80%, and
+# `continue_past_80_if_high_roi = true` says Friday keeps pushing while the next
+# bottleneck still has high-ROI headroom.
 #
 # Two clean training entry points share this profile:
 #   1. white-paper from scratch: fresh MFast-256 / MFast-192 + the 53-class head;

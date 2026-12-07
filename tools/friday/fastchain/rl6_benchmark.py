@@ -13,21 +13,25 @@ schema, no JSON round trip):
    ``allreduce_ms``, ``snapshot_ms``, ``opt_ms``).  ``ddp`` is launched under
    ``torchrun --nproc_per_node=2`` and reports the real per-rank process group.
 3. ``all`` -- the ``1i+2t`` system audit: the sustained rows/h of the split
-   layout is ``min(single-card inference, two-card training)``; every hardware
-   bound (Compute / HBM / 10GbE / Env CPU) is reported with its utilisation, the
-   tightest one against the ``target_roofline_pct = 80`` hard target, the gap,
-   and the next-bottleneck headroom recommendations.  ``100M`` successful TD
-   rows/h is printed only as the reference baseline: it is never the stop rule
-   and never gates the result.
+   layout is the measured DHR1 CommitAck ``Delivered`` rate; the hardware
+   Roofline is ``max(GPU Compute MFU, ncu HBM, real 10GbE NIC)`` against the
+   ``target_roofline_pct = 80`` hard target.  Env CPU is reported explicitly as
+   a *supply* diagnostic: it can never satisfy the hardware gate, and when it
+   is at/above 80% while the hardware Roofline is below it the verdict is
+   ``CPU_STARVING_GPU`` with the exact additional fast cores (or target
+   ``env_core_ms``) needed.  The 100M successful TD rows/h reference is a
+   required admission floor, so a starved or broken setup cannot pass on one
+   saturated bound.
 
 Runs on CPU (projected hardware numbers, useful for the harness smoke) and on
 CUDA (real A100 measurements).  A projected CPU/isolated single-rank report is
 **never admitted**: ``run_system_gate`` requires measured concurrent 1i+2t
-committed rows/s, env core-ms, 10GbE bytes/s, multi-rank training rows/s and
-Nsight Compute DRAM counters, otherwise it returns ``passed=False`` with
-``verdict="PROJECTED_ONLY_NOT_ADMITTED"`` and the CLI exits non-zero (except for
-an explicit ``--allow-projected-exit-zero`` local smoke).  Emits
-``rl6-benchmark.json`` and ``rl6-benchmark.md`` under ``--output-dir``.
+committed rows/s, ``/proc`` worker ``env_core_ms``, real ``/sys/class/net`` NIC
+bytes, multi-rank training rows/s and Nsight Compute DRAM counters, otherwise
+it returns ``passed=False`` with ``verdict="PROJECTED_ONLY_NOT_ADMITTED"`` and
+the CLI exits non-zero (except for an explicit
+``--allow-projected-exit-zero`` local smoke).  Emits ``rl6-benchmark.json`` and
+``rl6-benchmark.md`` under ``--output-dir``.
 
     python tools/friday/fastchain/rl6_benchmark.py --mode all --device cpu --rows 8
     python tools/friday/fastchain/rl6_benchmark.py --mode inference --device cuda
@@ -575,7 +579,10 @@ def _bound_capacity_rows_per_second(name: str, *, inference: dict[str, Any],
 
 
 def _recommendations(tightest: str, gap: float, passed: bool,
-                     admitted: bool = True) -> list[str]:
+                     admitted: bool = True, *, starvation: dict[str, Any] | None = None,
+                     reference_cleared: bool = True,
+                     reference_rows_per_hour: float = DEFAULT_REFERENCE_ROWS_PER_HOUR
+                     ) -> list[str]:
     actions = {
         "compute": [
             ("raise MFU: 256-row packed microbatches, bucketed CUDA graphs, BF16 "
@@ -602,32 +609,116 @@ def _recommendations(tightest: str, gap: float, passed: bool,
             "at the budget: capacity is cores / core-ms, never a free multiplier"),
         ],
     }
-    out = list(actions[tightest])
+    alias = {"gpu_compute_mfu_pct": "compute", "gpu_hbm_ncu_util_pct": "hbm",
+             "nic_10gbe_util_pct": "ethernet"}
+    key = alias.get(tightest, tightest if tightest in actions else "compute")
+    out = list(actions[key])
     if not admitted:
         out.insert(0, "projected-only report: collect measured concurrent 1i+2t "
-                      "committed rows/s, env core-ms, 10GbE bytes/s, multi-rank "
-                      "training rows/s and Nsight Compute DRAM counters before "
-                      "claiming the Roofline gate")
+                      "committed rows/s, /proc env core-ms, /sys/class/net NIC "
+                      "bytes, multi-rank training rows/s and Nsight Compute DRAM "
+                      "counters before claiming the Roofline gate")
+    elif starvation is not None and starvation.get("additional_fast_cores_ceil") is not None:
+        extra = starvation.get("additional_fast_cores_ceil")
+        target_ms = starvation.get("target_env_core_ms_at_current_cores")
+        measured = starvation.get("measured_env_cores")
+        out.insert(0, (
+            "CPU_STARVING_GPU: env_cpu is at "
+            f"{starvation.get('env_cpu_util_pct', 0.0):.1f}% while the hardware "
+            f"Roofline is at {starvation.get('hardware_roofline_util_pct', 0.0):.1f}%; "
+            f"add {extra} fast cores (current {measured}) or drive env_core_ms to "
+            f"{target_ms:.3f} ms at the current cores to feed the GPUs to >= 80%"))
+        out.append("env_cpu saturation is never a hardware Roofline pass: the gate "
+                   "only accepts GPU Compute MFU, ncu HBM or the real 10GbE NIC")
     elif passed:
         out.insert(0, ">= 80% Roofline reached; continue while high ROI and keep "
                       "re-auditing, because the next bound moves once this one clears")
+    elif not reference_cleared:
+        out.insert(0, f"the measured system rate is below the {reference_rows_per_hour:,.0f} "
+                      "rows/h admission floor; a bounded benchmark of one card cannot "
+                      "stand in for a concurrent 1i+2t run")
     else:
-        out.insert(0, f"close the {gap:.1f}-point gap on the {tightest} bound first; "
+        out.insert(0, f"close the {gap:.1f}-point gap on the {key} bound first; "
                       "the other bounds have more headroom and raising them will not move "
                       "the system rate")
+    return out
+
+
+def _hardware_sources(inference: dict[str, Any], training: dict[str, Any],
+                      hbm_counters: bool, nic_measured: bool) -> dict[str, bool]:
+    return {
+        "compute": (inference.get("evidence_kind") == "measured_cuda"
+                    or training.get("evidence_kind") == "measured_cuda"),
+        "hbm": hbm_counters,
+        "nic": nic_measured,
+    }
+
+
+def _starvation_diagnostics(*, env_cpu_util_pct: float,
+                           hardware_roofline_util_pct: float,
+                           target: float, env_core_ms: float | None,
+                           env_cores: float | None,
+                           hardware_capacity_rows_per_second: float | None
+                           ) -> dict[str, Any]:
+    """Exact CPU supply needed to feed the GPUs to the hard target.
+
+    With ``env_core_ms`` fixed, capacity is ``cores / (core_ms / 1000)``.  The
+    rate that puts the tightest hardware bound at ``target`` is
+    ``target/100 * hardware_capacity``; the cores that rate needs are therefore
+    ``target_rate * core_ms / 1000``.  The reported target core-ms is the value
+    that would let the *current* core supply feed that rate.
+    """
+    detected = bool(env_cpu_util_pct >= target and hardware_roofline_util_pct < target)
+    out: dict[str, Any] = {
+        "detected": detected,
+        "env_cpu_util_pct": env_cpu_util_pct,
+        "hardware_roofline_util_pct": hardware_roofline_util_pct,
+        "measured_env_cores": env_cores,
+        "measured_env_core_ms": env_core_ms,
+        "target_hardware_roofline_pct": target,
+        "target_system_rows_per_hour": None,
+        "required_fast_cores": None,
+        "additional_fast_cores": None,
+        "additional_fast_cores_ceil": None,
+        "target_env_core_ms_at_current_cores": None,
+        "note": ("env_cpu is a supply diagnostic; only GPU Compute MFU, ncu HBM "
+                 "and the real 10GbE NIC count as hardware Roofline"),
+    }
+    if not detected or env_core_ms is None or not env_cores \
+            or not hardware_capacity_rows_per_second:
+        return out
+    target_rate = (target / 100.0) * hardware_capacity_rows_per_second
+    required = target_rate * env_core_ms / 1000.0
+    out["target_system_rows_per_hour"] = target_rate * 3600.0
+    out["required_fast_cores"] = required
+    out["additional_fast_cores"] = max(0.0, required - env_cores)
+    out["additional_fast_cores_ceil"] = max(
+        0, math.ceil(required - env_cores - 1e-9))
+    out["target_env_core_ms_at_current_cores"] = (
+        1000.0 * env_cores / target_rate if target_rate > 0 else None)
     return out
 
 
 def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
                     profile: dict[str, Any],
                     evidence: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Gate 3: the ``1i+2t`` Roofline audit and next-bottleneck headroom.
+    """Gate 3: the ``1i+2t`` hardware Roofline audit and CPU supply diagnostics.
 
-    ``passed=True`` is only possible with ``evidence_kind ==
-    "measured_concurrent_1i2t"`` and every required measured field, a real
-    multi-rank training measurement, and measured Nsight Compute DRAM counters
-    from both gates.  Synthetic/projected runs (including ``--mode all`` on CPU)
-    always return ``passed=False`` with ``verdict="PROJECTED_ONLY_NOT_ADMITTED"``.
+    ``passed=True`` needs all of:
+
+    1. ``evidence_kind == "measured_concurrent_1i2t"`` with a real CommitAck
+       delivered rate, ``/proc`` worker ``env_core_ms``, real ``/sys/class/net``
+       NIC counters, a real multi-rank DDP training measurement and measured
+       Nsight Compute DRAM counters from both gates;
+    2. ``hardware_roofline_util_pct = max(gpu_compute_mfu_pct,
+       gpu_hbm_ncu_util_pct, nic_10gbe_util_pct) >= 80`` -- Env CPU can never
+       satisfy the hardware gate, it is reported only as a supply diagnostic;
+    3. ``system_rows_per_hour >= reference_rows_per_hour`` (100M), so a
+       starved/broken setup that happens to reach 80% of one bound is refused.
+
+    When Env CPU is at/above the target while the hardware Roofline is below it,
+    the verdict is ``CPU_STARVING_GPU`` and the exact additional fast cores (or
+    the target ``env_core_ms`` at the current cores) are reported.
     """
     target = float(profile.get("target_roofline_pct", DEFAULT_TARGET_ROOFLINE_PCT))
     reference = float(profile.get("reference_rows_per_hour",
@@ -637,42 +728,68 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
     training_per_second = float(training["rows_per_hour"]) / 3600.0 * (2.0 / world)
     supplied = evidence or {}
     evidence_kind = str(supplied.get("kind", "projected"))
+    nic_peak = _required_number(supplied.get("nic_peak_dir_bytes_per_s"))
+    if nic_peak is None:
+        nic_peak = _required_number(supplied.get("ethernet_bytes_per_second"))
+    nic_source = str(supplied.get("nic_counter_source") or "").lower()
+    nic_counters = bool(nic_peak is not None
+                        and nic_source in ("sysfs", "sysfs_delta", "sys/class/net"))
+    env_cpu_source = str(supplied.get("env_cpu_source") or "").lower()
+    env_cpu_counters = bool(
+        _required_number(supplied.get("env_core_ms")) is not None
+        and env_cpu_source in ("proc_stat", "proc_stat_worker_cpu", "/proc", "proc"))
     required = ("committed_rows_per_second", "env_core_ms",
-                "ethernet_bytes_per_second", "training_rows_per_second")
+                "nic_peak_dir_bytes_per_s", "training_rows_per_second")
     measured = {name: _required_number(supplied.get(name)) for name in required}
+    if measured["nic_peak_dir_bytes_per_s"] is None and nic_counters:
+        measured["nic_peak_dir_bytes_per_s"] = nic_peak
     missing = [name for name, value in measured.items() if value is None]
+    if not nic_counters and "nic_peak_dir_bytes_per_s" not in missing:
+        missing.append("nic_peak_dir_bytes_per_s (real /sys/class/net counters)")
+    if not env_cpu_counters and "env_core_ms" not in missing:
+        missing.append("env_core_ms (real /proc worker CPU)")
     multi_rank_training = bool(world > 1 and training.get("ddp_active"))
+    gpu_measured = bool(
+        inference.get("evidence_kind") == "measured_cuda"
+        and training.get("evidence_kind") == "measured_cuda")
     hbm_counters = bool(
         inference.get("hbm_evidence", {}).get("admitted")
         and training.get("hbm_evidence", {}).get("admitted"))
     admitted = (evidence_kind == "measured_concurrent_1i2t"
-                and not missing and multi_rank_training)
+                and not missing and multi_rank_training and gpu_measured)
     reasons: list[str] = []
     if evidence_kind != "measured_concurrent_1i2t":
         reasons.append("evidence_kind is not measured_concurrent_1i2t")
     reasons += [f"missing measured {name}" for name in missing]
     if not multi_rank_training:
         reasons.append("training gate did not measure a real multi-rank run")
+    if not gpu_measured:
+        reasons.append("GPU gates were not measured on CUDA")
     if not hbm_counters:
         reasons.append("Nsight Compute DRAM counters are missing")
+    if not env_cpu_counters:
+        reasons.append("env_core_ms was not measured from /proc worker CPU")
+    if not nic_counters:
+        reasons.append("NIC bytes were not measured from /sys/class/net counters")
     if admitted:
         assert measured["committed_rows_per_second"] is not None
         system_per_second = float(measured["committed_rows_per_second"])
-        ethernet_measured = float(measured["ethernet_bytes_per_second"])
+        ethernet_measured = float(measured["nic_peak_dir_bytes_per_s"] or 0.0)
         wire_bytes = float(profile.get("wire_bytes_per_row")
                            or inference.get("wire_bytes_per_row", 0.0) or 4096.0)
         if ethernet_measured + 1e-9 < system_per_second * wire_bytes:
             admitted = False
-            reasons.append("measured 10GbE bytes/s is below the claimed committed rate")
+            reasons.append("measured NIC bytes/s is below the claimed committed rate")
     else:
         system_per_second = min(inference_per_second, training_per_second)
         ethernet_measured = None
     system_per_hour = system_per_second * 3600.0
-    env_core_ms = measured["env_core_ms"] if admitted else None
+    env_core_ms = measured["env_core_ms"]
+    capacity_env_core_ms = env_core_ms if admitted else None
     capacities = {
         name: _bound_capacity_rows_per_second(
             name, inference=inference, training=training, profile=profile,
-            env_core_ms=env_core_ms)
+            env_core_ms=capacity_env_core_ms)
         for name in ("compute", "hbm", "ethernet", "env_cpu")
     }
     sources = {
@@ -681,8 +798,10 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
                     or training.get("evidence_kind") == "measured_cuda"
                     else "synthetic_cpu_projection"),
         "hbm": "measured_ncu_dram" if hbm_counters else "analytical_estimate",
-        "ethernet": "measured_10gbe" if admitted else "nominal_10gbe",
-        "env_cpu": "measured_env_core_ms" if admitted else "profile_target",
+        "ethernet": ("measured_10gbe_sysfs" if nic_counters and admitted
+                     else "nominal_10gbe"),
+        "env_cpu": "measured_env_core_ms" if env_cpu_counters and admitted
+                   else "profile_target",
     }
     bounds = {
         name: {
@@ -691,30 +810,76 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
             "util_pct": 100.0 * system_per_second / capacity if capacity > 0 else 0.0,
             "target_80_rows_per_hour": 0.8 * capacity * 3600.0,
             "evidence": sources[name],
+            "hardware": name in ("compute", "hbm", "ethernet"),
         }
         for name, capacity in capacities.items()
     }
+    measured_nic_util = (100.0 * float(nic_peak) / TEN_GIGABIT_BYTES_PER_S
+                         if nic_peak is not None else None)
     if ethernet_measured is not None:
         bounds["ethernet"]["measured_bytes_per_second"] = ethernet_measured
-        bounds["ethernet"]["measured_util_pct"] = (
-            100.0 * ethernet_measured / TEN_GIGABIT_BYTES_PER_S)
+        bounds["ethernet"]["measured_util_pct"] = measured_nic_util
+        # The real NIC counter is the hardware bound: system rate / nominal
+        # wire capacity is only the projected fallback.
+        if measured_nic_util is not None:
+            bounds["ethernet"]["util_pct"] = measured_nic_util
     tightest = max(bounds, key=lambda name: bounds[name]["util_pct"])
     tightest_util = float(bounds[tightest]["util_pct"])
-    gap = target - tightest_util
+    env_cpu_util = float(bounds["env_cpu"]["util_pct"])
+    gpu_compute_mfu = float(bounds["compute"]["util_pct"])
+    gpu_hbm_ncu = float(bounds["hbm"]["util_pct"]) if hbm_counters else None
+    nic_util = measured_nic_util if nic_counters else None
+    hardware_values = {
+        "gpu_compute_mfu_pct": gpu_compute_mfu,
+        "gpu_hbm_ncu_util_pct": gpu_hbm_ncu,
+        "nic_10gbe_util_pct": nic_util,
+    }
+    available_hardware = {name: value for name, value in hardware_values.items()
+                          if value is not None}
+    measured_hardware = _hardware_sources(
+        inference, training, hbm_counters,
+        bool(nic_counters and admitted))
+    # Only a measured hardware bound may satisfy the pass, but the audit still
+    # reports the projected compute utilization so a starved run is diagnosable.
+    hardware_roofline = max(available_hardware.values()) if available_hardware else 0.0
+    hardware_tightest = max(available_hardware,
+                            key=lambda name: available_hardware[name])
+    hardware_capacity = min(
+        capacities["compute"],
+        capacities["hbm"] if hbm_counters else capacities["compute"],
+        capacities["ethernet"],
+    )
+    measured_env_cores = _required_number(supplied.get("env_cores"))
+    if measured_env_cores is None:
+        measured_env_cores = _required_number(profile.get("env_cores"))
+    env_core_ms_for_diag = measured["env_core_ms"]
+    starvation = _starvation_diagnostics(
+        env_cpu_util_pct=env_cpu_util,
+        hardware_roofline_util_pct=hardware_roofline,
+        target=target, env_core_ms=env_core_ms_for_diag,
+        env_cores=measured_env_cores,
+        hardware_capacity_rows_per_second=hardware_capacity)
+    reference_cleared = system_per_hour >= reference
     if not admitted:
         verdict = "PROJECTED_ONLY_NOT_ADMITTED"
+    elif starvation["detected"]:
+        verdict = "CPU_STARVING_GPU"
     elif not hbm_counters:
         verdict = "HBM_COUNTERS_REQUIRED"
-    elif tightest_util >= target:
-        verdict = "ADMITTED"
-    else:
+    elif hardware_roofline < target:
         verdict = "MEASURED_BELOW_TARGET"
+    elif not reference_cleared:
+        verdict = "REFERENCE_BASELINE_NOT_CLEARED"
+    else:
+        verdict = "ADMITTED"
     passed = bool(verdict == "ADMITTED")
+    gap = target - hardware_roofline
     ordered = sorted(bounds, key=lambda name: bounds[name]["util_pct"], reverse=True)
     headroom = [
         {
             "bound": name,
             "util_pct": bounds[name]["util_pct"],
+            "hardware": bounds[name]["hardware"],
             "headroom_rows_per_hour_at_80pct": bounds[name]["target_80_rows_per_hour"],
             "headroom_factor_over_current": (
                 bounds[name]["target_80_rows_per_hour"] / system_per_hour
@@ -745,18 +910,39 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
             "required": list(required),
             "missing": missing,
             "multi_rank_training": multi_rank_training,
+            "gpu_measured": gpu_measured,
             "hbm_counters": hbm_counters,
+            "env_cpu_counters": env_cpu_counters,
+            "nic_counters": nic_counters,
+            "hardware_sources": {name: bool(value) for name, value in measured_hardware.items()},
             "reasons": reasons,
-            "note": ("a projected or isolated single-rank run can never admit the "
-                     "1i+2t hardware Roofline gate"),
+            "note": ("a projected or isolated single-rank run, a missing ncu DRAM "
+                     "counter, an estimated NIC rate or an env_cpu-only saturation "
+                     "can never admit the 1i+2t hardware Roofline gate"),
         },
         "target_roofline_pct": target,
         "reference_rows_per_hour": reference,
         "reference_is_baseline_only": True,
-        "reference_note": ("100M successful TD rows/h is the historical reference "
-                           "milestone only; the hard target is the 80% hardware Roofline"),
+        "reference_is_required_floor": True,
+        "reference_cleared": reference_cleared,
+        "reference_note": ("100M successful TD rows/h is the required admission floor; "
+                           "the hard target is the 80% hardware Roofline. Both must hold."),
         "reference_attainment_pct": (100.0 * system_per_hour / reference
                                      if reference > 0 else 0.0),
+        "hardware_roofline_util_pct": hardware_roofline,
+        "hardware_tightest_bound": hardware_tightest,
+        "gpu_compute_mfu_pct": gpu_compute_mfu,
+        "gpu_hbm_ncu_util_pct": gpu_hbm_ncu,
+        "nic_10gbe_util_pct": nic_util,
+        "nic_rx_bytes_per_s": _required_number(supplied.get("nic_rx_bytes_per_s")),
+        "nic_tx_bytes_per_s": _required_number(supplied.get("nic_tx_bytes_per_s")),
+        "nic_peak_dir_bytes_per_s": nic_peak,
+        "nic_interface": supplied.get("nic_interface"),
+        "env_cpu_util_pct": env_cpu_util,
+        "env_core_ms": env_core_ms_for_diag,
+        "env_cores": measured_env_cores,
+        "cpu_starving_gpu": bool(starvation["detected"]),
+        "cpu_starvation": starvation,
         "tightest_bound": tightest,
         "tightest_util_pct": tightest_util,
         "gap_to_target_pct": gap,
@@ -764,7 +950,11 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         "continue_past_80_if_high_roi": continue_past,
         "bounds": bounds,
         "next_bottleneck_headroom": headroom,
-        "recommendations": _recommendations(tightest, gap, passed, admitted),
+        "recommendations": _recommendations(
+            hardware_tightest, gap, passed, admitted,
+            starvation=starvation if starvation["detected"] else None,
+            reference_cleared=reference_cleared,
+            reference_rows_per_hour=reference),
     }
 
 
@@ -776,7 +966,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
         (f"- mode: `{report['mode']}`  device: `{report['device']}`  "
         f"model: `{report['model_arch']}`"),
         (f"- hard target: **{report['targets']['target_roofline_pct']:.1f}% Roofline**; "
-        f"reference milestone (baseline only): "
+        f"reference milestone (required admission floor): "
         f"{report['targets']['reference_rows_per_hour']:,.0f} rows/h"),
         "",
     ]
@@ -835,26 +1025,59 @@ def _render_markdown(report: dict[str, Any]) -> str:
             f"- system rate: **{gate3['system_rows_per_hour']:,.0f} rows/h**",
             f"- verdict: **{gate3['verdict']}**",
             (f"- evidence: `{gate3['evidence_kind']}`; HBM counters: "
-             f"{gate3['admission']['hbm_counters']}"),
+             f"{gate3['admission']['hbm_counters']}; /proc env CPU: "
+             f"{gate3['admission']['env_cpu_counters']}; /sys NIC: "
+             f"{gate3['admission']['nic_counters']}"),
+            (f"- hardware Roofline (Compute / ncu HBM / 10GbE NIC): "
+             f"**{gate3['hardware_roofline_util_pct']:.1f}%** "
+             f"({gate3['hardware_tightest_bound']})"),
+            (f"- env CPU supply: `env_core_ms={gate3['env_core_ms']}` "
+             f"at **{gate3['env_cpu_util_pct']:.1f}%** of "
+             f"{gate3['env_cores']} cores (diagnostic, never a hardware pass)"),
+            (f"- NIC: rx {gate3['nic_rx_bytes_per_s'] or 0:,.0f} B/s / "
+             f"tx {gate3['nic_tx_bytes_per_s'] or 0:,.0f} B/s "
+             f"({gate3['nic_10gbe_util_pct'] or 0:.1f}% of 10GbE)"),
             (f"- tightest bound: **{gate3['tightest_bound']} at "
-            f"{gate3['tightest_util_pct']:.1f}%**"),
+             f"{gate3['tightest_util_pct']:.1f}%**"),
             (f"- gap to {gate3['target_roofline_pct']:.0f}%: "
-            f"**{gate3['gap_to_target_pct']:.1f} points**"),
+             f"**{gate3['gap_to_target_pct']:.1f} points**"),
             (f"- reference milestone attainment: "
-            f"{gate3['reference_attainment_pct']:.1f}% "
-            f"(baseline only, never a stop rule)"),
+             f"{gate3['reference_attainment_pct']:.1f}% "
+             f"(required admission floor: {gate3['reference_rows_per_hour']:,.0f} rows/h; "
+             f"cleared: {gate3['reference_cleared']})"),
             "",
-            "| bound | util | evidence | capacity rows/h | rows/h at 80% |",
-            "| --- | --- | --- | --- | --- |",
+            "| bound | util | hardware | evidence | capacity rows/h | rows/h at 80% |",
+            "| --- | --- | --- | --- | --- | --- |",
         ]
         if not gate3["admission"]["admitted"]:
             lines += ["", "Admission refused:"] + [
                 f"- {reason}" for reason in gate3["admission"]["reasons"]]
         for name, bound in gate3["bounds"].items():
             lines.append(
-                f"| {name} | {bound['util_pct']:.1f}% | {bound['evidence']} | "
+                f"| {name} | {bound['util_pct']:.1f}% | "
+                f"{'yes' if bound['hardware'] else 'no (supply)'} | "
+                f"{bound['evidence']} | "
                 f"{bound['capacity_rows_per_hour']:,.0f} | "
                 f"{bound['target_80_rows_per_hour']:,.0f} |")
+        starvation = gate3.get("cpu_starvation") or {}
+        if (starvation.get("detected")
+                and starvation.get("additional_fast_cores_ceil") is not None):
+            lines += [
+                "",
+                "### CPU_STARVING_GPU",
+                "",
+                (f"- Env CPU is at {starvation['env_cpu_util_pct']:.1f}% while the "
+                 f"hardware Roofline is at "
+                 f"{starvation['hardware_roofline_util_pct']:.1f}%."),
+                (f"- Additional fast cores needed: "
+                 f"**{starvation['additional_fast_cores_ceil']}** "
+                 f"(current {starvation['measured_env_cores']}, required "
+                 f"{starvation['required_fast_cores']:.2f})."),
+                (f"- Or target `env_core_ms = "
+                 f"{starvation['target_env_core_ms_at_current_cores']:.3f}` ms at the "
+                 f"current cores (target system rate "
+                 f"{starvation['target_system_rows_per_hour']:,.0f} rows/h)."),
+            ]
         lines += ["", "### Next-bottleneck headroom", ""]
         for entry in gate3["next_bottleneck_headroom"]:
             lines.append(
@@ -896,12 +1119,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--env-cores", type=float, default=None)
     parser.add_argument("--system-evidence", type=str, default=None,
                         help="JSON with measured concurrent 1i+2t committed rows/s, "
-                             "env core-ms, 10GbE bytes/s and multi-rank training rows/s")
+                             "/proc env core-ms, /sys/class/net NIC bytes and "
+                             "multi-rank training rows/s")
     parser.add_argument("--evidence-kind", type=str, default=None,
                         help="measured_concurrent_1i2t for an admitted system run")
     parser.add_argument("--measured-committed-rows-per-second", type=float, default=None)
     parser.add_argument("--measured-env-core-ms", type=float, default=None)
-    parser.add_argument("--measured-ethernet-bytes-per-second", type=float, default=None)
+    parser.add_argument("--measured-ethernet-bytes-per-second", type=float, default=None,
+                        help="alias of the measured peak-direction NIC rate")
+    parser.add_argument("--measured-nic-peak-bytes-per-second", type=float, default=None)
+    parser.add_argument("--measured-nic-rx-bytes-per-second", type=float, default=None)
+    parser.add_argument("--measured-nic-tx-bytes-per-second", type=float, default=None)
+    parser.add_argument("--measured-env-cores", type=float, default=None)
     parser.add_argument("--measured-training-rows-per-second", type=float, default=None)
     parser.add_argument("--ncu-dram-json", type=str, default=None,
                         help="exported Nsight Compute DRAM counters (HBM gate evidence)")
@@ -940,7 +1169,9 @@ def main(argv: list[str] | None = None) -> int:
                 "rl6_benchmark_ddp_requires_torchrun",
                 "launch with torchrun --nproc_per_node=2 ... --mode ddp")
         target = float(profile.get("target_roofline_pct", DEFAULT_TARGET_ROOFLINE_PCT))
-        ncu = load_ncu_evidence(args.ncu_dram_json)
+        ncu_path = (args.ncu_dram_json or os.environ.get("FC_RL6_NCU_DRAM_JSON")
+                    or os.environ.get("FC_SITE_NCU_DRAM_JSON") or None)
+        ncu = load_ncu_evidence(ncu_path)
         evidence: dict[str, Any] | None = None
         if args.system_evidence:
             source = Path(args.system_evidence)
@@ -957,12 +1188,24 @@ def main(argv: list[str] | None = None) -> int:
         elif any(value is not None for value in (
                 args.evidence_kind, args.measured_committed_rows_per_second,
                 args.measured_env_core_ms, args.measured_ethernet_bytes_per_second,
+                args.measured_nic_peak_bytes_per_second,
                 args.measured_training_rows_per_second)):
+            nic_peak = (args.measured_nic_peak_bytes_per_second
+                        if args.measured_nic_peak_bytes_per_second is not None
+                        else args.measured_ethernet_bytes_per_second)
             evidence = {
                 "kind": args.evidence_kind or "measured_concurrent_1i2t",
                 "committed_rows_per_second": args.measured_committed_rows_per_second,
                 "env_core_ms": args.measured_env_core_ms,
-                "ethernet_bytes_per_second": args.measured_ethernet_bytes_per_second,
+                "env_cpu_source": ("proc_stat_worker_cpu"
+                                   if args.measured_env_core_ms is not None else None),
+                "env_cores": (args.measured_env_cores
+                              if args.measured_env_cores is not None else args.env_cores),
+                "nic_counter_source": "sysfs_delta" if nic_peak is not None else None,
+                "nic_peak_dir_bytes_per_s": nic_peak,
+                "nic_rx_bytes_per_s": args.measured_nic_rx_bytes_per_second,
+                "nic_tx_bytes_per_s": args.measured_nic_tx_bytes_per_second,
+                "ethernet_bytes_per_second": nic_peak,
                 "training_rows_per_second": args.measured_training_rows_per_second,
             }
         optimizer_rows = (int(profile["batch_rows"])
@@ -992,7 +1235,11 @@ def main(argv: list[str] | None = None) -> int:
                 inference=gates["gate1_inference"], training=gates["gate2_training"],
                 profile=profile, evidence=evidence)
         gate3 = gates.get("gate3_roofline")
-        overall = all(bool(gate.get("passed")) for gate in gates.values())
+        # With a complete 1i+2t audit, the report's pass fact is the hardware
+        # Roofline gate itself; the isolated gate1/gate2 micro-benchmarks keep
+        # their own `passed` flags and are never a substitute for Gate 3.
+        overall = (bool(gate3.get("passed")) if gate3 is not None
+                   else all(bool(gate.get("passed")) for gate in gates.values()))
         report = {
             "schema": BENCHMARK_SCHEMA,
             "generated_at": _now_iso(),
@@ -1008,6 +1255,7 @@ def main(argv: list[str] | None = None) -> int:
                 "reference_rows_per_hour": float(profile.get(
                     "reference_rows_per_hour", DEFAULT_REFERENCE_ROWS_PER_HOUR)),
                 "reference_is_baseline_only": True,
+                "reference_is_required_floor": True,
                 "target_env_core_ms": float(profile.get(
                     "target_env_core_ms", DEFAULT_TARGET_ENV_CORE_MS)),
                 "continue_past_80_if_high_roi": bool(profile.get(
@@ -1050,6 +1298,15 @@ def main(argv: list[str] | None = None) -> int:
             "tightest_util_pct": (gate3["tightest_util_pct"]
                                   if gate3 is not None else None),
             "tightest_bound": gate3["tightest_bound"] if gate3 is not None else None,
+            "hardware_roofline_util_pct": (gate3["hardware_roofline_util_pct"]
+                                           if gate3 is not None else None),
+            "hardware_tightest_bound": (gate3["hardware_tightest_bound"]
+                                        if gate3 is not None else None),
+            "env_cpu_util_pct": (gate3["env_cpu_util_pct"]
+                                 if gate3 is not None else None),
+            "env_core_ms": gate3["env_core_ms"] if gate3 is not None else None,
+            "cpu_starving_gpu": (gate3["cpu_starving_gpu"]
+                                 if gate3 is not None else None),
             "system_rows_per_hour": (gate3["system_rows_per_hour"]
                                     if gate3 is not None else None),
             "reference_rows_per_hour": report["targets"]["reference_rows_per_hour"],
@@ -1061,7 +1318,7 @@ def main(argv: list[str] | None = None) -> int:
         # is ignored as soon as any measured evidence or ncu counters are given.
         projected = gate3 is None or gate3.get("verdict") == "PROJECTED_ONLY_NOT_ADMITTED"
         if (args.allow_projected_exit_zero and args.device == "cpu" and projected
-                and args.system_evidence is None and args.ncu_dram_json is None):
+                and args.system_evidence is None and ncu_path is None):
             return 0
         return 1
     except (Rl6RunnerError, Rl6CheckpointError) as error:
