@@ -920,6 +920,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "steps": _int(0),
     "ppo_steps": _int(0),
     "ppo_epochs": _int(1, 16),
+    "fresh_only": _bool,
     "grad_accum_steps": _int(1),
     "compile_model": _bool,
     "prefetch_workers": _int(0),

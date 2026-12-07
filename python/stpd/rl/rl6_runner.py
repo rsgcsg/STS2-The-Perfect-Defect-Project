@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -800,6 +801,15 @@ def _live_microbatch_groups(local: Sequence[int], offset: int, *,
     ]
 
 
+def _fresh_microbatch_groups(local: Sequence[int], offset: int, *,
+                             accumulation: int, common_microbatches: int) -> list[Sequence[int]]:
+    """Consume each rank's rows once while matching the other ranks' chunk counts."""
+    start = offset * accumulation
+    end = min(start + accumulation, common_microbatches)
+    return [local[i * len(local) // common_microbatches:
+                  (i + 1) * len(local) // common_microbatches] for i in range(start, end)]
+
+
 def _pin_training_batch(prepared: Rl6TrainingBatch) -> Rl6TrainingBatch:
     """Pin every CPU tensor of a training microbatch (CUDA builds only)."""
     if not torch.cuda.is_available():
@@ -1385,7 +1395,8 @@ class Rl6LiveShardSource:
                  model_config: Rl6ModelConfig | None = None,
                  bucket_spec: BucketSpec | None = None,
                  verify_pages: bool = True,
-                 require_committed: bool = True) -> None:
+                 require_committed: bool = True,
+                 min_new_rows: int = 1) -> None:
         self.root = Path(root)
         self.vocabulary = vocabulary
         self.advantage = advantage or Rl6AdvantageConfig()
@@ -1393,6 +1404,7 @@ class Rl6LiveShardSource:
         self.bucket_spec = bucket_spec or BucketSpec.common()
         self.verify_pages = bool(verify_pages)
         self.require_committed = bool(require_committed)
+        self.min_new_rows = min_new_rows
         self.dataset: Rl6ShardDataset | None = None
         self.consumed_page_ids: set[str] = set()
         self.poll_cycles = 0
@@ -1481,6 +1493,10 @@ class Rl6LiveShardSource:
         new_set = set(new_ids)
         new_indices = [index for index, row in enumerate(dataset.rows)
                        if dataset.page_ids[row.page_index] in new_set]
+        if len(new_indices) < self.min_new_rows:
+            dataset.close()
+            self._last_batch_paths = []
+            return self.dataset, []
         previous = self.dataset
         self.dataset = dataset
         self._consumed_paths.update(unconsumed)
@@ -2307,7 +2323,7 @@ class Rl6LiveTrainer:
                  publish_every: int | None = None, seed: int = 1,
                  source: Rl6LiveShardSource | None = None,
                  progress: Callable[[dict[str, Any]], None] | None = None,
-                 step_metrics_dir: str | None = None
+                 step_metrics_dir: str | None = None, fresh_only: bool = False
                  ) -> dict[str, Any]:
         """PPO over a live shard directory, rescanning it on every iteration.
 
@@ -2323,12 +2339,17 @@ class Rl6LiveTrainer:
         on every rank (a short final slice is wrapped, never dropped), which is
         what keeps a live, uneven shard stream from deadlocking.
         """
+        if fresh_only and (self.config.ppo_epochs != 1 or
+                           (self.world_size > 1 and self.train_config.microbatch_rows < 2)):
+            raise Rl6RunnerError("rl6_fresh_only_requires_single_epoch_and_balanced_microbatches")
         if source is None:
             source = Rl6LiveShardSource(
                 shard_root, vocabulary=vocabulary,
                 advantage=self.config.advantage,
                 model_config=self.model_config,
                 require_committed=True)
+        if fresh_only:
+            source.min_new_rows = max(source.min_new_rows, self.world_size)
         target = (target_rows if target_rows is not None
                   else self.train_config.dataset_rows)
         accumulation = max(1, self.config.grad_accum_steps)
@@ -2422,7 +2443,7 @@ class Rl6LiveTrainer:
                 # Rank-independent order + optional B2 natural-problem replay
                 # weighting (when any ingested row is marked as a problem slice).
                 has_problem_rows = (
-                    not math.isclose(self.config.problem_replay_weight, 1.0)
+                    not fresh_only and not math.isclose(self.config.problem_replay_weight, 1.0)
                     and any(dataset.rows[idx].problem or dataset.rows[idx].natural_problem
                             for idx in new_indices)
                 )
@@ -2444,16 +2465,20 @@ class Rl6LiveTrainer:
                         shuffled = [new_indices[index] for index in torch.randperm(
                             len(new_indices), generator=generator).tolist()]
                     local = shuffled[self.rank::self.world_size] or shuffled
-                    # Identical on every rank: ceil(global_new_rows / world / step).
-                    round_steps = min(
-                        max_steps - step,
-                        max(1, math.ceil(len(new_indices)
-                                         / (self.world_size * rows_per_step))))
-                    pending_jobs: list[Rl6PrefetchJob] = (
-                        prefetcher.submit_many(_live_microbatch_groups(
-                            local, 0, accumulation=accumulation,
-                            microbatch=microbatch))
-                        if prefetcher is not None else [])
+                    if fresh_only:
+                        common_microbatches = math.ceil(
+                            len(new_indices) / (self.world_size * microbatch))
+                        rounds = math.ceil(common_microbatches / accumulation)
+                        groups_at = functools.partial(
+                            _fresh_microbatch_groups, local, accumulation=accumulation,
+                            common_microbatches=common_microbatches)
+                    else:
+                        rounds = math.ceil(len(new_indices) / (self.world_size * rows_per_step))
+                        groups_at = functools.partial(_live_microbatch_groups, local,
+                                                      accumulation=accumulation,
+                                                      microbatch=microbatch)
+                    round_steps = min(max_steps - step, rounds)
+                    pending_jobs = prefetcher.submit_many(groups_at(0)) if prefetcher else []
                     kl_stopped = False
                     for local_step in range(round_steps):
                         if pending_jobs:
@@ -2463,16 +2488,10 @@ class Rl6LiveTrainer:
                         else:
                             batches = [dataset.batch(group,
                                                      pin_memory=self.config.pin_memory)
-                                       for group in _live_microbatch_groups(
-                                           local, local_step,
-                                           accumulation=accumulation,
-                                           microbatch=microbatch)]
+                                       for group in groups_at(local_step)]
                         # Decode the next step while this one trains.
                         if prefetcher is not None and local_step + 1 < round_steps:
-                            pending_jobs = prefetcher.submit_many(
-                                _live_microbatch_groups(
-                                    local, local_step + 1,
-                                    accumulation=accumulation, microbatch=microbatch))
+                            pending_jobs = prefetcher.submit_many(groups_at(local_step + 1))
                         telemetry = self.step_ppo(
                             batches,
                             publish=(self.rank == 0 and self.publisher is not None
@@ -2484,8 +2503,9 @@ class Rl6LiveTrainer:
                                 3.0 * float(estimate_flops_per_row(
                                     self.model_config, item.batch.scene_len, item.batch.action_len))
                                 * item.rows for item in batches)
-                            wrapped = max(0, (local_step + 1) * rows_per_step
-                                          - max(len(local), local_step * rows_per_step))
+                            wrapped = 0 if fresh_only else max(
+                                0, (local_step + 1) * rows_per_step
+                                - max(len(local), local_step * rows_per_step))
                             metrics.write(json.dumps({
                                 "t": time.time(), "step": step + 1, "epoch": epoch + 1,
                                 "rows": telemetry["rows"], "wrapped_rows": wrapped,
@@ -3293,7 +3313,7 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
             shard_root=args.shard_root, vocabulary=vocabulary,
             target_rows=args.rows, steps=args.steps or None,
             wall_seconds=args.wall_seconds or None, seed=args.seed,
-            step_metrics_dir=args.step_metrics_dir)
+            step_metrics_dir=args.step_metrics_dir, fresh_only=args.fresh_only)
     assert dataset is not None
     return trainer.run(dataset=dataset, rows=args.rows, steps=args.steps or None,
                        wall_seconds=args.wall_seconds or None, seed=args.seed)
@@ -3399,6 +3419,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--output", type=str, default=None)
     parser.add_argument("--step-metrics-dir", type=str, default=None)
+    parser.add_argument("--fresh-only", action="store_true",
+                        help="consume each new row once without B2 resampling or batch padding")
     parser.add_argument("--benchmark-rows", type=int, default=32)
     return parser
 

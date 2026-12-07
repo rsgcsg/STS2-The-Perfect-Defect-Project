@@ -90,7 +90,7 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "output": "--output", "steps": "--steps",
                  "wall_seconds": "--wall-seconds", "seed": "--seed",
                  "live": "--live", "grad_accum_steps": "--grad-accum-steps",
-                 "ppo_epochs": "--ppo-epochs",
+                 "ppo_epochs": "--ppo-epochs", "fresh_only": "--fresh-only",
                  "compile_model": "--compile",
                  "prefetch_workers": "--prefetch-workers",
                  "pin_memory": "--pin-memory",
@@ -264,6 +264,8 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
     command: list[str] = []
     if mode == "ppo":
         command.append(LEARNER_FLAGS["live"])
+        if bool(rl6.get("fresh_only", False)):
+            command.append(LEARNER_FLAGS["fresh_only"])
     grad_accum = int(rl6.get("grad_accum_steps", 1))
     if grad_accum > 1:
         command += [LEARNER_FLAGS["grad_accum_steps"], str(grad_accum)]
