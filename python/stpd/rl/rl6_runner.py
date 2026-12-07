@@ -265,6 +265,7 @@ class Rl6RolloutRow:
     # Optional explicit successor value for a truncated segment tail.  When it is
     # absent the tail value is the expected reward of ``boundary_probs``.
     bootstrap_value: float | None = None
+    bootstrap_snapshot_pair: tuple[int, int] | None = None
 
     def validate(self) -> None:
         if not isinstance(self.trajectory_id, str) or not self.trajectory_id:
@@ -281,6 +282,11 @@ class Rl6RolloutRow:
         if self.bootstrap_value is not None and not math.isfinite(
                 float(self.bootstrap_value)):
             raise Rl6RunnerError("rl6_invalid_rollout_field", "bootstrap_value")
+        if self.bootstrap_snapshot_pair is not None:
+            current, successor = self.bootstrap_snapshot_pair
+            if (self.terminal or self.boundary_probs is None or self.bootstrap_value is None
+                    or current <= 0 or successor <= 0 or successor == current):
+                raise Rl6RunnerError("rl6_invalid_bootstrap_snapshot_witness")
         if self.hp_target < 0:
             raise Rl6RunnerError("rl6_invalid_rollout_field", "hp_target")
         if type(self.terminal) is not bool or type(self.combat) is not bool \
@@ -320,6 +326,15 @@ class Rl6RolloutRow:
         boundary_probs = pick("boundary_probs", "boundary")
         natural_problem = pick("natural_problem", "problem_slice")
         bootstrap_value = pick("bootstrap_value", "successor_value")
+        witness = pick("bootstrap_successor_snapshot_id")
+        snapshots = None
+        if witness is not None:
+            successor = _integer(witness, "bootstrap_successor_snapshot_id", low=1)
+            ack_snapshot = _integer(pick("next_snapshot_id"), "next_snapshot_id", low=1)
+            current = _integer(pick("snapshot_id"), "snapshot_id", low=1)
+            if ack_snapshot != successor:
+                raise Rl6RunnerError("rl6_invalid_bootstrap_snapshot_witness")
+            snapshots = (current, successor)
         row = cls(
             trajectory_id=cast(str, pick("trajectory_id", "episode_id", "trajectory")),
             step=_integer(pick("step", "step_index", "index"), "step", low=0),
@@ -346,6 +361,7 @@ class Rl6RolloutRow:
                                low=0, high=10),
             bootstrap_value=(None if bootstrap_value is None
                              else _finite(bootstrap_value, "bootstrap_value")),
+            bootstrap_snapshot_pair=snapshots,
         )
         row.validate()
         return row
@@ -448,7 +464,7 @@ class Rl6RolloutSidecar:
 
     def to_json(self) -> dict[str, Any]:
         def encode_row(row: Rl6RolloutRow) -> dict[str, Any]:
-            return {
+            record = {
                 "trajectory_id": row.trajectory_id,
                 "step": row.step,
                 "action": row.action,
@@ -470,6 +486,11 @@ class Rl6RolloutSidecar:
                 "ascension": row.ascension,
                 "bootstrap_value": row.bootstrap_value,
             }
+            if row.bootstrap_snapshot_pair is not None:
+                current, successor = row.bootstrap_snapshot_pair
+                record.update(snapshot_id=current, next_snapshot_id=successor,
+                              bootstrap_successor_snapshot_id=successor)
+            return record
 
         return {
             "schema": RL6_SIDECAR_SCHEMA,
@@ -1045,8 +1066,11 @@ class Rl6ShardDataset:
                 if last_row.boundary_probs is None:
                     raise Rl6RunnerError(
                         "rl6_nonterminal_trajectory_requires_boundary", trajectory)
-                if self.require_committed and self._same_distribution(
-                        last_row.boundary_probs, last_row.outcome_probs):
+                # Distinct acknowledged snapshots can have identical BF16
+                # predictions. Legacy rows still need the original guard.
+                if (self.require_committed and last_row.bootstrap_snapshot_pair is None
+                        and self._same_distribution(last_row.boundary_probs,
+                                                    last_row.outcome_probs)):
                     if len(entries) == 1 and last_row.reward == 0.0:
                         raise Rl6RunnerError(
                             "rl6_uncommitted_synthetic_row",

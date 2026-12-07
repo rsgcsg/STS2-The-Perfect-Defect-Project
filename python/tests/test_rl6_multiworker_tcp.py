@@ -261,6 +261,7 @@ def test_eight_tcp_workers_keep_episode_scopes_and_true_successors(
             successor = grouped[last["trajectory_id"]][last["step_index"] + 1]
             assert last["boundary_probs"] == successor["outcome_probs"]
             assert last["bootstrap_value"] == successor["value"]
+            assert last["bootstrap_successor_snapshot_id"] == successor["snapshot_id"]
             assert last["next_snapshot_id"] == successor["snapshot_id"]
 
         # The real acceptance gate: every assembled trajectory is contiguous

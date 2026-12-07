@@ -1229,8 +1229,12 @@ class Rl6InferenceRuntime:
         annotated = dict(last)
         annotated["boundary_probs"] = [float(item) for item in probabilities]
         annotated["bootstrap_value"] = float(value)
-        annotated["next_snapshot_id"] = int(
-            anchor.get("snapshot_id", annotated.get("next_snapshot_id", 0)))
+        anchor_snapshot = int(anchor.get("snapshot_id", 0))
+        if (anchor_snapshot > 0
+                and anchor_snapshot == annotated.get("next_snapshot_id")
+                and anchor_snapshot != annotated.get("snapshot_id")
+                and int(anchor["step_index"]) == int(last["step_index"]) + 1):
+            annotated["bootstrap_successor_snapshot_id"] = anchor_snapshot
         chunk[-1] = (frame, annotated)
 
     def _emit_all_locked(self, rows: list[tuple[bytes, dict[str, Any]]]) -> None:
