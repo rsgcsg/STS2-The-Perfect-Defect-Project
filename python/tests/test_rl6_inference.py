@@ -1,0 +1,237 @@
+"""Focused live-inference regressions for multi-worker trajectory isolation.
+
+The broad DHR1 runtime suite lives in ``test_rl6_live_inference.py``; this file
+pins the Sprint A contract changes: connection-scoped trajectory ids, fail-closed
+cross-connection receipts, the raw-frame bridge fast path with per-row error
+attribution, and the new throughput defaults.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+from stpd.p1 import rl6_inference
+from stpd.p1.rl6_inference import Rl6InferenceError, Rl6InferenceRuntime
+from stpd.p1.rl6_model import Rl6MFast, Rl6ModelConfig
+from stpd.p1.v3.encode import encode_observation
+from stpd.p1.v3.transport import CommitAckPayload, DirectReceiptStatus
+from stpd.p1.v3.vocab import Vocabulary
+from stpd.rl.rl6_runner import Rl6ShardDataset
+from test_p1_v3_contract import (
+    combat_observation,
+    event_observation,
+    map_observation,
+    select_observation,
+    shop_observation,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+VOCAB_FILE = ROOT / "components" / "direct-host" / "fixtures" / "p1v3_vocab_v1.json"
+
+
+@pytest.fixture(scope="module")
+def vocabulary() -> Vocabulary:
+    return Vocabulary.loads(VOCAB_FILE.read_bytes())
+
+
+@pytest.fixture(scope="module")
+def frame(vocabulary: Vocabulary) -> bytes:
+    return encode_observation(combat_observation(), vocabulary=vocabulary).wire
+
+
+def _runtime(vocabulary: Vocabulary, **options: object) -> Rl6InferenceRuntime:
+    values: dict[str, object] = {
+        "device": "cpu",
+        "vocabulary": vocabulary,
+        "require_commit_ack": True,
+        "max_batch_rows": 4,
+        "max_wait_ms": 1.0,
+    }
+    values.update(options)
+    return Rl6InferenceRuntime("MFast-192", **values)  # type: ignore[arg-type]
+
+
+def _commit(decision: object, **overrides: object) -> CommitAckPayload:
+    values: dict[str, object] = {
+        "receipt_id": decision.receipt_id,  # type: ignore[attr-defined]
+        "commit_status": DirectReceiptStatus.Delivered,
+        "terminal": True,
+        "outcome_class": 0,
+        "ascension": 0,
+        "combat": False,
+        "reward": 1.0,
+        "hp_target": 1.0,
+        "episode_id": 1,
+        "step_index": 0,
+    }
+    values.update(overrides)
+    return CommitAckPayload(**values)  # type: ignore[arg-type]
+
+
+def test_connection_scoped_trajectory_ids_keep_unit_test_fallbacks(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    runtime = _runtime(vocabulary)
+    try:
+        first = runtime.process(frame, snapshot_id=1, control_token=42,
+                                connection_id=1)
+        second = runtime.process(frame, snapshot_id=2, control_token=42,
+                                 connection_id=2)
+        outcome = runtime.acknowledge_commit(
+            _commit(first, terminal=False, episode_id=1, step_index=0),
+            connection_id=1, control_token=42)
+        assert outcome["episode_id"] == "c00000001-ep0000000000000001"
+        outcome = runtime.acknowledge_commit(
+            _commit(second, terminal=False, episode_id=1, step_index=0),
+            connection_id=2, control_token=42)
+        assert outcome["episode_id"] == "c00000002-ep0000000000000001"
+
+        # Direct unit-test callers with both ids zero keep the old spelling.
+        direct = runtime.process(frame, snapshot_id=3, control_token=0)
+        outcome = runtime.acknowledge_commit(
+            _commit(direct, episode_id=0xABC, step_index=0))
+        assert outcome["episode_id"] == "episode-0000000000000abc"
+
+        # No connection, but a real control lease: token-scoped.
+        leased = runtime.process(frame, snapshot_id=4, control_token=42)
+        outcome = runtime.acknowledge_commit(
+            _commit(leased, episode_id=0xABC, step_index=0), control_token=42)
+        assert outcome["episode_id"] == "t000000000000002a-ep0000000000000abc"
+    finally:
+        runtime.close()
+
+
+def test_cross_connection_ack_is_refused_without_consuming_the_row(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    runtime = _runtime(vocabulary)
+    try:
+        decision = runtime.process(frame, snapshot_id=1, control_token=5,
+                                   connection_id=1)
+        with pytest.raises(Rl6InferenceError,
+                           match="commit_ack_connection_mismatch"):
+            runtime.acknowledge_commit(_commit(decision), connection_id=2)
+        assert runtime.stats()["commits_failed"] == 1
+        # The legitimate owner can still finalize the same receipt.
+        result = runtime.acknowledge_commit(_commit(decision), connection_id=1)
+        assert result["committed"] is True
+        assert runtime.stats()["commits_acked"] == 1
+    finally:
+        runtime.close()
+
+
+def test_raw_batch_fast_path_refuses_only_the_bad_row(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    runtime = _runtime(vocabulary, require_commit_ack=False,
+                       max_batch_rows=8, max_wait_ms=50.0)
+    try:
+        corrupted = bytearray(frame)
+        corrupted[-1] ^= 0xFF  # keep the header valid; break the row digest
+        bad = runtime.submit(bytes(corrupted), snapshot_id=1, control_token=1,
+                             episode_id="bad", step_index=0)
+        good = runtime.submit(frame, snapshot_id=2, control_token=2,
+                              episode_id="good", step_index=0)
+        with pytest.raises(Rl6InferenceError) as refused:
+            bad.result(timeout=30.0)
+        assert refused.value.code not in ("batch_failed", "bridge_failed", "")
+        decision = good.result(timeout=30.0)
+        assert decision.action_index >= 0
+        stats = runtime.stats()
+        assert stats["rows_forwarded"] == 1
+        assert stats["rows_refused"] >= 1
+    finally:
+        runtime.close()
+
+
+def test_sprint_a_defaults_are_high_throughput_and_overrideable(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    assert rl6_inference.DEFAULT_EPISODE_CHUNK_STEPS == 64
+    assert rl6_inference.DEFAULT_MAX_EPISODE_BUFFERS == 8192
+    runtime = _runtime(vocabulary, shard_dir=tmp_path / "shards", start=False,
+                       episode_chunk_steps=7, shard_fsync=True)
+    try:
+        assert runtime.episode_chunk_steps == 7
+        assert runtime.shard_fsync is True
+        assert rl6_inference.DEFAULT_EPISODE_CHUNK_STEPS == 64
+    finally:
+        runtime.close()
+    with pytest.raises(ValueError, match="shard_fsync"):
+        _runtime(vocabulary, start=False, shard_fsync=1)
+
+
+def _varied_state_dict() -> dict[str, torch.Tensor]:
+    model = Rl6MFast(Rl6ModelConfig.mfast_192())
+    state = {name: value.detach().cpu().clone()
+             for name, value in model.state_dict().items()}
+    generator = torch.Generator().manual_seed(11)
+    weight = state["outcome_hp.outcome.mlp.4.weight"]
+    bias = state["outcome_hp.outcome.mlp.4.bias"]
+    weight.copy_(torch.randn(weight.shape, generator=generator) * 0.1)
+    bias.copy_(torch.randn(bias.shape, generator=generator) * 0.1)
+    return state
+
+
+def test_policy_change_continues_under_a_readable_segment(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    observations = (combat_observation(), shop_observation(),
+                    event_observation(), select_observation(), map_observation())
+    rows = [encode_observation(value, vocabulary=vocabulary).wire
+            for value in observations]
+    runtime = _runtime(
+        vocabulary, shard_dir=tmp_path / "shards", start=True,
+        episode_chunk_steps=8, max_batch_rows=8,
+        state_dict=_varied_state_dict())
+    try:
+        for step in range(10):
+            if step == 5:
+                runtime.policy_version = 1  # close segment at the version change
+            frame = rows[step % len(rows)]
+            decision = runtime.process(frame, snapshot_id=step + 1,
+                                       control_token=0, connection_id=1,
+                                       episode_id="worker", step_index=step)
+            ack = CommitAckPayload(
+                receipt_id=decision.receipt_id,
+                commit_status=DirectReceiptStatus.Delivered,
+                terminal=step == 9, outcome_class=0, ascension=0,
+                combat=False, reward=1.0 if step == 9 else 0.0,
+                hp_target=1.0, episode_id=1, step_index=step)
+            runtime.acknowledge_commit(
+                ack, next_snapshot_id=step + 2, control_token=0,
+                connection_id=1)
+        stats = runtime.flush()
+        assert stats["unanchored_tail_rows_dropped"] == 1
+        assert stats["rows"] == 10
+        dataset = Rl6ShardDataset.from_directory(
+            tmp_path / "shards", vocabulary=vocabulary, require_committed=True)
+        try:
+            # Step 4 is the unanchored old-policy tail; 0-3 and 5-9 are two
+            # readable contiguous segments (never one non-contiguous episode).
+            assert [row.step for row in dataset.rows] == [0, 1, 2, 3, 5, 6, 7, 8, 9]
+            assert len({row.trajectory_id for row in dataset.rows}) == 2
+        finally:
+            dataset.close()
+    finally:
+        runtime.close()
+
+
+def test_dense_batch_fast_path_preserves_scene_family_combat_flag(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    runtime = _runtime(vocabulary, require_commit_ack=False,
+                       shard_dir=tmp_path / "shards")
+    try:
+        combat = encode_observation(combat_observation(),
+                                    vocabulary=vocabulary).wire
+        noncombat = encode_observation(map_observation(),
+                                       vocabulary=vocabulary).wire
+        first = runtime.process(combat, snapshot_id=1, control_token=1,
+                                episode_id="combat", step_index=0)
+        second = runtime.process(noncombat, snapshot_id=2, control_token=2,
+                                 episode_id="map", step_index=0)
+        assert first.sidecar_path is not None
+        assert second.sidecar_path is not None
+        assert json.loads(Path(first.sidecar_path).read_text())[
+            "rows"][0]["combat"] is True
+        assert json.loads(Path(second.sidecar_path).read_text())[
+            "rows"][0]["combat"] is False
+    finally:
+        runtime.close()

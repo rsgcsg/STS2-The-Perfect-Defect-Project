@@ -25,9 +25,12 @@ Offline scoring (``require_commit_ack=False``) keeps the original one-shot
 path and waits for the page, which is what standalone scoring tests use.
 
 ``DHR1`` carries only ``snapshot_id`` and ``control_token``; it has no game id.
-The default sidecar ``episode_id`` therefore labels the control lease
-(``control-<token>``) and ``step_index`` is the per-lease request ordinal.  A
-CommitAck may replace both with the native episode id / step index.
+The server adds a connection-local identity to every request, so the default
+sidecar ``episode_id`` labels the connection and control lease
+(``c<conn>-control-<token>``) and ``step_index`` is the per-lease request
+ordinal.  A CommitAck may replace both with the native episode id / step index;
+the connection prefix still keeps each worker's native ``episode_id=1``
+distinct.
 
 Fail-closed rules:
 
@@ -64,6 +67,7 @@ from torch.nn import functional as F
 
 from stpd.p1.v3 import schema, wire
 from stpd.p1.v3.batch import (
+    GLOBAL_SCENE_FAMILY_INDEX,
     BridgeError,
     ColumnarWirePage,
     wire_rows_to_gpu_batch,
@@ -81,7 +85,7 @@ from stpd.p1.v3.transport import (
     read_commit_ack,
 )
 from stpd.p1.v3.vocab import Vocabulary
-from stpd.rl.rl6_heads import outcome_reward_table
+from stpd.rl.rl6_heads import NUM_PRESENT, outcome_reward_table
 
 from .rl6_forward import BucketSpec, CudaGraphBucketRunner, precision_scope
 from .rl6_model import Rl6GpuBatch, Rl6MFast, Rl6ModelConfig
@@ -104,9 +108,9 @@ DEFAULT_REQUEST_TIMEOUT_S = 60.0
 DEFAULT_COMMIT_TTL_S = 120.0
 DEFAULT_MAX_PENDING_COMMITS = 65536
 DEFAULT_MAX_PENDING_BYTES = 256 * 1024 * 1024
-DEFAULT_EPISODE_CHUNK_STEPS = 16
+DEFAULT_EPISODE_CHUNK_STEPS = 64
 DEFAULT_WRITER_QUEUE_PAGES = 512
-DEFAULT_MAX_EPISODE_BUFFERS = 4096
+DEFAULT_MAX_EPISODE_BUFFERS = 8192
 _PROBE_ROWS = 4
 _ERROR_DETAIL_CHARS = 4096
 # One packed host row: outcome logits | outcome probs | hp | value | action |
@@ -171,6 +175,7 @@ class _PendingRow:
     outcome_class: int | None
     future: Future[Rl6Decision]
     draft: dict[str, Any] | None = None
+    connection_id: int = 0
 
 
 @dataclass
@@ -184,6 +189,7 @@ class _PendingCommit:
     snapshot_id: int
     control_token: int
     created: float
+    connection_id: int = 0
 
 
 @dataclass
@@ -192,6 +198,7 @@ class _EpisodeBuffer:
 
     version: int | None = None
     next_step: int | None = None
+    base_episode_id: str | None = None
     ordered: list[tuple[bytes, dict[str, Any]]] = field(default_factory=list)
     waiting: dict[int, tuple[bytes, dict[str, Any]]] = field(default_factory=dict)
 
@@ -254,8 +261,14 @@ def _move_model(model: Rl6MFast, device: torch.device) -> Rl6MFast:
     return model.eval().requires_grad_(False)
 
 
-def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
-    """Write JSON through a same-directory temp file and ``os.replace``."""
+def _atomic_json(path: Path, value: Mapping[str, Any], *,
+                 fsync: bool = True) -> None:
+    """Write JSON through a same-directory temp file and ``os.replace``.
+
+    ``fsync=False`` keeps the atomic visibility contract (a reader never sees a
+    partial file) while dropping the per-page durability barrier on cluster
+    shared storage; the caller opts in through ``Rl6InferenceRuntime(shard_fsync)``.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=path.parent)
     try:
@@ -263,7 +276,8 @@ def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
             handle.write(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                     allow_nan=False).encode("utf-8"))
             handle.flush()
-            os.fsync(handle.fileno())
+            if fsync:
+                os.fsync(handle.fileno())
         os.replace(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
@@ -291,6 +305,7 @@ class Rl6InferenceRuntime:
                  max_pending_commits: int = DEFAULT_MAX_PENDING_COMMITS,
                  max_pending_bytes: int = DEFAULT_MAX_PENDING_BYTES,
                  episode_chunk_steps: int = DEFAULT_EPISODE_CHUNK_STEPS,
+                 shard_fsync: bool = False,
                  writer_queue_pages: int = DEFAULT_WRITER_QUEUE_PAGES,
                  max_episode_buffers: int = DEFAULT_MAX_EPISODE_BUFFERS,
                  shard_dir: str | os.PathLike[str] | None = None,
@@ -308,6 +323,8 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_require_commit_ack_must_be_boolean")
         if type(use_bf16) is not bool:
             raise ValueError("rl6_use_bf16_must_be_boolean")
+        if type(shard_fsync) is not bool:
+            raise ValueError("rl6_shard_fsync_must_be_boolean")
         for name, value in (("max_pending_commits", max_pending_commits),
                             ("max_pending_bytes", max_pending_bytes),
                             ("episode_chunk_steps", episode_chunk_steps),
@@ -364,6 +381,7 @@ class Rl6InferenceRuntime:
         self.max_pending_commits = max_pending_commits
         self.max_pending_bytes = max_pending_bytes
         self.episode_chunk_steps = episode_chunk_steps
+        self.shard_fsync = shard_fsync
         self.writer_queue_pages = writer_queue_pages
         self.max_episode_buffers = max_episode_buffers
 
@@ -412,6 +430,12 @@ class Rl6InferenceRuntime:
         self._pending_commits: OrderedDict[int, _PendingCommit] = OrderedDict()
         self._pending_bytes = 0
         self._episode_buffers: OrderedDict[str, _EpisodeBuffer] = OrderedDict()
+        # After a forced flush drops an unanchored tail, later rows of the same
+        # native episode continue under a fresh trajectory segment.  Without
+        # this, dropping step t makes the assembled steps t+1.. non-contiguous
+        # for Rl6ShardDataset.
+        self._episode_segments: dict[str, dict[str, Any]] = {}
+        self._segment_sequence = 0
         self._writer_queue: queue.Queue[_PageJob | None] = queue.Queue(
             maxsize=writer_queue_pages)
         self._writer_error: BaseException | None = None
@@ -437,6 +461,7 @@ class Rl6InferenceRuntime:
             "commits_dropped": 0,
             "commit_failures": {},
             "episode_gaps": 0,
+            "unanchored_tail_rows_dropped": 0,
             "page_write_failures": 0,
             "flush_error": None,
             "refused": {},
@@ -716,6 +741,7 @@ class Rl6InferenceRuntime:
                control_token: int = 0, episode_id: str | None = None,
                step_index: int | None = None, terminal: bool = False,
                reward: float = 0.0, outcome_class: int | None = None,
+               connection_id: int = 0,
                timeout_s: float | None = None) -> Future[Rl6Decision]:
         """Queue one frame and return a future resolved by the batch worker.
 
@@ -745,6 +771,9 @@ class Rl6InferenceRuntime:
             raise Rl6InferenceError("control_token", "control token must be a uint64")
         if step_index is not None and (type(step_index) is not int or step_index < 0):
             raise Rl6InferenceError("step_index", "step index must be non-negative")
+        if type(connection_id) is not int or connection_id < 0:
+            raise Rl6InferenceError(
+                "connection_id", "connection id must be a non-negative integer")
         if type(terminal) is not bool:
             raise Rl6InferenceError("terminal", "terminal must be a boolean")
         if type(reward) not in (int, float) or not math.isfinite(float(reward)):
@@ -770,7 +799,8 @@ class Rl6InferenceRuntime:
         raw = bytes(frame)
         future: Future[Rl6Decision] = Future()
         item = _PendingRow(raw, snapshot_id, control_token, episode, step,
-                           terminal, float(reward), outcome_class, future)
+                           terminal, float(reward), outcome_class, future,
+                           connection_id=connection_id)
         wait_s = self.request_timeout_s if timeout_s is None else float(timeout_s)
         started = time.perf_counter()
         try:
@@ -791,13 +821,14 @@ class Rl6InferenceRuntime:
                 snapshot_id: int = 0, control_token: int = 0,
                 episode_id: str | None = None, step_index: int | None = None,
                 terminal: bool = False, reward: float = 0.0,
-                outcome_class: int | None = None,
+                outcome_class: int | None = None, connection_id: int = 0,
                 timeout_s: float | None = None) -> Rl6Decision:
         """Blocking convenience wrapper around :meth:`submit`."""
         future = self.submit(frame, snapshot_id=snapshot_id, control_token=control_token,
                              episode_id=episode_id, step_index=step_index,
                              terminal=terminal, reward=reward,
-                             outcome_class=outcome_class, timeout_s=timeout_s)
+                             outcome_class=outcome_class, connection_id=connection_id,
+                             timeout_s=timeout_s)
         try:
             return future.result(timeout=self.request_timeout_s if timeout_s is None
                                  else timeout_s)
@@ -820,7 +851,8 @@ class Rl6InferenceRuntime:
                 f"dhr1_flags: unsupported message flags {request.header.flags:#06x}")
         try:
             decision = self.process(request.frame, snapshot_id=request.snapshot_id,
-                                    control_token=request.control_token)
+                                    control_token=request.control_token,
+                                    connection_id=request.connection_id)
         except Rl6InferenceError as error:
             status = (DirectReceiptStatus.EnvCrash if error.fatal
                       else DirectReceiptStatus.NotStarted)
@@ -845,7 +877,8 @@ class Rl6InferenceRuntime:
             self.acknowledge_commit(
                 ack, next_snapshot_id=request.snapshot_id,
                 control_token=request.control_token,
-                next_flags=ack.next_flags)
+                next_flags=ack.next_flags,
+                connection_id=request.connection_id)
         except Rl6InferenceError as error:
             status = (DirectReceiptStatus.EnvCrash if error.fatal
                       else DirectReceiptStatus.NotStarted)
@@ -868,7 +901,8 @@ class Rl6InferenceRuntime:
                 f"dhr1_flags: unsupported message flags {request.header.flags:#06x}")
         try:
             future = self.submit(request.frame, snapshot_id=request.snapshot_id,
-                                 control_token=request.control_token)
+                                 control_token=request.control_token,
+                                 connection_id=request.connection_id)
             decision = await asyncio.wrap_future(future)
         except Rl6InferenceError as error:
             status = (DirectReceiptStatus.EnvCrash if error.fatal
@@ -895,7 +929,8 @@ class Rl6InferenceRuntime:
         entry = _PendingCommit(
             frame=item.frame, draft=item.draft, episode_id=item.episode_id,
             step_index=item.step_index, snapshot_id=item.snapshot_id,
-            control_token=item.control_token, created=time.monotonic())
+            control_token=item.control_token, created=time.monotonic(),
+            connection_id=item.connection_id)
         now = time.monotonic()
         size = len(item.frame)
         with self._commit_lock:
@@ -924,12 +959,25 @@ class Rl6InferenceRuntime:
             with self._stats_lock:
                 self._stats["commits_expired"] += expired
 
-    def _take_pending(self, receipt_id: int) -> _PendingCommit | None:
+    def _take_pending(self, receipt_id: int, *,
+                      connection_id: int = 0) -> _PendingCommit | None:
         with self._commit_lock:
             self._expire_pending_locked(time.monotonic())
-            entry = self._pending_commits.pop(receipt_id, None)
-            if entry is not None:
-                self._pending_bytes -= len(entry.frame)
+            entry = self._pending_commits.get(receipt_id)
+            if entry is None:
+                return None
+            # A receipt is owned by the connection that produced it.  Refuse a
+            # cross-connection ack without consuming the legitimate pending
+            # row, so a hijack attempt cannot deny service to its owner.
+            if (connection_id and entry.connection_id
+                    and entry.connection_id != connection_id):
+                raise Rl6InferenceError(
+                    "commit_ack_connection_mismatch",
+                    f"receipt {receipt_id} belongs to connection "
+                    f"{entry.connection_id}, ack arrived on connection "
+                    f"{connection_id}")
+            self._pending_commits.pop(receipt_id, None)
+            self._pending_bytes -= len(entry.frame)
             return entry
 
     def _count_commit_failure(self, status: DirectReceiptStatus) -> None:
@@ -942,7 +990,8 @@ class Rl6InferenceRuntime:
     def acknowledge_commit(self, ack: CommitAckPayload, *,
                            next_snapshot_id: int = 0,
                            control_token: int | None = None,
-                           next_flags: int | None = None) -> dict[str, Any]:
+                           next_flags: int | None = None,
+                           connection_id: int = 0) -> dict[str, Any]:
         """Finalize one ``receipt_id`` from its native CommitAck.
 
         ``Delivered`` attaches the native outcome, appends the row to its
@@ -959,7 +1008,15 @@ class Rl6InferenceRuntime:
         if next_flags is not None and (type(next_flags) is not int
                                        or not 0 <= next_flags < 1 << 32):
             raise Rl6InferenceError("next_flags", "must be a uint32")
-        pending = self._take_pending(ack.receipt_id)
+        if type(connection_id) is not int or connection_id < 0:
+            raise Rl6InferenceError(
+                "connection_id", "connection id must be a non-negative integer")
+        try:
+            pending = self._take_pending(ack.receipt_id,
+                                         connection_id=connection_id)
+        except Rl6InferenceError:
+            self._count_commit_failure(ack.commit_status)
+            raise
         if pending is None:
             raise Rl6InferenceError(
                 "commit_ack_unknown_receipt",
@@ -984,8 +1041,27 @@ class Rl6InferenceRuntime:
                 "commit_ack_label",
                 f"class {ack.outcome_class}/ascension {ack.ascension} is outside "
                 "the RL6 outcome contract")
-        episode_id = (f"episode-{ack.episode_id:016x}" if ack.episode_id
-                      else pending.episode_id)
+        # A native ``episode_id`` is worker-local (every C# worker starts at
+        # 1).  Scope it by the server-local connection before it can key the
+        # shared episode buffer; the direct-call fallback stays byte-for-byte
+        # identical for existing unit tests.
+        effective_connection = connection_id or pending.connection_id
+        token = control_token if control_token not in (None, 0) \
+            else pending.control_token
+        if ack.episode_id:
+            if effective_connection > 0:
+                episode_id = (f"c{effective_connection:08x}-"
+                              f"ep{ack.episode_id:016x}")
+            elif token:
+                episode_id = f"t{token:016x}-ep{ack.episode_id:016x}"
+            else:
+                episode_id = f"episode-{ack.episode_id:016x}"
+        else:
+            episode_id = pending.episode_id
+            if effective_connection > 0:
+                prefix = f"c{effective_connection:08x}-"
+                if not episode_id.startswith(prefix):
+                    episode_id = prefix + episode_id
         step_index = int(ack.step_index) if ack.episode_id else (
             ack.step_index if ack.step_index else pending.step_index)
         draft = dict(pending.draft)
@@ -1010,17 +1086,36 @@ class Rl6InferenceRuntime:
             "next_flags": int(ack.next_flags if next_flags is None else next_flags),
             RL6_SIDECAR_COMMITTED_FIELD: True,
             RL6_SIDECAR_COMMIT_STATUS_FIELD: int(DirectReceiptStatus.Delivered),
-            "boundary_probs": (None if ack.terminal
-                               else list(pending.draft.get("outcome_probs") or ())),
+            # The row's own distribution is never a successor.  A real
+            # boundary/bootstrap is attached only when a later committed row
+            # anchors this one in _flush_episode_locked/_drain_episode_locked.
+            "boundary_probs": None,
+            "bootstrap_value": None,
+            "connection_id": effective_connection,
         })
         with self._commit_lock:
-            admitted = self._append_committed_locked(episode_id, pending.frame, draft)
+            effective_episode = self._resolve_episode_segment_locked(
+                episode_id, step_index)
+            current = self._episode_buffers.get(effective_episode)
+            if (current is not None
+                    and current.version != int(draft["policy_version"])):
+                # Close the old policy segment *before* choosing the buffer for
+                # this row; the force flush may drop the unanchored tail and
+                # publish a new segment id, which this same row must follow.
+                self._flush_episode_locked(effective_episode, current, force=True)
+                effective_episode = self._resolve_episode_segment_locked(
+                    episode_id, step_index)
+            draft["base_episode_id"] = episode_id
+            draft["episode_id"] = effective_episode
+            draft["trajectory_id"] = effective_episode
+            admitted = self._append_committed_locked(
+                effective_episode, pending.frame, draft)
         with self._stats_lock:
             self._stats["commits_acked"] += 1
             if admitted:
                 self._stats["rows"] += 1
         return {"accepted": True, "committed": True,
-                "receipt_id": ack.receipt_id, "episode_id": episode_id,
+                "receipt_id": ack.receipt_id, "episode_id": effective_episode,
                 "step_index": step_index, "terminal": ack.terminal}
 
     def _append_committed_locked(self, episode_id: str,
@@ -1033,7 +1128,9 @@ class Rl6InferenceRuntime:
             self._flush_episode_locked(episode_id, buffer, force=True)
             buffer = None
         if buffer is None:
-            buffer = _EpisodeBuffer(version=version)
+            buffer = _EpisodeBuffer(
+                version=version,
+                base_episode_id=str(draft.get("base_episode_id", episode_id)))
             self._episode_buffers[episode_id] = buffer
             while len(self._episode_buffers) > self.max_episode_buffers:
                 oldest, evicted = next(iter(self._episode_buffers.items()))
@@ -1052,42 +1149,219 @@ class Rl6InferenceRuntime:
         return True
 
     def _drain_episode_locked(self, episode_id: str, buffer: _EpisodeBuffer) -> None:
+        """Consume contiguous acked rows and emit only successor-anchored chunks.
+
+        The buffer always keeps its newest row as the *real* successor anchor
+        for the chunk before it.  A terminal row flushes everything, including
+        itself, because a terminal row needs no successor.  No row is ever
+        anchored by its own ``outcome_probs``.
+        """
         while buffer.next_step is not None and buffer.next_step in buffer.waiting:
             frame, draft = buffer.waiting.pop(buffer.next_step)
             buffer.ordered.append((frame, draft))
             buffer.next_step += 1
-            terminal = bool(draft["terminal"])
-            if terminal or len(buffer.ordered) >= self.episode_chunk_steps:
-                self._flush_episode_locked(episode_id, buffer)
-                if terminal:
-                    if buffer.waiting:
-                        # Rows after the terminal step cannot belong to this
-                        # episode; never write them into a training shard.
-                        with self._stats_lock:
-                            self._stats["episode_gaps"] += len(buffer.waiting)
-                        buffer.waiting.clear()
-                    self._episode_buffers.pop(episode_id, None)
-                    return
+            if bool(draft["terminal"]):
+                # Terminal: the whole contiguous run is a finished episode.
+                self._emit_all_locked(buffer.ordered)
+                buffer.ordered = []
+                if buffer.waiting:
+                    # Rows after the terminal step cannot belong to this
+                    # episode; never write them into a training shard.
+                    with self._stats_lock:
+                        self._stats["episode_gaps"] += len(buffer.waiting)
+                    buffer.waiting.clear()
+                self._episode_buffers.pop(episode_id, None)
+                if buffer.base_episode_id:
+                    self._episode_segments.pop(buffer.base_episode_id, None)
+                return
+            self._emit_ready_chunks_locked(buffer)
+
+    def _emit_ready_chunks_locked(self, buffer: _EpisodeBuffer) -> None:
+        """Emit full chunks, each anchored by the row that follows it."""
+        chunk_steps = self.episode_chunk_steps
+        while len(buffer.ordered) >= chunk_steps + 1:
+            # At the normal trigger length this is exactly ordered[:-1] with
+            # ordered[-1] retained as the new [anchor].  The loop also handles
+            # a multi-row drain (e.g. a gap filled late) without ever emitting
+            # an over-long or self-anchored chunk.
+            successor = buffer.ordered[chunk_steps]
+            chunk = buffer.ordered[:chunk_steps]
+            self._annotate_successor_locked(chunk, successor)
+            self._enqueue_page_locked(
+                [frame for frame, _ in chunk],
+                [draft for _, draft in chunk])
+            buffer.ordered = buffer.ordered[chunk_steps:]
+
+    def _annotate_successor_locked(
+            self, chunk: list[tuple[bytes, dict[str, Any]]],
+            successor: tuple[bytes, dict[str, Any]]) -> None:
+        """Anchor ``chunk[-1]`` to a real confirmed step ``t+1`` row."""
+        if not chunk:  # pragma: no cover - _emit_ready_chunks_locked guards
+            raise Rl6InferenceError("page_shape", "empty successor chunk",
+                                    fatal=True)
+        _successor_frame, anchor = successor
+        probabilities = anchor.get("outcome_probs")
+        value = anchor.get("value")
+        if not probabilities or value is None:
+            raise Rl6InferenceError(
+                "chunk_anchor_missing",
+                "successor row has no outcome_probs/value to anchor the chunk",
+                fatal=True)
+        frame, last = chunk[-1]
+        annotated = dict(last)
+        annotated["boundary_probs"] = [float(item) for item in probabilities]
+        annotated["bootstrap_value"] = float(value)
+        annotated["next_snapshot_id"] = int(
+            anchor.get("snapshot_id", annotated.get("next_snapshot_id", 0)))
+        chunk[-1] = (frame, annotated)
+
+    def _emit_all_locked(self, rows: list[tuple[bytes, dict[str, Any]]]) -> None:
+        """Emit a terminal/incomplete run as-is (no successor annotation)."""
+        if not rows:
+            return
+        self._enqueue_page_locked([frame for frame, _ in rows],
+                                  [draft for _, draft in rows])
+
+    def _count_unanchored_tail(self, count: int = 1) -> None:
+        with self._stats_lock:
+            self._stats["unanchored_tail_rows_dropped"] += int(count)
 
     def _flush_episode_locked(self, episode_id: str, buffer: _EpisodeBuffer, *,
                               force: bool = False) -> None:
+        """Force out buffered rows; never emit an unanchored non-terminal tail.
+
+        A non-terminal tail row has no confirmed step ``t+1`` inside this
+        buffer, so it is dropped instead of being written as a corrupt
+        one-row segment.  The preceding row is anchored by that real tail row
+        before it is dropped.
+        """
+        terminal_tail = bool(buffer.ordered
+                             and buffer.ordered[-1][1].get("terminal"))
         if buffer.ordered:
-            frames = [frame for frame, _ in buffer.ordered]
-            drafts = [draft for _, draft in buffer.ordered]
+            if terminal_tail:
+                self._emit_all_locked(buffer.ordered)
+                if buffer.base_episode_id:
+                    self._episode_segments.pop(buffer.base_episode_id, None)
+            elif len(buffer.ordered) >= 2:
+                successor = buffer.ordered[-1]
+                chunk = buffer.ordered[:-1]
+                self._annotate_successor_locked(chunk, successor)
+                self._enqueue_page_locked(
+                    [frame for frame, _ in chunk],
+                    [draft for _, draft in chunk])
+                self._count_unanchored_tail()
+                self._mark_episode_segmented_locked(episode_id, buffer)
+            else:
+                self._count_unanchored_tail()
+                self._mark_episode_segmented_locked(episode_id, buffer)
             buffer.ordered = []
-            self._enqueue_page_locked(frames, drafts)
         if not force:
             return
-        # A forced flush (shutdown / policy change) may see an out-of-order gap.
-        # Emit each waiting row as its own one-row segment rather than dropping
-        # a finalized row or writing a non-contiguous page.
-        if buffer.waiting:
+        if terminal_tail and buffer.waiting:
+            # Rows after a terminal step cannot belong to this episode.
             with self._stats_lock:
                 self._stats["episode_gaps"] += len(buffer.waiting)
-            for step in sorted(buffer.waiting):
-                frame, draft = buffer.waiting.pop(step)
-                self._enqueue_page_locked([frame], [draft])
+            buffer.waiting.clear()
+        else:
+            self._flush_waiting_locked(episode_id, buffer)
         self._episode_buffers.pop(episode_id, None)
+
+    def _new_segment_locked(self, base: str, start_step: int) -> str:
+        """Publish and return a fresh collision-free continuation segment id."""
+        self._segment_sequence += 1
+        segment_id = (f"{base}#next{int(start_step):016x}-"
+                      f"{self._segment_sequence:04d}")
+        self._episode_segments[base] = {
+            "segment_id": segment_id,
+            "start_step": int(start_step),
+        }
+        while len(self._episode_segments) > self.max_episode_buffers:
+            self._episode_segments.pop(next(iter(self._episode_segments)))
+        return segment_id
+
+    def _mark_episode_segmented_locked(self, episode_id: str,
+                                       buffer: _EpisodeBuffer) -> None:
+        """Point future rows at a fresh segment after dropping a tail row."""
+        base = buffer.base_episode_id or episode_id
+        start = 0 if buffer.next_step is None else int(buffer.next_step)
+        self._new_segment_locked(base, start)
+
+    def _resolve_episode_segment_locked(self, episode_id: str,
+                                        step_index: int) -> str:
+        """Map a continued native episode to its post-gap segment id."""
+        record = self._episode_segments.get(episode_id)
+        if record is None:
+            return episode_id
+        if int(step_index) < int(record["start_step"]):
+            # The native episode id is being reused (or an older step was
+            # retransmitted): keep the old pages under their own trajectory and
+            # start a fresh segment, never a duplicate step inside one.
+            return self._new_segment_locked(episode_id, int(step_index))
+        return str(record["segment_id"])
+
+    def _flush_waiting_locked(self, episode_id: str,
+                              buffer: _EpisodeBuffer) -> None:
+        """Flush out-of-order rows only as internally contiguous segments.
+
+        A waiting run behind a gap starts a new trajectory segment: the old
+        rows are already in earlier pages, so keeping the original episode id
+        would make the assembled trajectory non-contiguous and unreadable.
+        Single non-terminal rows cannot be anchored and are dropped as gaps.
+        """
+        if not buffer.waiting:
+            return
+        steps = sorted(buffer.waiting)
+        runs: list[list[int]] = []
+        current: list[int] = []
+        for step in steps:
+            if current and step != current[-1] + 1:
+                runs.append(current)
+                current = []
+            current.append(step)
+        if current:
+            runs.append(current)
+        for run_steps in runs:
+            rows = [buffer.waiting[step] for step in run_steps]
+            terminal_index = next(
+                (index for index, (_frame, draft) in enumerate(rows)
+                 if bool(draft.get("terminal"))), None)
+            if terminal_index is not None:
+                # Keep the terminal segment and anything before it; rows after
+                # a terminal step are invalid for the episode.
+                segment = rows[:terminal_index + 1]
+                dropped = len(rows) - len(segment)
+                if dropped:
+                    with self._stats_lock:
+                        self._stats["episode_gaps"] += dropped
+                self._emit_segment_locked(episode_id, run_steps[0], segment)
+                continue
+            if len(rows) >= 2:
+                successor = rows[-1]
+                segment = rows[:-1]
+                self._annotate_successor_locked(segment, successor)
+                self._emit_segment_locked(episode_id, run_steps[0], segment)
+                self._count_unanchored_tail()
+            else:
+                with self._stats_lock:
+                    self._stats["episode_gaps"] += len(rows)
+        buffer.waiting.clear()
+
+    def _emit_segment_locked(
+            self, episode_id: str, first_step: int,
+            rows: list[tuple[bytes, dict[str, Any]]]) -> None:
+        """Emit a gapped waiting run under a collision-free segment id."""
+        if not rows:
+            return
+        segment_id = f"{episode_id}#seg{int(first_step):016x}"
+        drafts: list[dict[str, Any]] = []
+        for _frame, draft in rows:
+            copy = dict(draft)
+            copy["episode_id"] = segment_id
+            copy["trajectory_id"] = segment_id
+            copy["parent_episode_id"] = episode_id
+            copy["segment_start_step"] = int(first_step)
+            drafts.append(copy)
+        self._enqueue_page_locked([frame for frame, _ in rows], drafts)
 
     def _enqueue_page_locked(self, frames: list[bytes],
                              drafts: list[dict[str, Any]]) -> None:
@@ -1147,15 +1421,19 @@ class Rl6InferenceRuntime:
         return row
 
     def _build_batch(self, rows: list[Any]) -> Rl6GpuBatch:
+        # ``wire_rows_to_gpu_batch`` accepts raw wire frames and decodes them
+        # inside the dense bridge.  Passing ``item.frame`` directly therefore
+        # avoids constructing a Python ``P1v3Row`` per request on the hot path
+        # while retaining the bridge's host admission and digest checks.
         return wire_rows_to_gpu_batch(
             rows, self.buckets, device="cpu", config=self.config,
             vocabulary=self.vocabulary, verify_digests=True)
 
-    def _remember_probe(self, rows: list[Any]) -> None:
-        if self._probe is not None or not rows:
+    def _remember_probe(self, frames: list[bytes]) -> None:
+        if self._probe is not None or not frames:
             return
         try:
-            probe = self._build_batch(rows[:_PROBE_ROWS])
+            probe = self._build_batch(frames[:_PROBE_ROWS])
         except (wire.WireError, BridgeError, ValueError):
             return
         # The graph key is static only without the data-dependent text fallback.
@@ -1164,41 +1442,40 @@ class Rl6InferenceRuntime:
         self._probe = replace(probe, text_ids=None, text_valid=None, text_owner=None)
 
     def _run_batch(self, items: list[_PendingRow]) -> None:
-        decoded: list[tuple[_PendingRow, Any]] = []
         started = time.perf_counter()
-        for item in items:
-            try:
-                decoded.append((item, self._decode(item)))
-            except Rl6InferenceError as error:
-                self._refuse(item, error.code, error.detail)
-        with self._stats_lock:
-            self._stats["decode_ms"] += (time.perf_counter() - started) * 1000.0
-        if not decoded:
-            return
-
-        rows = [row for _, row in decoded]
+        # Fast path: raw frames straight into the dense bridge.  A mixed batch
+        # is retried per row so one corrupt frame cannot refuse its neighbours.
         try:
-            batch = self._build_batch(rows)
+            batch = self._build_batch([item.frame for item in items])
+            accepted = list(items)
         except (wire.WireError, BridgeError, ValueError):
-            # Isolate the bad row(s) instead of failing the whole batch.
-            accepted: list[tuple[_PendingRow, Any]] = []
-            for item, row in decoded:
+            accepted = []
+            for item in items:
                 try:
-                    self._build_batch([row])
+                    self._build_batch([item.frame])
                 except (wire.WireError, BridgeError, ValueError) as row_error:
-                    self._refuse(item, "bridge_failed", str(row_error)[:512])
+                    # A corrupt wire row keeps its typed code (the old
+                    # per-item decode path); a decoded row that fails dense
+                    # admission keeps the historical bridge_failed code.
+                    code = (str(getattr(row_error, "code", "wire_invalid"))
+                            if isinstance(row_error, wire.WireError)
+                            else "bridge_failed")
+                    self._refuse(item, code, str(row_error)[:512])
                 else:
-                    accepted.append((item, row))
+                    accepted.append(item)
             if not accepted:
                 return
-            decoded = accepted
             try:
-                batch = self._build_batch([row for _, row in accepted])
+                batch = self._build_batch([item.frame for item in accepted])
             except (wire.WireError, BridgeError, ValueError) as batch_error:
-                for item, _ in accepted:
-                    self._refuse(item, "bridge_failed", str(batch_error)[:512], fatal=True)
+                for item in accepted:
+                    self._refuse(item, "bridge_failed", str(batch_error)[:512],
+                                 fatal=True)
                 return
-        self._remember_probe([row for _, row in decoded])
+        with self._stats_lock:
+            self._stats["decode_ms"] += (time.perf_counter() - started) * 1000.0
+        retained = accepted
+        self._remember_probe([item.frame for item in retained])
 
         classes = self.config.outcome_classes
         with self._model_lock:
@@ -1207,7 +1484,7 @@ class Rl6InferenceRuntime:
             device_batch = batch.to(self.device)
             # Receipt ids are stable per request and key the sampling draw, so
             # two singleton batches never share batch-slot-0's uniform.
-            receipt_ids = self._next_receipts(len(decoded))
+            receipt_ids = self._next_receipts(len(retained))
             forward_started = time.perf_counter()
             try:
                 with torch.no_grad(), precision_scope(self.device, self.use_bf16):
@@ -1218,14 +1495,14 @@ class Rl6InferenceRuntime:
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
                 with self._stats_lock:
                     self._stats["forward_ms"] += forward_ms
-                for item, _ in decoded:
+                for item in retained:
                     self._refuse(item, error.code, error.detail)
                 return
             except Exception as error:  # noqa: BLE001 - device failure is fatal
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
                 with self._stats_lock:
                     self._stats["forward_ms"] += forward_ms
-                for item, _ in decoded:
+                for item in retained:
                     self._refuse(item, "forward_failed",
                                  f"{type(error).__name__}:{str(error)[:_ERROR_DETAIL_CHARS]}",
                                  fatal=True)
@@ -1233,7 +1510,7 @@ class Rl6InferenceRuntime:
             forward_ms = (time.perf_counter() - forward_started) * 1000.0
         host_rows = packed_host.tolist()
         drafts: list[dict[str, Any]] = []
-        for index, (item, row) in enumerate(decoded):
+        for index, item in enumerate(retained):
             host_row = host_rows[index]
             value_logits = host_row[:classes]
             probabilities = host_row[classes:2 * classes]
@@ -1260,8 +1537,13 @@ class Rl6InferenceRuntime:
                     raise Rl6InferenceError(
                         "outcome_class_illegal",
                         f"class {outcome_class} is not legal at ascension {ascension}")
-            combat = (int(row.scene.count) > 0
-                      and int(row.scene.family[0]) == int(schema.SceneFamily.COMBAT))
+            scene_family = int(batch.global_mask[index,
+                                                 GLOBAL_SCENE_FAMILY_INDEX])
+            combat = (scene_family == NUM_PRESENT
+                      and int(batch.global_nums[index,
+                                               GLOBAL_SCENE_FAMILY_INDEX])
+                      == int(schema.SceneFamily.COMBAT))
+            catalog_len = int(batch.action_valid[index].sum())
             drafts.append({
                 # Canonical 4C aliases.
                 "action": action,
@@ -1276,10 +1558,12 @@ class Rl6InferenceRuntime:
                 "reward": item.reward,
                 "outcome_class": outcome_class,
                 "hp_target": hp_target,
-                # Live TD segments bootstrap from their own current outcome
-                # distribution; a terminal row has no successor boundary.  A
-                # CommitAck rewrites this from the native outcome.
-                "boundary_probs": None if item.terminal else list(probabilities),
+                # No successor is known at scoring time.  A CommitAck admits
+                # the row with boundary_probs=None; the chunk emitter attaches
+                # the real next-step row's distribution only when that row is
+                # already confirmed.  The row's own distribution is never a
+                # boundary.
+                "boundary_probs": None,
                 # Existing 4B fields stay present for operators and tests.
                 "action_index": action,
                 "behavior_logp": logp,
@@ -1289,11 +1573,12 @@ class Rl6InferenceRuntime:
                 "policy_version": version,
                 "snapshot_id": item.snapshot_id,
                 "control_token": item.control_token,
+                "connection_id": item.connection_id,
                 "episode_id": item.episode_id,
                 "step_index": item.step_index,
                 "receipt_id": receipt_ids[index],
                 "row_index": index,
-                "catalog_len": int(row.actions.count),
+                "catalog_len": catalog_len,
                 "frame_sha256": hashlib.sha256(item.frame).hexdigest(),
                 RL6_SIDECAR_COMMITTED_FIELD: False,
                 RL6_SIDECAR_NEXT_SNAPSHOT_FIELD: None,
@@ -1301,24 +1586,24 @@ class Rl6InferenceRuntime:
             })
         with self._stats_lock:
             self._stats["batches"] += 1
-            self._stats["rows_forwarded"] += len(decoded)
+            self._stats["rows_forwarded"] += len(retained)
             self._stats["forward_ms"] += forward_ms
         if self.require_commit_ack:
             # Decide answers immediately.  The row stays in flight until its
             # native CommitAck arrives; no shard write is on the reply path.
-            for index, (item, _row) in enumerate(decoded):
+            for index, item in enumerate(retained):
                 item.draft = drafts[index]
                 self._remember_pending(receipt_ids[index], item)
-            for index, (item, _row) in enumerate(decoded):
+            for index, item in enumerate(retained):
                 if not item.future.done():
                     item.future.set_result(self._decision(item, drafts[index], None))
             return
-        emission = self._emit_page([item.frame for item, _ in decoded], drafts, version)
-        for index, (item, _row) in enumerate(decoded):
+        emission = self._emit_page([item.frame for item in retained], drafts, version)
+        for index, item in enumerate(retained):
             if not item.future.done():
                 item.future.set_result(self._decision(item, drafts[index], emission))
         with self._stats_lock:
-            self._stats["rows"] += len(decoded)
+            self._stats["rows"] += len(retained)
 
     def _decision(self, item: _PendingRow, draft: dict[str, Any],
                   emission: _PageEmission | None) -> Rl6Decision:
@@ -1518,9 +1803,11 @@ class Rl6InferenceRuntime:
         }
         temporary_page = self.shard_dir / f".{page_id}.p1v3page.tmp-{os.getpid()}"
         try:
-            write_page(page, temporary_page, fsync=True)
-            # Sidecar first: a visible page always has its labels.
-            _atomic_json(sidecar_path, sidecar)
+            write_page(page, temporary_page, fsync=self.shard_fsync)
+            # Sidecar first: a visible page always has its labels.  The default
+            # no-fsync mode keeps atomic tmp -> os.replace visibility without a
+            # per-page durability barrier on cluster shared storage.
+            _atomic_json(sidecar_path, sidecar, fsync=self.shard_fsync)
             os.replace(temporary_page, page_path)
         except BaseException as error:
             temporary_page.unlink(missing_ok=True)
@@ -1599,6 +1886,7 @@ class Rl6InferenceRuntime:
             dropped = len(self._pending_commits)
             self._pending_commits.clear()
             self._pending_bytes = 0
+            self._episode_segments.clear()
             if dropped:
                 with self._stats_lock:
                     self._stats["commits_dropped"] += dropped

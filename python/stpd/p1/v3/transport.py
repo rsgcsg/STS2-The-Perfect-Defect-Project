@@ -44,7 +44,7 @@ import os
 import socket
 import struct
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
@@ -234,8 +234,18 @@ class Dhr1RequestHeader:
 
 @dataclass(frozen=True)
 class Dhr1Request:
+    """One validated DHR1 frame plus its server-local connection identity.
+
+    ``connection_id`` is never on the wire: a server assigns it monotonically
+    when a client connection is accepted, so two native workers that both send
+    ``episode_id=1`` remain distinguishable.  Codec helpers default it to
+    ``0`` (an unknown/direct-call request) and every pre-existing caller keeps
+    its original behavior.
+    """
+
     header: Dhr1RequestHeader
     frame: memoryview
+    connection_id: int = 0
 
     @property
     def snapshot_id(self) -> int:
@@ -747,15 +757,28 @@ class _Dhr1StreamServer:
         self.run_handler_in_thread = bool(run_handler_in_thread)
         self.stats: dict[str, int] = {"requests": 0, "decisions": 0,
                                       "commit_acks": 0, "protocol_errors": 0,
-                                      "handler_errors": 0, "connections": 0}
+                                      "handler_errors": 0, "connections": 0,
+                                      "connection_id_max": 0}
         self._server: asyncio.AbstractServer | None = None
         self._connections: set[asyncio.Task[Any]] = set()
         self._semaphore = asyncio.Semaphore(max_connections)
+        self._next_connection_id = 0
         self._closed = False
         self._started = False
 
     async def _open(self) -> asyncio.AbstractServer:
         raise NotImplementedError
+
+    @property
+    def listen_backlog(self) -> int:
+        """The kernel accept queue, at least one slot per allowed client.
+
+        A 416-worker Friday run connects in a burst; keeping the default
+        ``backlog=128`` would let the accept queue overflow before the event
+        loop can drain it.  ``max_connections`` may be 512+ and is the useful
+        upper bound here.
+        """
+        return max(int(self.backlog), min(int(self.max_connections), 4096))
 
     async def _cleanup(self) -> None:
         """Transport-specific teardown (a Unix listener unlinks its path)."""
@@ -778,6 +801,12 @@ class _Dhr1StreamServer:
         if task is not None:
             self._connections.add(task)
         self.stats["connections"] += 1
+        # Server-local identity, never a wire field: 1, 2, 3, ... in accept
+        # order.  It is attached to every request on this connection so a
+        # worker-local ``episode_id=1`` cannot collide with another worker.
+        self._next_connection_id += 1
+        connection_id = self._next_connection_id
+        self.stats["connection_id_max"] = connection_id
         peer_socket = writer.get_extra_info("socket")
         if peer_socket is not None:
             with contextlib.suppress(AttributeError, OSError):
@@ -797,6 +826,8 @@ class _Dhr1StreamServer:
                         return
                     if request is None:
                         return
+                    if request.connection_id != connection_id:
+                        request = replace(request, connection_id=connection_id)
                     self.stats["requests"] += 1
                     try:
                         _validate_server_request(request)
@@ -896,7 +927,7 @@ class Dhr1UnixServer(_Dhr1StreamServer):
             if self.socket_path.exists():
                 self.socket_path.unlink()
         return await asyncio.start_unix_server(
-            self._client, path=str(self.socket_path), backlog=self.backlog)
+            self._client, path=str(self.socket_path), backlog=self.listen_backlog)
 
     async def _cleanup(self) -> None:
         if self._started and self.socket_path.exists():
@@ -963,7 +994,7 @@ class Dhr1TcpServer(_Dhr1StreamServer):
     async def _open(self) -> asyncio.AbstractServer:
         server = await asyncio.start_server(
             self._client, host=self.host, port=self.requested_port,
-            backlog=self.backlog)
+            backlog=self.listen_backlog)
         sockets = server.sockets or []
         if sockets:
             self.bound_port = int(sockets[0].getsockname()[1])

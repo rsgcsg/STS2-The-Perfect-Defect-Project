@@ -983,7 +983,7 @@ def test_commit_ack_finalizes_rows_only_on_native_delivery(
         assert row["outcome_class"] == outcome_class
         assert row["hp_target"] == 41.0
         assert row["ascension"] == 10 and row["combat"] is True
-        assert row["episode_id"] == "episode-000000000000abcd"
+        assert row["episode_id"] == "t000000000000004d-ep000000000000abcd"
         assert row["step_index"] == 3
         assert row["next_snapshot_id"] == 12 and row["next_flags"] == 4
         assert row["commit_status"] == 1
@@ -1048,7 +1048,12 @@ def test_pending_commits_are_bounded_by_capacity(
         runtime.flush()
         sidecars = _sidecars(tmp_path / "shards")
         assert len(sidecars) == 1
-        assert [row["step_index"] for row in sidecars[0]["rows"]] == [1, 2]
+        # The last non-terminal row has no confirmed successor in the
+        # buffer, so the forced flush emits N-1 anchored rows and drops the
+        # single unanchored tail row rather than self-bootstrapping it.
+        assert [row["step_index"] for row in sidecars[0]["rows"]] == [1]
+        assert sidecars[0]["rows"][-1]["boundary_probs"] is not None
+        assert runtime.stats()["unanchored_tail_rows_dropped"] == 1
     finally:
         runtime.close()
 
@@ -1073,7 +1078,9 @@ def test_commit_ack_buffers_contiguous_multi_step_chunks(
         runtime.flush()
         sidecars = _sidecars(tmp_path / "shards")
         assert len(sidecars) == 1
-        assert [row["step_index"] for row in sidecars[0]["rows"]] == [0, 1]
+        # Only step 0 has a real confirmed successor (step 1) here; step 1 is
+        # the unanchored tail and is dropped by the forced flush.
+        assert [row["step_index"] for row in sidecars[0]["rows"]] == [0]
         terminal = runtime.acknowledge_commit(
             _commit_ack(decisions[2], terminal=True, step_index=2),
             next_snapshot_id=20, control_token=5)

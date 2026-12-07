@@ -1183,8 +1183,10 @@ def sample_proc_group_cpu(
             samples.append({"t": now, "cpu_ms": sum(best.values()) * 1000.0 / tick,
                             "live_pids": last_live})
             if log_handle is not None:
-                log_handle.write(json.dumps({"t": now, "cpu_ms": samples[-1]["cpu_ms"]})
-                                 + "\n")
+                # ``live_pids`` is what lets the launcher distinguish startup
+                # (workers still connecting) from steady-window coverage.
+                log_handle.write(json.dumps({"t": now, "cpu_ms": samples[-1]["cpu_ms"],
+                                             "live_pids": last_live}) + "\n")
                 log_handle.flush()
             if on_sample is not None:
                 on_sample(snapshot(now))
@@ -1442,7 +1444,26 @@ def env_cpu_ms_in_window(summary: dict[str, Any], start: float, end: float
 
 
 def _resource_samples(value: dict[str, Any], resource_path: Path) -> list[dict[str, Any]]:
-    """Samples from the streamed JSONL, or the inline tail when no file exists."""
+    """Samples from the streamed JSONL, or the inline tail when no file exists.
+
+    ``live_pids`` is optional for backward compatibility with an older sampler
+    stream; when present it lets the launcher recompute coverage inside the
+    learner's steady window instead of trusting a run-wide cumulative ratio
+    that startup (workers still connecting) depressed.
+    """
+    def sample(item: Any) -> dict[str, Any] | None:
+        if not isinstance(item, dict):
+            return None
+        try:
+            result: dict[str, Any] = {"t": float(item["t"]),
+                                      "cpu_ms": float(item["cpu_ms"])}
+        except (KeyError, TypeError, ValueError):
+            return None
+        live = item.get("live_pids")
+        if type(live) is int and live >= 0:
+            result["live_pids"] = live
+        return result
+
     sample_path = value.get("samples_path")
     if sample_path:
         path = Path(str(sample_path))
@@ -1456,14 +1477,38 @@ def _resource_samples(value: dict[str, Any], resource_path: Path) -> list[dict[s
         for line in lines:
             try:
                 item = json.loads(line)
-                samples.append({"t": float(item["t"]),
-                                "cpu_ms": float(item["cpu_ms"])})
-            except (KeyError, TypeError, ValueError):
+            except (TypeError, ValueError):
                 continue
+            parsed = sample(item)
+            if parsed is not None:
+                samples.append(parsed)
         if samples:
             samples.sort(key=lambda item: item["t"])
             return samples
-    return [item for item in value.get("samples") or [] if isinstance(item, dict)]
+    samples = [parsed for item in value.get("samples") or []
+               if (parsed := sample(item)) is not None]
+    samples.sort(key=lambda item: item["t"])
+    return samples
+
+
+def coverage_ratio_in_window(samples: list[dict[str, Any]], expected_pids: int, *,
+                             start: float | None = None,
+                             end: float | None = None) -> tuple[float | None, int]:
+    """Live-slot coverage inside ``[start, end]`` (or the whole sampler).
+
+    Returns ``(ratio, samples_used)``.  A caller that gets ``None`` must not
+    invent coverage; it may fall back to the sampler's explicit final ratio.
+    """
+    if expected_pids <= 0:
+        return None, 0
+    used = [item for item in samples
+            if isinstance(item.get("live_pids"), int)
+            and (start is None or item["t"] >= start)
+            and (end is None or item["t"] <= end)]
+    if not used:
+        return None, 0
+    covered = sum(min(int(item["live_pids"]), expected_pids) for item in used)
+    return covered / (len(used) * expected_pids), len(used)
 
 
 def aggregate_env_resources(run: str | os.PathLike[str], start: float,
@@ -1491,32 +1536,80 @@ def aggregate_env_resources(run: str | os.PathLike[str], start: float,
     nodes: list[dict[str, Any]] = []
     workers = 0
     coverage_ratios: list[float] = []
+    startup_ratios: list[float] = []
+    overall_ratios: list[float] = []
+    window_samples = 0
+    any_live_samples = False
     for node, (_stamp, path, value) in sorted(newest.items()):
-        measured = env_cpu_ms_in_window(
-            {"samples": _resource_samples(value, path)}, start, end)
+        samples = _resource_samples(value, path)
+        has_live_samples = any(isinstance(item.get("live_pids"), int)
+                               for item in samples)
+        any_live_samples = any_live_samples or has_live_samples
+        measured = env_cpu_ms_in_window({"samples": samples}, start, end)
         pids = value.get("pids") or []
         coverage = value.get("coverage") or {}
         slots = coverage.get("expected_pids") if isinstance(coverage, dict) else None
         slots = int(slots) if isinstance(slots, int) and slots > 0 else len(pids)
         workers += slots
-        ratio = coverage.get("ratio") if isinstance(coverage, dict) else None
-        ratio = float(ratio) if isinstance(ratio, (int, float)) else None
-        if ratio is not None:
-            coverage_ratios.append(ratio)
+        summary_ratio = coverage.get("ratio") if isinstance(coverage, dict) else None
+        summary_ratio = (float(summary_ratio)
+                         if isinstance(summary_ratio, (int, float)) else None)
+        steady, steady_samples = coverage_ratio_in_window(
+            samples, slots, start=start, end=end)
+        startup, _startup_samples = coverage_ratio_in_window(
+            samples, slots, end=start)
+        overall, _overall_samples = coverage_ratio_in_window(samples, slots)
+        if has_live_samples:
+            # A live-pid stream is authoritative.  A missing startup sample or
+            # a window with no samples is unmeasured, not the run-wide ratio.
+            coverage_source = ("live_pids_window" if steady is not None
+                               else "live_pids_unmeasured")
+        else:
+            # Older sampler streams carry no live_pids: keep the previous
+            # explicit cumulative ratio rather than fabricating coverage.
+            steady = summary_ratio
+            startup = summary_ratio
+            overall = summary_ratio
+            coverage_source = "summary_ratio"
+        window_samples += steady_samples
+        if steady is not None:
+            coverage_ratios.append(steady)
+        if startup is not None:
+            startup_ratios.append(startup)
+        if overall is not None:
+            overall_ratios.append(overall)
         entry = {"node": node, "path": str(path), "pids": len(pids), "slots": slots,
                  "cpu_ms": (measured or {}).get("cpu_ms"),
                  "start_unix": (measured or {}).get("window_start_unix"),
                  "end_unix": (measured or {}).get("window_end_unix"),
-                 "coverage_ratio": ratio}
+                 "coverage_ratio": steady,
+                 "coverage_ratio_steady": steady,
+                 "coverage_ratio_startup": startup,
+                 "coverage_ratio_overall": overall,
+                 "coverage_samples": steady_samples,
+                 "coverage_source": coverage_source}
         nodes.append(entry)
         if measured is not None:
             total_ms += measured["cpu_ms"]
     coverage_ratio = min(coverage_ratios) if coverage_ratios else None
-    complete = (bool(nodes) and all(node["cpu_ms"] is not None for node in nodes)
-                and (coverage_ratio is None or coverage_ratio >= 0.99))
+    startup_ratio = min(startup_ratios) if startup_ratios else None
+    overall_ratio = min(overall_ratios) if overall_ratios else None
+    if any_live_samples:
+        complete = (bool(nodes)
+                    and all(node["cpu_ms"] is not None
+                            and node["coverage_ratio"] is not None
+                            and node["coverage_ratio"] >= 0.99 for node in nodes))
+    else:
+        complete = (bool(nodes) and all(node["cpu_ms"] is not None for node in nodes)
+                    and (coverage_ratio is None or coverage_ratio >= 0.99))
     return {"cpu_ms": total_ms, "nodes": nodes, "workers": workers,
             "source": "proc_stat_worker_cpu" if total_ms > 0 else None,
-            "coverage_ratio": coverage_ratio, "complete": complete}
+            "coverage_ratio": coverage_ratio,
+            "coverage_ratio_steady": coverage_ratio,
+            "coverage_ratio_startup": startup_ratio,
+            "coverage_ratio_overall": overall_ratio,
+            "coverage_samples": window_samples,
+            "complete": complete}
 
 
 # ---------------------------------------------------------------------------
@@ -1603,29 +1696,56 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
     }
 
 
+def _non_negative_int(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _rank_global_td_rows(container: dict[str, Any],
+                         fallback_world: Any = None) -> int | None:
+    """One rank's summary expanded to all-rank successful TD rows.
+
+    ``learner-summary.json`` may already carry the aggregate as
+    ``global_rows`` (never multiply that by ``world_size`` again).  Older
+    summaries carry only this rank's ``rows`` plus ``world_size``; in that
+    shape the all-rank numerator is ``rows * world_size``.  A missing
+    ``world_size`` keeps the legacy per-summary value, so single-rank runs and
+    existing fixtures stay unchanged.
+    """
+    global_rows = _non_negative_int(container.get("global_rows"))
+    if global_rows is not None:
+        return global_rows
+    rows = _non_negative_int(container.get("rows"))
+    if rows is None:
+        return None
+    world = container.get("world_size")
+    if world is None:
+        world = fallback_world
+    if type(world) is int and world > 1:
+        return rows * world
+    return rows
+
+
 def learner_successful_td_rows(learner: dict[str, Any] | None) -> int | None:
     """Successful optimizer-step TD rows from the live ``rl6_runner`` summary.
 
     ``Rl6LiveTrainer.total_rows`` advances only when ``step_ppo`` actually took
     the optimizer step, so a KL-gated skip and a failed step contribute no row.
     A distillation warm start is auxiliary: only its following PPO ``rows``
-    count as TD rows.  ``None`` means the summary did not carry the fact.
+    count as TD rows.  If the summary reports ``global_rows`` it is used as-is;
+    otherwise a multi-rank summary's local ``rows`` are multiplied by its
+    ``world_size`` exactly once.  ``None`` means the summary did not carry the
+    fact.
     """
     if not isinstance(learner, dict):
         return None
+    learner_world = learner.get("world_size")
     ppo = learner.get("ppo")
     if isinstance(ppo, dict):
-        value = ppo.get("rows")
-        if type(value) is int and value >= 0:
-            return value
-        return None
+        return _rank_global_td_rows(ppo, learner_world)
     mode = str(learner.get("mode", "ppo"))
     if mode in ("distill", "distill_5m", "initialize_only"):
         return 0
-    value = learner.get("rows")
-    if type(value) is int and value >= 0:
-        return value
-    return None
+    return _rank_global_td_rows(learner)
 
 
 def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *,
@@ -1724,6 +1844,8 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
             "rl6_runner summary rows in gpu.sh window"
             if successful_td_per_s is not None else None),
         "env_core_ms": env_resources.get("source"),
+        "env_coverage": ("proc_stat_live_pids_in_window"
+                         if env_resources.get("coverage_samples") else None),
         "nic": nic["source"] if nic else None,
         "training_rows_per_second": ("learner summary" if training_rate else None),
         "window": (window["source"] if window else None),
@@ -1747,6 +1869,13 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
         "env_cores": measured_env_cores,
         "env_workers": env_resources.get("workers") or 0,
         "env_coverage_ratio": env_resources.get("coverage_ratio"),
+        # Startup coverage includes the transient before every worker connected;
+        # env_coverage_ratio / env_coverage_ratio_steady is the steady-window
+        # value used for the gate.
+        "env_coverage_ratio_steady": env_resources.get("coverage_ratio_steady"),
+        "env_coverage_ratio_startup": env_resources.get("coverage_ratio_startup"),
+        "env_coverage_ratio_overall": env_resources.get("coverage_ratio_overall"),
+        "env_coverage_samples": env_resources.get("coverage_samples"),
         "env_coverage_complete": bool(env_resources.get("complete")),
         "env_nodes": len(env_resources.get("nodes") or []),
         "nic_interface": nic["interface"] if nic else interface,
