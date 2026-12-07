@@ -1768,16 +1768,20 @@ class Rl6LiveTrainer:
             raise Rl6RunnerError("rl6_process_group_rank_mismatch",
                                  f"{actual_rank}/{actual_world}")
         device_ids = [self.local_rank] if self.device.type == "cuda" else None
-        # With a closed vocabulary the frozen text encoder is excluded from the
-        # reducer, so every remaining parameter participates in every forward:
-        # `find_unused_parameters=False` (plus the static graph) removes DDP's
-        # per-backward Python graph traversal.  An open vocabulary keeps the
-        # tolerant traversal because the text fallback is genuinely data dependent.
         frozen = bool(self.config.freeze_text_encoder)
+        compiled_cuda = self.config.compile_model and self.device.type == "cuda"
+        if frozen and compiled_cuda and self.module.outcome_hp.has_value_config:
+            # Live runner calls never supply value_config. Exclude that unused
+            # parameter from the dynamic reducer while retaining checkpoint and
+            # optimizer layout. The standalone conditioned model stays trainable.
+            self.module.outcome_hp.value_config_input.weight.requires_grad_(False)
+            self._frozen_parameters += ("outcome_hp.value_config_input.weight",)
+        # Frozen text and the unused conditioning input stay outside the
+        # reducer; open-vocabulary paths still detect unused text parameters.
         # Keep static_graph=True on eager closed-vocab runs, but disable it
         # under torch.compile where static_graph + no_sync() + Inductor causes
         # reducer/graph conflicts on gradient accumulation.
-        use_static_graph = bool(frozen and not self.config.compile_model)
+        use_static_graph = bool(frozen and not compiled_cuda)
         self.ddp = DistributedDataParallel(
             self.module, device_ids=device_ids,
             output_device=(self.local_rank if device_ids is not None else None),
@@ -3443,9 +3447,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fresh-only", action="store_true",
                         help="consume each new row once without B2 resampling or batch padding")
     parser.add_argument("--min-new-rows", type=int, default=0,
-                        help="minimum fresh rows to accumulate before starting a live PPO round (0 = any)")
+                        help="minimum fresh rows per live PPO round (0 = any)")
     parser.add_argument("--no-wrap", action="store_true",
-                        help="use balanced non-wrapping microbatches across ranks even when ppo_epochs > 1")
+                        help="use balanced non-wrapping microbatches across ranks")
     parser.add_argument("--benchmark-rows", type=int, default=32)
     return parser
 
