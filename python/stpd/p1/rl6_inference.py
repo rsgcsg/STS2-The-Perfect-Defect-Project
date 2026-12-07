@@ -416,7 +416,11 @@ class Rl6InferenceRuntime:
         if self.encoder_sha_u64 == 0:
             raise ValueError("rl6_encoder_sha_must_be_non_zero")
 
-        self.model = Rl6MFast(self.config)
+        # A fresh learner and serving policy must start at the same weights.
+        # The model is built on CPU; preserve the caller's random state.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(seed)
+            self.model = Rl6MFast(self.config)
         if state_dict is not None:
             self.model.load_state_dict(_normalise_state_dict(state_dict), strict=True)
         _move_model(self.model, self.device)

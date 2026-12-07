@@ -768,6 +768,7 @@ def rl6_inference() -> int:
             "--max-batch-rows", str(rl6_int("FC_RL6_MAX_BATCH_ROWS", 256)),
             "--max-connections", str(rl6_int("FC_RL6_MAX_CONNECTIONS", 256)),
             "--poll-interval-s", str(rl6_number("FC_RL6_POLL_INTERVAL_S", 2.0)),
+            "--seed", str(rl6_int("FC_RL6_SEED", 1)),
             "--device", "cuda:0",
             "--report", str(RUN / "rl6-inference-report.json")]
     if not rl6_int("FC_RL6_USE_CUDA_GRAPH", 1):

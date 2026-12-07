@@ -2492,6 +2492,7 @@ class Rl6LiveTrainer:
                                 "stepped": telemetry["stepped"],
                                 "kl_gate_triggered": telemetry["kl_gate_triggered"],
                                 "kl_synchronized": telemetry["kl_synchronized"],
+                                "approx_kl": telemetry["approx_kl"],
                                 "policy_version": telemetry["policy_version"],
                                 "update_ms": telemetry["update_ms"],
                                 "scheduled_model_flops": flops,

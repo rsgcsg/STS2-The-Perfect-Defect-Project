@@ -251,6 +251,7 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
                INFERENCE_FLAGS["max_batch_rows"], str(int(paths["max_batch_rows"])),
                "--max-connections", str(int(paths["max_connections"])),
                INFERENCE_FLAGS["poll_interval_s"], _number(paths["poll_interval_s"]),
+               "--seed", str(int(rl6.get("seed", 1))),
                INFERENCE_FLAGS["device"], "cuda:0",
                INFERENCE_FLAGS["report"], str(run / "rl6-inference-report.json")]
     if not rl6.get("use_cuda_graph", True):
