@@ -68,6 +68,11 @@ dataset_steps = [8192, 16384, 32768]
 gradient_accumulation = true
 packed_microbatches = true
 strict_fp32_score_head = true
+sidecar_format = "bin"
+tight_buckets = true
+warmup_steps = 16
+prefetch_workers = 4
+direct_timeout_ms = 60000
 
 # --- E2 on-policy PPO (Class-E2) -------------------------------------------
 entropy_normalization = "ln_k"
@@ -109,7 +114,10 @@ target_env_core_ms = 5.0
 env_cores = 304
 continue_past_80_if_high_roi = true
 a100_bf16_tflops = 312.0
-a100_hbm_bytes_per_second = 2.0e12
+# Friday cards are A100 PCIe 40GB: 1,555.2 GB/s datasheet HBM2 peak,
+# 1,377 GB/s measured continuous-copy deliverable.
+a100_hbm_bytes_per_second = 1.5552e12
+a100_hbm_deliverable_bytes_per_second = 1.377e12
 ten_gigabit_bytes_per_second = 1.25e9
 # 1.437 / 4.311 GFLOP per row (MFast-256) and 0.832 / 2.496 (MFast-192) at the
 # canonical 128-scene / 64-action bucket; the benchmark re-derives these from

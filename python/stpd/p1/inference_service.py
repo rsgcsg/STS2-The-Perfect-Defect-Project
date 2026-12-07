@@ -362,6 +362,10 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-cuda-graph", action="store_true")
+    parser.add_argument("--sidecar-format", choices=("json", "bin"), default="json",
+                        help="rollout sidecar format emitted alongside *.p1v3page")
+    parser.add_argument("--tight-buckets", action="store_true",
+                        help="use finer (48/64/96/128 x 16/32/64) buckets for CUDA graphs")
     parser.add_argument("--publish-dir", default=None,
                         help="optional Rl6WeightPublisher root; GPU 0 polls latest.json")
     parser.add_argument("--poll-interval-s", type=float, default=2.0,
@@ -441,6 +445,7 @@ def _poll_rl6_publications(runtime: Any, publish_dir: str, *,
 
 def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     """Run an RL6 runtime on a ``DHR1`` Unix or TCP endpoint until SIGTERM/SIGINT."""
+    from .rl6_forward import BucketSpec
     from .rl6_inference import Rl6InferenceRuntime
     from .v3.transport import Dhr1TcpServer, Dhr1UnixServer
 
@@ -460,6 +465,9 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         max_wait_ms=arguments.max_wait_ms,
         queue_capacity=arguments.queue_rows,
         use_cuda_graph=not arguments.no_cuda_graph,
+        buckets=(BucketSpec.tight() if getattr(arguments, "tight_buckets", False)
+                 else BucketSpec.common()),
+        sidecar_format=getattr(arguments, "sidecar_format", "json"),
         shard_dir=arguments.shard_dir,
         action_selection="greedy" if arguments.greedy else "sample",
         temperature=arguments.temperature, seed=arguments.seed,

@@ -72,6 +72,7 @@ if str(ROOT / "python") not in sys.path:
 
 import torch
 from stpd.p1.rl6_forward import (
+    BucketSpec,
     CudaGraphBucketRunner,
     check_zero_lag_logp_parity,
     precision_scope,
@@ -91,6 +92,7 @@ from stpd.rl.rl6_checkpoint import (
 from stpd.rl.rl6_runner import (
     A100_BF16_TFLOPS,
     A100_HBM_BYTES_PER_S,
+    A100_HBM_DELIVERABLE_BYTES_PER_S,
     RL6_ARCHITECTURE_FLOPS,
     RL6_CANONICAL_ACTION_LEN,
     RL6_CANONICAL_SCENE_LEN,
@@ -142,25 +144,26 @@ def _sync(device: torch.device) -> None:
 
 def _activation_bytes_per_row(config: Any, scene_len: int, action_len: int,
                               *, fused_attention: bool = True) -> float:
-    """An explicit analytical HBM estimate of one row's activation stream.
+    """Analytical minimum-fused HBM activation traffic for one forward row.
 
-    ``fused_attention=True`` models the production Flash/SDPA path: QKV and the
-    context output stream through HBM at ``O(L_scene * d_model)``; the ``L x L``
+    ``fused_attention=True`` models the production Flash/SDPA path: LN + QKV +
+    OutProj + residual + FFN(4d) + input/head streams move through HBM at
+    ``O(L * d_model)`` (~40 * L * d per Transformer layer); the ``L x L``
     score/probability matrices never materialize.  The legacy
     ``materialized_attention_bytes_per_row`` is reported separately for audit and
     is never mixed into the roofline numerator.
     """
     element = 2  # BF16 activation stream
-    scene_stream = 2 * scene_len * config.d_model * element
-    attention_stream = (4 * scene_len * config.d_model * element
-                        if fused_attention else
-                        2 * config.n_heads * scene_len * scene_len * element)
-    cross = 2 * action_len * config.d_model * element
-    cross_attention = (2 * action_len * config.d_model * element
-                       if fused_attention else
-                       2 * config.n_heads * action_len * scene_len * element)
+    scene_stream = 16 * scene_len * config.d_model * element
+    attention_stream = 4 * scene_len * config.d_model * element + (
+        0 if fused_attention else 2 * config.n_heads * scene_len * scene_len * element)
+    cross = 16 * action_len * config.d_model * element
+    cross_attention = 4 * action_len * config.d_model * element + (
+        0 if fused_attention else 2 * config.n_heads * action_len * scene_len * element)
+    embed_and_heads = 6 * (scene_len + action_len) * config.d_model * element
     return float(config.n_layers * (scene_stream + attention_stream)
-                 + config.action_cross_layers * (cross + cross_attention))
+                 + config.action_cross_layers * (cross + cross_attention)
+                 + embed_and_heads)
 
 
 def _materialized_attention_bytes_per_row(config: Any, scene_len: int,
@@ -179,12 +182,13 @@ def _inference_bytes_per_row(config: Any, model_bytes: int, microbatch: int,
 def _training_bytes_per_row(config: Any, model_bytes: int, microbatch: int,
                             scene_len: int, action_len: int, *,
                             rows_per_optimizer_step: int | None = None) -> float:
-    # Forward+backward activation traffic per row.  Optimizer state traffic
-    # (parameter, gradient and two AdamW moments read/write = 6x model bytes) is
-    # charged ONCE per optimizer step and amortised over the accumulated rows,
-    # never per microbatch.  Fused attention keeps L x L out of HBM.
+    # Forward (1x) + backward (2x: saved activation read + grad read/write)
+    # activation traffic per row.  Optimizer state traffic (parameter, gradient
+    # and two AdamW moments read/write = 6x model bytes) is charged ONCE per
+    # optimizer step and amortised over the accumulated rows, never per
+    # microbatch.  Fused attention keeps L x L out of HBM.
     rows_per_step = max(1, int(rows_per_optimizer_step or microbatch))
-    return (2.0 * _activation_bytes_per_row(config, scene_len, action_len)
+    return (3.0 * _activation_bytes_per_row(config, scene_len, action_len)
             + 6.0 * model_bytes / rows_per_step)
 
 
@@ -335,7 +339,11 @@ def _time_batches(call: Any, batches: list[Rl6GpuBatch],
 def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
                        microbatch: int, queue_depth: int, target_pct: float,
                        hbm_evidence: dict[str, Any] | None = None,
-                       use_compile: bool = False
+                       use_compile: bool = False,
+                       tight_buckets: bool = False,
+                       hbm_bytes_per_second: float = A100_HBM_BYTES_PER_S,
+                       hbm_deliverable_bytes_per_second: float = (
+                           A100_HBM_DELIVERABLE_BYTES_PER_S),
                        ) -> dict[str, Any]:
     """Gate 1: single-card inference throughput, latency, parity, roofline.
 
@@ -349,14 +357,15 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     if device.type == "cuda" and not torch.cuda.is_available():
         raise Rl6RunnerError("rl6_benchmark_cuda_unavailable")
     config = model_config_for_arch(model_arch)
+    bucket_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
     rows = max(1, rows)
     microbatch = max(1, min(microbatch, rows))
     page, vocabulary = build_fixture_page(rows, page_id="rl6-bench-inference")
     decode_started = time.perf_counter()
     raw_chunks = [[page.row(index) for index in range(start, min(rows, start + microbatch))]
                   for start in range(0, rows, microbatch)]
-    batches = [wire_rows_to_gpu_batch(chunk, vocabulary=vocabulary, device="cpu",
-                                      verify_digests=False)
+    batches = [wire_rows_to_gpu_batch(chunk, bucket_spec, vocabulary=vocabulary,
+                                      device="cpu", verify_digests=False)
                for chunk in raw_chunks]
     decode_ms = (time.perf_counter() - decode_started) * 1000.0
     batches = [batch.to(device) for batch in batches]
@@ -389,7 +398,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     graph: dict[str, Any] | None = None
     runner: CudaGraphBucketRunner | None = None
     if device.type == "cuda":
-        runner = CudaGraphBucketRunner(model)
+        runner = CudaGraphBucketRunner(model, buckets=bucket_spec)
         try:
             with torch.no_grad(), precision:
                 for batch in batches:
@@ -437,11 +446,13 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     evidence = _hbm_evidence(hbm_evidence, analytical_bytes_per_row=inference_bytes)
     admitted_bytes = (float(evidence["dram_bytes_per_row"]) if evidence["admitted"]
                       else inference_bytes)
-    hbm_util = 100.0 * rows_per_second * admitted_bytes / A100_HBM_BYTES_PER_S
-    analytical_hbm_util = 100.0 * rows_per_second * inference_bytes / A100_HBM_BYTES_PER_S
+    hbm_util = 100.0 * rows_per_second * admitted_bytes / hbm_bytes_per_second
+    analytical_hbm_util = 100.0 * rows_per_second * inference_bytes / hbm_bytes_per_second
+    analytical_hbm_deliverable_util = (
+        100.0 * rows_per_second * inference_bytes / hbm_deliverable_bytes_per_second)
     parity: dict[str, Any]
     try:
-        parity_runner = runner or CudaGraphBucketRunner(model)
+        parity_runner = runner or CudaGraphBucketRunner(model, buckets=bucket_spec)
         with precision_scope(device, True):
             report = check_zero_lag_logp_parity(model, _BucketRunnerModule(parity_runner),
                                                 batches[0])
@@ -461,9 +472,10 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     return {
         "gate": "inference",
         "device": device_name,
-        "projected_hardware": "A100-80GB-BF16",
+        "projected_hardware": "A100-PCIe-40GB-BF16",
         "inference_precision": "bf16" if device.type == "cuda" else "fp32",
         "model_arch": model_arch,
+        "tight_buckets": bool(tight_buckets),
         "rows": total_rows,
         "microbatch_rows": batch_rows,
         "batches": len(batches),
@@ -489,6 +501,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
         "compute_util_pct": compute_util,
         "hbm_util_pct": hbm_util,
         "analytical_hbm_util_pct": analytical_hbm_util,
+        "analytical_hbm_deliverable_util_pct": analytical_hbm_deliverable_util,
         "tightest_util_pct": tightest_util,
         "evidence_kind": ("measured_cuda" if device.type == "cuda"
                           else "synthetic_cpu_projection"),
@@ -538,7 +551,12 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
                       grad_accum_steps: int = 1, compile_model: bool = False,
                       freeze_text_encoder: bool = False,
                       prefetch_workers: int = 0,
-                      pin_memory: bool = False) -> dict[str, Any]:
+                      pin_memory: bool = False,
+                      tight_buckets: bool = False,
+                      hbm_bytes_per_second: float = A100_HBM_BYTES_PER_S,
+                      hbm_deliverable_bytes_per_second: float = (
+                          A100_HBM_DELIVERABLE_BYTES_PER_S),
+                      ) -> dict[str, Any]:
     """Gate 2 (single card or DDP): throughput, exact MFU, HBM and breakdown.
 
     ``grad_accum_steps`` runs the production accumulated-step path (``K``
@@ -562,7 +580,8 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
                              repr(grad_accum_steps))
     fixture_root = Path(tempfile.mkdtemp(prefix="rl6-bench-train-"))
     fixture = write_fixture_run(fixture_root, rows=max(rows, 64), page_size=64)
-    dataset = fixture.dataset()
+    bucket_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
+    dataset = fixture.dataset(bucket_spec=bucket_spec)
     config = Rl6LiveConfig(
         model_arch=model_arch,
         train=Rl6TrainConfig(dataset_rows=16384, microbatch_rows=microbatch,
@@ -668,9 +687,12 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     admitted_bytes = (float(evidence["dram_bytes_per_row"]) if evidence["admitted"]
                       else training_bytes)
     hbm_util = (100.0 * global_rows_per_second * admitted_bytes
-                / (A100_HBM_BYTES_PER_S * world_size))
+                / (hbm_bytes_per_second * world_size))
     analytical_hbm_util = (100.0 * global_rows_per_second * training_bytes
-                           / (A100_HBM_BYTES_PER_S * world_size))
+                           / (hbm_bytes_per_second * world_size))
+    analytical_hbm_deliverable_util = (
+        100.0 * global_rows_per_second * training_bytes
+        / (hbm_deliverable_bytes_per_second * world_size))
     breakdown = {
         "decode_ms": _mean([float(entry["decode_ms"]) for entry in history]),
         "h2d_ms": _mean([float(entry["h2d_ms"]) for entry in history]),
@@ -687,8 +709,9 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     return {
         "gate": "ddp" if world_size > 1 else "train",
         "device": device_name,
-        "projected_hardware": "A100-80GB-BF16 (dense)",
+        "projected_hardware": "A100-PCIe-40GB-BF16 (dense)",
         "model_arch": model_arch,
+        "tight_buckets": bool(tight_buckets),
         "world_size": world_size,
         "rank": rank,
         "ddp_active": bool(trainer.ddp is not None),
@@ -717,6 +740,7 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
             model_arch, e2e_global_rows_per_second, world_size, scene_len, action_len),
         "hbm_util_pct": hbm_util,
         "analytical_hbm_util_pct": analytical_hbm_util,
+        "analytical_hbm_deliverable_util_pct": analytical_hbm_deliverable_util,
         "tightest_util_pct": max(compute_util, hbm_util),
         "evidence_kind": ("measured_cuda" if device.type == "cuda"
                           else "synthetic_cpu_projection"),
@@ -756,9 +780,10 @@ def _bound_capacity_rows_per_second(name: str, *, inference: dict[str, Any],
         training_capacity = train_cards * A100_BF16_TFLOPS * 1e12 / training_flops
         return min(inference_capacity, training_capacity)
     if name == "hbm":
-        inference_capacity = (A100_HBM_BYTES_PER_S
+        hbm_bw = float(profile.get("a100_hbm_bytes_per_second") or A100_HBM_BYTES_PER_S)
+        inference_capacity = (hbm_bw
                               / max(1.0, float(inference["admitted_bytes_per_row"])))
-        training_capacity = (train_cards * A100_HBM_BYTES_PER_S
+        training_capacity = (train_cards * hbm_bw
                              / max(1.0, float(training["admitted_bytes_per_row"])))
         return min(inference_capacity, training_capacity)
     if name == "ethernet":
@@ -1114,7 +1139,25 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
     env_cpu_util = float(bounds["env_cpu"]["util_pct"])
     gpu_compute_mfu = float(bounds["compute"]["util_pct"])
     gpu_hbm_ncu = float(bounds["hbm"]["util_pct"]) if hbm_counters else None
+    hbm_peak_bw = float(profile.get("a100_hbm_bytes_per_second") or A100_HBM_BYTES_PER_S)
+    hbm_deliverable_bw = float(profile.get("a100_hbm_deliverable_bytes_per_second")
+                               or A100_HBM_DELIVERABLE_BYTES_PER_S)
+    physical_hbm_analytical = float(bounds["hbm"]["util_pct"])
+    physical_hbm_deliverable = (
+        physical_hbm_analytical * (hbm_peak_bw / hbm_deliverable_bw)
+        if hbm_deliverable_bw > 0 else physical_hbm_analytical)
     nic_util = measured_nic_util if nic_counters else None
+    physical_roofline_peak = max(
+        gpu_compute_mfu, physical_hbm_analytical, nic_util or 0.0)
+    physical_roofline_deliverable = max(
+        gpu_compute_mfu, physical_hbm_deliverable, nic_util or 0.0)
+    physical_capacity_peak = min(
+        capacities["compute"], capacities["hbm"], capacities["ethernet"])
+    physical_capacity_deliverable = min(
+        capacities["compute"],
+        capacities["hbm"] * (hbm_deliverable_bw / hbm_peak_bw)
+        if hbm_peak_bw > 0 else capacities["hbm"],
+        capacities["ethernet"])
     hardware_values = {
         "gpu_compute_mfu_pct": gpu_compute_mfu,
         "gpu_hbm_ncu_util_pct": gpu_hbm_ncu,
@@ -1234,6 +1277,15 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         "hardware_tightest_bound": hardware_tightest,
         "gpu_compute_mfu_pct": gpu_compute_mfu,
         "gpu_hbm_ncu_util_pct": gpu_hbm_ncu,
+        "physical_hbm_analytical_util_pct": physical_hbm_analytical,
+        "physical_hbm_deliverable_util_pct": physical_hbm_deliverable,
+        "physical_roofline_util_pct": physical_roofline_peak,
+        "physical_roofline_deliverable_util_pct": physical_roofline_deliverable,
+        "physical_roofline_capacity_rows_per_hour": physical_capacity_peak * 3600.0,
+        "physical_roofline_deliverable_capacity_rows_per_hour": (
+            physical_capacity_deliverable * 3600.0),
+        "hbm_peak_bytes_per_s": hbm_peak_bw,
+        "hbm_deliverable_bytes_per_s": hbm_deliverable_bw,
         "nic_10gbe_util_pct": nic_util,
         "nic_rx_bytes_per_s": _required_number(supplied.get("nic_rx_bytes_per_s")),
         "nic_tx_bytes_per_s": _required_number(supplied.get("nic_tx_bytes_per_s")),
@@ -1361,6 +1413,13 @@ def _render_markdown(report: dict[str, Any]) -> str:
             (f"- hardware Roofline (Compute / ncu HBM / 10GbE NIC): "
              f"**{gate3['hardware_roofline_util_pct']:.1f}%** "
              f"({gate3['hardware_tightest_bound']})"),
+            (f"- physical Roofline (A100 PCIe 40GB min-fused HBM "
+             f"1,555 / 1,377 GB/s): "
+             f"**{gate3.get('physical_roofline_util_pct', 0.0):.1f}%** peak / "
+             f"**{gate3.get('physical_roofline_deliverable_util_pct', 0.0):.1f}%** "
+             f"deliverable (ceiling "
+             f"{gate3.get('physical_roofline_deliverable_capacity_rows_per_hour', 0.0):,.0f}"
+             f"–{gate3.get('physical_roofline_capacity_rows_per_hour', 0.0):,.0f} rows/h)"),
             (f"- env CPU supply: `env_core_ms={gate3['env_core_ms']}` "
              f"at **{gate3['env_cpu_util_pct']:.1f}%** of "
              f"{gate3['env_cores']} cores (diagnostic, never a hardware pass)"),
@@ -1451,6 +1510,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Gate 2 background decode/pack workers (0 = synchronous)")
     parser.add_argument("--pin-memory", action="store_true",
                         help="pin Gate 2 microbatches for async H2D")
+    parser.add_argument("--tight-buckets", action="store_true",
+                        help="use tight (48..256)x(16..64) length buckets")
     parser.add_argument("--queue-depth", type=int, default=4)
     parser.add_argument("--train-steps", type=int, default=2)
     parser.add_argument("--output-dir", type=str, default=None)
@@ -1568,6 +1629,11 @@ def main(argv: list[str] | None = None) -> int:
         optimizer_rows = (int(profile["batch_rows"])
                           if profile.get("gradient_accumulation")
                           else args.microbatch_rows)
+        hbm_peak = float(profile.get("a100_hbm_bytes_per_second")
+                         or A100_HBM_BYTES_PER_S)
+        hbm_deliverable = float(profile.get("a100_hbm_deliverable_bytes_per_second")
+                                or A100_HBM_DELIVERABLE_BYTES_PER_S)
+        tight_buckets = bool(args.tight_buckets)
         gates: dict[str, Any] = {}
         if args.mode in ("inference", "all") and rank == 0:
             gates["gate1_inference"] = run_inference_gate(
@@ -1575,7 +1641,10 @@ def main(argv: list[str] | None = None) -> int:
                 microbatch=args.microbatch_rows, queue_depth=args.queue_depth,
                 target_pct=target,
                 hbm_evidence=(ncu or {}).get("inference"),
-                use_compile=args.use_compile)
+                use_compile=args.use_compile,
+                tight_buckets=tight_buckets,
+                hbm_bytes_per_second=hbm_peak,
+                hbm_deliverable_bytes_per_second=hbm_deliverable)
         if args.mode in ("train", "ddp", "all"):
             training = run_training_gate(
                 model_arch=model_arch, device_name=args.device, rows=args.rows,
@@ -1588,7 +1657,10 @@ def main(argv: list[str] | None = None) -> int:
                 compile_model=args.compile_model,
                 freeze_text_encoder=args.freeze_text_encoder,
                 prefetch_workers=args.prefetch_workers,
-                pin_memory=args.pin_memory)
+                pin_memory=args.pin_memory,
+                tight_buckets=tight_buckets,
+                hbm_bytes_per_second=hbm_peak,
+                hbm_deliverable_bytes_per_second=hbm_deliverable)
             if rank == 0:
                 gates["gate2_training"] = training
         if rank != 0:
@@ -1627,7 +1699,8 @@ def main(argv: list[str] | None = None) -> int:
             },
             "roofline_model": {
                 "a100_bf16_tflops": A100_BF16_TFLOPS,
-                "a100_hbm_bytes_per_second": A100_HBM_BYTES_PER_S,
+                "a100_hbm_bytes_per_second": hbm_peak,
+                "a100_hbm_deliverable_bytes_per_second": hbm_deliverable,
                 "ten_gigabit_bytes_per_second": TEN_GIGABIT_BYTES_PER_S,
                 "flops_per_row": {
                     arch: {"fwd": values[0], "fwd_bwd": values[1]}

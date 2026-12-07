@@ -70,6 +70,8 @@ INFERENCE_FLAGS = {"vocab_path": "--vocabulary", "shard_dir": "--shard-dir",
                    "max_batch_rows": "--max-batch-rows", "socket": "--socket",
                    "device": "--device", "poll_interval_s": "--poll-interval-s",
                    "use_cuda_graph": "--no-cuda-graph",
+                   "sidecar_format": "--sidecar-format",
+                   "tight_buckets": "--tight-buckets",
                    "ready_file": "--ready-file",
                    "report": "--report"}
 LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
@@ -95,7 +97,9 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "compile_model": "--compile",
                  "prefetch_workers": "--prefetch-workers",
                  "pin_memory": "--pin-memory",
-                 "freeze_text_encoder": "--freeze-text-encoder"}
+                 "freeze_text_encoder": "--freeze-text-encoder",
+                 "warmup_steps": "--warmup-steps",
+                 "tight_buckets": "--tight-buckets"}
 
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _USER_AT_HOST = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
@@ -257,6 +261,11 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
                INFERENCE_FLAGS["report"], str(run / "rl6-inference-report.json")]
     if not rl6.get("use_cuda_graph", True):
         command.append(INFERENCE_FLAGS["use_cuda_graph"])
+    sidecar_format = str(rl6.get("sidecar_format") or "").strip().lower()
+    if sidecar_format in ("json", "bin"):
+        command += [INFERENCE_FLAGS["sidecar_format"], sidecar_format]
+    if bool(rl6.get("tight_buckets", False)):
+        command.append(INFERENCE_FLAGS["tight_buckets"])
     return command
 
 
@@ -286,6 +295,11 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
         command.append(LEARNER_FLAGS["freeze_text_encoder"])
     if bool(rl6.get("compile_model", False)):
         command.append(LEARNER_FLAGS["compile_model"])
+    warmup_steps = int(rl6.get("warmup_steps", 0))
+    if warmup_steps > 0:
+        command += [LEARNER_FLAGS["warmup_steps"], str(warmup_steps)]
+    if bool(rl6.get("tight_buckets", False)):
+        command.append(LEARNER_FLAGS["tight_buckets"])
     return command
 
 
@@ -532,6 +546,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "STS2_HEADLESS_DIRECT_VOCAB": str(vocab_path),
         "STS2_HEADLESS_DIRECT_CHARACTER": str(rl6.get("character") or "Defect"),
         "STS2_HEADLESS_DIRECT_MAX_EPISODES": str(RL6_DIRECT_MAX_EPISODES),
+        "STS2_HEADLESS_DIRECT_TIMEOUT_MS": str(int(rl6.get("direct_timeout_ms", 60000))),
         "STS2_HEADLESS_FAST_CHAIN": "1",
         "STS2_HEADLESS_QUIET": "1",
         # The task's stable aliases: a launcher/probe may look for these names
@@ -808,6 +823,10 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_USE_BF16": 1,
         "FC_RL6_STRICT_FP32_HEAD": int(plan["contract"]["strict_fp32_score_head"]),
         "FC_RL6_USE_CUDA_GRAPH": int(plan["contract"]["use_cuda_graph"]),
+        "FC_RL6_SIDECAR_FORMAT": str(rl6.get("sidecar_format") or "json"),
+        "FC_RL6_TIGHT_BUCKETS": int(bool(rl6.get("tight_buckets", False))),
+        "FC_RL6_WARMUP_STEPS": int(rl6.get("warmup_steps", 0)),
+        "FC_RL6_DIRECT_TIMEOUT_MS": int(rl6.get("direct_timeout_ms", 60000)),
         "FC_RL6_SHADOW_PARITY": int(plan["contract"]["shadow_parity"]),
         "FC_RL6_MAX_BATCH_ROWS": int(rl6.get("max_batch_rows")
                                      or rl6.get("microbatch_rows", 256)),
@@ -1965,6 +1984,7 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
                       device: str = "cuda", rows: int = 32,
                       python: str | None = None, ddp: bool = False,
                       nproc_per_node: int = 2,
+                      tight_buckets: bool = False,
                       ncu_dram_json: str | os.PathLike[str] | None = None,
                       ncu_unavailable_reason: str | None = None
                       ) -> list[str]:
@@ -1982,6 +2002,8 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
                "--output-dir", str(output_dir),
                "--system-evidence", str(evidence_path),
                "--rows", str(int(rows)), "--train-steps", train_steps]
+    if tight_buckets:
+        command.append("--tight-buckets")
     if profile:
         command += ["--profile", str(profile)]
     if ncu_dram_json:

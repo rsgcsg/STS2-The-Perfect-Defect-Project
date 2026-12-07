@@ -85,7 +85,7 @@ public sealed class DirectBinaryTransport : IDisposable
     /// (<c>tcp://host:port</c>).  The wire contract is identical on both: the
     /// 32-byte DHR1 header, 48-byte CommitAck and 24-byte response header.
     /// </summary>
-    public DirectBinaryTransport(string endpoint, int timeoutMs = 5000)
+    public DirectBinaryTransport(string endpoint, int timeoutMs = 60000)
     {
         if (string.IsNullOrWhiteSpace(endpoint))
         {

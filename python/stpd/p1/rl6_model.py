@@ -401,15 +401,24 @@ def _sinusoidal_positions(length: int, width: int, *, device: torch.device,
     return encoded.to(dtype)
 
 
-def _rope(value: Tensor, positions: Tensor, pos_mask: Tensor, inverse: Tensor) -> Tensor:
-    """Rotate [B, L, H, hd] by position; masked tokens get angle exactly zero."""
-    half = value.shape[-1] // 2
+def _rope_cos_sin(positions: Tensor, pos_mask: Tensor, inverse: Tensor,
+                  dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+    """Compute RoPE ``(cos, sin)`` once per forward for all scene layers."""
     angles = positions.float().unsqueeze(-1) * inverse
     angles = torch.where(pos_mask.unsqueeze(-1), angles, torch.zeros_like(angles))
-    cosine = angles.cos().unsqueeze(2).to(value.dtype)
-    sine = angles.sin().unsqueeze(2).to(value.dtype)
+    return angles.cos().unsqueeze(2).to(dtype), angles.sin().unsqueeze(2).to(dtype)
+
+
+def _apply_rope(value: Tensor, cosine: Tensor, sine: Tensor) -> Tensor:
+    half = value.shape[-1] // 2
     left, right = value[..., :half], value[..., half:]
     return torch.cat((left * cosine - right * sine, left * sine + right * cosine), dim=-1)
+
+
+def _rope(value: Tensor, positions: Tensor, pos_mask: Tensor, inverse: Tensor) -> Tensor:
+    """Rotate [B, L, H, hd] by position; masked tokens get angle exactly zero."""
+    cosine, sine = _rope_cos_sin(positions, pos_mask, inverse, value.dtype)
+    return _apply_rope(value, cosine, sine)
 
 
 class _NumericTables(nn.Module):
@@ -422,15 +431,22 @@ class _NumericTables(nn.Module):
         self.missing = nn.Embedding(features, width)
         self.not_applicable = nn.Embedding(features, width)
 
-    def forward(self, numbers: Tensor, mask: Tensor) -> Tensor:
-        present = (mask == NUM_PRESENT).to(numbers.dtype)
+    def feature_matrix(self, numbers: Tensor, mask: Tensor) -> Tensor:
+        """Build the ``[..., 4*F]`` dense input vector for fused GEMM."""
+        present_bool = mask == NUM_PRESENT
+        present = present_bool.to(numbers.dtype)
         missing = (mask == NUM_MISSING).to(numbers.dtype)
         absent = (mask == NUM_NA).to(numbers.dtype)
         values = _signed_log(numbers.float()).to(numbers.dtype)
-        values = torch.where(present.to(torch.bool), values, torch.zeros_like(values))
-        projected = values @ self.slope.weight + present @ self.bias.weight
-        projected = projected + missing @ self.missing.weight
-        return cast(Tensor, projected + absent @ self.not_applicable.weight)
+        values = torch.where(present_bool, values, torch.zeros_like(values))
+        return torch.cat((values, present, missing, absent), dim=-1)
+
+    def packed_weight(self) -> Tensor:
+        return torch.cat((self.slope.weight, self.bias.weight,
+                          self.missing.weight, self.not_applicable.weight), dim=0)
+
+    def forward(self, numbers: Tensor, mask: Tensor) -> Tensor:
+        return cast(Tensor, self.feature_matrix(numbers, mask) @ self.packed_weight())
 
 
 class _Rl6Layer(nn.Module):
@@ -470,14 +486,20 @@ class _Rl6Layer(nn.Module):
         return cast(Tensor, self.down(F.silu(gate) * up))
 
     def forward(self, value: Tensor, valid: Tensor, positions: Tensor,
-                pos_mask: Tensor, attn_mask: Tensor | None = None) -> Tensor:
+                pos_mask: Tensor, attn_mask: Tensor | None = None,
+                rope_cos_sin: tuple[Tensor, Tensor] | None = None) -> Tensor:
         batch, length, _ = value.shape
         hidden = self.norm1(value)
         query, key, val = self.qkv(hidden).view(
             batch, length, 3, self.n_heads, self.head_dim).unbind(2)
         if self.use_rope:
-            query = _rope(query, positions, pos_mask, self.rope_inverse)
-            key = _rope(key, positions, pos_mask, self.rope_inverse)
+            if rope_cos_sin is not None:
+                cosine, sine = rope_cos_sin
+                query = _apply_rope(query, cosine, sine)
+                key = _apply_rope(key, cosine, sine)
+            else:
+                query = _rope(query, positions, pos_mask, self.rope_inverse)
+                key = _rope(key, positions, pos_mask, self.rope_inverse)
         if attn_mask is None:
             attn_mask = _attention_mask(valid, query.dtype)
         attended = F.scaled_dot_product_attention(
@@ -660,12 +682,26 @@ class Rl6MFast(nn.Module):
     def _scene_tokens(self, batch: Rl6GpuBatch) -> Tensor:
         cfg = self.config
         batch_size, length = batch.entity_kind.shape
-        numbers = self.entity_numbers(batch.entity_nums, batch.entity_num_mask)
-        tokens = (self.entity_def(batch.entity_def)
-                  + self.entity_kind(batch.entity_kind)
-                  + self.entity_zone(batch.entity_zone)
-                  + self._flag_vectors(batch.entity_flags)
-                  + numbers)
+        # Fuse numeric tables (4*28=112), flag bits (16), entity_kind (64) and
+        # entity_zone (32) into one 224-wide Tensor Core GEMM.  This keeps the
+        # exact same state_dict weights and math while eliminating 4 tiny
+        # matmuls + atomicAdd contention in embedding_dense_backward on
+        # entity_kind and entity_zone.
+        num_feat = self.entity_numbers.feature_matrix(
+            batch.entity_nums, batch.entity_num_mask)
+        feat_dtype = num_feat.dtype
+        flag_feat = ((batch.entity_flags.unsqueeze(-1) >> self.flag_bit_shifts) & 1).to(
+            feat_dtype)
+        kind_feat = F.one_hot(batch.entity_kind, cfg.num_kinds).to(feat_dtype)
+        zone_feat = F.one_hot(batch.entity_zone, cfg.num_zones).to(feat_dtype)
+        packed_in = torch.cat((num_feat, flag_feat, kind_feat, zone_feat), dim=-1)
+        packed_w = torch.cat((
+            self.entity_numbers.packed_weight(),
+            self.flag_bits.weight,
+            self.entity_kind.weight,
+            self.entity_zone.weight,
+        ), dim=0)
+        tokens = self.entity_def(batch.entity_def) + (packed_in @ packed_w)
         text_ids, text_valid, text_owner = (
             batch.text_ids, batch.text_valid, batch.text_owner)
         if text_ids is not None and text_ids.numel():
@@ -737,19 +773,29 @@ class Rl6MFast(nn.Module):
             torch.zeros(batch_size, 1, dtype=torch.long, device=device), positions), dim=1)
         ordered = torch.cat((
             torch.zeros(batch_size, 1, dtype=torch.bool, device=device), ordered), dim=1)
-        # Build the broadcast key mask once and reuse it in every scene/cross
-        # layer: on CUDA that is one fused additive tensor, on CPU an exact view.
+        # Build the broadcast key mask and RoPE trig tables once and reuse them
+        # across every scene layer (avoiding 12x redundant sin/cos kernels).
         mask_dtype = (torch.get_autocast_dtype(device.type)
                       if torch.is_autocast_enabled(device.type) else tokens.dtype)
         attention_mask = _attention_mask(scene_valid, mask_dtype)
+        rope_cos_sin = (
+            _rope_cos_sin(positions, ordered, self.layers[0].rope_inverse, mask_dtype)
+            if (cfg.use_rope and len(self.layers) > 0) else None)
         hidden = tokens
         for layer in self.layers:
-            hidden = layer(hidden, scene_valid, positions, ordered, attention_mask)
+            hidden = layer(hidden, scene_valid, positions, ordered,
+                           attention_mask, rope_cos_sin=rope_cos_sin)
         entity_hidden = hidden[:, 1:]
         denominator = scene_valid.sum(1, keepdim=True).clamp(min=1)
         pooled = (hidden * scene_valid.unsqueeze(-1)).sum(1) / denominator
-        action = (self.action_kind(batch.action_kind)
-                  + self.action_numbers(batch.action_nums, batch.action_num_mask))
+        act_num_feat = self.action_numbers.feature_matrix(
+            batch.action_nums, batch.action_num_mask)
+        act_kind_feat = F.one_hot(batch.action_kind, cfg.num_action_kinds).to(
+            act_num_feat.dtype)
+        action = torch.cat((act_num_feat, act_kind_feat), dim=-1) @ torch.cat((
+            self.action_numbers.packed_weight(),
+            self.action_kind.weight,
+        ), dim=0)
         action = action + self._gather_roles(
             entity_hidden, batch.action_src_idx, self.absent_source)
         action = action + self._gather_roles(

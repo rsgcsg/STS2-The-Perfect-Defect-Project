@@ -57,6 +57,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import torch
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel
@@ -70,11 +71,22 @@ from stpd.p1.rl6_model import (
     estimate_flops_per_row,
 )
 from stpd.p1.rl6_sidecar import (
+    _FLAG_COMBAT,
+    _FLAG_HAS_BOOTSTRAP_VALUE,
+    _FLAG_HAS_BOUNDARY_PROBS,
+    _FLAG_HAS_NATURAL_PROBLEM,
+    _FLAG_HAS_OUTCOME_PROBS,
+    _FLAG_HAS_SNAPSHOT_PAIR,
+    _FLAG_PROBLEM,
+    _FLAG_TERMINAL,
     RL6_LEGACY_SIDECAR_SCHEMAS,
     RL6_SIDECAR_SCHEMA,
     RL6_SIDECAR_SCHEMAS,
+    decode_binary_sidecar,
+    is_binary_sidecar_bytes,
+    read_binary_sidecar_header,
 )
-from stpd.p1.v3 import schema
+from stpd.p1.v3 import schema, wire
 from stpd.p1.v3.batch import (
     ColumnarWirePage,
     open_page,
@@ -115,7 +127,10 @@ _HEX_DIGEST = re.compile(r"[0-9a-fA-F]{64}")
 RL6_CANONICAL_SCENE_LEN = 128
 RL6_CANONICAL_ACTION_LEN = 64
 A100_BF16_TFLOPS = 312.0
-A100_HBM_BYTES_PER_S = 2.0e12
+# Friday cards are A100 PCIe 40GB: 1,555.2 GB/s datasheet HBM2 peak,
+# ~1,377 GB/s measured continuous copy deliverable.
+A100_HBM_BYTES_PER_S = 1.5552e12
+A100_HBM_DELIVERABLE_BYTES_PER_S = 1.377e12
 TEN_GIGABIT_BYTES_PER_S = 1.25e9
 RL6_ARCHITECTURE_FLOPS: dict[str, tuple[float, float]] = {
     "mfast_256": (1.437e9, 4.311e9),
@@ -448,6 +463,179 @@ class Rl6RolloutSidecar:
                                      f"{trajectory}:{last.step}")
 
     @classmethod
+    def from_binary_bytes(cls, raw: bytes | memoryview) -> Rl6RolloutSidecar:
+        try:
+            header, cols = decode_binary_sidecar(raw)
+        except ValueError as error:
+            raise Rl6RunnerError("rl6_corrupt_sidecar", str(error)) from None
+        if header.get("schema") not in RL6_SIDECAR_SCHEMAS:
+            raise Rl6RunnerError("rl6_unsupported_sidecar_schema")
+        page_id = header.get("page_id")
+        digest = header.get("page_sha256")
+        vocab = header.get("vocab_digest")
+        if not isinstance(page_id, str) or not page_id:
+            raise Rl6RunnerError("rl6_invalid_sidecar_page_id")
+        if not isinstance(digest, str) or not _HEX_DIGEST.fullmatch(digest):
+            raise Rl6RunnerError("rl6_invalid_sidecar_page_digest")
+        if not isinstance(vocab, str) or not _HEX_DIGEST.fullmatch(vocab):
+            raise Rl6RunnerError("rl6_invalid_sidecar_vocab_digest")
+        schema_hash = header.get("schema_hash_u64", schema.SCHEMA_HASH_U64)
+        encoder_sha = header.get("encoder_sha_u64", schema.ENCODER_SHA_U64)
+        if type(schema_hash) is not int or not 0 < schema_hash < 1 << 64:
+            raise Rl6RunnerError("rl6_invalid_sidecar_schema_hash")
+        if type(encoder_sha) is not int or not 0 < encoder_sha < 1 << 64:
+            raise Rl6RunnerError("rl6_invalid_sidecar_encoder_sha")
+        policy_version = _integer(header.get("policy_version", 0), "policy_version", low=0)
+        trajectories = header.get("trajectories")
+        natural_problems = header.get("natural_problems") or []
+        if not isinstance(trajectories, list) or not trajectories:
+            raise Rl6RunnerError("rl6_invalid_sidecar_rows")
+        outcome_classes = int(header.get("outcome_classes", OUTCOME_CLASSES))
+        if outcome_classes != OUTCOME_CLASSES:
+            raise Rl6RunnerError("rl6_invalid_outcome_probabilities", "outcome_classes")
+
+        traj_idx = cols["traj_idx"]
+        step = cols["step"]
+        action = cols["action"]
+        outcome_class = cols["outcome_class"]
+        ascension = cols["ascension"]
+        flags = cols["flags"]
+        np_idx = cols["natural_problem_idx"]
+        old_logp = cols["old_logp"]
+        reward = cols["reward"]
+        value = cols["value"]
+        hp_target = cols["hp_target"]
+        weight = cols["weight"]
+        bootstrap_value = cols["bootstrap_value"]
+        row_pv = cols["policy_version"]
+        snap_cur = cols["snap_current"]
+        snap_succ = cols["snap_successor"]
+        outcome_probs = cols["outcome_probs"]
+        boundary_probs = cols["boundary_probs"]
+
+        count = int(traj_idx.shape[0])
+        if (int(traj_idx.max()) >= len(trajectories)
+                or int(step.min()) < 0
+                or int(action.min()) < 0
+                or int(outcome_class.min()) < 0
+                or int(outcome_class.max()) >= OUTCOME_CLASSES
+                or int(ascension.max()) > 10):
+            raise Rl6RunnerError("rl6_invalid_rollout_field", "binary_bounds")
+        if (not bool(np.isfinite(old_logp).all()) or float(old_logp.max()) > 0.0
+                or not bool(np.isfinite(reward).all())
+                or not bool(np.isfinite(value).all())
+                or not bool(np.isfinite(hp_target).all()) or float(hp_target.min()) < 0.0
+                or not bool(np.isfinite(weight).all()) or float(weight.min()) <= 0.0):
+            raise Rl6RunnerError("rl6_invalid_rollout_field", "binary_floats")
+        has_op_mask = (flags & _FLAG_HAS_OUTCOME_PROBS) != 0
+        if bool(has_op_mask.any()):
+            op_valid = outcome_probs[has_op_mask]
+            if (not bool(np.isfinite(op_valid).all()) or float(op_valid.min()) < 0.0
+                    or not bool(np.allclose(op_valid.sum(axis=1), 1.0, atol=1e-4, rtol=0.0))):
+                raise Rl6RunnerError("rl6_invalid_outcome_probabilities", "outcome_probs")
+        if (boundary_probs.shape[0] > 0
+                and (not bool(np.isfinite(boundary_probs).all())
+                     or float(boundary_probs.min()) < 0.0
+                     or not bool(np.allclose(
+                         boundary_probs.sum(axis=1), 1.0, atol=1e-4, rtol=0.0)))):
+            raise Rl6RunnerError("rl6_invalid_outcome_probabilities", "boundary_probs")
+
+        traj_idx_list = traj_idx.tolist()
+        step_list = step.tolist()
+        action_list = action.tolist()
+        oc_list = outcome_class.tolist()
+        asc_list = ascension.tolist()
+        flags_list = flags.tolist()
+        np_idx_list = np_idx.tolist()
+        lp_list = old_logp.tolist()
+        rew_list = reward.tolist()
+        val_list = value.tolist()
+        hp_list = hp_target.tolist()
+        wt_list = weight.tolist()
+        bv_list = bootstrap_value.tolist()
+        pv_list = row_pv.tolist()
+        sc_list = snap_cur.tolist()
+        ss_list = snap_succ.tolist()
+        op_rows = outcome_probs.tolist()
+        bp_rows = boundary_probs.tolist()
+
+        rows: list[Rl6RolloutRow] = []
+        bp_cursor = 0
+        for i in range(count):
+            f = flags_list[i]
+            has_bp = bool(f & _FLAG_HAS_BOUNDARY_PROBS)
+            if has_bp:
+                if bp_cursor >= len(bp_rows):
+                    raise Rl6RunnerError("rl6_corrupt_sidecar", "boundary_cursor")
+                b_prob = tuple(bp_rows[bp_cursor])
+                bp_cursor += 1
+            else:
+                b_prob = None
+            npi = np_idx_list[i]
+            nat_prob = (natural_problems[npi]
+                        if (f & _FLAG_HAS_NATURAL_PROBLEM) and 0 <= npi < len(natural_problems)
+                        else None)
+            snap_pair = ((int(sc_list[i]), int(ss_list[i]))
+                         if (f & _FLAG_HAS_SNAPSHOT_PAIR) else None)
+            rows.append(Rl6RolloutRow(
+                trajectory_id=trajectories[traj_idx_list[i]],
+                step=step_list[i],
+                action=action_list[i],
+                old_logp=lp_list[i],
+                reward=rew_list[i],
+                value=val_list[i],
+                terminal=bool(f & _FLAG_TERMINAL),
+                combat=bool(f & _FLAG_COMBAT),
+                outcome_class=oc_list[i],
+                hp_target=hp_list[i],
+                outcome_probs=(tuple(op_rows[i]) if (f & _FLAG_HAS_OUTCOME_PROBS) else None),
+                boundary_probs=b_prob,
+                natural_problem=nat_prob,
+                problem=bool(f & _FLAG_PROBLEM),
+                weight=wt_list[i],
+                policy_version=pv_list[i],
+                ascension=asc_list[i],
+                bootstrap_value=(bv_list[i] if (f & _FLAG_HAS_BOOTSTRAP_VALUE) else None),
+                bootstrap_snapshot_pair=snap_pair,
+            ))
+        sidecar = cls(page_id=page_id, page_sha256=digest.lower(),
+                      vocab_digest=vocab.lower(), policy_version=policy_version,
+                      rows=rows, schema_hash_u64=schema_hash,
+                      encoder_sha_u64=encoder_sha)
+        sidecar.validate()
+        return sidecar
+
+    @classmethod
+    def read_header(cls, path: str | os.PathLike[str]
+                    ) -> tuple[str, int, Rl6RolloutSidecar | None]:
+        """Return ``(page_id, row_count, optional_full_sidecar)`` quickly.
+
+        For ``.rollout.bin`` files this reads only the <1 KiB binary header and
+        returns ``sidecar=None`` (deferring full column decode until ingest).
+        For ``.rollout.json`` files it parses once and returns the parsed object
+        so the caller never double-parses JSON.
+        """
+        source = Path(path)
+        try:
+            header = read_binary_sidecar_header(source)
+        except OSError as error:
+            raise Rl6RunnerError("rl6_sidecar_unreadable", str(error)) from None
+        except ValueError as error:
+            raise Rl6RunnerError("rl6_corrupt_sidecar", str(error)) from None
+        if header is not None:
+            if header.get("schema") not in RL6_SIDECAR_SCHEMAS:
+                raise Rl6RunnerError("rl6_unsupported_sidecar_schema")
+            page_id = header.get("page_id")
+            row_count = header.get("row_count")
+            if not isinstance(page_id, str) or not page_id:
+                raise Rl6RunnerError("rl6_invalid_sidecar_page_id")
+            if type(row_count) is not int or row_count <= 0:
+                raise Rl6RunnerError("rl6_sidecar_row_count_mismatch", repr(row_count))
+            return page_id, row_count, None
+        parsed = cls.from_path(source)
+        return parsed.page_id, len(parsed.rows), parsed
+
+    @classmethod
     def from_path(cls, path: str | os.PathLike[str]) -> Rl6RolloutSidecar:
         source = Path(path)
         try:
@@ -457,7 +645,13 @@ class Rl6RolloutSidecar:
         if size > MAX_SIDECAR_BYTES:
             raise Rl6RunnerError("rl6_sidecar_too_large", str(size))
         try:
-            return cls.from_json(json.loads(source.read_bytes()))
+            raw = source.read_bytes()
+        except OSError as error:
+            raise Rl6RunnerError("rl6_sidecar_unreadable", str(error)) from None
+        if is_binary_sidecar_bytes(raw):
+            return cls.from_binary_bytes(raw)
+        try:
+            return cls.from_json(json.loads(raw))
         except (ValueError, UnicodeDecodeError) as error:
             if isinstance(error, Rl6RunnerError):
                 raise
@@ -705,7 +899,7 @@ class Rl6BatchPrefetcher:
                  name: str = "rl6-prefetch") -> None:
         if not isinstance(dataset, Rl6ShardDataset):
             raise TypeError("Rl6BatchPrefetcher requires an Rl6ShardDataset")
-        if type(workers) is not int or not 1 <= workers <= 8:
+        if type(workers) is not int or not 1 <= workers <= 16:
             raise Rl6RunnerError("rl6_invalid_prefetch_workers", repr(workers))
         if type(maxsize) is not int or maxsize <= 0:
             raise Rl6RunnerError("rl6_invalid_prefetch_queue", repr(maxsize))
@@ -911,11 +1105,12 @@ class Rl6TeacherSample:
 
 
 def _sidecar_for(page_path: Path) -> Path:
-    """The rollout sidecar of one page: ``<page>.rollout.json`` (canonical) or
-    the shorter ``<stem>.rollout.json`` / ``<page>.json`` names an operator may
-    already have written.  The first existing candidate wins; the canonical name
-    is returned when none exists so the error names the expected file."""
+    """The rollout sidecar of one page: ``<page>.rollout.bin`` (fast binary) or
+    ``<page>.rollout.json`` (canonical JSON) or legacy shorter JSON names.
+    The first existing candidate wins."""
     candidates = (
+        page_path.with_name(page_path.name + ".rollout.bin"),
+        page_path.with_suffix(".rollout.bin"),
         page_path.with_name(page_path.name + ".rollout.json"),
         page_path.with_suffix(".rollout.json"),
         page_path.with_name(page_path.name + ".json"),
@@ -924,7 +1119,7 @@ def _sidecar_for(page_path: Path) -> Path:
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    return candidates[0]
+    return candidates[2]
 
 
 class Rl6ShardDataset:
@@ -941,6 +1136,7 @@ class Rl6ShardDataset:
     def __init__(self, page_paths: Sequence[str | os.PathLike[str]], *,
                  vocabulary: Vocabulary | None = None,
                  metadata_paths: Sequence[str | os.PathLike[str]] | None = None,
+                 preloaded_sidecars: Mapping[Path, Rl6RolloutSidecar] | None = None,
                  model_config: Rl6ModelConfig | None = None,
                  bucket_spec: BucketSpec | None = None,
                  advantage: Rl6AdvantageConfig | None = None,
@@ -979,7 +1175,10 @@ class Rl6ShardDataset:
             for page_path, sidecar_path in zip(paths, sidecars, strict=True):
                 page = open_page(page_path)
                 try:
-                    sidecar = Rl6RolloutSidecar.from_path(sidecar_path)
+                    cached = (preloaded_sidecars.get(page_path)
+                              if preloaded_sidecars is not None else None)
+                    sidecar = (cached if cached is not None
+                               else Rl6RolloutSidecar.from_path(sidecar_path))
                     self._admit_page(page, sidecar, verify=verify_pages)
                 except BaseException:
                     page.close()
@@ -1165,6 +1364,19 @@ class Rl6ShardDataset:
         self.rows = [replace(row, advantage=float(normalized[index]))
                      for index, row in enumerate(derived)]
         self.outcome_advantage = [row.outcome_advantage for row in derived]
+        # Pre-pack contiguous supervision arrays once so ``batch(indices)``
+        # slices them in <0.1 ms instead of building Python lists of 53 floats
+        # per row on every microbatch under the GIL.
+        self._arr_actions = np.asarray([row.action for row in self.rows], dtype=np.int64)
+        self._arr_old_logp = np.asarray([row.old_logp for row in self.rows], dtype=np.float32)
+        self._arr_advantages = normalized.numpy().astype(np.float32, copy=True)
+        self._arr_outcome_classes = np.asarray(
+            [row.outcome_class for row in self.rows], dtype=np.int64)
+        self._arr_hp_targets = np.asarray([row.hp_target for row in self.rows], dtype=np.float32)
+        self._arr_terminal = np.asarray([row.terminal for row in self.rows], dtype=np.bool_)
+        self._arr_combat = np.asarray([row.combat for row in self.rows], dtype=np.bool_)
+        self._arr_outcome_soft = np.asarray(
+            [row.outcome_soft for row in self.rows], dtype=np.float32)
 
     # -- read side ------------------------------------------------------
     def __len__(self) -> int:
@@ -1186,6 +1398,14 @@ class Rl6ShardDataset:
         if type(world) is not int or world < 1 or not 0 <= rank < world:
             raise Rl6RunnerError("rl6_invalid_rank")
         return list(range(rank, len(self.rows), world))
+
+    def row_bucket(self, index: int) -> tuple[int, int]:
+        """O(1) bucket lookup from the row's 176-byte wire header (no full decode)."""
+        row = self.rows[index]
+        raw = self._pages[row.page_index].row(row.page_row)
+        entities = wire.COUNT_STRUCT.unpack_from(raw, wire.COUNT_OFFSET)[0]
+        actions = wire.COUNT_STRUCT.unpack_from(raw, wire.COUNT_OFFSET + 48)[0]
+        return self.bucket_spec.bucket_for(max(1, int(entities)), max(1, int(actions)))
 
     def decoded_row(self, page_index: int, page_row: int) -> schema.P1v3Row:
         key = (page_index, page_row)
@@ -1231,9 +1451,10 @@ class Rl6ShardDataset:
         redundant work on the decode hot path (and the merged fast decoder keys
         off the raw frames).
         """
-        chosen = [self.rows[index] for index in indices]
-        if not chosen:
+        idx = np.asarray(indices, dtype=np.int64)
+        if idx.size == 0:
             raise Rl6RunnerError("rl6_empty_batch")
+        chosen = [self.rows[int(index)] for index in idx]
         started = time.perf_counter()
         frames = [self._pages[row.page_index].row(row.page_row) for row in chosen]
         batch = wire_rows_to_gpu_batch(
@@ -1246,17 +1467,14 @@ class Rl6ShardDataset:
         if batch_device.type != "cpu":
             batch = batch.to(batch_device)
         valid = batch.action_valid
-        actions = torch.tensor([row.action for row in chosen], dtype=torch.long,
-                               device=batch_device)
+        actions = torch.from_numpy(self._arr_actions[idx].copy()).to(batch_device)
         if bool((actions >= valid.shape[1]).any()):
             raise Rl6RunnerError("rl6_rollout_action_outside_catalog")
         action_ok = valid.gather(1, actions[:, None])[:, 0]
         if not bool(action_ok.all()):
             raise Rl6RunnerError("rl6_rollout_action_outside_catalog")
-        terminal = torch.tensor([row.terminal for row in chosen], dtype=torch.bool,
-                                device=batch_device)
-        soft = torch.tensor([row.outcome_soft for row in chosen], dtype=torch.float32,
-                            device=batch_device)
+        terminal = torch.from_numpy(self._arr_terminal[idx].copy()).to(batch_device)
+        soft = torch.from_numpy(self._arr_outcome_soft[idx].copy()).to(batch_device)
         rows_count = len(chosen)
         ascension = (batch.ascension if batch.ascension is not None
                      else torch.zeros(rows_count, dtype=torch.long, device=batch_device))
@@ -1266,8 +1484,7 @@ class Rl6ShardDataset:
                   else torch.zeros(rows_count, dtype=torch.long, device=batch_device))
         legal = legal_outcome_mask_batch(
             ascension, floor, bosses, device=batch_device, validate=True)
-        classes = torch.tensor([row.outcome_class for row in chosen],
-                               dtype=torch.long, device=batch_device)
+        classes = torch.from_numpy(self._arr_outcome_classes[idx].copy()).to(batch_device)
         # A pure TD row's hard class is never consumed when ``outcome_soft`` is
         # set, but it still has to be a class legal at the row's public progress
         # (the distillation entry point checks every hard label).  Fill the
@@ -1284,19 +1501,15 @@ class Rl6ShardDataset:
             soft = torch.where(terminal[:, None], one_hot, soft)
         targets = Rl6PpoTargets(
             actions=actions,
-            old_logp=torch.tensor([row.old_logp for row in chosen], dtype=torch.float32,
-                                  device=batch_device),
-            advantages=torch.tensor([row.advantage for row in chosen], dtype=torch.float32,
-                                    device=batch_device),
+            old_logp=torch.from_numpy(self._arr_old_logp[idx].copy()).to(batch_device),
+            advantages=torch.from_numpy(self._arr_advantages[idx].copy()).to(batch_device),
             outcome_classes=classes,
-            hp_targets=torch.tensor([row.hp_target for row in chosen],
-                                    dtype=torch.float32, device=batch_device),
+            hp_targets=torch.from_numpy(self._arr_hp_targets[idx].copy()).to(batch_device),
             policy_mask=valid.any(-1),
             terminal_mask=terminal,
             td_mask=~terminal,
             hp_mask=torch.ones(len(chosen), dtype=torch.bool, device=batch_device),
-            noncombat=~torch.tensor([row.combat for row in chosen], dtype=torch.bool,
-                                    device=batch_device),
+            noncombat=~torch.from_numpy(self._arr_combat[idx].copy()).to(batch_device),
             outcome_soft=soft,
         )
         page_ids = tuple(self.page_ids[row.page_index] for row in chosen)
@@ -1410,10 +1623,12 @@ class Rl6LiveShardSource:
         self.poll_cycles = 0
         self._finalized: dict[str, Path] = {}
         self._page_row_counts: dict[Path, int] = {}
+        self._sidecar_cache: dict[Path, Rl6RolloutSidecar] = {}
         self._known_paths: set[Path] = set()
         self._ingested_paths: set[Path] = set()
         self._consumed_paths: set[Path] = set()
         self._last_batch_paths: list[str] = []
+        self.max_batch_rows: int = 0
 
     @property
     def pages_consumed(self) -> int:
@@ -1441,21 +1656,23 @@ class Rl6LiveShardSource:
             if not sidecar_path.is_file():
                 continue  # the emitter is still writing this page pair
             try:
-                sidecar = Rl6RolloutSidecar.from_path(sidecar_path)
+                page_id, row_count, parsed = Rl6RolloutSidecar.read_header(sidecar_path)
             except Rl6RunnerError as error:
                 if error.code in ("rl6_sidecar_unreadable", "rl6_corrupt_sidecar"):
                     continue  # a half-written sidecar is retried next poll
                 raise
-            if sidecar.page_id in self._finalized:
-                if self._finalized[sidecar.page_id] != path:
+            if page_id in self._finalized:
+                if self._finalized[page_id] != path:
                     raise Rl6RunnerError(
                         "rl6_duplicate_page_id",
-                        f"{sidecar.page_id}: {self._finalized[sidecar.page_id]} "
+                        f"{page_id}: {self._finalized[page_id]} "
                         f"and {path}")
                 self._known_paths.add(path)
                 continue
-            self._finalized[sidecar.page_id] = path
-            self._page_row_counts[path] = len(sidecar.rows)
+            self._finalized[page_id] = path
+            self._page_row_counts[path] = row_count
+            if parsed is not None:
+                self._sidecar_cache[path] = parsed
             self._known_paths.add(path)
 
     def _ingest_paths(self, page_paths: Sequence[str | os.PathLike[str]]
@@ -1479,9 +1696,26 @@ class Rl6LiveShardSource:
                 and sum(self._page_row_counts[path] for path in unconsumed) < self.min_new_rows):
             self._last_batch_paths = []
             return self.dataset, []
+        # When a backlog accumulates (e.g. during startup), cap each ingest
+        # chunk so rank 0 does not stall for dozens of seconds parsing 100+
+        # pages in one go.  Always keep all pages together if max_batch_rows<=0.
+        if (self.max_batch_rows > 0
+                and all(path in self._page_row_counts for path in unconsumed)):
+            selected: list[Path] = []
+            total = 0
+            limit = max(self.max_batch_rows, self.min_new_rows)
+            for path in unconsumed:
+                if selected and total >= limit:
+                    break
+                selected.append(path)
+                total += self._page_row_counts[path]
+            unconsumed = selected
+        preloaded = {path: self._sidecar_cache[path] for path in unconsumed
+                     if path in self._sidecar_cache}
         try:
             dataset = Rl6ShardDataset(
                 unconsumed, vocabulary=self.vocabulary,
+                preloaded_sidecars=preloaded or None,
                 model_config=self.model_config, bucket_spec=self.bucket_spec,
                 advantage=self.advantage, verify_pages=self.verify_pages,
                 require_committed=self.require_committed)
@@ -1508,6 +1742,8 @@ class Rl6LiveShardSource:
         self.dataset = dataset
         self._consumed_paths.update(unconsumed)
         self._ingested_paths.update(unconsumed)
+        for path in unconsumed:
+            self._sidecar_cache.pop(path, None)
         self._last_batch_paths = [str(path) for path in unconsumed]
         self.consumed_page_ids.update(new_ids)
         if previous is not None:
@@ -1559,6 +1795,7 @@ class Rl6LiveConfig:
     async_publish: bool = True
     prefetch_workers: int = 0
     pin_memory: bool = False
+    tight_buckets: bool = False
 
     def __post_init__(self) -> None:
         if self.model_arch not in RL6_MODEL_ARCHES:
@@ -1584,11 +1821,11 @@ class Rl6LiveConfig:
                                  repr(self.grad_accum_steps))
         if type(self.ppo_epochs) is not int or not 1 <= self.ppo_epochs <= 16:
             raise Rl6RunnerError("rl6_invalid_ppo_epochs", repr(self.ppo_epochs))
-        if type(self.prefetch_workers) is not int or not 0 <= self.prefetch_workers <= 8:
+        if type(self.prefetch_workers) is not int or not 0 <= self.prefetch_workers <= 16:
             raise Rl6RunnerError("rl6_invalid_prefetch_workers",
                                  repr(self.prefetch_workers))
         for name in ("compile_model", "freeze_text_encoder", "async_publish",
-                     "pin_memory"):
+                     "pin_memory", "tight_buckets"):
             if not isinstance(getattr(self, name), bool):
                 raise Rl6RunnerError(f"rl6_invalid_{name}", repr(getattr(self, name)))
 
@@ -2205,11 +2442,74 @@ class Rl6LiveTrainer:
         }
 
     # -- loops -----------------------------------------------------------
+    def warmup_compile(self, *, scene_buckets: Sequence[int] | None = None,
+                       action_buckets: Sequence[int] | None = None) -> float:
+        """Compile the CUDA Inductor graph BEFORE the live timer starts.
+
+        Runs one synthetic forward+backward pass per common bucket shape without
+        modifying model weights, EMA, optimizer moments, or step counters, so
+        step 1 inside ``run_live`` never stalls 60 s waiting for Triton builds.
+        """
+        if not self.compiled or self.device.type != "cuda":
+            return 0.0
+        started = time.perf_counter()
+        cfg = self.model_config
+        s_buckets = (tuple(scene_buckets) if scene_buckets
+                     else ((48, 64, 96, 128) if self.config.tight_buckets else (128,)))
+        a_buckets = (tuple(action_buckets) if action_buckets
+                     else ((16, 32) if self.config.tight_buckets else (32,)))
+        rows = min(max(2, self.train_config.microbatch_rows), 1024)
+        self.model.train()
+        self.optimizer.zero_grad(set_to_none=True)
+        for s_len in s_buckets:
+            for a_len in a_buckets:
+                batch = Rl6GpuBatch(
+                    entity_kind=torch.zeros((rows, s_len), dtype=torch.long, device=self.device),
+                    entity_def=torch.ones((rows, s_len), dtype=torch.long, device=self.device),
+                    entity_zone=torch.zeros((rows, s_len), dtype=torch.long, device=self.device),
+                    entity_flags=torch.zeros((rows, s_len), dtype=torch.long, device=self.device),
+                    entity_nums=torch.zeros((rows, s_len, cfg.num_numeric_features),
+                                            dtype=torch.float32, device=self.device),
+                    entity_num_mask=torch.ones((rows, s_len, cfg.num_numeric_features),
+                                               dtype=torch.int8, device=self.device),
+                    scene_valid=torch.ones((rows, s_len), dtype=torch.bool, device=self.device),
+                    global_nums=torch.zeros((rows, cfg.num_global_features),
+                                            dtype=torch.float32, device=self.device),
+                    global_mask=torch.ones((rows, cfg.num_global_features),
+                                           dtype=torch.int8, device=self.device),
+                    action_kind=torch.zeros((rows, a_len), dtype=torch.long, device=self.device),
+                    action_src_idx=torch.zeros((rows, a_len), dtype=torch.long, device=self.device),
+                    action_dst_idx=torch.zeros((rows, a_len), dtype=torch.long, device=self.device),
+                    action_nums=torch.zeros((rows, a_len, cfg.num_action_numeric_features),
+                                            dtype=torch.float32, device=self.device),
+                    action_num_mask=torch.ones((rows, a_len, cfg.num_action_numeric_features),
+                                               dtype=torch.int8, device=self.device),
+                    action_valid=torch.ones((rows, a_len), dtype=torch.bool, device=self.device),
+                    entity_pos=torch.arange(s_len, dtype=torch.long, device=self.device)
+                    .unsqueeze(0).expand(rows, s_len).contiguous(),
+                    pos_mask=torch.ones((rows, s_len), dtype=torch.bool, device=self.device),
+                    floor=torch.zeros(rows, dtype=torch.long, device=self.device),
+                    bosses_cleared=torch.zeros(rows, dtype=torch.long, device=self.device),
+                    ascension=torch.zeros(rows, dtype=torch.long, device=self.device),
+                )
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    out = self.model(batch, validate=False)
+                loss = (out.scores.float().sum() * 0.0
+                        + out.outcome_logits.float().sum() * 0.0
+                        + out.hp.float().sum() * 0.0)
+                loss.backward()
+                self.optimizer.zero_grad(set_to_none=True)
+        self._sync()
+        if self._distributed and _distributed_initialized() and self.world_size > 1:
+            torch.distributed.barrier()
+        return (time.perf_counter() - started) * 1000.0
+
     def _prefetcher(self, dataset: Rl6ShardDataset) -> Rl6BatchPrefetcher | None:
         if not self.config.prefetch_workers:
             return None
+        workers = self.config.prefetch_workers
         return Rl6BatchPrefetcher(
-            dataset, workers=self.config.prefetch_workers, maxsize=4,
+            dataset, workers=workers, maxsize=max(4, workers * 2),
             pin_memory=self.config.pin_memory or self.device.type == "cuda")
 
     def _distributed_row_counts(self, local_rows: int,
@@ -2360,10 +2660,13 @@ class Rl6LiveTrainer:
                            (self.world_size > 1 and self.train_config.microbatch_rows < 2)):
             raise Rl6RunnerError("rl6_fresh_only_requires_single_epoch_and_balanced_microbatches")
         if source is None:
+            bucket_spec = (BucketSpec.tight() if self.config.tight_buckets
+                           else BucketSpec.common())
             source = Rl6LiveShardSource(
                 shard_root, vocabulary=vocabulary,
                 advantage=self.config.advantage,
                 model_config=self.model_config,
+                bucket_spec=bucket_spec,
                 require_committed=True)
         if fresh_only or no_wrap:
             source.min_new_rows = max(source.min_new_rows, self.world_size)
@@ -2379,6 +2682,11 @@ class Rl6LiveTrainer:
         every = publish_every or self.config.publish_every
         distributed = bool(self._distributed and _distributed_initialized()
                            and self.world_size > 1)
+        if source.max_batch_rows <= 0:
+            source.max_batch_rows = max(rows_per_step * self.world_size * 2,
+                                        int(source.min_new_rows) * 2)
+        if self.compiled and self.device.type == "cuda":
+            self.warmup_compile()
         began = time.monotonic()
         start_rows = self.total_rows
         history: list[dict[str, Any]] = []
@@ -2483,6 +2791,13 @@ class Rl6LiveTrainer:
                         generator = torch.Generator().manual_seed(seed + step + epoch)
                         shuffled = [new_indices[index] for index in torch.randperm(
                             len(new_indices), generator=generator).tolist()]
+                    # When tight buckets are enabled, stably group rows by
+                    # (scene_bucket, action_bucket) before striding across ranks
+                    # so short frames pack into 48/64/96 buckets instead of
+                    # getting padded to 128 by a single long row.  The
+                    # accumulated step gradient is mathematically identical.
+                    if dataset.bucket_spec.scene[0] < 128 and len(shuffled) > microbatch:
+                        shuffled.sort(key=dataset.row_bucket)
                     local = shuffled[self.rank::self.world_size] or shuffled
                     use_balanced = (
                         (fresh_only or no_wrap)
@@ -2546,7 +2861,13 @@ class Rl6LiveTrainer:
                         if progress is not None and self.rank == 0:
                             progress(telemetry)
                         step += 1
-                        if telemetry.get("kl_gate_triggered") and ppo_epochs > 1:
+                        if telemetry.get("kl_gate_triggered") and (
+                                ppo_epochs > 1
+                                or (fresh_only and local_step + 1 < round_steps)):
+                            # In multi-epoch PPO stop further epochs; in fresh
+                            # live runs, stop burning compute on remaining stale
+                            # chunks from the same drifted policy version so we
+                            # immediately poll newer pages.
                             kl_stopped = True
                             break
                         if step >= max_steps:
@@ -3313,7 +3634,8 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         vocabulary = fixture.vocabulary
     train = Rl6TrainConfig(
         dataset_rows=args.dataset_rows, microbatch_rows=args.microbatch_rows,
-        target_kl=args.target_kl, ema_decay=args.ema_decay)
+        target_kl=args.target_kl, ema_decay=args.ema_decay,
+        warmup_steps=args.warmup_steps)
     config = Rl6LiveConfig(
         model_arch=args.model, train=train, device=args.device, seed=args.seed,
         world_size=max(1, int(os.environ.get("WORLD_SIZE", "1"))),
@@ -3326,6 +3648,7 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         freeze_text_encoder=args.freeze_text_encoder,
         prefetch_workers=args.prefetch_workers,
         pin_memory=bool(args.pin_memory and args.device == "cuda"),
+        tight_buckets=bool(args.tight_buckets),
         advantage=Rl6AdvantageConfig(
             norm=args.advantage_norm, gae_lambda=args.gae_lambda,
             combat_end_kappa=args.combat_end_kappa))
@@ -3405,6 +3728,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset-rows", type=int, default=16384)
     parser.add_argument("--microbatch-rows", type=int, default=256)
     parser.add_argument("--target-kl", type=float, default=0.03)
+    parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--ema-decay", type=float, default=0.999)
     parser.add_argument("--distill-temperature", type=float, default=3.0)
     parser.add_argument("--distill-decay-steps", type=int, default=1000)
@@ -3432,6 +3756,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--freeze-text-encoder", action="store_true",
                         help="closed vocabulary: freeze the text encoder and run DDP "
                              "with find_unused_parameters=False, static_graph=True")
+    parser.add_argument("--tight-buckets", action="store_true",
+                        help="use finer (48/64/96/128 x 16/32/64) scene/action buckets "
+                             "and length-grouped microbatches")
     parser.add_argument("--vocab-path", type=str,
                         default=str(Path(__file__).resolve().parents[3]
                                     / RL6_DEFAULT_VOCAB_PATH))

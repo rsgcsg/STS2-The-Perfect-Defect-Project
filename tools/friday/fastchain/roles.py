@@ -773,6 +773,13 @@ def rl6_inference() -> int:
             "--report", str(RUN / "rl6-inference-report.json")]
     if not rl6_int("FC_RL6_USE_CUDA_GRAPH", 1):
         argv.append("--no-cuda-graph")
+    config = rl6_config()
+    sidecar_format = (os.environ.get("FC_RL6_SIDECAR_FORMAT")
+                      or str(config.get("sidecar_format") or "")).strip().lower()
+    if sidecar_format in ("json", "bin"):
+        argv += ["--sidecar-format", sidecar_format]
+    if rl6_int("FC_RL6_TIGHT_BUCKETS", int(bool(config.get("tight_buckets", False)))):
+        argv.append("--tight-buckets")
     if os.environ.get("FC_RL6_SAMPLE_METRICS") == "1":
         argv.append("--sample-metrics")
     weights = os.environ.get("FC_RL6_WEIGHTS")
@@ -991,6 +998,8 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
         "STS2_HEADLESS_DIRECT_SEED": str(seed),
         "STS2_HEADLESS_DIRECT_ASCENSION": str(ascension),
         "STS2_HEADLESS_DIRECT_CHARACTER": character,
+        "STS2_HEADLESS_DIRECT_TIMEOUT_MS": str(
+            rl6_int("FC_RL6_DIRECT_TIMEOUT_MS", int(config.get("direct_timeout_ms", 60000)))),
         "STS2_HEADLESS_FAST_CHAIN": "1",
         "STS2_HEADLESS_QUIET": "1",
         "DOTNET_PROCESSOR_COUNT": "1",
@@ -1234,10 +1243,13 @@ def rl6_benchmark() -> int:
         ncu = str(RUN / ncu)
     ncu_unavailable = (os.environ.get("FC_RL6_NCU_UNAVAILABLE_REASON")
                        or os.environ.get("FC_SITE_NCU_UNAVAILABLE_REASON") or None)
+    tight_buckets = bool(rl6_int(
+        "FC_RL6_TIGHT_BUCKETS", int(bool(config.get("tight_buckets", False)))))
     argv = rl6_launch.benchmark_command(
         profile if Path(profile).is_file() else None, output, evidence_path,
         device=device, rows=rl6_int("FC_RL6_BENCHMARK_ROWS", 32),
         python=sys.executable, ddp=device == "cuda",
+        tight_buckets=tight_buckets,
         ncu_dram_json=ncu, ncu_unavailable_reason=ncu_unavailable)
     if not Path(profile).is_file():
         print(f"RL6 benchmark profile {profile!r} is not a file; using the built-in "

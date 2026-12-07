@@ -907,6 +907,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "continue_past_80_if_high_roi": _bool,
     "a100_bf16_tflops": _num(0),
     "a100_hbm_bytes_per_second": _num(0),
+    "a100_hbm_deliverable_bytes_per_second": _num(0),
     "ten_gigabit_bytes_per_second": _num(0),
     "flops_per_row": _flops_table,
     # Operational dispatch keys (a profile may set them or --set override them).
@@ -916,6 +917,10 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "character": _non_empty_str,
     "min_batch_rows": _int(0),
     "no_wrap": _bool,
+    "sidecar_format": _choice("json", "bin"),
+    "tight_buckets": _bool,
+    "warmup_steps": _int(0, 10000),
+    "direct_timeout_ms": _int(1000, 600000),
     "device": _choice("cpu", "cuda"),
     "shard_root": _str,
     "publish_dir": _str,

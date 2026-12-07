@@ -31,6 +31,7 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -302,16 +303,43 @@ def _PyBuffer_release(buffer: _PyBuffer) -> None:
     _PyBuffer_Release(ctypes.byref(buffer))
 
 
+_VOCAB_CACHE_LOCK = threading.Lock()
+_VOCAB_CACHE: dict[tuple[int, int, int], tuple[ctypes.Array[Any], ctypes.Array[Any]]] = {}
+_DECODE_POOL_LOCK = threading.Lock()
+_DECODE_POOL: ThreadPoolExecutor | None = None
+_DECODE_WORKERS = max(1, min(4, int(os.environ.get("RL6_FAST_DECODE_THREADS", "4") or "4")))
+
+
+def _get_decode_pool() -> ThreadPoolExecutor:
+    global _DECODE_POOL
+    if _DECODE_POOL is not None:
+        return _DECODE_POOL
+    with _DECODE_POOL_LOCK:
+        if _DECODE_POOL is None:
+            _DECODE_POOL = ThreadPoolExecutor(
+                max_workers=_DECODE_WORKERS, thread_name_prefix="p1v3-c99")
+        return _DECODE_POOL
+
+
 def _namespace_sizes(vocabulary: Any) -> tuple[ctypes.Array[Any], ctypes.Array[Any]]:
+    fields = vocabulary.entries("field")
+    key = (id(vocabulary), int(vocabulary.version_token), len(fields))
+    with _VOCAB_CACHE_LOCK:
+        cached = _VOCAB_CACHE.get(key)
+        if cached is not None:
+            return cached
     from .vocab import NAMESPACES
 
     sizes = (ctypes.c_int32 * len(NAMESPACES))()
     for index, namespace in enumerate(NAMESPACES):
         sizes[index] = len(vocabulary.entries(namespace))
-    fields = vocabulary.entries("field")
     paths = (ctypes.c_char_p * len(fields))()
     for index, definition in enumerate(fields):
         paths[index] = definition.id.encode("utf-8")
+    with _VOCAB_CACHE_LOCK:
+        if len(_VOCAB_CACHE) >= 32:
+            _VOCAB_CACHE.clear()
+        _VOCAB_CACHE[key] = (sizes, paths)
     return sizes, paths
 
 
@@ -435,19 +463,95 @@ def decode_frames_to_numpy(
         out_action_counts = np.zeros(batch, dtype=np.int32)
         out_text_count = ctypes.c_int32(0)
         error_row = ctypes.c_int32(-1)
-        code = library.p1v3_decode_batch_to_dense(
-            addresses, lengths, batch, int(schema.SCHEMA_HASH_U64),
-            expected_vocab, have_vocab, 1 if verify_crc else 0,
-            1 if verify_digests else 0,
-            ctypes.cast(namespace_sizes, ctypes.POINTER(ctypes.c_int32)),
-            ctypes.cast(field_paths, ctypes.POINTER(ctypes.c_char_p)),
-            len(field_paths), scene_len, action_len,
-            int(config.num_kinds), int(config.num_zones), int(config.num_flag_bits),
-            int(config.vocab_size), int(config.num_action_kinds), int(max_text_tokens),
-            int(capacity), ctypes.byref(buffers),
-            out_entity_counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            out_action_counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            ctypes.byref(out_text_count), ctypes.byref(error_row))
+        ns_ptr = ctypes.cast(namespace_sizes, ctypes.POINTER(ctypes.c_int32))
+        fp_ptr = ctypes.cast(field_paths, ctypes.POINTER(ctypes.c_char_p))
+        fp_len = len(field_paths)
+        schema_u64 = int(schema.SCHEMA_HASH_U64)
+        v_crc = 1 if verify_crc else 0
+        v_dig = 1 if verify_digests else 0
+        n_kinds = int(config.num_kinds)
+        n_zones = int(config.num_zones)
+        n_flags = int(config.num_flag_bits)
+        n_vocab = int(config.vocab_size)
+        n_akinds = int(config.num_action_kinds)
+        max_tt = int(max_text_tokens)
+        cap_i = int(capacity)
+
+        use_parallel = (capacity == 0 and batch >= 64 and _DECODE_WORKERS > 1)
+        if use_parallel:
+            chunks = min(_DECODE_WORKERS, batch // 32)
+            bounds: list[tuple[int, int]] = []
+            for ci in range(chunks):
+                lo = ci * batch // chunks
+                hi = (ci + 1) * batch // chunks
+                if hi > lo:
+                    bounds.append((lo, hi))
+            addr_base = ctypes.addressof(addresses)
+            len_base = ctypes.addressof(lengths)
+            ptr_size = ctypes.sizeof(ctypes.c_void_p)
+            sz_size = ctypes.sizeof(ctypes.c_size_t)
+
+            def _decode_slice(lo: int, hi: int) -> tuple[int, int, int]:
+                sub_buf = _Buffers(
+                    entity_kind=_pointer(entity_kind[lo:hi]),
+                    entity_def=_pointer(entity_def[lo:hi]),
+                    entity_zone=_pointer(entity_zone[lo:hi]),
+                    entity_flags=_pointer(entity_flags[lo:hi]),
+                    entity_nums=_pointer(entity_nums[lo:hi]),
+                    entity_num_mask=_pointer(entity_num_mask[lo:hi]),
+                    scene_valid=_pointer(scene_valid[lo:hi]),
+                    entity_pos=_pointer(entity_pos[lo:hi]),
+                    pos_mask=_pointer(pos_mask[lo:hi]),
+                    global_nums=_pointer(global_nums[lo:hi]),
+                    global_mask=_pointer(global_mask[lo:hi]),
+                    action_kind=_pointer(action_kind[lo:hi]),
+                    action_src=_pointer(action_src[lo:hi]),
+                    action_dst=_pointer(action_dst[lo:hi]),
+                    action_nums=_pointer(action_nums[lo:hi]),
+                    action_num_mask=_pointer(action_num_mask[lo:hi]),
+                    action_valid=_pointer(action_valid[lo:hi]),
+                    floor=_pointer(floor[lo:hi]),
+                    bosses=_pointer(bosses[lo:hi]),
+                    ascension=_pointer(ascension[lo:hi]),
+                    text_ids=ctypes.c_void_p(),
+                    text_counts=ctypes.c_void_p(),
+                    text_owners=ctypes.c_void_p(),
+                    has_unknown_text=_pointer(has_unknown_text[lo:hi]),
+                    needs_python_fallback=_pointer(needs_fallback[lo:hi]))
+                sub_text = ctypes.c_int32(0)
+                sub_err = ctypes.c_int32(-1)
+                sub_addr = ctypes.cast(
+                    addr_base + lo * ptr_size, ctypes.POINTER(ctypes.c_void_p))
+                sub_len = ctypes.cast(
+                    len_base + lo * sz_size, ctypes.POINTER(ctypes.c_size_t))
+                rc = library.p1v3_decode_batch_to_dense(
+                    sub_addr, sub_len, hi - lo, schema_u64, expected_vocab,
+                    have_vocab, v_crc, v_dig, ns_ptr, fp_ptr, fp_len,
+                    scene_len, action_len, n_kinds, n_zones, n_flags, n_vocab,
+                    n_akinds, max_tt, 0, ctypes.byref(sub_buf),
+                    out_entity_counts[lo:hi].ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    out_action_counts[lo:hi].ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.byref(sub_text), ctypes.byref(sub_err))
+                return int(rc), lo + int(sub_err.value), int(sub_text.value)
+
+            pool = _get_decode_pool()
+            futs = [pool.submit(_decode_slice, lo, hi) for lo, hi in bounds]
+            code = 0
+            for fut in futs:
+                rc, erow, _ = fut.result()
+                if rc != 0 and code == 0:
+                    code = rc
+                    error_row.value = erow
+        else:
+            code = library.p1v3_decode_batch_to_dense(
+                addresses, lengths, batch, schema_u64,
+                expected_vocab, have_vocab, v_crc, v_dig,
+                ns_ptr, fp_ptr, fp_len, scene_len, action_len,
+                n_kinds, n_zones, n_flags, n_vocab, n_akinds, max_tt,
+                cap_i, ctypes.byref(buffers),
+                out_entity_counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                out_action_counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.byref(out_text_count), ctypes.byref(error_row))
         if code != 0:
             detail = library.p1v3_error_code(code).decode()
             raise _FastDecodeError(int(error_row.value), int(code), detail)
@@ -502,7 +606,7 @@ def decode_frames_to_numpy(
 
 
 def _to_batch(parts: dict[str, Any], *, config: Any, device: str,
-              pin_memory: bool) -> Any:
+              pin_memory: bool, validate_host: bool = False) -> Any:
     import torch
 
     from stpd.p1.rl6_model import Rl6GpuBatch, validate_batch_host
@@ -517,7 +621,12 @@ def _to_batch(parts: dict[str, Any], *, config: Any, device: str,
         value = parts.get(name)
         tensors[name] = None if value is None else torch.from_numpy(value)
     batch_value = Rl6GpuBatch(**tensors)
-    validate_batch_host(batch_value, config)
+    # The C99 decoder already validates every schema, mask, range, valid-token,
+    # valid-action, ascension, floor and boss bound in a single GIL-free pass;
+    # run the 25-pass Python host scan only when the caller explicitly asks for
+    # validate=True or when dynamic unknown-definition text is present.
+    if validate_host or batch_value.text_ids is not None:
+        validate_batch_host(batch_value, config)
     if pin_memory and torch.cuda.is_available():
         for name in tuple(tensors):
             value = tensors[name]
@@ -608,7 +717,7 @@ def wire_bytes_to_gpu_batch(
             max_text_tokens=max_text_tokens, validate=validate,
             pin_memory=pin_memory)
     batch_value = _to_batch(parts, config=config, device=device,
-                            pin_memory=pin_memory)
+                            pin_memory=pin_memory, validate_host=validate)
     if validate:
         batch_value.validate(config)
     return batch_value

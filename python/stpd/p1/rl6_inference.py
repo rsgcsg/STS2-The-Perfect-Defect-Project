@@ -62,6 +62,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -94,6 +95,8 @@ from .rl6_sidecar import (
     RL6_SIDECAR_COMMITTED_FIELD,
     RL6_SIDECAR_NEXT_SNAPSHOT_FIELD,
     RL6_SIDECAR_SCHEMA,
+    encode_binary_sidecar,
+    write_binary_sidecar_atomic,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -178,6 +181,7 @@ class _PendingRow:
     future: Future[Rl6Decision]
     draft: dict[str, Any] | None = None
     connection_id: int = 0
+    lightweight: bool = False
 
 
 @dataclass
@@ -310,6 +314,7 @@ class Rl6InferenceRuntime:
                  page_pack_rows: int = DEFAULT_PAGE_PACK_ROWS,
                  page_pack_wait_ms: float = DEFAULT_PAGE_PACK_WAIT_MS,
                  shard_fsync: bool = False,
+                 sidecar_format: str = "json",
                  writer_queue_pages: int = DEFAULT_WRITER_QUEUE_PAGES,
                  max_episode_buffers: int = DEFAULT_MAX_EPISODE_BUFFERS,
                  shard_dir: str | os.PathLike[str] | None = None,
@@ -329,6 +334,8 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_use_bf16_must_be_boolean")
         if type(shard_fsync) is not bool:
             raise ValueError("rl6_shard_fsync_must_be_boolean")
+        if sidecar_format not in ("json", "bin"):
+            raise ValueError("rl6_sidecar_format_must_be_json_or_bin")
         for name, value in (("max_pending_commits", max_pending_commits),
                             ("max_pending_bytes", max_pending_bytes),
                             ("episode_chunk_steps", episode_chunk_steps),
@@ -350,7 +357,7 @@ class Rl6InferenceRuntime:
                 or not math.isfinite(max_wait_ms) or max_wait_ms < 0:
             raise ValueError("rl6_max_wait_ms_must_be_non_negative")
         if queue_capacity is None:
-            queue_capacity = max(1, max_batch_rows * 8)
+            queue_capacity = max(4096, max_batch_rows * 8)
         if type(queue_capacity) is not int or queue_capacity <= 0:
             raise ValueError("rl6_queue_capacity_must_be_positive")
         if type(request_timeout_s) not in (int, float) or request_timeout_s <= 0:
@@ -393,6 +400,7 @@ class Rl6InferenceRuntime:
         self.page_pack_rows = page_pack_rows
         self.page_pack_wait_s = float(page_pack_wait_ms) / 1000.0
         self.shard_fsync = shard_fsync
+        self.sidecar_format = sidecar_format
         self.writer_queue_pages = writer_queue_pages
         self.max_episode_buffers = max_episode_buffers
 
@@ -441,6 +449,8 @@ class Rl6InferenceRuntime:
         self._stopping = threading.Event()
         self._closed = False
         self._queue: queue.Queue[_PendingRow] = queue.Queue(maxsize=queue_capacity)
+        self._decoded_queue: queue.Queue[tuple[list[_PendingRow], Rl6GpuBatch] | None] = (
+            queue.Queue(maxsize=4))
         self._commit_lock = threading.RLock()
         self._pending_commits: OrderedDict[int, _PendingCommit] = OrderedDict()
         self._pending_bytes = 0
@@ -486,12 +496,16 @@ class Rl6InferenceRuntime:
             "refused": {},
         }
         self._thread: threading.Thread | None = None
+        self._forward_thread: threading.Thread | None = None
         self._writer_thread = threading.Thread(
             target=self._writer_loop, daemon=True, name="rl6-shard-writer")
         self._writer_thread.start()
         if start:
+            self._forward_thread = threading.Thread(
+                target=self._forward_loop, daemon=True, name="rl6-inference-gpu")
+            self._forward_thread.start()
             self._thread = threading.Thread(target=self._batch_loop, daemon=True,
-                                            name="rl6-inference-batch")
+                                            name="rl6-inference-decode")
             self._thread.start()
 
     # -- model lifecycle -------------------------------------------------
@@ -499,6 +513,7 @@ class Rl6InferenceRuntime:
         return CudaGraphBucketRunner(
             model, self.buckets, device=self.device,
             enabled=self._use_cuda_graph and self.device.type == "cuda",
+            max_graphs=128,
             use_bf16=self.use_bf16)
 
     @property
@@ -764,7 +779,8 @@ class Rl6InferenceRuntime:
                step_index: int | None = None, terminal: bool = False,
                reward: float = 0.0, outcome_class: int | None = None,
                connection_id: int = 0,
-               timeout_s: float | None = None) -> Future[Rl6Decision]:
+               timeout_s: float | None = None,
+               lightweight: bool = False) -> Future[Rl6Decision]:
         """Queue one frame and return a future resolved by the batch worker.
 
         In the default :attr:`require_commit_ack` mode the future resolves with
@@ -822,7 +838,7 @@ class Rl6InferenceRuntime:
         future: Future[Rl6Decision] = Future()
         item = _PendingRow(raw, snapshot_id, control_token, episode, step,
                            terminal, float(reward), outcome_class, future,
-                           connection_id=connection_id)
+                           connection_id=connection_id, lightweight=lightweight)
         wait_s = self.request_timeout_s if timeout_s is None else float(timeout_s)
         started = time.perf_counter()
         try:
@@ -930,7 +946,8 @@ class Rl6InferenceRuntime:
         try:
             future = self.submit(request.frame, snapshot_id=request.snapshot_id,
                                  control_token=request.control_token,
-                                 connection_id=request.connection_id, timeout_s=0.0)
+                                 connection_id=request.connection_id, timeout_s=0.0,
+                                 lightweight=True)
             decision = await asyncio.wait_for(
                 asyncio.shield(asyncio.wrap_future(future)), self.request_timeout_s)
         except TimeoutError:
@@ -1097,8 +1114,9 @@ class Rl6InferenceRuntime:
         step_index = int(ack.step_index) if ack.episode_id else (
             ack.step_index if ack.step_index else pending.step_index)
         draft = dict(pending.draft)
-        if int(ack.ascension) != int(draft.get("ascension", 0)) and draft.get("outcome_probs"):
-            probs_t = torch.tensor(draft["outcome_probs"], dtype=torch.float64)
+        if (int(ack.ascension) != int(draft.get("ascension", 0))
+                and draft.get("outcome_probs") is not None):
+            probs_t = torch.as_tensor(draft["outcome_probs"], dtype=torch.float64)
             draft["value"] = float(
                 probs_t @ outcome_reward_table(dtype=torch.float64)[int(ack.ascension)])
         draft.update({
@@ -1141,7 +1159,7 @@ class Rl6InferenceRuntime:
                 if (current.ordered
                         and not current.ordered[-1][1].get("terminal")
                         and current.next_step == step_index
-                        and draft.get("outcome_probs")
+                        and draft.get("outcome_probs") is not None
                         and draft.get("value") is not None):
                     self._annotate_successor_locked(
                         current.ordered, (pending.frame, draft))
@@ -1249,14 +1267,17 @@ class Rl6InferenceRuntime:
         _successor_frame, anchor = successor
         probabilities = anchor.get("outcome_probs")
         value = anchor.get("value")
-        if not probabilities or value is None:
+        if probabilities is None or len(probabilities) == 0 or value is None:
             raise Rl6InferenceError(
                 "chunk_anchor_missing",
                 "successor row has no outcome_probs/value to anchor the chunk",
                 fatal=True)
         frame, last = chunk[-1]
         annotated = dict(last)
-        annotated["boundary_probs"] = [float(item) for item in probabilities]
+        annotated["boundary_probs"] = (
+            probabilities.copy() if isinstance(probabilities, np.ndarray)
+            else [float(item) for item in probabilities]
+        )
         annotated["bootstrap_value"] = float(value)
         anchor_snapshot = int(anchor.get("snapshot_id", 0))
         if (anchor_snapshot > 0
@@ -1430,29 +1451,54 @@ class Rl6InferenceRuntime:
                 f"background shard writer failed: {self._writer_error}", fatal=True)
         self._writer_queue.put(job)
 
-    # -- batch worker ----------------------------------------------------
+    # -- double-buffered decode -> GPU forward workers -------------------
     def _batch_loop(self) -> None:
+        """Collect request batches, decode on CPU/C99 and push to the GPU stage."""
         pending: list[_PendingRow] = []
-        while not self._stopping.is_set() or not self._queue.empty():
-            if not pending:
+        try:
+            while not self._stopping.is_set() or not self._queue.empty():
+                if not pending:
+                    try:
+                        pending.append(self._queue.get(timeout=0.05))
+                    except queue.Empty:
+                        continue
+                    deadline = time.perf_counter() + self.max_wait_s
+                while len(pending) < self.max_batch_rows:
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        break
+                    try:
+                        pending.append(self._queue.get(timeout=remaining))
+                    except queue.Empty:
+                        break
+                items, pending = pending, []
                 try:
-                    pending.append(self._queue.get(timeout=0.05))
-                except queue.Empty:
+                    decoded = self._decode_batch(items)
+                except BaseException as error:  # noqa: BLE001 - refuse, never wedge a future
+                    for item in items:
+                        self._refuse(item, "batch_failed",
+                                     f"{type(error).__name__}:{str(error)[:512]}", fatal=True)
                     continue
-                deadline = time.perf_counter() + self.max_wait_s
-            while len(pending) < self.max_batch_rows:
-                remaining = deadline - time.perf_counter()
-                if remaining <= 0:
-                    break
-                try:
-                    pending.append(self._queue.get(timeout=remaining))
-                except queue.Empty:
-                    break
-            batch, pending = pending, []
+                if decoded is not None:
+                    if self._forward_thread is not None and self._forward_thread.is_alive():
+                        self._decoded_queue.put(decoded)
+                    else:
+                        self._forward_batch(*decoded)
+        finally:
+            if self._forward_thread is not None and self._forward_thread.is_alive():
+                self._decoded_queue.put(None)
+
+    def _forward_loop(self) -> None:
+        """Dedicated GPU forward + reply thread overlapped with CPU decoding."""
+        while True:
+            entry = self._decoded_queue.get()
+            if entry is None:
+                return
+            retained, batch = entry
             try:
-                self._run_batch(batch)
+                self._forward_batch(retained, batch)
             except BaseException as error:  # noqa: BLE001 - refuse, never wedge a future
-                for item in batch:
+                for item in retained:
                     self._refuse(item, "batch_failed",
                                  f"{type(error).__name__}:{str(error)[:512]}", fatal=True)
 
@@ -1471,14 +1517,15 @@ class Rl6InferenceRuntime:
             raise Rl6InferenceError("wire_vocabulary", "vocabulary version token mismatch")
         return row
 
-    def _build_batch(self, rows: list[Any]) -> Rl6GpuBatch:
+    def _build_batch(self, rows: list[Any], *, pin_memory: bool = False) -> Rl6GpuBatch:
         # ``wire_rows_to_gpu_batch`` accepts raw wire frames and decodes them
         # inside the dense bridge.  Passing ``item.frame`` directly therefore
         # avoids constructing a Python ``P1v3Row`` per request on the hot path
         # while retaining the bridge's host admission and digest checks.
         return wire_rows_to_gpu_batch(
             rows, self.buckets, device="cpu", config=self.config,
-            vocabulary=self.vocabulary, verify_digests=True)
+            vocabulary=self.vocabulary, verify_digests=True,
+            pin_memory=pin_memory)
 
     def _remember_probe(self, frames: list[bytes]) -> None:
         if self._probe is not None or not frames:
@@ -1492,12 +1539,14 @@ class Rl6InferenceRuntime:
         # their text tokens on the eager/store path.
         self._probe = replace(probe, text_ids=None, text_valid=None, text_owner=None)
 
-    def _run_batch(self, items: list[_PendingRow]) -> None:
+    def _decode_batch(self, items: list[_PendingRow]
+                      ) -> tuple[list[_PendingRow], Rl6GpuBatch] | None:
         started = time.perf_counter()
+        pin = self.device.type == "cuda"
         # Fast path: raw frames straight into the dense bridge.  A mixed batch
         # is retried per row so one corrupt frame cannot refuse its neighbours.
         try:
-            batch = self._build_batch([item.frame for item in items])
+            batch = self._build_batch([item.frame for item in items], pin_memory=pin)
             accepted = list(items)
         except (wire.WireError, BridgeError, ValueError):
             accepted = []
@@ -1505,9 +1554,6 @@ class Rl6InferenceRuntime:
                 try:
                     self._build_batch([item.frame])
                 except (wire.WireError, BridgeError, ValueError) as row_error:
-                    # A corrupt wire row keeps its typed code (the old
-                    # per-item decode path); a decoded row that fails dense
-                    # admission keeps the historical bridge_failed code.
                     code = (str(getattr(row_error, "code", "wire_invalid"))
                             if isinstance(row_error, wire.WireError)
                             else "bridge_failed")
@@ -1515,19 +1561,26 @@ class Rl6InferenceRuntime:
                 else:
                     accepted.append(item)
             if not accepted:
-                return
+                return None
             try:
-                batch = self._build_batch([item.frame for item in accepted])
+                batch = self._build_batch([item.frame for item in accepted], pin_memory=pin)
             except (wire.WireError, BridgeError, ValueError) as batch_error:
                 for item in accepted:
                     self._refuse(item, "bridge_failed", str(batch_error)[:512],
                                  fatal=True)
-                return
+                return None
         with self._stats_lock:
             self._stats["decode_ms"] += (time.perf_counter() - started) * 1000.0
-        retained = accepted
-        self._remember_probe([item.frame for item in retained])
+        self._remember_probe([item.frame for item in accepted])
+        return accepted, batch
 
+    def _run_batch(self, items: list[_PendingRow]) -> None:
+        """Synchronous decode + forward helper (used by single-step tests)."""
+        decoded = self._decode_batch(items)
+        if decoded is not None:
+            self._forward_batch(*decoded)
+
+    def _forward_batch(self, retained: list[_PendingRow], batch: Rl6GpuBatch) -> None:
         classes = self.config.outcome_classes
         with self._model_lock:
             runner = self.runner
@@ -1565,50 +1618,67 @@ class Rl6InferenceRuntime:
                 self._stats["cuda_graph_replays"] += runner.replays - graph_before[1]
                 self._stats["cuda_graph_eager_fallbacks"] += (
                     runner.eager_fallbacks - graph_before[2])
-        host_rows = packed_host.tolist()
+        # Vectorized host unpack: avoid per-row Python float list conversions
+        # on the 416-worker Decide reply path.
+        packed_np = packed_host.numpy()
+        logits_np = packed_np[:, :classes]
+        probs_np = packed_np[:, classes:2 * classes]
+        hp_np = packed_np[:, 2 * classes + _PACKED_HP_OFFSET].tolist()
+        val_np = packed_np[:, 2 * classes + _PACKED_VALUE_OFFSET].tolist()
+        act_np = packed_np[:, 2 * classes + _PACKED_ACTION_OFFSET].astype(np.int64).tolist()
+        logp_np = packed_np[:, 2 * classes + _PACKED_LOGP_OFFSET].tolist()
+        legal_mask = np.isfinite(logits_np)
+        has_any_legal = legal_mask.any(axis=1).tolist()
+        first_legal = legal_mask.argmax(axis=1).tolist()
+
         ascensions = (batch.ascension.tolist() if batch.ascension is not None
                       else [0] * len(retained))
         scene_masks = batch.global_mask[:, GLOBAL_SCENE_FAMILY_INDEX].tolist()
         scene_families = batch.global_nums[:, GLOBAL_SCENE_FAMILY_INDEX].tolist()
         catalog_lens = batch.action_valid.sum(dim=1).tolist()
         combat_family = int(schema.SceneFamily.COMBAT)
+        use_bin_sidecar = self.sidecar_format == "bin"
         drafts: list[dict[str, Any]] = []
         for index, item in enumerate(retained):
-            host_row = host_rows[index]
-            value_logits = host_row[:classes]
-            probabilities = host_row[classes:2 * classes]
-            hp_target = float(host_row[2 * classes + _PACKED_HP_OFFSET])
-            value = float(host_row[2 * classes + _PACKED_VALUE_OFFSET])
-            action = int(host_row[2 * classes + _PACKED_ACTION_OFFSET])
-            logp = float(host_row[2 * classes + _PACKED_LOGP_OFFSET])
+            hp_target = float(hp_np[index])
+            value = float(val_np[index])
+            action = int(act_np[index])
+            logp = float(logp_np[index])
             ascension = int(ascensions[index])
-            legal = [math.isfinite(float(logit)) for logit in value_logits]
             if item.outcome_class is None:
                 if item.terminal:
                     raise Rl6InferenceError(
                         "terminal_outcome_class",
                         "a terminal row must name its explicit outcome class")
-                try:
-                    outcome_class = legal.index(True)
-                except ValueError as error:
+                if not has_any_legal[index]:
                     raise Rl6InferenceError(
-                        "no_legal_outcome_class", "no outcome class is legal") from error
+                        "no_legal_outcome_class", "no outcome class is legal")
+                outcome_class = int(first_legal[index])
             else:
                 outcome_class = item.outcome_class
-                if outcome_class >= classes or not legal[outcome_class]:
+                if outcome_class >= classes or not bool(legal_mask[index, outcome_class]):
                     raise Rl6InferenceError(
                         "outcome_class_illegal",
                         f"class {outcome_class} is not legal at ascension {ascension}")
             combat = (int(scene_masks[index]) == NUM_PRESENT
                       and int(scene_families[index]) == combat_family)
             catalog_len = int(catalog_lens[index])
+            if use_bin_sidecar and item.lightweight:
+                probs_payload: Any = probs_np[index].copy()
+                vlogits_payload: Any = ()
+            else:
+                probs_payload = probs_np[index].tolist()
+                row_logits = logits_np[index].tolist()
+                vlogits_payload = [
+                    None if not math.isfinite(v) else float(v) for v in row_logits
+                ]
             drafts.append({
                 # Canonical 4C aliases.
                 "action": action,
                 "old_logp": logp,
                 "step": item.step_index,
                 "trajectory_id": item.episode_id,
-                "outcome_probs": [float(value) for value in probabilities],
+                "outcome_probs": probs_payload,
                 "value": value,
                 "combat": combat,
                 "ascension": ascension,
@@ -1616,17 +1686,11 @@ class Rl6InferenceRuntime:
                 "reward": item.reward,
                 "outcome_class": outcome_class,
                 "hp_target": hp_target,
-                # No successor is known at scoring time.  A CommitAck admits
-                # the row with boundary_probs=None; the chunk emitter attaches
-                # the real next-step row's distribution only when that row is
-                # already confirmed.  The row's own distribution is never a
-                # boundary.
                 "boundary_probs": None,
                 # Existing 4B fields stay present for operators and tests.
                 "action_index": action,
                 "behavior_logp": logp,
-                "value_logits": [None if not math.isfinite(float(value)) else float(value)
-                                 for value in value_logits],
+                "value_logits": vlogits_payload,
                 "hp": hp_target,
                 "policy_version": version,
                 "snapshot_id": item.snapshot_id,
@@ -1915,45 +1979,74 @@ class Rl6InferenceRuntime:
         except (BridgeError, ValueError) as error:
             raise Rl6InferenceError("page_build", str(error)[:512], fatal=True) from error
         page_path = self.shard_dir / f"{page_id}.p1v3page"
-        sidecar_path = self.shard_dir / f"{page_id}.rollout.json"
-        # Compute per-frame SHA-256 on the background writer thread instead of
-        # on the Decide reply hot path; the sidecar schema stays identical.
-        sidecar_rows = [
-            (draft if "frame_sha256" in draft
-             else {**draft, "frame_sha256": hashlib.sha256(frame).hexdigest()})
-            for frame, draft in zip(job.frames, job.drafts, strict=True)
-        ]
-        sidecar = {
-            "schema": ROLLOUT_SCHEMA,
-            "page_id": page_id,
-            "page_file": page_path.name,
-            "page_sha256": page.page_sha256.hex(),
-            "vocab_digest": self.vocabulary.digest,
-            "schema_hash_u64": schema.SCHEMA_HASH_U64,
-            "encoder_sha_u64": self.encoder_sha_u64,
-            "row_count": len(job.frames),
-            "policy_version": job.policy_version,
-            "temperature": self.temperature,
-            "action_selection": self.action_selection,
-            "created_at": time.time(),
-            "committed": all(bool(draft.get(RL6_SIDECAR_COMMITTED_FIELD))
-                             for draft in sidecar_rows),
-            "rows": sidecar_rows,
-        }
         temporary_page = self.shard_dir / f".{page_id}.p1v3page.tmp-{os.getpid()}"
-        try:
-            write_page(page, temporary_page, fsync=self.shard_fsync)
-            # Sidecar first: a visible page always has its labels.  The default
-            # no-fsync mode keeps atomic tmp -> os.replace visibility without a
-            # per-page durability barrier on cluster shared storage.
-            _atomic_json(sidecar_path, sidecar, fsync=self.shard_fsync)
-            os.replace(temporary_page, page_path)
-        except BaseException as error:
-            temporary_page.unlink(missing_ok=True)
-            sidecar_path.unlink(missing_ok=True)
-            raise Rl6InferenceError(
-                "page_flush_failed", f"{type(error).__name__}:{str(error)[:512]}",
-                fatal=True) from error
+        if self.sidecar_format == "bin":
+            sidecar_path = self.shard_dir / f"{page_id}.p1v3page.rollout.bin"
+            meta = {
+                "schema": ROLLOUT_SCHEMA,
+                "page_id": page_id,
+                "page_file": page_path.name,
+                "page_sha256": page.page_sha256.hex(),
+                "vocab_digest": self.vocabulary.digest,
+                "schema_hash_u64": schema.SCHEMA_HASH_U64,
+                "encoder_sha_u64": self.encoder_sha_u64,
+                "policy_version": job.policy_version,
+                "committed": all(bool(draft.get(RL6_SIDECAR_COMMITTED_FIELD))
+                                 for draft in job.drafts),
+            }
+            payload = encode_binary_sidecar(
+                meta, job.drafts, outcome_classes=self.config.outcome_classes)
+            try:
+                write_page(page, temporary_page, fsync=self.shard_fsync)
+                write_binary_sidecar_atomic(sidecar_path, payload, fsync=self.shard_fsync)
+                os.replace(temporary_page, page_path)
+            except BaseException as error:
+                temporary_page.unlink(missing_ok=True)
+                sidecar_path.unlink(missing_ok=True)
+                raise Rl6InferenceError(
+                    "page_flush_failed", f"{type(error).__name__}:{str(error)[:512]}",
+                    fatal=True) from error
+        else:
+            sidecar_path = self.shard_dir / f"{page_id}.rollout.json"
+            # Compute per-frame SHA-256 on the background writer thread instead of
+            # on the Decide reply hot path; the sidecar schema stays identical.
+            sidecar_rows = []
+            for frame, draft in zip(job.frames, job.drafts, strict=True):
+                row_copy = dict(draft)
+                if isinstance(row_copy.get("outcome_probs"), np.ndarray):
+                    row_copy["outcome_probs"] = row_copy["outcome_probs"].tolist()
+                if isinstance(row_copy.get("boundary_probs"), np.ndarray):
+                    row_copy["boundary_probs"] = row_copy["boundary_probs"].tolist()
+                if "frame_sha256" not in row_copy:
+                    row_copy["frame_sha256"] = hashlib.sha256(frame).hexdigest()
+                sidecar_rows.append(row_copy)
+            sidecar = {
+                "schema": ROLLOUT_SCHEMA,
+                "page_id": page_id,
+                "page_file": page_path.name,
+                "page_sha256": page.page_sha256.hex(),
+                "vocab_digest": self.vocabulary.digest,
+                "schema_hash_u64": schema.SCHEMA_HASH_U64,
+                "encoder_sha_u64": self.encoder_sha_u64,
+                "row_count": len(job.frames),
+                "policy_version": job.policy_version,
+                "temperature": self.temperature,
+                "action_selection": self.action_selection,
+                "created_at": time.time(),
+                "committed": all(bool(draft.get(RL6_SIDECAR_COMMITTED_FIELD))
+                                 for draft in sidecar_rows),
+                "rows": sidecar_rows,
+            }
+            try:
+                write_page(page, temporary_page, fsync=self.shard_fsync)
+                _atomic_json(sidecar_path, sidecar, fsync=self.shard_fsync)
+                os.replace(temporary_page, page_path)
+            except BaseException as error:
+                temporary_page.unlink(missing_ok=True)
+                sidecar_path.unlink(missing_ok=True)
+                raise Rl6InferenceError(
+                    "page_flush_failed", f"{type(error).__name__}:{str(error)[:512]}",
+                    fatal=True) from error
         with self._stats_lock:
             self._stats["pages_flushed"] += 1
         return _PageEmission(page_id, page_path, sidecar_path)
@@ -2017,6 +2110,9 @@ class Rl6InferenceRuntime:
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=60.0)
+        fwd_thread = self._forward_thread
+        if fwd_thread is not None and fwd_thread is not threading.current_thread():
+            fwd_thread.join(timeout=60.0)
         while True:
             try:
                 item = self._queue.get_nowait()
