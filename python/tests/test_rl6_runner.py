@@ -193,7 +193,7 @@ def test_two_rank_gloo_run_live_broadcasts_dynamic_shards_and_counts_globally(tm
     ], vocabulary=vocabulary)
     vocab_path = tmp_path / "vocab.json"
     vocab_path.write_bytes((Path(__file__).resolve().parents[2]
-                            / "components/direct-host/fixtures/p1v3_vocab_v1.json"
+                            / "components/direct-host/fixtures/p1v3_vocab_sts2_v01110.json"
                             ).read_bytes())
     failures: list[str] = []
     marker = tmp_path / "first-step"
@@ -329,7 +329,7 @@ def test_two_rank_gloo_accumulation_uses_one_allreduce_and_syncs_weights(
         shutil.copy(sidecar, shard_root / sidecar.name)
     vocab_path = tmp_path / "vocab.json"
     vocab_path.write_bytes((Path(__file__).resolve().parents[2]
-                            / "components/direct-host/fixtures/p1v3_vocab_v1.json"
+                            / "components/direct-host/fixtures/p1v3_vocab_sts2_v01110.json"
                             ).read_bytes())
     init_file = tmp_path / "accum-init"
     init_file.unlink(missing_ok=True)
@@ -376,3 +376,50 @@ def test_two_rank_gloo_accumulation_uses_one_allreduce_and_syncs_weights(
         # ``no_sync`` microbatch and the final weights differ across ranks.
         assert result["static_graph_primes"] == 1
     assert torch.allclose(first["flat"], second["flat"], rtol=1e-6, atol=1e-7)
+
+
+def test_run_live_multi_epoch_no_wrap_and_min_new_rows(tmp_path):
+    import json
+    from stpd.rl.rl6_runner import Rl6LiveShardSource
+
+    vocabulary = _frozen_vocabulary()
+    shard_root = tmp_path / "shards"
+    shard_root.mkdir()
+    _write_episode_page(shard_root, "p0", [
+        _episode_row(trajectory="e0", step=0, terminal=True, reward=1.0),
+        _episode_row(trajectory="e1", step=0, terminal=True, reward=1.0),
+        _episode_row(trajectory="e2", step=0, terminal=True, reward=1.0),
+    ], vocabulary=vocabulary)
+    # With min_new_rows=6, the 3-row page must stay unconsumed in O(1).
+    source = Rl6LiveShardSource(
+        shard_root, vocabulary=vocabulary, require_committed=True, min_new_rows=6)
+    ds_early, idx_early = source.refresh()
+    assert ds_early is None and idx_early == []
+    assert source.pages_consumed == 0
+
+    _write_episode_page(shard_root, "p1", [
+        _episode_row(trajectory="e3", step=0, terminal=True, reward=1.0),
+        _episode_row(trajectory="e4", step=0, terminal=True, reward=1.0),
+        _episode_row(trajectory="e5", step=0, terminal=True, reward=1.0),
+    ], vocabulary=vocabulary)
+    metrics_dir = tmp_path / "metrics"
+    metrics_dir.mkdir()
+    config = Rl6LiveConfig(
+        model_arch="mfast_192",
+        train=Rl6TrainConfig(microbatch_rows=8, target_kl=0.0,
+                             learning_rate=1e-3, head_lr=1e-3),
+        device="cpu", seed=11, grad_accum_steps=1, ppo_epochs=4,
+        prefetch_workers=0, async_publish=False)
+    trainer = Rl6LiveTrainer(config, vocabulary=vocabulary)
+    summary = trainer.run_live(
+        shard_root=shard_root, vocabulary=vocabulary, steps=4,
+        poll_seconds=0.01, seed=11, step_metrics_dir=str(metrics_dir),
+        min_new_rows=6, no_wrap=True)
+    assert summary["steps"] == 4
+    # 4 epochs x 6 real rows = 24 rows, ZERO wrapped padding despite microbatch=8.
+    assert summary["rows"] == 24
+    lines = [json.loads(line) for line in
+             (metrics_dir / "rl6-steps-rank0.jsonl").read_text().splitlines()]
+    assert len(lines) == 4
+    assert all(line["wrapped_rows"] == 0 for line in lines)
+    assert [line["epoch"] for line in lines] == [1, 2, 3, 4]

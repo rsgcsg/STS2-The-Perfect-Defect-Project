@@ -96,7 +96,7 @@ CATALOG_DIGEST_COLUMNS = (
 )
 PROBABILITY_TOLERANCE = 1e-5
 MAX_REJECTION_DETAILS = 1000
-RL6_DEFAULT_VOCAB_PATH = "components/direct-host/fixtures/p1v3_vocab_v1.json"
+RL6_DEFAULT_VOCAB_PATH = "components/direct-host/fixtures/p1v3_vocab_sts2_v01110.json"
 _PAGE_PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}")
 _HEX_DIGEST = re.compile(r"[0-9a-fA-F]{64}")
 _SELECTOR_KEYS = frozenset({

@@ -406,6 +406,8 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
         "reason": "not_requested" if not use_compile else "cpu"}
     if use_compile and device.type == "cuda":  # pragma: no cover - CUDA only
         try:
+            from stpd.p1.rl6_forward import isolate_compile_cache
+            isolate_compile_cache()
             compiled = torch.compile(model, mode="default")
             compile_result = {**measure(lambda batch: compiled(batch),
                                         label="torch_compile"),

@@ -199,14 +199,16 @@ def test_policy_change_continues_under_a_readable_segment(
                 ack, next_snapshot_id=step + 2, control_token=0,
                 connection_id=1)
         stats = runtime.flush()
-        assert stats["unanchored_tail_rows_dropped"] == 1
+        # Step 5 (policy_version=1) is the contiguous real successor of step 4,
+        # so it anchors the old-version segment cleanly with zero tail loss.
+        assert stats["unanchored_tail_rows_dropped"] == 0
         assert stats["rows"] == 10
         dataset = Rl6ShardDataset.from_directory(
             tmp_path / "shards", vocabulary=vocabulary, require_committed=True)
         try:
-            # Step 4 is the unanchored old-policy tail; 0-3 and 5-9 are two
-            # readable contiguous segments (never one non-contiguous episode).
-            assert [row.step for row in dataset.rows] == [0, 1, 2, 3, 5, 6, 7, 8, 9]
+            # All 10 steps (0-4 at v0 and 5-9 at v1) survive as two clean,
+            # readable contiguous segments with zero dropped rows.
+            assert [row.step for row in dataset.rows] == list(range(10))
             assert len({row.trajectory_id for row in dataset.rows}) == 2
         finally:
             dataset.close()

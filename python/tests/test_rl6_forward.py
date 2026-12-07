@@ -79,3 +79,17 @@ def test_graph_runner_reports_dynamic_text_batches_as_eager():
     assert runner.graph_key(batch) is None
     assert runner.eager_fallbacks == 1
     assert bool(torch.isfinite(output.scores[batch.action_valid]).all())
+
+
+def test_isolate_compile_cache_assigns_distinct_rank_directories(tmp_path, monkeypatch):
+    import os
+    from stpd.p1.rl6_forward import isolate_compile_cache
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    ind0, tri0 = isolate_compile_cache(rank=0)
+    ind1, tri1 = isolate_compile_cache(rank=1)
+    assert ind0 != ind1 and tri0 != tri1
+    assert ind0.is_dir() and ind1.is_dir()
+    assert tri0.is_dir() and tri1.is_dir()
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(ind1)
+    assert os.environ["TRITON_CACHE_DIR"] == str(tri1)

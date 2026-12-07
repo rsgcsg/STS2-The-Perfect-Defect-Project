@@ -818,7 +818,7 @@ def test_rl6_100m_profile_is_portable_and_pins_the_hard_targets():
     assert rl6["target_env_core_ms"] == pytest.approx(5.0)
     assert rl6["continue_past_80_if_high_roi"] is True
     assert rl6["entry"] == "ppo"
-    assert rl6["vocab_path"] == "components/direct-host/fixtures/p1v3_vocab_v1.json"
+    assert rl6["vocab_path"] == "components/direct-host/fixtures/p1v3_vocab_sts2_v01110.json"
     # No hostname, IP or absolute path in the portable profile.
     assert not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", raw)
     assert not re.search(r"(/Users/|/home/|/mnt/|[A-Za-z]:\\\\)", raw)

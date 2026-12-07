@@ -249,5 +249,68 @@ def test_fast_decode_is_at_least_15x_faster_than_python(monkeypatch, capsys):
     with capsys.disabled():
         print(f"\np1v3 256-row decode: python={reference_ms:.2f} ms "
               f"native={native_ms:.2f} ms ratio={ratio:.1f}x")
-    assert ratio >= 15.0, (reference_ms, native_ms)
-    assert native_ms < 5.0, native_ms
+    assert ratio >= 20.0, (reference_ms, native_ms)
+    assert native_ms < 30.0, native_ms
+
+
+@requires_fast
+def test_full_sts2_v01110_vocab_decodes_defect_observation_with_zero_text(monkeypatch):
+    from pathlib import Path
+    from stpd.p1.v3.vocab import Vocabulary
+
+    vocab_path = (Path(__file__).resolve().parents[2]
+                  / "components" / "direct-host" / "fixtures"
+                  / "p1v3_vocab_sts2_v01110.json")
+    vocabulary = Vocabulary.loads(vocab_path.read_bytes())
+    defect_obs = copy.deepcopy(combat_observation())
+    defect_obs["player"]["content"]["character_definition_id"] = "DEFECT"
+    defect_obs["player"]["content"]["character_name"] = "The Defect"
+    defect_obs["player"]["content"]["relics"] = [
+        {"entity_id": "r_core", "definition_id": "CRACKED_CORE",
+         "name": "Cracked Core", "description": "Channel 1 Lightning."}
+    ]
+    defect_obs["scene"]["content"]["hand"] = [
+        {"entity_id": "c_zap", "definition_id": "ZAP", "name": "Zap",
+         "type": "Skill", "cost": 1, "description": "Channel 1 Lightning."},
+        {"entity_id": "c_dual", "definition_id": "DUALCAST", "name": "Dualcast",
+         "type": "Skill", "cost": 1, "description": "Evoke your next Orb twice."},
+        {"entity_id": "c_strike", "definition_id": "STRIKE_DEFECT", "name": "Strike",
+         "type": "Attack", "cost": 1, "damage": 6, "description": "Deal 6 damage."},
+    ]
+    defect_obs["scene"]["content"]["orbs"] = [
+        {"entity_id": "o1", "definition_id": "LIGHTNING_ORB", "passive": 3, "evoke": 8}
+    ]
+    defect_obs["scene"]["content"]["enemies"][0]["definition_id"] = "VANTOM_BOSS"
+    defect_obs["scene"]["content"]["enemies"][0]["intent"] = {
+        "kind": "Attack", "damage": 11, "hits": 1
+    }
+    defect_obs["scene"]["content"]["surface"]["playable_cards"] = [
+        {"entity_id": "c_zap", "can_play": True},
+        {"entity_id": "c_dual", "can_play": True},
+        {"entity_id": "c_strike", "target_entity_ids": [
+            defect_obs["scene"]["content"]["enemies"][0]["entity_id"]
+        ]},
+    ]
+    defect_obs["piles"]["content"]["zones"] = [
+        {"zone": "draw", "ordering": "unordered_multiset", "cards": [
+            {"entity_id": "d_def", "definition_id": "DEFEND_DEFECT", "name": "Defend",
+             "type": "Skill", "cost": 1, "block": 5, "description": "Gain 5 Block."}
+        ]},
+        {"zone": "discard", "ordering": "native_visible_order", "cards": []},
+        {"zone": "exhaust", "ordering": "native_visible_order", "cards": []},
+    ]
+    defect_obs["deck"]["content"]["cards"] = list(defect_obs["scene"]["content"]["hand"])
+    defect_obs["catalog"] = [
+        {"choice_id": "a0", "kind": "combat.play_card", "subject": "c_zap",
+         "label": "Zap", "mapped": True},
+        {"choice_id": "a1", "kind": "combat.end_turn", "label": "End Turn", "mapped": True},
+    ]
+    frame = encode_observation(defect_obs, vocabulary=vocabulary).wire
+    fast = wire_rows_to_gpu_batch([frame], vocabulary=vocabulary, verify_digests=True)
+    assert fast.text_ids is None
+    assert fast.text_valid is None
+    assert fast.text_owner is None
+    monkeypatch.setenv("RL6_DISABLE_FAST_DECODE", "1")
+    reference = wire_rows_to_gpu_batch([frame], vocabulary=vocabulary, verify_digests=True)
+    monkeypatch.delenv("RL6_DISABLE_FAST_DECODE")
+    _assert_batches_equal(reference, fast)

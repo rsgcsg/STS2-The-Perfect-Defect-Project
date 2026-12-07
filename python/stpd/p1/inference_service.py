@@ -500,13 +500,13 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     async def run() -> dict[str, int]:
         if endpoint.is_tcp:
             server: Any = Dhr1TcpServer(
-                endpoint.host, endpoint.port, runtime.handle_request,
+                endpoint.host, endpoint.port, runtime.async_handle_request,
                 max_frame_bytes=arguments.max_frame_bytes,
                 max_connections=arguments.max_connections)
         else:
             assert endpoint.path is not None
             server = Dhr1UnixServer(
-                endpoint.path, runtime.handle_request,
+                endpoint.path, runtime.async_handle_request,
                 max_frame_bytes=arguments.max_frame_bytes,
                 max_connections=arguments.max_connections)
         await server.start()

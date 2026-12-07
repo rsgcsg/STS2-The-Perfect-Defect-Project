@@ -91,6 +91,7 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "wall_seconds": "--wall-seconds", "seed": "--seed",
                  "live": "--live", "grad_accum_steps": "--grad-accum-steps",
                  "ppo_epochs": "--ppo-epochs", "fresh_only": "--fresh-only",
+                 "min_batch_rows": "--min-new-rows", "no_wrap": "--no-wrap",
                  "compile_model": "--compile",
                  "prefetch_workers": "--prefetch-workers",
                  "pin_memory": "--pin-memory",
@@ -266,6 +267,11 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
         command.append(LEARNER_FLAGS["live"])
         if bool(rl6.get("fresh_only", False)):
             command.append(LEARNER_FLAGS["fresh_only"])
+        if bool(rl6.get("no_wrap", False)):
+            command.append(LEARNER_FLAGS["no_wrap"])
+        min_batch_rows = int(rl6.get("min_batch_rows", 0))
+        if min_batch_rows > 0:
+            command += [LEARNER_FLAGS["min_batch_rows"], str(min_batch_rows)]
     grad_accum = int(rl6.get("grad_accum_steps", 1))
     if grad_accum > 1:
         command += [LEARNER_FLAGS["grad_accum_steps"], str(grad_accum)]
@@ -524,6 +530,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         # unexpected exit and updates the PID list read by rl6-env-sampler).
         "STS2_HEADLESS_DIRECT_SOCKET": env_endpoint,
         "STS2_HEADLESS_DIRECT_VOCAB": str(vocab_path),
+        "STS2_HEADLESS_DIRECT_CHARACTER": str(rl6.get("character") or "Defect"),
         "STS2_HEADLESS_DIRECT_MAX_EPISODES": str(RL6_DIRECT_MAX_EPISODES),
         "STS2_HEADLESS_FAST_CHAIN": "1",
         "STS2_HEADLESS_QUIET": "1",
@@ -767,6 +774,8 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_MODEL_ARCH": plan["contract"]["model_arch"],
         "FC_RL6_SERVICE_MODEL": plan["contract"]["service_model"],
         "FC_RL6_VOCAB_PATH": plan["contract"]["vocab_path"],
+        "FC_RL6_CHARACTER": str(rl6.get("character") or "Defect"),
+        "FC_RL6_ASCENSIONS": str(rl6.get("ascensions") or "A0-A10"),
         "FC_RL6_SHARD_DIR": plan["contract"]["shard_dir"],
         "FC_RL6_PUBLISH_DIR": plan["contract"]["publish_dir"],
         "FC_RL6_SOCKET": inference["readiness"].get(

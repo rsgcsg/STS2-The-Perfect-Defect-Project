@@ -949,9 +949,31 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
     with contextlib.suppress(OSError, AttributeError):
         os.sched_setaffinity(0, {cpu})
     workers = max(1, rl6_int("FC_RL6_ENV_WORKERS_PER_NODE", 1))
+    worker_slot = node_index * workers + worker
     seed = rl6_int("FC_RL6_SEED_START",
-                   rl6_int("FC_SEED_START", 0)) + node_index * workers + worker
-    ascension = (node_index * workers + worker) % 11
+                   rl6_int("FC_SEED_START", 0)) + worker_slot
+    asc_spec = (os.environ.get("FC_RL6_ASCENSIONS")
+                or str(config.get("ascensions") or "A0-A10")).strip().upper()
+    asc_levels = [0]
+    if "-" in asc_spec:
+        parts = asc_spec.split("-", 1)
+        try:
+            lo = int(parts[0].lstrip("A"))
+            hi = int(parts[1].lstrip("A"))
+            if 0 <= lo <= hi <= 10:
+                asc_levels = list(range(lo, hi + 1))
+        except ValueError:
+            asc_levels = list(range(11))
+    else:
+        try:
+            single = int(asc_spec.lstrip("A"))
+            if 0 <= single <= 10:
+                asc_levels = [single]
+        except ValueError:
+            asc_levels = list(range(11))
+    ascension = asc_levels[worker_slot % len(asc_levels)]
+    character = (os.environ.get("FC_RL6_CHARACTER")
+                 or str(config.get("character") or "Defect"))
     dotnet = (Path(os.environ.get("FC_SITE_NODE_RELEASE", ""))
               / str(os.environ.get("FC_SITE_DOTNET_DIR", "")) / "dotnet")
     dll = Path(os.environ.get("FC_SITE_ENV_CANDIDATE", "")) / CANDIDATE_DLL
@@ -968,7 +990,7 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
             rl6_int("FC_RL6_DIRECT_MAX_EPISODES", 0)),
         "STS2_HEADLESS_DIRECT_SEED": str(seed),
         "STS2_HEADLESS_DIRECT_ASCENSION": str(ascension),
-        "STS2_HEADLESS_DIRECT_CHARACTER": "Ironclad",
+        "STS2_HEADLESS_DIRECT_CHARACTER": character,
         "STS2_HEADLESS_FAST_CHAIN": "1",
         "STS2_HEADLESS_QUIET": "1",
         "DOTNET_PROCESSOR_COUNT": "1",

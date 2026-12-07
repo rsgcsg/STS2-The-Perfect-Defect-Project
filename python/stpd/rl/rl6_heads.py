@@ -432,10 +432,18 @@ class _AttentionReadout(nn.Module):
         nn.init.zeros_(final.bias)
 
     def readout(self, scene: Tensor, key_padding_mask: Tensor, mean: Tensor,
-                shift: Tensor | None) -> Tensor:
+                shift: Tensor | None, *, fp32_mlp: bool = False) -> Tensor:
+        query = self.query.to(dtype=scene.dtype).expand(scene.shape[0], -1, -1)
         pooled, _ = self.attention(
-            self.query.expand(scene.shape[0], -1, -1), scene, scene,
+            query, scene, scene,
             key_padding_mask=key_padding_mask, need_weights=False)
+        if fp32_mlp:
+            with torch.autocast(device_type=scene.device.type, enabled=False):
+                fused = torch.cat((pooled[:, 0].float(), mean.float()), dim=1)
+                hidden = self.mlp[0](fused)
+                if shift is not None:
+                    hidden = hidden + shift.float()
+                return cast(Tensor, self.mlp[1:](hidden))
         hidden = self.mlp[0](torch.cat((pooled[:, 0], mean), dim=1))
         if shift is not None:
             hidden = hidden + shift.to(hidden.dtype)
@@ -549,14 +557,13 @@ class Rl6OutcomeHpHeads(nn.Module):
         outcome_shift, hp_shift = shifts
         padding = ~valid
         if self.fp32_readout:
-            with torch.autocast(device_type=scene.device.type, enabled=False):
-                features, center = scene.float(), mean.float()
-                if outcome_shift is not None:
-                    outcome_shift = outcome_shift.float()
-                if hp_shift is not None:
-                    hp_shift = hp_shift.float()
-                logits = self.outcome.readout(features, padding, center, outcome_shift)
-                hp = self.hp.readout(features, padding, center, hp_shift)
+            # Run query cross-attention in the trunk's BF16 autocast stream so
+            # A100 executes FlashAttention-2 BF16 instead of FP32 fmha backward,
+            # then keep both readout MLPs and the 53-class/HP outputs strict FP32.
+            logits = self.outcome.readout(
+                scene, padding, mean, outcome_shift, fp32_mlp=True)
+            hp = self.hp.readout(
+                scene, padding, mean, hp_shift, fp32_mlp=True)
         else:
             logits = self.outcome.readout(scene, padding, mean, outcome_shift)
             hp = self.hp.readout(scene, padding, mean, hp_shift)

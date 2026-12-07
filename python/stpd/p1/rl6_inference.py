@@ -98,7 +98,7 @@ from .rl6_sidecar import (
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_VOCABULARY_PATH = (
-    REPO_ROOT / "components" / "direct-host" / "fixtures" / "p1v3_vocab_v1.json")
+    REPO_ROOT / "components" / "direct-host" / "fixtures" / "p1v3_vocab_sts2_v01110.json")
 # Backwards-compatible public name; the canonical value lives in one module.
 ROLLOUT_SCHEMA = RL6_SIDECAR_SCHEMA
 LOGPROB_TOLERANCE = 1e-4
@@ -913,10 +913,16 @@ class Rl6InferenceRuntime:
         return Dhr1Receipt(DirectReceiptStatus.Delivered, 0, ack.receipt_id, "")
 
     async def async_handle_request(self, request: Dhr1Request) -> Dhr1Receipt:
-        """Async variant for an in-loop ``Dhr1UnixServer`` handler."""
+        """Async variant for an in-loop ``Dhr1UnixServer`` / ``Dhr1TcpServer`` handler.
+
+        ``CommitAck`` finalisation is an O(1) in-memory map lookup and queue
+        push (disk I/O runs on the background shard writer), so running it
+        inline avoids queuing 416+ concurrent workers behind Python's default
+        32-thread executor.
+        """
         message = request.header.flags & DHR1_MSG_FLAGS_MASK
         if message == DHR1_MSG_COMMIT_ACK:
-            return await asyncio.to_thread(self._handle_commit_ack_request, request)
+            return self._handle_commit_ack_request(request)
         if message != DHR1_MSG_DECIDE:
             return Dhr1Receipt(
                 DirectReceiptStatus.NotStarted, 0, 0,
@@ -1122,8 +1128,23 @@ class Rl6InferenceRuntime:
             if (current is not None
                     and current.version != int(draft["policy_version"])):
                 # Close the old policy segment *before* choosing the buffer for
-                # this row; the force flush may drop the unanchored tail and
-                # publish a new segment id, which this same row must follow.
+                # this row.  When this arriving row is the exact contiguous
+                # step ``t+1`` successor of the old segment's non-terminal tail,
+                # anchor and emit the entire old segment with zero tail loss,
+                # then publish a fresh continuation segment id for the new
+                # policy version so pages never mix versions or collide on
+                # trajectory_id.
+                if (current.ordered
+                        and not current.ordered[-1][1].get("terminal")
+                        and current.next_step == step_index
+                        and draft.get("outcome_probs")
+                        and draft.get("value") is not None):
+                    self._annotate_successor_locked(
+                        current.ordered, (pending.frame, draft))
+                    self._emit_all_locked(current.ordered)
+                    current.ordered = []
+                    base = current.base_episode_id or effective_episode
+                    self._new_segment_locked(base, step_index)
                 self._flush_episode_locked(effective_episode, current, force=True)
                 effective_episode = self._resolve_episode_segment_locked(
                     episode_id, step_index)
@@ -1541,6 +1562,12 @@ class Rl6InferenceRuntime:
                 self._stats["cuda_graph_eager_fallbacks"] += (
                     runner.eager_fallbacks - graph_before[2])
         host_rows = packed_host.tolist()
+        ascensions = (batch.ascension.tolist() if batch.ascension is not None
+                      else [0] * len(retained))
+        scene_masks = batch.global_mask[:, GLOBAL_SCENE_FAMILY_INDEX].tolist()
+        scene_families = batch.global_nums[:, GLOBAL_SCENE_FAMILY_INDEX].tolist()
+        catalog_lens = batch.action_valid.sum(dim=1).tolist()
+        combat_family = int(schema.SceneFamily.COMBAT)
         drafts: list[dict[str, Any]] = []
         for index, item in enumerate(retained):
             host_row = host_rows[index]
@@ -1550,8 +1577,7 @@ class Rl6InferenceRuntime:
             value = float(host_row[2 * classes + _PACKED_VALUE_OFFSET])
             action = int(host_row[2 * classes + _PACKED_ACTION_OFFSET])
             logp = float(host_row[2 * classes + _PACKED_LOGP_OFFSET])
-            ascension = (int(batch.ascension[index])
-                         if batch.ascension is not None else 0)
+            ascension = int(ascensions[index])
             legal = [math.isfinite(float(logit)) for logit in value_logits]
             if item.outcome_class is None:
                 if item.terminal:
@@ -1569,13 +1595,9 @@ class Rl6InferenceRuntime:
                     raise Rl6InferenceError(
                         "outcome_class_illegal",
                         f"class {outcome_class} is not legal at ascension {ascension}")
-            scene_family = int(batch.global_mask[index,
-                                                 GLOBAL_SCENE_FAMILY_INDEX])
-            combat = (scene_family == NUM_PRESENT
-                      and int(batch.global_nums[index,
-                                               GLOBAL_SCENE_FAMILY_INDEX])
-                      == int(schema.SceneFamily.COMBAT))
-            catalog_len = int(batch.action_valid[index].sum())
+            combat = (int(scene_masks[index]) == NUM_PRESENT
+                      and int(scene_families[index]) == combat_family)
+            catalog_len = int(catalog_lens[index])
             drafts.append({
                 # Canonical 4C aliases.
                 "action": action,
@@ -1611,7 +1633,6 @@ class Rl6InferenceRuntime:
                 "receipt_id": receipt_ids[index],
                 "row_index": index,
                 "catalog_len": catalog_len,
-                "frame_sha256": hashlib.sha256(item.frame).hexdigest(),
                 RL6_SIDECAR_COMMITTED_FIELD: False,
                 RL6_SIDECAR_NEXT_SNAPSHOT_FIELD: None,
                 RL6_SIDECAR_COMMIT_STATUS_FIELD: None,
@@ -1891,6 +1912,13 @@ class Rl6InferenceRuntime:
             raise Rl6InferenceError("page_build", str(error)[:512], fatal=True) from error
         page_path = self.shard_dir / f"{page_id}.p1v3page"
         sidecar_path = self.shard_dir / f"{page_id}.rollout.json"
+        # Compute per-frame SHA-256 on the background writer thread instead of
+        # on the Decide reply hot path; the sidecar schema stays identical.
+        sidecar_rows = [
+            (draft if "frame_sha256" in draft
+             else {**draft, "frame_sha256": hashlib.sha256(frame).hexdigest()})
+            for frame, draft in zip(job.frames, job.drafts, strict=True)
+        ]
         sidecar = {
             "schema": ROLLOUT_SCHEMA,
             "page_id": page_id,
@@ -1905,8 +1933,8 @@ class Rl6InferenceRuntime:
             "action_selection": self.action_selection,
             "created_at": time.time(),
             "committed": all(bool(draft.get(RL6_SIDECAR_COMMITTED_FIELD))
-                             for draft in job.drafts),
-            "rows": list(job.drafts),
+                             for draft in sidecar_rows),
+            "rows": sidecar_rows,
         }
         temporary_page = self.shard_dir / f".{page_id}.p1v3page.tmp-{os.getpid()}"
         try:

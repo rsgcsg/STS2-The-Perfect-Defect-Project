@@ -110,6 +110,28 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     fi
     sleep 1
   done
+  # Wait briefly (bounded) so all env nodes have live workers reporting
+  # /proc CPU before opening the steady measurement window.
+  ENV_NODES=${FC_RL6_ENV_NODES:-1}
+  ENV_WPN=${FC_RL6_ENV_WORKERS_PER_NODE:-1}
+  READY_WAIT=0
+  while [ $READY_WAIT -lt 20 ]; do
+    LIVE_NODES=$($PY -c "
+import glob, json, sys
+need_w = int(sys.argv[1])
+ready = 0
+for p in glob.glob(sys.argv[2]):
+    try:
+        d = json.load(open(p))
+        if int((d.get('coverage') or {}).get('live_pids', 0)) >= need_w:
+            ready += 1
+    except Exception:
+        pass
+print(ready)
+" "$ENV_WPN" "$RUN/env-n*/rl6-env-resources.json" 2>/dev/null || echo 0)
+    [ "$LIVE_NODES" -ge "$ENV_NODES" ] && break
+    sleep 1; READY_WAIT=$(( READY_WAIT + 1 ))
+  done
   date +%s.%N > "$RUN/rl6-window-start"
   env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
   LP=$!; BG+=($LP)
@@ -123,6 +145,9 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     done ) & IWATCH=$!; BG+=($IWATCH)
   wait $LP; LRC=$?; kill $IWATCH 2>/dev/null
   date +%s.%N > "$RUN/rl6-window-end"
+  # Let every env node's 0.5 s /proc sampler flush at least one post-window
+  # tick before stopping the run and computing measured_system_evidence.
+  sleep 2
   kill -TERM $NS 2>/dev/null; wait $NS 2>/dev/null
   echo "rl6 learner exit=$LRC $(date -Is)"
   stop_once "gpu job end"

@@ -15,8 +15,11 @@ same-weight gate over the full valid action set.
 from __future__ import annotations
 
 import contextlib
+import os
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -39,9 +42,32 @@ def precision_scope(device: torch.device | str, use_bf16: bool
     return contextlib.nullcontext()
 
 
+def isolate_compile_cache(rank: int | None = None) -> tuple[Path, Path]:
+    """Give each DDP rank/process its own Inductor & Triton cache directories.
+
+    Under ``torchrun --nproc_per_node=2``, sharing a single default Inductor or
+    Triton cache directory across ranks causes ``FileExistsError`` races and
+    corrupted ``cuda_utils`` helper builds.  Pinning per-rank local directories
+    under ``TMPDIR`` / ``tempfile.gettempdir()`` keeps compilation isolated.
+    """
+    effective_rank = (int(rank) if rank is not None
+                      else int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0"))))
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    base = Path(os.environ.get("TMPDIR") or tempfile.gettempdir()) / (
+        f"rl6-compile-cache-u{uid}-r{effective_rank}-p{os.getpid()}")
+    inductor_dir = base / "inductor"
+    triton_dir = base / "triton"
+    inductor_dir.mkdir(parents=True, exist_ok=True)
+    triton_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(inductor_dir)
+    os.environ["TRITON_CACHE_DIR"] = str(triton_dir)
+    return inductor_dir, triton_dir
+
+
 def enable_torch_compile(model: nn.Module, *, enabled: bool = False,
                          device: torch.device | str | None = None,
-                         mode: str = "default") -> bool:
+                         mode: str = "default",
+                         rank: int | None = None) -> bool:
     """Compile ``model`` in place on CUDA; a harmless no-op everywhere else.
 
     The A100 step is dominated by hundreds of tiny kernels (RMSNorm, RoPE,
@@ -60,6 +86,7 @@ def enable_torch_compile(model: nn.Module, *, enabled: bool = False,
         return False
     if not hasattr(torch, "compile") or not hasattr(model, "compile"):
         return False
+    isolate_compile_cache(rank=rank)
     try:
         model.compile(mode=mode)
     except (RuntimeError, TypeError, ValueError):

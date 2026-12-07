@@ -59,4 +59,42 @@ public sealed class DefVocabTests
         Assert.NotEqual(DefVocab.Standard().Digest, reordered.Digest);
         Assert.NotEqual(DefVocab.Standard().VersionToken, reordered.VersionToken);
     }
+
+    [Fact]
+    public void FullSts2V01110VocabularyLoadsAndMatchesPythonDigestAndDefectIds()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? fixture = null;
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, "components", "direct-host",
+                "fixtures", "p1v3_vocab_sts2_v01110.json");
+            if (File.Exists(candidate))
+            {
+                fixture = candidate;
+                break;
+            }
+            dir = dir.Parent;
+        }
+        Assert.NotNull(fixture);
+        var loaded = DefVocab.LoadJson(File.ReadAllBytes(fixture!));
+        Assert.True(loaded.IsFrozen);
+        Assert.Equal("0537fa1bc419a4eb9047b7b2f13c160b35f1be989c71d8a26ed8d33364f2615f",
+            loaded.Digest);
+        Assert.Equal(16979724825167279877UL, loaded.VersionToken);
+        Assert.True(loaded.Id("character", "DEFECT") > 0);
+        Assert.True(loaded.Id("character", "OVERGROWTH") > 0);
+        Assert.True(loaded.Id("card", "STRIKE_DEFECT") > 0);
+        Assert.True(loaded.Id("card", "ZAP") > 0);
+        Assert.True(loaded.Id("card", "DUALCAST") > 0);
+        Assert.True(loaded.Id("relic", "CRACKED_CORE") > 0);
+        Assert.True(loaded.Id("orb", "LIGHTNING_ORB") > 0);
+        Assert.True(loaded.Id("status", "FOCUS_POWER") > 0);
+        Assert.True(loaded.Id("intent", "Attack") > 0);
+        Assert.True(loaded.Id("action", "combat.play_card") > 0);
+        Assert.True(loaded.Id("action", "native.reward_take") > 0);
+        Assert.True(loaded.Id("field", "$.combat.cards_played_this_turn") > 0);
+        Assert.InRange(loaded.Count("action"), 14, 63);
+        Assert.Equal(0, loaded.Id("card", "UNKNOWN"));
+    }
 }

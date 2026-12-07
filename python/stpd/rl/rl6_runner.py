@@ -127,7 +127,7 @@ MODEL_FAMILY_RL6 = "rl6_mfast"
 _TERMINAL_BOOTSTRAP = 0.0
 # The frozen vocabulary every RL6 role shares.  A `[rl6].vocab_path` overrides it;
 # the default is the same fixture the direct host encodes against.
-RL6_DEFAULT_VOCAB_PATH = "components/direct-host/fixtures/p1v3_vocab_v1.json"
+RL6_DEFAULT_VOCAB_PATH = "components/direct-host/fixtures/p1v3_vocab_sts2_v01110.json"
 # `stpd.rl.rl6_teacher_export` writes one `teacher.json` beside the pages: the
 # self-describing teacher-supervision payload this learner consumes directly.
 RL6_TEACHER_FILENAME = "teacher.json"
@@ -1409,6 +1409,7 @@ class Rl6LiveShardSource:
         self.consumed_page_ids: set[str] = set()
         self.poll_cycles = 0
         self._finalized: dict[str, Path] = {}
+        self._page_row_counts: dict[Path, int] = {}
         self._known_paths: set[Path] = set()
         self._ingested_paths: set[Path] = set()
         self._consumed_paths: set[Path] = set()
@@ -1454,6 +1455,7 @@ class Rl6LiveShardSource:
                 self._known_paths.add(path)
                 continue
             self._finalized[sidecar.page_id] = path
+            self._page_row_counts[path] = len(sidecar.rows)
             self._known_paths.add(path)
 
     def _ingest_paths(self, page_paths: Sequence[str | os.PathLike[str]]
@@ -1470,6 +1472,11 @@ class Rl6LiveShardSource:
         unconsumed = [Path(path) for path in page_paths
                       if Path(path) not in self._consumed_paths]
         if not unconsumed:
+            self._last_batch_paths = []
+            return self.dataset, []
+        if (self.min_new_rows > 1
+                and all(path in self._page_row_counts for path in unconsumed)
+                and sum(self._page_row_counts[path] for path in unconsumed) < self.min_new_rows):
             self._last_batch_paths = []
             return self.dataset, []
         try:
@@ -1674,7 +1681,8 @@ class Rl6LiveTrainer:
             self.rank = 0
         if config.compile_model:
             self.compiled = enable_torch_compile(
-                self.module, enabled=True, device=self.device, mode="default")
+                self.module, enabled=True, device=self.device, mode="default",
+                rank=self.rank)
         self.optimizer.register_step_pre_hook(self._step_pre_hook)
         self.optimizer.register_step_post_hook(self._step_post_hook)
         self.cooling_state: dict[str, Any] = {
@@ -1766,10 +1774,14 @@ class Rl6LiveTrainer:
         # per-backward Python graph traversal.  An open vocabulary keeps the
         # tolerant traversal because the text fallback is genuinely data dependent.
         frozen = bool(self.config.freeze_text_encoder)
+        # Keep static_graph=True on eager closed-vocab runs, but disable it
+        # under torch.compile where static_graph + no_sync() + Inductor causes
+        # reducer/graph conflicts on gradient accumulation.
+        use_static_graph = bool(frozen and not self.config.compile_model)
         self.ddp = DistributedDataParallel(
             self.module, device_ids=device_ids,
             output_device=(self.local_rank if device_ids is not None else None),
-            find_unused_parameters=not frozen, static_graph=frozen)
+            find_unused_parameters=not frozen, static_graph=use_static_graph)
         try:
             self.ddp.__class__ = _ddp_view_class(Rl6MFast)
             self.model = self.ddp
@@ -2323,7 +2335,8 @@ class Rl6LiveTrainer:
                  publish_every: int | None = None, seed: int = 1,
                  source: Rl6LiveShardSource | None = None,
                  progress: Callable[[dict[str, Any]], None] | None = None,
-                 step_metrics_dir: str | None = None, fresh_only: bool = False
+                 step_metrics_dir: str | None = None, fresh_only: bool = False,
+                 min_new_rows: int = 0, no_wrap: bool = False
                  ) -> dict[str, Any]:
         """PPO over a live shard directory, rescanning it on every iteration.
 
@@ -2348,8 +2361,10 @@ class Rl6LiveTrainer:
                 advantage=self.config.advantage,
                 model_config=self.model_config,
                 require_committed=True)
-        if fresh_only:
+        if fresh_only or no_wrap:
             source.min_new_rows = max(source.min_new_rows, self.world_size)
+        if min_new_rows > 0:
+            source.min_new_rows = max(source.min_new_rows, int(min_new_rows))
         target = (target_rows if target_rows is not None
                   else self.train_config.dataset_rows)
         accumulation = max(1, self.config.grad_accum_steps)
@@ -2465,7 +2480,12 @@ class Rl6LiveTrainer:
                         shuffled = [new_indices[index] for index in torch.randperm(
                             len(new_indices), generator=generator).tolist()]
                     local = shuffled[self.rank::self.world_size] or shuffled
-                    if fresh_only:
+                    use_balanced = (
+                        (fresh_only or no_wrap)
+                        and len(new_indices) >= self.world_size
+                        and (self.world_size == 1 or microbatch >= 2)
+                    )
+                    if use_balanced:
                         common_microbatches = math.ceil(
                             len(new_indices) / (self.world_size * microbatch))
                         rounds = math.ceil(common_microbatches / accumulation)
@@ -2503,7 +2523,7 @@ class Rl6LiveTrainer:
                                 3.0 * float(estimate_flops_per_row(
                                     self.model_config, item.batch.scene_len, item.batch.action_len))
                                 * item.rows for item in batches)
-                            wrapped = 0 if fresh_only else max(
+                            wrapped = 0 if use_balanced else max(
                                 0, (local_step + 1) * rows_per_step
                                 - max(len(local), local_step * rows_per_step))
                             metrics.write(json.dumps({
@@ -3313,7 +3333,8 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
             shard_root=args.shard_root, vocabulary=vocabulary,
             target_rows=args.rows, steps=args.steps or None,
             wall_seconds=args.wall_seconds or None, seed=args.seed,
-            step_metrics_dir=args.step_metrics_dir, fresh_only=args.fresh_only)
+            step_metrics_dir=args.step_metrics_dir, fresh_only=args.fresh_only,
+            min_new_rows=args.min_new_rows, no_wrap=args.no_wrap)
     assert dataset is not None
     return trainer.run(dataset=dataset, rows=args.rows, steps=args.steps or None,
                        wall_seconds=args.wall_seconds or None, seed=args.seed)
@@ -3421,6 +3442,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--step-metrics-dir", type=str, default=None)
     parser.add_argument("--fresh-only", action="store_true",
                         help="consume each new row once without B2 resampling or batch padding")
+    parser.add_argument("--min-new-rows", type=int, default=0,
+                        help="minimum fresh rows to accumulate before starting a live PPO round (0 = any)")
+    parser.add_argument("--no-wrap", action="store_true",
+                        help="use balanced non-wrapping microbatches across ranks even when ppo_epochs > 1")
     parser.add_argument("--benchmark-rows", type=int, default=32)
     return parser
 

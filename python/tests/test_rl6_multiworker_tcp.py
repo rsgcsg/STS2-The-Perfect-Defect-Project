@@ -140,7 +140,7 @@ class _TcpServerThread:
 
         async def serve() -> None:
             server = Dhr1TcpServer(
-                "127.0.0.1", 0, self.runtime.handle_request,
+                "127.0.0.1", 0, self.runtime.async_handle_request,
                 max_connections=self.max_connections)
             await server.start()
             self.port = int(server.bound_port or 0)
@@ -210,7 +210,7 @@ def test_eight_tcp_workers_keep_episode_scopes_and_true_successors(
         tmp_path: Path, vocabulary: Vocabulary, frames: list[bytes],
         control_token: int) -> None:
     runtime = _runtime(tmp_path, vocabulary)
-    server = _TcpServerThread(runtime)
+    server = _TcpServerThread(runtime, max_connections=128)
     port = server.start()
     errors: list[BaseException] = []
     barrier = threading.Barrier(WORKERS)
@@ -324,4 +324,60 @@ def test_forced_teardown_emits_n_minus_one_rows_and_drops_lone_tail(
         finally:
             dataset.close()
     finally:
+        runtime.close()
+
+
+def test_sixty_four_concurrent_tcp_workers_break_past_32_thread_cap(
+        tmp_path: Path, vocabulary: Vocabulary, frames: list[bytes]) -> None:
+    """Async Dhr1TcpServer + inline CommitAck must never cap batch size at 32."""
+    workers = 64
+    runtime = Rl6InferenceRuntime(
+        model=Rl6ModelConfig.mfast_192(),
+        device="cpu",
+        vocabulary=vocabulary,
+        shard_dir=tmp_path / "shards",
+        require_commit_ack=True,
+        use_cuda_graph=False,
+        use_bf16=False,
+        max_batch_rows=128,
+        max_wait_ms=40.0,
+        episode_chunk_steps=8,
+        action_selection="sample",
+        seed=17,
+    )
+    server = _TcpServerThread(runtime, max_connections=128)
+    port = server.start()
+    barrier = threading.Barrier(workers)
+    errors: list[BaseException] = []
+
+    def run_client(idx: int) -> None:
+        try:
+            with Dhr1TcpClient("127.0.0.1", port, timeout_s=120.0) as client:
+                barrier.wait(timeout=60.0)
+                receipt = client.exchange(frames[0], idx + 1, 0)
+                assert receipt.status is DirectReceiptStatus.Delivered, receipt.detail
+                ack = CommitAckPayload(
+                    receipt_id=receipt.receipt_id,
+                    commit_status=DirectReceiptStatus.Delivered,
+                    terminal=True, outcome_class=49, ascension=0, combat=True,
+                    reward=1.0, hp_target=70.0, episode_id=1, step_index=0)
+                acked = client.send_commit_ack(
+                    ack, next_snapshot_id=idx + 1000, control_token=0)
+                assert acked.status is DirectReceiptStatus.Delivered, acked.detail
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(run_client, idx) for idx in range(workers)]
+            for fut in futs:
+                fut.result(timeout=120.0)
+        assert errors == []
+        stats = runtime.flush()
+        assert stats["commits_acked"] == workers
+        assert stats["commits_dropped"] == 0
+        # All 64 concurrent workers must batch well above Python's 32-thread cap.
+        assert stats["avg_batch_size"] > 32.0, stats
+    finally:
+        server.close()
         runtime.close()

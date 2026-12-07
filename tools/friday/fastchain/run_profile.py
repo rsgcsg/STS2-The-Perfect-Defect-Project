@@ -47,7 +47,7 @@ SITE_SCHEMA = "spireagent/friday-fastchain-site-1"
 FIELDS = ("value", "default", "why", "measured")
 RL6_SCHEMA = "spireagent/friday-fastchain-rl6-profile-1"
 RL6_ENTRIES = ("ppo", "distill", "distill_5m", "distill_then_ppo")
-RL6_DEFAULT_VOCAB = "components/direct-host/fixtures/p1v3_vocab_v1.json"
+RL6_DEFAULT_VOCAB = "components/direct-host/fixtures/p1v3_vocab_sts2_v01110.json"
 
 
 def _int(low: int = 0, high: int | None = None) -> Callable[[Any], str | None]:
@@ -913,6 +913,9 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "entry": _choice(*RL6_ENTRIES),
     "model": _choice("mfast_256", "mfast_192"),
     "vocab_path": _non_empty_str,
+    "character": _non_empty_str,
+    "min_batch_rows": _int(0),
+    "no_wrap": _bool,
     "device": _choice("cpu", "cuda"),
     "shard_root": _str,
     "publish_dir": _str,
@@ -1012,6 +1015,7 @@ def _load_rl6_section(path: Path, overrides: list[str],
     if "model" not in current:
         current["model"] = current.get("primary_model", "mfast_256")
     current.setdefault("vocab_path", RL6_DEFAULT_VOCAB)
+    current.setdefault("character", "Defect")
     # Launch defaults are part of the validated section, so every role and every
     # `--set rl6.*` sees the same value.  They are portable (no site value).
     current.setdefault("workers_per_node", 16)
