@@ -197,10 +197,10 @@ index 6ae28c8..3c5b364 100644
              && value.GetType().GetGenericTypeDefinition() == typeof(PowerVar<>);
 diff --git a/src/Sts2Headless/NativeDirectCapture.cs b/src/Sts2Headless/NativeDirectCapture.cs
 new file mode 100644
-index 0000000..4c679c3
+index 0000000..b39a2cc
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectCapture.cs
-@@ -0,0 +1,678 @@
+@@ -0,0 +1,689 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -581,11 +581,15 @@ index 0000000..4c679c3
 +            card.Affliction?.Id.Entry, card.Affliction?.Amount ?? 0,
 +            card.EnergyCost.CostsX ? int.MinValue
 +                : card.EnergyCost.GetWithModifiers(CostModifiers.All), card.HasStarCostX);
-+        if (_staticFaces.TryGetValue(key, out var cached)) return cached;
++        var reusable = CanReuseFace(card);
++        if (reusable && _staticFaces.TryGetValue(key, out var cached)) return cached;
 +        var face = hudSurface ? Render(card, pile, cardRef) : DeckFace(card, cardRef);
 +        if (hudSurface) face = face with { OrderKey = OrderKey(card, face) };
-+        if (_staticFaces.Count >= MaxFaces) _staticFaces.Clear();
-+        _staticFaces[key] = face;
++        if (reusable)
++        {
++            if (_staticFaces.Count >= MaxFaces) _staticFaces.Clear();
++            _staticFaces[key] = face;
++        }
 +        return face;
 +    }
 +
@@ -593,6 +597,8 @@ index 0000000..4c679c3
 +        bool hudSurface = true)
 +    {
 +        var cardRef = NativeObjectIdentity.Get(card);
++        if (!CanReuseFace(card))
++            return hudSurface ? Render(card, pile, cardRef) : DeckFace(card, cardRef);
 +        stamp = Mix(stamp, CardStateStamp(card));
 +        var key = (cardRef, pile, stamp);
 +        if (_faces.TryGetValue(key, out var cached)) return cached;
@@ -601,6 +607,11 @@ index 0000000..4c679c3
 +        _faces[key] = face;
 +        return face;
 +    }
++
++    // Enchantment and affliction effects can change the visible face without
++    // changing their identity or scalar amount (for example, after a trigger).
++    internal static bool CanReuseFace(CardModel card) =>
++        card.Enchantment is null && card.Affliction is null;
 +
 +    internal static ulong CardStateStamp(CardModel card, bool includeTarget = true)
 +    {
@@ -3508,10 +3519,10 @@ index 0000000..757a3de
 +#endif
 diff --git a/src/Sts2Headless/NativeDirectTypedCapture.cs b/src/Sts2Headless/NativeDirectTypedCapture.cs
 new file mode 100644
-index 0000000..91bcc06
+index 0000000..340e82a
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectTypedCapture.cs
-@@ -0,0 +1,961 @@
+@@ -0,0 +1,962 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -3845,8 +3856,9 @@ index 0000000..91bcc06
 +        IReadOnlyList<CardModel> cards, Player player, ICombatState combat,
 +        ulong stamp, bool canonicalDraw)
 +    {
-+        var key = PileKey(cards, ordered: !canonicalDraw, stamp);
-+        if (_typedPiles.TryGetValue(name, out var cached) && cached.Key == key)
++        var reusable = cards.All(NativeTypedCardReader.CanReuseFace);
++        var key = reusable ? PileKey(cards, ordered: !canonicalDraw, stamp) : 0;
++        if (reusable && _typedPiles.TryGetValue(name, out var cached) && cached.Key == key)
 +            return cached.Pile;
 +        NativeTypedPile result;
 +        if (!canonicalDraw)
@@ -3870,7 +3882,7 @@ index 0000000..91bcc06
 +            foreach (var entry in sorted) ordered.Add(entry.Face);
 +            result = new NativeTypedPile { Name = name, Role = role, Cards = ordered };
 +        }
-+        _typedPiles[name] = (key, result);
++        if (reusable) _typedPiles[name] = (key, result);
 +        return result;
 +    }
 +

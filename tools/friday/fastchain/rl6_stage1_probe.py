@@ -406,8 +406,11 @@ def choose_action(*, scene: str, kinds: list[str], labels: list[str], arm: int,
         chosen = pick_or_confirm()
         if chosen is not None:
             return chosen
-    if extended and lowered in ("deck_card_select", "card_select",
-                                "card_reward_select"):
+    if lowered in ("native_hand_select", "native_card_select", "simple_card_select"):
+        chosen = index_of("select.confirm", "select.pick", "select.skip")
+        if chosen is not None:
+            return chosen
+    if lowered in ("deck_card_select", "card_select", "card_reward_select"):
         chosen = pick_or_confirm()
         if chosen is not None:
             return chosen
