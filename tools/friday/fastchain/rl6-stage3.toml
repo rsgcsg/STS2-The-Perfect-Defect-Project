@@ -80,7 +80,7 @@ replay_problem_weight = 1.5
 save_starts_share = 0.5
 died_later_weight = 0.5
 uses_per_save = 8
-save_pool_max = 64
+save_pool_max = 16
 
 # --- 5% greedy observation arm + rolling episode readout --------------------
 greedy_worker_fraction = 0.05

@@ -529,6 +529,8 @@ class Rl6InferenceRuntime:
             "reloads": 0,
             "last_reload_parity": None,
             "commits_acked": 0,
+            "greedy_commits_acked": 0,
+            "trained_commits_acked": 0,
             "commits_failed": 0,
             "commits_expired": 0,
             "cuda_graph_captures": 0,
@@ -1261,6 +1263,7 @@ class Rl6InferenceRuntime:
                 self._stats["commits_acked"] += 1
                 self._stats["greedy_commits"] = int(
                     self._stats.get("greedy_commits", 0)) + 1
+                self._stats["greedy_commits_acked"] += 1
             if terminal_record is not None:
                 self._enqueue_episode(terminal_record)
             return {"accepted": True, "committed": True,
@@ -1301,6 +1304,7 @@ class Rl6InferenceRuntime:
                 effective_episode, pending.frame, draft)
         with self._stats_lock:
             self._stats["commits_acked"] += 1
+            self._stats["trained_commits_acked"] += 1
             if admitted:
                 self._stats["rows"] += 1
         if terminal_record is not None:

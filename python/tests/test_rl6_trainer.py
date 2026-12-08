@@ -18,13 +18,14 @@ from unittest import mock
 
 import pytest
 import torch
+from test_rl6_live_trainer import _config, _consistent_batch, write_fixture_run
+
 from stpd.rl.rl6_runner import Rl6LiveTrainer
 from stpd.rl.rl6_trainer import (
     rl6_distill_step,
     rl6_ppo_step,
     rl6_ppo_step_accumulated,
 )
-from test_rl6_live_trainer import _config, _consistent_batch, write_fixture_run
 
 SCALAR_KEYS = (
     "loss", "policy_loss", "value_loss", "terminal_loss", "hp_loss",
@@ -110,7 +111,8 @@ def _split(prepared, chunks: int):
                 terminal_mask=cut(targets.terminal_mask),
                 td_mask=cut(targets.td_mask), hp_mask=cut(targets.hp_mask),
                 noncombat=cut(targets.noncombat),
-                outcome_soft=cut(targets.outcome_soft))))
+                outcome_soft=cut(targets.outcome_soft),
+                sample_weights=cut(targets.sample_weights))))
     return out
 
 
@@ -208,6 +210,35 @@ def test_grad_accumulation_matches_single_step_and_counts_one_step(fixture_run):
     count_accumulated.step_ppo(_split(prepared, 4))
     assert count_single.optimizer_step == count_accumulated.optimizer_step == 1
     assert count_single.total_rows == count_accumulated.total_rows == 8
+
+
+def test_weighted_grad_accumulation_matches_one_global_weighted_mean(fixture_run):
+    """Two microbatches with a heavily uneven problem-row share must accumulate
+    to the same gradient as one big batch's exact global weighted mean."""
+    single, accumulated = _pair(fixture_run)
+    prepared = _consistent_batch(single, fixture_run.dataset(), list(range(8)))
+    # First half is all ordinary rows, second half is all B2 problem rows.
+    weights = torch.tensor([1.0, 1.0, 1.0, 1.0, 10.0, 10.0, 10.0, 10.0],
+                           dtype=torch.float32)
+    prepared = replace(prepared, targets=replace(
+        prepared.targets, sample_weights=weights))
+    microbatches = _split(prepared, 2)
+    assert [batch.targets.sample_weights.tolist() for batch in microbatches] == [
+        [1.0, 1.0, 1.0, 1.0], [10.0, 10.0, 10.0, 10.0]]
+
+    one = rl6_ppo_step(single.module, single.optimizer, None, prepared.batch,
+                       prepared.targets, single.train_config)
+    many = rl6_ppo_step_accumulated(
+        accumulated.module, accumulated.optimizer, None,
+        [(batch.batch, batch.targets) for batch in microbatches],
+        accumulated.train_config)
+    assert one["stepped"] is True and many["stepped"] is True
+    for (name, left), right in zip(single.module.named_parameters(),
+                                   accumulated.module.parameters(), strict=True):
+        if left.grad is None or right.grad is None:
+            assert left.grad is None and right.grad is None, name
+            continue
+        assert torch.allclose(left.grad, right.grad, rtol=1e-4, atol=1e-5), name
 
 
 def test_accumulated_step_can_force_the_kl_gate_and_skips_optimizer(fixture_run):

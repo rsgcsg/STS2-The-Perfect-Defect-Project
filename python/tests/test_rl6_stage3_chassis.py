@@ -8,6 +8,7 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -35,6 +36,7 @@ from stpd.rl.rl6_checkpoint import (
 )
 from stpd.rl.rl6_runner import (
     Rl6LiveConfig,
+    Rl6LiveShardSource,
     Rl6LiveTrainer,
     Rl6RunnerError,
     Rl6ShardDataset,
@@ -184,6 +186,104 @@ def test_run_live_writes_a_final_full_checkpoint(tmp_path: Path,
         publisher.close()
 
 
+def test_resume_publishes_current_version_into_an_empty_hot_root(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    checkpoint = replace(_snapshot(tmp_path, vocabulary), policy_version=7,
+                         optimizer_step=70, total_rows=700)
+    trainer = _trainer(tmp_path, vocabulary, publish=True)
+    trainer.restore(checkpoint)
+    assert trainer.publisher is not None
+    assert trainer.publisher.latest(verify=False) is None
+    record = trainer._publish_resumed_version_if_empty()
+    assert record is not None and record["policy_version"] == 7
+    assert record["async"] is True
+    trainer.publisher.flush_async()
+    latest = trainer.publisher.latest()
+    assert latest["policy_version"] == 7
+    assert latest["full"] is False  # hot weights-only, never a milestone
+    assert latest["milestone"] is False
+    assert trainer.publisher.latest_full(verify=False) is None
+    assert trainer._publish_resumed_version_if_empty() is None
+
+
+def test_local_publish_keeps_hot_prunable_and_milestones_persistent(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    """With local_publish the hot (/dev/shm) root must stay a bounded recent
+    window with no MILESTONE lock files; only the NFS root retains milestones."""
+    hot_dir = tmp_path / "publish"
+    milestone_dir = tmp_path / "milestones"
+    trainer = _trainer(tmp_path, vocabulary, publish=True,
+                       milestone_dir=str(milestone_dir))
+    try:
+        for version in range(1, 5):
+            trainer.policy_version = version
+            trainer.optimizer_step = version
+            record = trainer.publish(milestone=True)
+            assert record["milestone"] is False  # the hot record is prunable
+    finally:
+        if trainer.publisher is not None:
+            trainer.publisher.close()
+        if trainer.milestone_publisher is not None:
+            trainer.milestone_publisher.close()
+
+    hot = Rl6WeightPublisher(hot_dir, keep_recent=2)
+    try:
+        assert hot.published_versions() == [3, 4]
+        for version in hot.published_versions():
+            assert not (hot.version_directory(version) / "MILESTONE").is_file()
+        assert hot.latest()["policy_version"] == 4
+        hot_bytes = sum(path.stat().st_size for path in hot.root.rglob("*")
+                        if path.is_file())
+        assert hot_bytes < 500_000_000
+    finally:
+        hot.close()
+
+    persistent = Rl6WeightPublisher(milestone_dir, keep_recent=2)
+    try:
+        assert persistent.published_versions() == [1, 2, 3, 4]
+        for version in persistent.published_versions():
+            assert (persistent.version_directory(version) / "MILESTONE").is_file()
+        full = persistent.latest_full()
+        assert full is not None and full["policy_version"] == 4
+        assert full["full"] is True
+    finally:
+        persistent.close()
+
+
+def test_run_live_final_full_checkpoint_only_lands_in_the_persistent_root(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    fixture = write_fixture_run(tmp_path / "shards", rows=64, page_size=64)
+    dataset = fixture.dataset()
+    dataset.close()
+    hot_dir = tmp_path / "publish"
+    milestone_dir = tmp_path / "milestones"
+    trainer = _trainer(tmp_path, vocabulary, publish=True,
+                       milestone_dir=str(milestone_dir))
+    summary = trainer.run_live(
+        shard_root=fixture.root, vocabulary=vocabulary, steps=1,
+        fresh_only=True, no_wrap=True, seed=3)
+    assert summary["final_full_checkpoint"]["published"] is True
+    assert summary["final_full_checkpoint"]["publishers"] == 1
+    hot = Rl6WeightPublisher(hot_dir, keep_recent=2)
+    try:
+        assert hot.latest() is not None
+        assert hot.latest()["full"] is False
+        # The final resumable copy lives on the persistent root only.
+        assert hot.latest_full() is None
+        for version in hot.published_versions():
+            assert not (hot.version_directory(version) / "MILESTONE").is_file()
+    finally:
+        hot.close()
+    persistent = Rl6WeightPublisher(milestone_dir, keep_recent=2)
+    try:
+        full = persistent.latest_full()
+        assert full is not None
+        assert full["policy_version"] == summary["policy_version"]
+        assert full["full"] is True
+    finally:
+        persistent.close()
+
+
 def test_restore_restores_step_adam_moments_and_ema(
         tmp_path: Path, vocabulary: Vocabulary) -> None:
     trainer = _trainer(tmp_path, vocabulary)
@@ -249,6 +349,103 @@ def test_supervise_skips_weights_only_latest(tmp_path: Path) -> None:
     assert chain.newest_rl6_checkpoint() == str(published / "full.safetensors")
 
 
+def test_resume_inference_command_gets_the_full_checkpoint(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A resumed generation's inference role must load the same full checkpoint
+    the learner restored from, so its first pages are already at vN (not v0)."""
+    import importlib.util
+
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "effective-profile.json").write_text(json.dumps({"knobs": {}}))
+    checkpoint = tmp_path / "resume.safetensors"
+    checkpoint.write_bytes(b"checkpoint")
+    for name, value in {
+        "FC_RESUME_CHECKPOINT": str(checkpoint),
+        "FC_RL6_SOCKET": str(tmp_path / "dhr1.sock"),
+        "FC_RL6_SHARD_DIR": str(tmp_path / "shards"),
+        "FC_RL6_PUBLISH_DIR": str(tmp_path / "published"),
+        "FC_RL6_VOCAB_PATH": str(VOCAB_FILE),
+        "FC_RL6_SERVICE_MODEL": "MFast-192",
+        "FC_RL6_CONFIG": json.dumps({"episode_chunk_steps": 32}),
+    }.items():
+        monkeypatch.setenv(name, value)
+    for name in ("FC_RL6_CHECKPOINT", "FC_RL6_WEIGHTS", "FC_RL6_MILESTONE_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, "argv", ["roles.py", "inference", str(run)])
+    spec = importlib.util.spec_from_file_location("roles_resume_under_test",
+                                                  FASTCHAIN / "roles.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    captured: list[list[str]] = []
+
+    def capture(argv: list[str], rc_path: Path) -> int:
+        captured.append(list(argv))
+        return 0
+
+    monkeypatch.setattr(module, "rl6_forwarded", capture)
+    assert module.rl6_inference() == 0
+    argv = captured[0]
+    assert argv[argv.index("--checkpoint") + 1] == str(checkpoint)
+    assert "--weights" not in argv
+    # Ordinary training resume: model_state, never the EMA shadow.
+    assert "--use-ema" not in argv
+
+    # The learner-side env name is also accepted for a resume generation.
+    monkeypatch.delenv("FC_RESUME_CHECKPOINT")
+    monkeypatch.setenv("FC_RL6_CHECKPOINT", str(checkpoint))
+    captured.clear()
+    assert module.rl6_inference() == 0
+    assert captured[0][captured[0].index("--checkpoint") + 1] == str(checkpoint)
+
+
+def test_loaded_resume_checkpoint_serves_its_version_and_page_is_not_stale(
+        tmp_path: Path, vocabulary: Vocabulary, combat_frame: bytes) -> None:
+    """Loading the full checkpoint (without --eval-only) must install
+    ``model_state`` and the checkpoint version, so a v7 page passes the learner's
+    max_policy_lag=6 stale-page filter instead of deadlocking at v0."""
+    checkpoint = replace(_snapshot(tmp_path, vocabulary), policy_version=7,
+                         optimizer_step=70, total_rows=700)
+    path = save_checkpoint(checkpoint, tmp_path / "resume.safetensors")
+    shards = tmp_path / "shards"
+    runtime = Rl6InferenceRuntime(
+        "MFast-192", device="cpu", vocabulary=vocabulary,
+        require_commit_ack=True, max_batch_rows=1, max_wait_ms=1.0,
+        shard_dir=shards, sidecar_format="bin", episode_chunk_steps=1,
+        policy_version=0, use_cuda_graph=False)
+    try:
+        assert runtime.policy_version == 0
+        report = runtime.load_initial_checkpoint(path)
+        assert report["policy_version"] == 7
+        assert runtime.policy_version == 7
+        decision = runtime.process(combat_frame, connection_id=1)
+        runtime.acknowledge_commit(
+            CommitAckPayload(
+                receipt_id=decision.receipt_id,
+                commit_status=DirectReceiptStatus.Delivered, terminal=True,
+                outcome_class=49, ascension=0, combat=True, reward=1.0,
+                hp_target=1.0, episode_id=1, step_index=0),
+            connection_id=1)
+        runtime.flush()
+    finally:
+        runtime.close()
+
+    source = Rl6LiveShardSource(shards, vocabulary=vocabulary,
+                                require_committed=True, min_new_rows=1)
+    # Learner at v7 with max_policy_lag=6: min accepted version is v1.
+    dropped_pages, dropped_rows = source.drop_stale_pages(7 - 6)
+    assert (dropped_pages, dropped_rows) == (0, 0)
+    dataset, new_rows = source.refresh()
+    try:
+        assert len(new_rows) == 1
+        assert dataset is not None
+        assert {row.policy_version for row in dataset.rows} == {7}
+    finally:
+        if dataset is not None:
+            dataset.close()
+
+
 # ---------------------------------------------------------------------------
 # 2. greedy arm, episode log, eval CLI statistics
 
@@ -293,6 +490,10 @@ def test_greedy_rows_never_enter_the_training_buffer(
             connection_id=2)
         assert greedy_ack["arm"] == "greedy"
         assert greedy_ack["trained"] is False
+        stats = runtime.stats()
+        assert stats["commits_acked"] == 2
+        assert stats["trained_commits_acked"] == 1
+        assert stats["greedy_commits_acked"] == 1
     finally:
         runtime.close()
 
@@ -399,6 +600,28 @@ def test_summarize_episodes_excludes_unknown_and_maps_classes() -> None:
     assert summary["median_floor"] == pytest.approx(33)
     assert summary["acts"] == {"act1": 1, "act2": 1, "win": 1}
     assert summary["arms"]["greedy"]["wins"] == 1
+
+
+def test_win_fallback_uses_the_witness_cap_not_the_boss_total() -> None:
+    # A win witnesses the last required Boss: A0 cap 2, A10 cap 3.
+    assert rl6_eval._class_bosses(49, 0) == 2
+    assert rl6_eval._class_bosses(49, 10) == 3
+    assert rl6_eval._class_bosses(49, 3) == 2
+
+
+def test_eval_service_command_scales_max_connections_with_workers() -> None:
+    args = SimpleNamespace(checkpoint=Path("/tmp/cp"), model="MFast-192",
+                           device="cpu", vocab=VOCAB_FILE, workers=1000)
+    command = rl6_eval._service_command(
+        args, Path("/tmp/dhr1.sock"), Path("/tmp/ready.json"),
+        Path("/tmp/episodes.jsonl"), "ema")
+    assert command[command.index("--max-connections") + 1] == "1032"
+    assert "--use-ema" in command
+    small = SimpleNamespace(**{**vars(args), "workers": 1})
+    command = rl6_eval._service_command(
+        small, Path("/tmp/dhr1.sock"), Path("/tmp/ready.json"),
+        Path("/tmp/episodes.jsonl"), "raw")
+    assert command[command.index("--max-connections") + 1] == "256"
 
 
 def test_paired_bootstrap_uses_only_shared_seeds() -> None:
@@ -516,15 +739,19 @@ def test_dataset_batch_attaches_problem_loss_weights(
     sidecar = fixture.sidecars[0]
     payload = json.loads(sidecar.read_text())
     payload["rows"][0]["problem"] = True
+    payload["rows"][32]["natural_problem"] = "act1"
+    payload["rows"][32]["problem"] = False
     sidecar.write_text(json.dumps(payload, sort_keys=True))
     dataset = Rl6ShardDataset.from_directory(fixture.root, vocabulary=vocabulary)
     try:
         assert dataset.rows[0].problem is True
         assert dataset.rows[32].problem is False
+        assert dataset.rows[32].natural_problem == "act1"
         prepared = dataset.batch([0, 32], problem_replay_weight=1.5)
         weights = prepared.targets.sample_weights
         assert weights is not None
-        assert weights.tolist() == [1.5, 1.0]
+        # Both the explicit problem flag and a natural-problem slice qualify.
+        assert weights.tolist() == [1.5, 1.5]
         plain = dataset.batch([0, 32])
         assert plain.targets.sample_weights is None
     finally:
@@ -590,3 +817,11 @@ def test_launch_dry_run_both_profiles(profile: str) -> None:
     assert result.returncode == 0, result.stderr[-2000:]
     payload = json.loads(result.stdout)
     assert payload["ok"] is True and payload["valid"] is True
+
+
+def test_stage3_save_pool_stays_bound_per_worker() -> None:
+    import tomllib
+
+    profile = tomllib.loads((FASTCHAIN / "rl6-stage3.toml").read_text())
+    # 16 x 1,664 workers = 26,624 pooled saves; each is well under 1 MB.
+    assert profile["rl6"]["save_pool_max"] == 16

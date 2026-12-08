@@ -1296,10 +1296,10 @@ index 0000000..c17d8db
 +}
 diff --git a/src/Sts2Headless/NativeDirectMode.cs b/src/Sts2Headless/NativeDirectMode.cs
 new file mode 100644
-index 0000000..ac883e2
+index 0000000..68d8910
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectMode.cs
-@@ -0,0 +1,830 @@
+@@ -0,0 +1,856 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Diagnostics;
@@ -1795,19 +1795,34 @@ index 0000000..ac883e2
 +                if (ring.Count == 0) ring = wantProblem ? _general : _problem;
 +                if (ring.Count == 0) return false;
 +                var chosen = ring[^1];
++                // Remove it for the attempted load, but do not spend a use
++                // until LoadMapSave has actually succeeded.
 +                ring.RemoveAt(ring.Count - 1);
-+                chosen.RemainingUses--;
-+                if (chosen.RemainingUses > 0)
-+                    ring.Insert(0, chosen);  // keep the remaining uses available
 +                entry = chosen;
 +                return true;
 +            }
 +        }
 +
-+        internal void RecordLoadFailure(string detail)
++        internal void RecordLoadSuccess(Entry entry)
 +        {
 +            lock (_lock)
 +            {
++                entry.RemainingUses--;
++                if (entry.RemainingUses > 0)
++                {
++                    var ring = entry.Problem ? _problem : _general;
++                    ring.Insert(0, entry);  // keep the remaining uses available
++                }
++            }
++        }
++
++        internal void RecordLoadFailure(Entry entry, string detail)
++        {
++            lock (_lock)
++            {
++                // A refused save costs no use; put it back exactly as it was.
++                var ring = entry.Problem ? _problem : _general;
++                ring.Insert(0, entry);
 +                LoadFailures++;
 +            }
 +            Console.Error.WriteLine("[direct] save load failed: " + detail);
@@ -1817,7 +1832,10 @@ index 0000000..ac883e2
 +    private static int MaxEpisodes()
 +    {
 +        var text = Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_MAX_EPISODES");
-+        if (string.IsNullOrWhiteSpace(text)) return 1;
++        if (string.IsNullOrWhiteSpace(text))
++            // A seed list says how many games to run; without an explicit cap
++            // the old default of 1 silently played only the first seed.
++            return SeedList is { Length: > 0 } seeds ? seeds.Length : 1;
 +        if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture,
 +                out var value) || value < 0)
 +        {
@@ -1855,9 +1873,13 @@ index 0000000..ac883e2
 +            && SavePool.TryChoose(out var entry))
 +        {
 +            session.ResetEpisode();
++            CurrentEpisodeIsSaveStart = false;
++            CurrentEpisodeIsProblemSave = false;
 +            try
 +            {
 +                session.LoadMapSave(System.Text.Encoding.UTF8.GetBytes(entry.Json));
++                // Only a successful load spends one of the save's uses.
++                SavePool.RecordLoadSuccess(entry);
 +                episode++;
 +                CurrentEpisodeIsSaveStart = true;
 +                CurrentEpisodeIsProblemSave = entry.Problem;
@@ -1867,7 +1889,7 @@ index 0000000..ac883e2
 +            }
 +            catch (Exception error)
 +            {
-+                SavePool.RecordLoadFailure(error.Message);
++                SavePool.RecordLoadFailure(entry, error.Message);
 +                // The session is already reset; the clean start below reuses it.
 +            }
 +        }
@@ -1917,6 +1939,10 @@ index 0000000..ac883e2
 +
 +    private static bool LoadSaveThroughSession(DirectHostSession session, string saveJson)
 +    {
++        // Clear the previous episode's provenance first: a refused load must not
++        // leave a stale save_start/problem marker attached to this episode.
++        CurrentEpisodeIsSaveStart = false;
++        CurrentEpisodeIsProblemSave = false;
 +        session.LoadMapSave(System.Text.Encoding.UTF8.GetBytes(saveJson));
 +        CurrentEpisodeIsSaveStart = true;
 +        CurrentEpisodeIsProblemSave = false;

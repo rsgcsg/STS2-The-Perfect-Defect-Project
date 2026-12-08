@@ -448,6 +448,20 @@ def _distributed_world_size() -> int:
     return 1
 
 
+def _term_denominator(mask: Tensor, sample_weights: Tensor | None) -> Tensor:
+    """The exact raw denominator of one row-mean loss term.
+
+    Without ``sample_weights`` this is the row count; with them it is the sum of
+    the per-row weights over the masked rows.  Multi-microbatch accumulation
+    sums these *raw* denominators (so an empty term contributes zero, not a
+    fake one) and scales each microbatch by its share of the global total.
+    """
+    masked = mask.float()
+    if sample_weights is None:
+        return masked.sum()
+    return (masked * sample_weights.float()).sum()
+
+
 def _synchronized_kl_gate(approx_kl: Tensor, policy_rows: Tensor, target_kl: float
                           ) -> tuple[float, float, bool]:
     """Reduce KL numerator/count over DDP ranks, then make one shared decision.
@@ -490,6 +504,11 @@ class _PpoLossState:
     td_rows: Tensor
     terminal_rows: Tensor
     hp_rows: Tensor
+    # Weighted (or plain-count) denominators used by this microbatch's means.
+    policy_weight: Tensor
+    td_weight: Tensor
+    terminal_weight: Tensor
+    hp_weight: Tensor
     domain: dict[str, Tensor]
 
 
@@ -528,15 +547,14 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
         raise ValueError("rl6_ppo_policy_mask_must_be_bool")
     policy_rows = policy_mask.sum().clamp_min(1)
     sample_weights = targets.sample_weights
-    if sample_weights is None:
-        normalizer = policy_rows.float()
-        weights = policy_mask.float() / normalizer
-    else:
-        # Mean-one renormalization keeps the total policy gradient (and the
-        # effective learning rate) identical to the unweighted batch.
-        normalizer = (policy_mask.float() * sample_weights.float()).sum()
-        weights = (policy_mask.float() * sample_weights.float()) \
-            / normalizer.clamp_min(1.0e-12)
+    policy_weight = _term_denominator(policy_mask, sample_weights)
+    policy_den = policy_weight.clamp_min(
+        1.0 if sample_weights is None else 1.0e-12)
+    # Mean-one renormalization keeps the total policy gradient (and the
+    # effective learning rate) identical to the unweighted batch.
+    weights = policy_mask.float() * (1.0 if sample_weights is None
+                                     else sample_weights.float())
+    weights = weights / policy_den
     advantage = targets.advantages
     surrogate = torch.minimum(
         ratio * advantage,
@@ -590,25 +608,27 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
     # A pure TD row may carry a placeholder class whose hard CE is +inf; it is
     # not part of hard/terminal supervision, so never let it poison the loss.
     terminal_ce = torch.where(terminal_mask, hard_ce, torch.zeros_like(hard_ce))
+    terminal_weight = _term_denominator(terminal_mask, sample_weights)
+    td_weight = _term_denominator(td_mask, sample_weights)
+    hp_weight = _term_denominator(hp_mask, sample_weights)
+    terminal_den = terminal_weight.clamp_min(
+        1.0 if sample_weights is None else 1.0e-12)
+    td_den = td_weight.clamp_min(
+        1.0 if sample_weights is None else 1.0e-12)
+    hp_den = hp_weight.clamp_min(
+        1.0 if sample_weights is None else 1.0e-12)
     if sample_weights is None:
-        terminal_loss = terminal_ce.sum() / terminal_mask.sum().clamp_min(1).float()
-        value_loss = td_ce.sum() / td_mask.sum().clamp_min(1).float()
+        terminal_loss = terminal_ce.sum() / terminal_den
+        value_loss = td_ce.sum() / td_den
     else:
-        terminal_weights = terminal_mask.float() * sample_weights.float()
-        terminal_loss = (terminal_ce * terminal_weights).sum() \
-            / terminal_weights.sum().clamp_min(1.0e-12)
-        td_weights = td_mask.float() * sample_weights.float()
-        value_loss = (td_ce * td_weights).sum() \
-            / td_weights.sum().clamp_min(1.0e-12)
+        terminal_loss = (terminal_ce * sample_weights.float()).sum() / terminal_den
+        value_loss = (td_ce * sample_weights.float()).sum() / td_den
     hp_huber = F.huber_loss(output.hp.float(), targets.hp_targets.float(),
                             delta=_HUBER_DELTA, reduction="none")
-    if sample_weights is None:
-        hp_loss = (hp_huber * hp_mask.float()).sum() \
-            / hp_mask.sum().clamp_min(1).float()
-    else:
-        hp_weights = hp_mask.float() * sample_weights.float()
-        hp_loss = (hp_huber * hp_weights).sum() \
-            / hp_weights.sum().clamp_min(1.0e-12)
+    hp_numerator = (hp_huber * hp_mask.float()).sum() \
+        if sample_weights is None else \
+        (hp_huber * hp_mask.float() * sample_weights.float()).sum()
+    hp_loss = hp_numerator / hp_den
     loss = (policy_component + config.value_coef * value_loss
             + config.terminal_coef * terminal_loss + config.hp_coef * hp_loss)
     with torch.no_grad():
@@ -635,6 +655,10 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
         correct_labeled=correct_labeled, labeled_rows=labeled_rows,
         policy_rows=policy_rows.float(), td_rows=td_mask.sum().float(),
         terminal_rows=terminal_mask.sum().float(), hp_rows=hp_mask.sum().float(),
+        policy_weight=policy_weight.detach(),
+        td_weight=td_weight.detach(),
+        terminal_weight=terminal_weight.detach(),
+        hp_weight=hp_weight.detach(),
         domain=domain)
 
 
@@ -817,12 +841,15 @@ def rl6_ppo_step_accumulated(
         if batch.entity_kind.device != device:
             raise ValueError("rl6_batch_device_mismatch")
         total_rows += batch.batch_size
-        policy_total = policy_total + targets.policy_mask_or_default(
-            batch).sum().float()
-        td_total = td_total + targets.td_mask_or_empty(batch).sum().float()
-        terminal_total = terminal_total + targets.terminal_mask_or_empty(
-            batch).sum().float()
-        hp_total = hp_total + targets.hp_mask_or_default(batch).sum().float()
+        weights = targets.sample_weights
+        policy_total = policy_total + _term_denominator(
+            targets.policy_mask_or_default(batch), weights)
+        td_total = td_total + _term_denominator(
+            targets.td_mask_or_empty(batch), weights)
+        terminal_total = terminal_total + _term_denominator(
+            targets.terminal_mask_or_empty(batch), weights)
+        hp_total = hp_total + _term_denominator(
+            targets.hp_mask_or_default(batch), weights)
     optimizer.zero_grad(set_to_none=True)
     accumulation: dict[str, Tensor] = {}
     losses: list[Tensor] = []
@@ -831,10 +858,14 @@ def rl6_ppo_step_accumulated(
         state = _ppo_loss_state(
             model, batch, targets, config, validate_batch=validate_batch,
             validate_targets=validate_targets, value_config=value_config)
-        policy_scale = state.policy_rows / policy_total.clamp_min(1.0)
-        td_scale = state.td_rows / td_total.clamp_min(1.0)
-        terminal_scale = state.terminal_rows / terminal_total.clamp_min(1.0)
-        hp_scale = state.hp_rows / hp_total.clamp_min(1.0)
+        # Exact global weighted mean: each microbatch contributes its own
+        # numerator, scaled by its share of the global denominator.  When no
+        # sample weights exist this is the row share, matching the previous
+        # count-based accumulation exactly.
+        policy_scale = state.policy_weight / policy_total.clamp_min(1.0e-12)
+        td_scale = state.td_weight / td_total.clamp_min(1.0e-12)
+        terminal_scale = state.terminal_weight / terminal_total.clamp_min(1.0e-12)
+        hp_scale = state.hp_weight / hp_total.clamp_min(1.0e-12)
         loss = (state.policy_component * policy_scale
                 + config.value_coef * state.value_loss * td_scale
                 + config.terminal_coef * state.terminal_loss * terminal_scale
@@ -915,6 +946,8 @@ def rl6_ppo_step_accumulated(
         labeled_rows=accumulation["labeled_rows"],
         policy_rows=accumulation["policy_rows"], td_rows=accumulation["td_rows"],
         terminal_rows=accumulation["terminal_rows"], hp_rows=accumulation["hp_rows"],
+        policy_weight=policy_total, td_weight=td_total,
+        terminal_weight=terminal_total, hp_weight=hp_total,
         domain=domain)
     packed = _ppo_diagnostics(state, global_policy_rows=global_policy_rows,
                               approx_kl_value=approx_kl_value)

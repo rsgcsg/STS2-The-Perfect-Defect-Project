@@ -2061,8 +2061,29 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
     training_rate = (float(td_rows) / float(elapsed)
                      if td_rows and isinstance(elapsed, (int, float)) and elapsed
                      else None)
-    commits = inference.get("commits_acked")
-    commits = int(commits) if isinstance(commits, int) and commits > 0 else None
+    total_commits = inference.get("commits_acked")
+    total_commits = (int(total_commits)
+                     if isinstance(total_commits, int)
+                     and not isinstance(total_commits, bool) and total_commits > 0
+                     else None)
+    trained_commits = inference.get("trained_commits_acked")
+    trained_commits = (int(trained_commits)
+                       if isinstance(trained_commits, int)
+                       and not isinstance(trained_commits, bool)
+                       and trained_commits >= 0 else None)
+    greedy_commits = inference.get("greedy_commits_acked")
+    greedy_commits = (int(greedy_commits)
+                      if isinstance(greedy_commits, int)
+                      and not isinstance(greedy_commits, bool)
+                      and greedy_commits >= 0 else None)
+    # The system denominator is the training arm's delivered CommitAcks: the 5%
+    # greedy observation arm is scored but never trained, so including it would
+    # dilute the conversion ratio by that share.  Older reports without the
+    # split keep the total (and stay visibly one number).
+    if trained_commits is not None:
+        commits = trained_commits if trained_commits > 0 else None
+    else:
+        commits = total_commits
     window_seconds = window["seconds"] if window else None
     rate_seconds = window_seconds or (
         float(elapsed) if isinstance(elapsed, (int, float)) and elapsed else fallback_wall)
@@ -2083,8 +2104,11 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
         run, window["start_unix"], window["end_unix"]) if window else {
             "cpu_ms": 0.0, "nodes": [], "workers": 0, "source": None,
             "complete": False}
-    env_core_ms = (env_resources["cpu_ms"] / commits
-                   if commits and env_resources.get("source") else None)
+    # Env CPU is spent by both arms, so this one ratio keeps the total CommitAck
+    # denominator rather than silently attributing the observation arm's work to
+    # the training arm.
+    env_core_ms = (env_resources["cpu_ms"] / total_commits
+                   if total_commits and env_resources.get("source") else None)
     interface, nic_samples = load_nic_samples(run / "rl6-nic-samples.jsonl")
     nic = (summarize_nic_window(nic_samples, window["start_unix"], window["end_unix"],
                                 interface=interface) if window else None)
@@ -2095,7 +2119,7 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
     if measured_env_cores is None and isinstance(rl6.get("env_cores"), (int, float)):
         measured_env_cores = int(rl6["env_cores"])
     sources = {
-        "committed_rows": ("dhr1_commit_ack" if commits else None),
+        "committed_rows": ("dhr1_commit_ack_training_arm" if commits else None),
         "successful_optimizer_td_rows": (
             "rl6_runner summary rows in gpu.sh window"
             if successful_td_per_s is not None else None),
@@ -2110,12 +2134,15 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
         "schema": RL6_EVIDENCE_SCHEMA,
         "kind": "projected_measured_partial",
         # The reference denominator (successful optimizer-step TD rows) and the
-        # independent CommitAck denominator, all in the exact same window.
+        # independent training-arm CommitAck denominator, in the exact same
+        # window.  The 5% greedy observation arm is reported separately.
         "window_seconds": window_seconds,
         "ppo_epochs": _non_negative_int(learner.get("ppo_epochs")),
         "successful_optimizer_td_rows": td_rows,
         "successful_optimizer_td_rows_per_second": successful_td_per_s,
         "commit_ack_delivered": commits,
+        "trained_commits_acked": trained_commits,
+        "greedy_commits_acked": greedy_commits,
         "commit_ack_per_s": commit_ack_per_s,
         "commit_ack_rows_per_hour": commit_ack_rows_per_hour,
         "td_conversion_ratio": td_conversion_ratio,
@@ -2151,7 +2178,9 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
             sorted(shard.glob("*.p1v3page"))) if shard.is_dir() else 0,
             "shard_bytes": page_bytes,
             "wire_bytes": inference.get("wire_bytes"),
-            "commits_acked": commits,
+            "commits_acked": total_commits,
+            "trained_commits_acked": trained_commits,
+            "greedy_commits_acked": greedy_commits,
             "successful_optimizer_td_rows": td_rows,
             "td_conversion_ratio": td_conversion_ratio,
             "rows_forwarded": inference.get("rows_forwarded")},

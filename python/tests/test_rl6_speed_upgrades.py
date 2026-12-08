@@ -28,13 +28,16 @@ from stpd.rl.rl6_heads import legal_outcome_mask_batch
 from stpd.rl.rl6_runner import (
     A100_HBM_BYTES_PER_S,
     A100_HBM_DELIVERABLE_BYTES_PER_S,
+    Rl6AdvantageConfig,
     Rl6LiveConfig,
     Rl6LiveShardSource,
     Rl6LiveTrainer,
+    Rl6RolloutRow,
     Rl6RolloutSidecar,
     Rl6ShardDataset,
     Rl6TrainConfig,
     build_fixture_page,
+    fixture_outcome_distribution,
     write_fixture_run,
 )
 
@@ -511,6 +514,113 @@ def test_vectorized_derive_matches_reference_gae_and_discrete_lambda(tmp_path: P
         dataset.close()
 
 
+def test_soft_td_target_carries_a_terminal_past_step_64(tmp_path: Path):
+    """One real 80-row trajectory: row 0's soft TD target must still see the
+    terminal at step 79, proving the old 64-row chunk boundary is gone."""
+    from stpd.rl.rl6_heads import discrete_lambda_targets
+
+    fixture = write_fixture_run(tmp_path / "long-episode", rows=80,
+                                page_size=80, trajectory_rows=80)
+    advantage = Rl6AdvantageConfig(norm="by_combat", gae_lambda=0.99,
+                                   combat_end_kappa=0.5)
+    dataset = Rl6ShardDataset.from_directory(
+        fixture.root, vocabulary=fixture.vocabulary, advantage=advantage,
+        require_committed=True)
+    try:
+        assert len(dataset.rows) == 80
+        assert {row.trajectory_id for row in dataset.rows} == {
+            "p000-t0"}
+        raw_rows = dataset.sidecars[0].rows
+        assert len(raw_rows) == 80 and raw_rows[-1].terminal
+        soft = torch.from_numpy(dataset._arr_outcome_soft[0].copy())
+        # The terminal class signal decays by 0.99**79 ~= 0.452, never zero.
+        assert soft[raw_rows[-1].outcome_class] > 0.1
+        assert not torch.allclose(
+            soft, torch.tensor(raw_rows[0].outcome_probs, dtype=torch.float32))
+        # The frozen primitive accepts at most 64 rows, so compose the exact
+        # full-episode recursion in two segments: row 64's target is the
+        # confirmed boundary for rows 0..63.  The old code restarted at each
+        # chunk and lost exactly this signal.
+        probs = torch.tensor([row.outcome_probs for row in raw_rows],
+                             dtype=torch.float32)
+        future, _ = discrete_lambda_targets(
+            probs[64:], None, terminal_class=raw_rows[-1].outcome_class,
+            gae_lambda=advantage.gae_lambda, ascension=raw_rows[-1].ascension)
+        # The primitive sets its last row to the boundary; the live recursion
+        # instead mixes r_{t+1}: q_63 = (1-lambda) p_64 + lambda q_64.
+        tail = (1.0 - advantage.gae_lambda) * probs[64] \
+            + advantage.gae_lambda * future[0]
+        expected, expected_adv = discrete_lambda_targets(
+            probs[:64], tail, gae_lambda=advantage.gae_lambda,
+            ascension=raw_rows[-1].ascension)
+        assert torch.allclose(soft, expected[0], atol=1e-6)
+        assert dataset.outcome_advantage[0] == pytest.approx(
+            float(expected_adv[0]), abs=1e-6)
+    finally:
+        dataset.close()
+
+
+def test_hp_mask_rejects_a_combat_segment_cut_mid_fight(tmp_path: Path):
+    """A completed combat segment propagates its post-fight HP (mask 1); a
+    segment truncated at a non-terminal trajectory tail carries mask 0."""
+    from stpd.p1.v3.batch import write_page
+
+    page, vocabulary = build_fixture_page(
+        10, ascension=10, floor=5, page_id="hp-segments")
+    outcomes = fixture_outcome_distribution(ascension=10, floor=5)
+    boundary = fixture_outcome_distribution(ascension=10, floor=5, bias=1)
+
+    def row(trajectory: str, step: int, *, combat: bool, terminal: bool,
+            boundary_probs: tuple[float, ...] | None = None) -> Rl6RolloutRow:
+        return Rl6RolloutRow(
+            trajectory_id=trajectory, step=step, action=step % 4,
+            old_logp=-1.0, reward=0.25 if terminal else 0.0, value=0.0,
+            terminal=terminal, combat=combat,
+            outcome_class=49 if terminal else 0,
+            hp_target=10.0 + step, outcome_probs=outcomes,
+            boundary_probs=boundary_probs, natural_problem=None,
+            problem=False, weight=1.0, policy_version=1, ascension=10)
+
+    rows = [
+        row("t0", 0, combat=True, terminal=False),
+        row("t0", 1, combat=True, terminal=False),
+        row("t0", 2, combat=True, terminal=False),
+        row("t0", 3, combat=False, terminal=False),
+        row("t0", 4, combat=True, terminal=False),
+        row("t0", 5, combat=True, terminal=False),
+        row("t0", 6, combat=True, terminal=False, boundary_probs=boundary),
+        row("t1", 0, combat=True, terminal=False),
+        row("t1", 1, combat=True, terminal=False),
+        row("t1", 2, combat=True, terminal=True),
+    ]
+    sidecar = Rl6RolloutSidecar(
+        page_id=page.page_id, page_sha256=page.page_sha256.hex(),
+        vocab_digest=vocabulary.digest, policy_version=1, rows=rows)
+    directory = tmp_path / "hp-shards"
+    directory.mkdir()
+    page_path = write_page(page, directory / "page-hp.p1v3")
+    page_path.with_suffix(".rollout.json").write_text(
+        json.dumps(sidecar.to_json(), sort_keys=True))
+    dataset = Rl6ShardDataset.from_directory(
+        directory, vocabulary=vocabulary, require_committed=True)
+    try:
+        dataset_rows = dataset.rows
+        # t0's first combat segment ends before non-combat step 3.
+        assert [row.hp_target for row in dataset_rows[0:3]] == [12.0] * 3
+        assert [row.hp_valid for row in dataset_rows[0:3]] == [True] * 3
+        assert dataset_rows[3].hp_valid is True
+        # t0's last combat segment is cut by the non-terminal tail.
+        assert [row.hp_valid for row in dataset_rows[4:7]] == [False] * 3
+        # t1 terminates on its combat row: the segment is complete.
+        assert [row.hp_valid for row in dataset_rows[7:10]] == [True] * 3
+        assert [row.hp_target for row in dataset_rows[7:10]] == [12.0] * 3
+        prepared = dataset.batch(list(range(10)))
+        assert prepared.targets.hp_mask.tolist() == [
+            True, True, True, True, False, False, False, True, True, True]
+    finally:
+        dataset.close()
+
+
 def test_live_source_drops_stale_pages_and_fast_forwards_backlog(tmp_path: Path):
     """drop_stale_pages and fast_forward_backlog must skip old policy_version
     pages without losing fresh pages or breaking page_id deduplication."""
@@ -797,8 +907,8 @@ def test_health_reads_the_gpu_job_active_shard_and_publish_dirs(tmp_path: Path):
 
 
 def test_milestone_dir_receives_full_checkpoints_and_bf16_summary(tmp_path: Path):
-    """A persistent --milestone-dir gets the same full milestone checkpoint as
-    the hot publish dir; the summary reports the DDP hook state honestly."""
+    """A persistent --milestone-dir keeps the milestone flag; the hot root gets
+    the same full weights but stays prunable (no MILESTONE lock file)."""
     from stpd.rl.rl6_runner import Rl6LiveConfig, Rl6LiveTrainer, Rl6TrainConfig
 
     fixture = write_fixture_run(tmp_path / "milestone", rows=8, page_size=8,
@@ -822,13 +932,16 @@ def test_milestone_dir_receives_full_checkpoints_and_bf16_summary(tmp_path: Path
     assert summary["bf16_allreduce_active"] is False
     version = summary["published_version"]
     assert version >= 1
-    for root in (hot, milestone):
-        version_dir = root / "versions" / f"rl6-{version:08d}"
-        assert (version_dir / "checkpoint.safetensors").is_file()
-        assert (version_dir / "MILESTONE").is_file()
+    hot_dir = hot / "versions" / f"rl6-{version:08d}"
+    assert (hot_dir / "checkpoint.safetensors").is_file()
+    assert not (hot_dir / "MILESTONE").is_file()
+    milestone_dir = milestone / "versions" / f"rl6-{version:08d}"
+    assert (milestone_dir / "checkpoint.safetensors").is_file()
+    assert (milestone_dir / "MILESTONE").is_file()
     # The hot directory's latest record still points at the same weights.
     latest = json.loads((hot / "latest.json").read_text())
     assert latest["policy_version"] == version
+    assert latest["milestone"] is False
 
 
 def test_cleanup_consumed_shards_unlinks_retired_pages_safely(tmp_path: Path):

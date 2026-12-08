@@ -824,6 +824,11 @@ class Rl6DatasetRow:
     outcome_advantage: float
     outcome_class: int
     hp_target: float
+    # True only when ``hp_target`` is a completed post-fight target.  A combat
+    # segment cut off by a chunk/segment boundary at a non-terminal tail has no
+    # honest post-fight HP yet, so its rows carry ``hp_valid=False`` and the
+    # HP head is masked out for them.
+    hp_valid: bool
     terminal: bool
     combat: bool
     outcome_soft: tuple[float, ...]
@@ -1282,6 +1287,7 @@ class Rl6ShardDataset:
         arr_outcome_adv = np.empty(total_rows, dtype=np.float32)
         arr_outcome_classes = np.empty(total_rows, dtype=np.int64)
         arr_hp_targets = np.empty(total_rows, dtype=np.float32)
+        arr_hp_valid = np.empty(total_rows, dtype=np.bool_)
         arr_terminal = np.empty(total_rows, dtype=np.bool_)
         arr_combat = np.empty(total_rows, dtype=np.bool_)
         arr_soft = np.empty((total_rows, OUTCOME_CLASSES), dtype=np.float32)
@@ -1400,17 +1406,26 @@ class Rl6ShardDataset:
             # of one contiguous combat segment therefore shares that segment's
             # last row (the combat end/death row) target; non-combat rows keep
             # their own row target.  This is the RL5-E2 label contract and adds
-            # no new feature.
+            # no new feature.  A segment cut off mid-fight (the trajectory ends
+            # on a non-terminal combat row) has no post-fight HP: label it
+            # invalid instead of teaching the head a mid-fight HP reading.
             next_combat_hp: float | None = None
+            combat_complete = True
             for index in range(count - 1, -1, -1):
                 row = entries[index][2]
                 if row.combat:
                     if next_combat_hp is None:
                         next_combat_hp = float(row.hp_target)
+                        # Segment end: complete when a non-combat row follows
+                        # or the trajectory terminates on this row.
+                        combat_complete = bool(row.terminal or index < count - 1)
                     arr_hp_targets[cursor + index] = next_combat_hp
+                    arr_hp_valid[cursor + index] = combat_complete
                 else:
                     next_combat_hp = None
+                    combat_complete = True
                     arr_hp_targets[cursor + index] = row.hp_target
+                    arr_hp_valid[cursor + index] = True
 
             for position, (page_index, page_row, row) in enumerate(entries):
                 pos = cursor + position
@@ -1441,6 +1456,7 @@ class Rl6ShardDataset:
                 outcome_advantage=out_adv_list[index],
                 outcome_class=row.outcome_class,
                 hp_target=float(arr_hp_targets[index]),
+                hp_valid=bool(arr_hp_valid[index]),
                 terminal=row.terminal,
                 combat=row.combat,
                 outcome_soft=tuple(soft_lists[index]),
@@ -1457,6 +1473,7 @@ class Rl6ShardDataset:
         self._arr_advantages = norm_np
         self._arr_outcome_classes = arr_outcome_classes
         self._arr_hp_targets = arr_hp_targets
+        self._arr_hp_valid = arr_hp_valid
         self._arr_terminal = arr_terminal
         self._arr_combat = arr_combat
         self._arr_outcome_soft = arr_soft
@@ -1592,15 +1609,17 @@ class Rl6ShardDataset:
             policy_mask=valid.any(-1),
             terminal_mask=terminal,
             td_mask=~terminal,
-            hp_mask=torch.ones(len(chosen), dtype=torch.bool, device=batch_device),
+            hp_mask=torch.from_numpy(self._arr_hp_valid[idx].copy()).to(batch_device),
             noncombat=~torch.from_numpy(self._arr_combat[idx].copy()).to(batch_device),
             outcome_soft=soft,
             sample_weights=(
                 torch.tensor(
-                    [problem_replay_weight if row.problem else 1.0 for row in chosen],
+                    [problem_replay_weight if (row.problem or row.natural_problem)
+                     else 1.0 for row in chosen],
                     dtype=torch.float32, device=batch_device)
                 if not math.isclose(problem_replay_weight, 1.0)
-                and any(row.problem for row in chosen) else None),
+                and any(row.problem or row.natural_problem for row in chosen)
+                else None),
         )
         page_ids = tuple(self.page_ids[row.page_index] for row in chosen)
         prepared = Rl6TrainingBatch(batch=batch, targets=targets, rows=len(chosen),
@@ -2390,14 +2409,34 @@ class Rl6LiveTrainer:
         if hasattr(self.publisher, "flush_async"):
             self.publisher.flush_async()
         checkpoint = self.snapshot()
-        record = self.publisher.publish(checkpoint, milestone=milestone)
         if is_milestone and self.milestone_publisher is not None:
+            # The hot root may be /dev/shm: a milestone flag there would pin
+            # every full checkpoint against keep_recent forever and grow the
+            # tmpfs for the whole 20h generation.  Keep the hot copy prunable;
+            # only the persistent NFS publisher marks (and retains) milestones.
+            record = self.publisher.publish(checkpoint, milestone=False)
             # Same full checkpoint, second atomic write into the persistent
             # root.  A crash between the two leaves the hot copy usable and the
             # milestone copy either complete or absent, never torn.
             self.milestone_publisher.publish(checkpoint, milestone=True)
+        else:
+            record = self.publisher.publish(checkpoint, milestone=milestone)
         self.published_version = checkpoint.policy_version
         return record
+
+    def _publish_resumed_version_if_empty(self) -> dict[str, Any] | None:
+        """Publish the restored vN weights when the hot root has no pointer.
+
+        A resume can land on a new node / new ``/dev/shm`` directory while the
+        inference role loaded the same full checkpoint.  Leaving the hot root
+        empty until the next optimizer step is unnecessary; publish one
+        weights-only vN immediately, without ever marking it a milestone.
+        """
+        if self.rank != 0 or self.publisher is None or self.optimizer_step <= 0:
+            return None
+        if self.publisher.latest(verify=False) is not None:
+            return None
+        return self.publish(milestone=False, async_weights=True)
 
     def _ensure_final_full_checkpoint(self) -> dict[str, Any] | None:
         """Leave the newest complete checkpoint (and pointer) at a normal exit.
@@ -2405,36 +2444,30 @@ class Rl6LiveTrainer:
         Live publication is asynchronous and weights-only between milestones, so
         the hottest version may never have been written as resumable state.  On a
         normal generation end (STOP/wall/steps) rank 0 writes one final milestone
-        checkpoint into the hot root and the persistent root (when configured).
-        Re-running it when both roots already name this policy version is a
-        no-op, so an idle or immediately-restored generation does not duplicate.
+        checkpoint: to the persistent root when ``local_publish`` configured one
+        (the hot root is /dev/shm and must stay small/prunable), else to the hot
+        root.  Re-running it when the target root already names this policy
+        version is a no-op, so an idle or immediately-restored generation does
+        not duplicate.
         """
         if self.rank != 0 or self.optimizer_step <= 0:
             return None
-        publishers = [publisher for publisher in
-                      (self.publisher, self.milestone_publisher)
-                      if publisher is not None]
-        if not publishers:
+        publisher = (self.milestone_publisher if self.milestone_publisher is not None
+                     else self.publisher)
+        if publisher is None:
             return None
-        checkpoint: Rl6Checkpoint | None = None
-        records: list[dict[str, Any]] = []
-        for publisher in publishers:
-            if hasattr(publisher, "flush_async"):
-                publisher.flush_async()
-            existing = publisher.latest_full(verify=False)
-            if (existing is not None
-                    and existing.get("policy_version") == self.policy_version):
-                continue
-            if checkpoint is None:
-                checkpoint = self.snapshot()
-            record = publisher.publish(checkpoint, milestone=True)
-            records.append(record)
-            if self.published_version < self.policy_version:
-                self.published_version = self.policy_version
-        if not records:
+        if hasattr(publisher, "flush_async"):
+            publisher.flush_async()
+        existing = publisher.latest_full(verify=False)
+        if (existing is not None
+                and existing.get("policy_version") == self.policy_version):
             return {"published": False, "policy_version": self.policy_version}
+        checkpoint = self.snapshot()
+        publisher.publish(checkpoint, milestone=True)
+        if self.published_version < self.policy_version:
+            self.published_version = self.policy_version
         return {"published": True, "policy_version": self.policy_version,
-                "publishers": len(records)}
+                "publishers": 1}
 
     # -- optimizer instrumentation --------------------------------------
     def _step_pre_hook(self, optimizer: torch.optim.Optimizer,
@@ -3003,6 +3036,12 @@ class Rl6LiveTrainer:
         if self.compiled and self.device.type == "cuda":
             self.warmup_compile()
         max_lag = int(self.config.max_policy_lag)
+        # A resumed generation can land in a fresh hot root (new node, new
+        # /dev/shm job dir) while the inference role restored the same vN
+        # checkpoint.  Publish that exact warm version immediately so the hot
+        # pointer exists before the first learner step, independently of the
+        # inference-side checkpoint flag.
+        self._publish_resumed_version_if_empty()
         if max_lag > 0 and (not distributed or self.rank == 0):
             # Trim any backlog accumulated during compile warmup so step 1 starts
             # on the freshest rows instead of draining minutes of stale v0 pages.

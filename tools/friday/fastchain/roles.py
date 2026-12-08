@@ -794,9 +794,19 @@ def rl6_inference() -> int:
         argv.append("--tight-buckets")
     if os.environ.get("FC_RL6_SAMPLE_METRICS") == "1":
         argv.append("--sample-metrics")
-    weights = os.environ.get("FC_RL6_WEIGHTS")
-    if weights:
-        argv += ["--weights", weights]
+    # A resumed generation must serve the checkpoint the learner restored from
+    # its very first step.  Otherwise the new inference page group is emitted at
+    # v0, every page is stale under max_policy_lag, and both sides wait forever.
+    # ``FC_RL6_WEIGHTS`` stays a raw state-dict warm start (``--weights``); only
+    # a complete checkpoint may take the ``--checkpoint`` path.
+    checkpoint = (os.environ.get("FC_RESUME_CHECKPOINT")
+                  or os.environ.get("FC_RL6_CHECKPOINT"))
+    if checkpoint:
+        argv += ["--checkpoint", checkpoint]
+    else:
+        weights = os.environ.get("FC_RL6_WEIGHTS")
+        if weights:
+            argv += ["--weights", weights]
     fraction = os.environ.get("FC_RL6_GREEDY_WORKER_FRACTION")
     if fraction in (None, ""):
         fraction = str(config.get("greedy_worker_fraction", 0.0))

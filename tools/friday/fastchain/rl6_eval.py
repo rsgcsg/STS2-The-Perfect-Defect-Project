@@ -63,10 +63,12 @@ def _class_floor(outcome_class: int) -> int | None:
 
 
 def _class_bosses(outcome_class: int, ascension: int) -> int | None:
-    from stpd.rl.rl6_heads import BOSS_TOTALS, CLASS_BOSS_WITNESSES
+    from stpd.rl.rl6_heads import CLASS_BOSS_WITNESSES, WIN_WITNESS_CAP
 
     if outcome_class == WIN_CLASS:
-        return int(BOSS_TOTALS.get(ascension, 3))
+        # A win witnesses the last required Boss, not the total count: the class
+        # contract in rl6_heads caps it at total - 1 (A0=2, A10=3).
+        return int(WIN_WITNESS_CAP.get(ascension, 2))
     if not 0 <= outcome_class < OUTCOME_CLASSES:
         return None
     return int(CLASS_BOSS_WITNESSES[outcome_class])
@@ -538,6 +540,25 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+def _service_command(args: argparse.Namespace, socket_path: Path,
+                     ready_file: Path, episode_log: Path, variant: str) -> list[str]:
+    """The exact ``rl6-dhr1 --eval-only`` command for one checkpoint arm."""
+    command = [
+        sys.executable, "-m", "stpd.p1.inference_service", "rl6-dhr1",
+        "--socket", str(socket_path), "--ready-file", str(ready_file),
+        "--eval-only", "--episode-log", str(episode_log),
+        "--checkpoint", str(args.checkpoint),
+        "--model", args.model, "--device", args.device,
+        "--vocabulary", str(args.vocab),
+        # One native worker per seed chunk; the DHR1 server refuses connections
+        # beyond this bound.  The old hardcoded default rejected --workers>256.
+        "--max-connections", str(max(256, int(args.workers) + 32)),
+    ]
+    if variant == "ema":
+        command.append("--use-ema")
+    return command
+
+
 def _evaluate_variant(args: argparse.Namespace, seeds: Sequence[str], dll: Path,
                       variant: str, output: Path) -> dict[str, Any]:
     socket_path = output / f"dhr1-{variant}.sock"
@@ -546,16 +567,7 @@ def _evaluate_variant(args: argparse.Namespace, seeds: Sequence[str], dll: Path,
     for path in (socket_path, ready_file):
         path.unlink(missing_ok=True)
     episode_log.unlink(missing_ok=True)
-    command = [
-        sys.executable, "-m", "stpd.p1.inference_service", "rl6-dhr1",
-        "--socket", str(socket_path), "--ready-file", str(ready_file),
-        "--eval-only", "--episode-log", str(episode_log),
-        "--checkpoint", str(args.checkpoint),
-        "--model", args.model, "--device", args.device,
-        "--vocabulary", str(args.vocab),
-    ]
-    if variant == "ema":
-        command.append("--use-ema")
+    command = _service_command(args, socket_path, ready_file, episode_log, variant)
     service = subprocess.Popen(command, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True)
     episodes: list[dict[str, Any]] = []

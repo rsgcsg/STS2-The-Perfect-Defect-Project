@@ -550,7 +550,8 @@ def test_measured_evidence_wires_proc_and_sys_files_into_the_benchmark(tmp_path)
                     "tx_bytes": 500 + 200_000_000}),
     ]) + "\n")
     (run / "rl6-inference-report.json").write_text(json.dumps({
-        "runtime": {"commits_acked": 100, "rows_forwarded": 120,
+        "runtime": {"commits_acked": 100, "trained_commits_acked": 95,
+                    "greedy_commits_acked": 5, "rows_forwarded": 120,
                     "wire_bytes": 10**12}}))
     (run / "learner-summary.json").write_text(json.dumps({
         "schema": "stpd/rl6-run-1", "mode": "ppo", "rows": 80,
@@ -559,7 +560,7 @@ def test_measured_evidence_wires_proc_and_sys_files_into_the_benchmark(tmp_path)
     evidence = rl6_launch.measured_system_evidence(run, config)
     assert evidence["kind"] == "measured_concurrent_1i2t"
     assert evidence["ppo_epochs"] == 4
-    assert evidence["committed_rows_per_second"] == pytest.approx(1.0)
+    assert evidence["committed_rows_per_second"] == pytest.approx(0.95)
     assert evidence["env_core_ms"] == pytest.approx(100.0)
     assert evidence["env_cpu_source"] == "proc_stat_worker_cpu"
     assert evidence["env_workers"] == 2
@@ -576,10 +577,15 @@ def test_measured_evidence_wires_proc_and_sys_files_into_the_benchmark(tmp_path)
     assert evidence["window_seconds"] == pytest.approx(100.0)
     assert evidence["successful_optimizer_td_rows"] == 80
     assert evidence["successful_optimizer_td_rows_per_second"] == pytest.approx(0.8)
-    assert evidence["commit_ack_delivered"] == 100
-    assert evidence["commit_ack_per_s"] == pytest.approx(1.0)
-    assert evidence["commit_ack_rows_per_hour"] == pytest.approx(3600.0)
-    assert evidence["td_conversion_ratio"] == pytest.approx(0.8)
+    # Only the training arm enters the delivered count/conversion ratio; the
+    # 5% greedy observation arm stays separately visible.
+    assert evidence["commit_ack_delivered"] == 95
+    assert evidence["trained_commits_acked"] == 95
+    assert evidence["greedy_commits_acked"] == 5
+    assert evidence["commit_ack_per_s"] == pytest.approx(0.95)
+    assert evidence["commit_ack_rows_per_hour"] == pytest.approx(3420.0)
+    assert evidence["td_conversion_ratio"] == pytest.approx(80 / 95)
+    assert evidence["counts"]["commits_acked"] == 100
     assert evidence["sources"]["successful_optimizer_td_rows"] == (
         "rl6_runner summary rows in gpu.sh window")
     assert evidence["sources"]["nic"] == "sysfs_net_statistics"
