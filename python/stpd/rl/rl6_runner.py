@@ -1670,7 +1670,8 @@ class Rl6LiveShardSource:
                  bucket_spec: BucketSpec | None = None,
                  verify_pages: bool = True,
                  require_committed: bool = True,
-                 min_new_rows: int = 1) -> None:
+                 min_new_rows: int = 1,
+                 cleanup_consumed: bool = False) -> None:
         self.root = Path(root)
         self.vocabulary = vocabulary
         self.advantage = advantage or Rl6AdvantageConfig()
@@ -1679,6 +1680,7 @@ class Rl6LiveShardSource:
         self.verify_pages = bool(verify_pages)
         self.require_committed = bool(require_committed)
         self.min_new_rows = min_new_rows
+        self.cleanup_consumed = bool(cleanup_consumed)
         self.dataset: Rl6ShardDataset | None = None
         self.consumed_page_ids: set[str] = set()
         self.poll_cycles = 0
@@ -1689,10 +1691,13 @@ class Rl6LiveShardSource:
         self._known_paths: set[Path] = set()
         self._ingested_paths: set[Path] = set()
         self._consumed_paths: set[Path] = set()
+        self._active_batch_paths: list[Path] = []
+        self._retire_queue: list[Path] = []
         self._last_batch_paths: list[str] = []
         self.max_batch_rows: int = 0
         self.stale_pages_skipped: int = 0
         self.stale_rows_skipped: int = 0
+        self.pages_cleaned: int = 0
 
     @property
     def pages_consumed(self) -> int:
@@ -1764,6 +1769,8 @@ class Rl6LiveShardSource:
                 self._consumed_paths.add(path)
                 self.consumed_page_ids.add(page_id)
                 self._sidecar_cache.pop(path, None)
+                if self.cleanup_consumed:
+                    self._retire_queue.append(path)
                 skipped_pages += 1
                 skipped_rows += self._page_row_counts.get(path, 0)
         self.stale_pages_skipped += skipped_pages
@@ -1793,11 +1800,35 @@ class Rl6LiveShardSource:
             self._consumed_paths.add(path)
             self.consumed_page_ids.add(page_id)
             self._sidecar_cache.pop(path, None)
+            if self.cleanup_consumed:
+                self._retire_queue.append(path)
             skipped_pages += 1
             skipped_rows += self._page_row_counts.get(path, 0)
         self.stale_pages_skipped += skipped_pages
         self.stale_rows_skipped += skipped_rows
         return skipped_pages, skipped_rows
+
+    def unlink_retired(self) -> int:
+        """Unlink already-closed pages and sidecars queued for cleanup (rank 0 only)."""
+        if not self.cleanup_consumed or not self._retire_queue:
+            return 0
+        removed = 0
+        pending = self._retire_queue
+        self._retire_queue = []
+        for path in pending:
+            sidecars = {
+                _sidecar_for(path),
+                Path(f"{path}.rollout.bin"),
+                Path(f"{path}.rollout.json"),
+            }
+            for candidate in (path, *sidecars):
+                with contextlib.suppress(OSError):
+                    candidate.unlink(missing_ok=True)
+            self._page_row_counts.pop(path, None)
+            self._page_policy_versions.pop(path, None)
+            removed += 1
+        self.pages_cleaned += removed
+        return removed
 
     def _ingest_paths(self, page_paths: Sequence[str | os.PathLike[str]]
                       ) -> tuple[Rl6ShardDataset | None, list[int]]:
@@ -1868,6 +1899,9 @@ class Rl6LiveShardSource:
         self._ingested_paths.update(unconsumed)
         for path in unconsumed:
             self._sidecar_cache.pop(path, None)
+        if self.cleanup_consumed and self._active_batch_paths:
+            self._retire_queue.extend(self._active_batch_paths)
+        self._active_batch_paths = list(unconsumed)
         self._last_batch_paths = [str(path) for path in unconsumed]
         self.consumed_page_ids.update(new_ids)
         if previous is not None:
@@ -1922,6 +1956,7 @@ class Rl6LiveConfig:
     tight_buckets: bool = False
     max_policy_lag: int = 0
     bf16_allreduce: bool = True
+    cleanup_consumed_shards: bool = False
 
     def __post_init__(self) -> None:
         if self.model_arch not in RL6_MODEL_ARCHES:
@@ -1954,7 +1989,8 @@ class Rl6LiveConfig:
             raise Rl6RunnerError("rl6_invalid_max_policy_lag",
                                  repr(self.max_policy_lag))
         for name in ("compile_model", "freeze_text_encoder", "async_publish",
-                     "pin_memory", "tight_buckets", "bf16_allreduce"):
+                     "pin_memory", "tight_buckets", "bf16_allreduce",
+                     "cleanup_consumed_shards"):
             if not isinstance(getattr(self, name), bool):
                 raise Rl6RunnerError(f"rl6_invalid_{name}", repr(getattr(self, name)))
 
@@ -2808,7 +2844,9 @@ class Rl6LiveTrainer:
                 advantage=self.config.advantage,
                 model_config=self.model_config,
                 bucket_spec=bucket_spec,
-                require_committed=True)
+                require_committed=True,
+                cleanup_consumed=(self.config.cleanup_consumed_shards
+                                  and self.rank == 0))
         if fresh_only or no_wrap:
             source.min_new_rows = max(source.min_new_rows, self.world_size)
         if min_new_rows > 0:
@@ -2834,6 +2872,8 @@ class Rl6LiveTrainer:
             # on the freshest rows instead of draining minutes of stale v0 pages.
             source.fast_forward_backlog(max(rows_per_step * self.world_size,
                                             int(source.min_new_rows)))
+            if self.rank == 0:
+                source.unlink_retired()
         began = time.monotonic()
         start_rows = self.total_rows
         history: list[dict[str, Any]] = []
@@ -2896,12 +2936,17 @@ class Rl6LiveTrainer:
                         raise Rl6RunnerError(
                             "rl6_live_shard_view_mismatch",
                             ingest_error or f"rank 0 saw {payload['new_rows']} new rows")
+                    if self.rank == 0:
+                        # Every rank has already swapped to the new dataset and
+                        # closed the previous round's mmaps before this all_reduce.
+                        source.unlink_retired()
                 else:
                     if timed_out:
                         break
                     if max_lag > 0 and self.policy_version > max_lag:
                         source.drop_stale_pages(self.policy_version - max_lag)
                     dataset, new_indices = source.refresh()
+                    source.unlink_retired()
                 if not new_indices or dataset is None:
                     idle_polls += 1
                     if wall_seconds is None and idle_polls >= 1:
@@ -3671,6 +3716,8 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         async_publish=bool(rl6.get("async_publish", True)),
         prefetch_workers=int(rl6.get("prefetch_workers", 0)),
         pin_memory=bool(rl6.get("pin_memory", False)),
+        bf16_allreduce=bool(rl6.get("bf16_allreduce", True)),
+        cleanup_consumed_shards=bool(rl6.get("cleanup_consumed_shards", False)),
     )
 
 
@@ -3798,10 +3845,27 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
                                     page_size=args.microbatch_rows)
         dataset = fixture.dataset()
         vocabulary = fixture.vocabulary
+    decay_seconds = float(args.decay_seconds)
+    if args.decay_mode == "time" and decay_seconds <= 0.0 and float(args.wall_seconds) > 0.0:
+        decay_seconds = float(args.wall_seconds)
     train = Rl6TrainConfig(
         dataset_rows=args.dataset_rows, microbatch_rows=args.microbatch_rows,
+        entropy_coef=args.entropy_coef,
+        noncombat_log_barrier_coef=args.noncombat_log_barrier,
+        clip=args.clip,
+        value_coef=args.value_coef,
+        terminal_coef=args.terminal_coef,
+        hp_coef=args.hp_coef,
         target_kl=args.target_kl, ema_decay=args.ema_decay,
-        warmup_steps=args.warmup_steps)
+        learning_rate=args.learning_rate,
+        head_lr=args.head_lr,
+        max_grad_norm=args.max_grad_norm,
+        warmup_steps=args.warmup_steps,
+        decay_mode=args.decay_mode,
+        decay_start_fraction=args.decay_start_fraction,
+        decay_min_ratio=args.decay_min_ratio,
+        decay_steps=args.decay_steps,
+        decay_seconds=decay_seconds)
     config = Rl6LiveConfig(
         model_arch=args.model, train=train, device=args.device, seed=args.seed,
         world_size=max(1, int(os.environ.get("WORLD_SIZE", "1"))),
@@ -3816,6 +3880,8 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         pin_memory=bool(args.pin_memory and args.device == "cuda"),
         tight_buckets=bool(args.tight_buckets),
         max_policy_lag=int(args.max_policy_lag),
+        bf16_allreduce=not bool(args.no_bf16_allreduce),
+        cleanup_consumed_shards=bool(args.cleanup_consumed_shards),
         advantage=Rl6AdvantageConfig(
             norm=args.advantage_norm, gae_lambda=args.gae_lambda,
             combat_end_kappa=args.combat_end_kappa))
@@ -3894,8 +3960,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--steps", type=int, default=0)
     parser.add_argument("--dataset-rows", type=int, default=16384)
     parser.add_argument("--microbatch-rows", type=int, default=256)
+    parser.add_argument("--learning-rate", type=float, default=3.0e-4)
+    parser.add_argument("--head-lr", type=float, default=1.0e-3)
+    parser.add_argument("--entropy-coef", type=float, default=0.01)
+    parser.add_argument("--noncombat-log-barrier", type=float, default=0.005)
+    parser.add_argument("--clip", type=float, default=0.20)
+    parser.add_argument("--value-coef", type=float, default=0.2)
+    parser.add_argument("--terminal-coef", type=float, default=0.1)
+    parser.add_argument("--hp-coef", type=float, default=0.1)
+    parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--target-kl", type=float, default=0.03)
     parser.add_argument("--warmup-steps", type=int, default=0)
+    parser.add_argument("--decay-mode", choices=("none", "steps", "time"), default="none")
+    parser.add_argument("--decay-start-fraction", type=float, default=0.6)
+    parser.add_argument("--decay-min-ratio", type=float, default=0.1)
+    parser.add_argument("--decay-steps", type=int, default=0)
+    parser.add_argument("--decay-seconds", type=float, default=0.0)
     parser.add_argument("--ema-decay", type=float, default=0.999)
     parser.add_argument("--distill-temperature", type=float, default=3.0)
     parser.add_argument("--distill-decay-steps", type=int, default=1000)
@@ -3929,6 +4009,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-policy-lag", type=int, default=0,
                         help="skip unconsumed live shard pages older than "
                              "policy_version - max_policy_lag (0 = disabled)")
+    parser.add_argument("--no-bf16-allreduce", action="store_true",
+                        help="disable DDP BF16 gradient compression hook (use FP32 all-reduce)")
+    parser.add_argument("--cleanup-consumed-shards", action="store_true",
+                        help="rank 0 unlinks already-closed shard pages & sidecars "
+                             "from the prior round (keeps /dev/shm bounded)")
     parser.add_argument("--vocab-path", type=str,
                         default=str(Path(__file__).resolve().parents[3]
                                     / RL6_DEFAULT_VOCAB_PATH))

@@ -1,0 +1,71 @@
+# RL6 Stage-3 + Tier-2 Speed Production Profile (Defect A0 -> A10 on 1i+2t).
+#
+# Inherits the frozen RL6 contract and Roofline constants from rl6-100m.toml,
+# and applies the first-principles Tier-2 throughput + E2-PPO Stage-3 launch
+# recipe:
+#   - MFast-192 (8.0M params, ~2.0-2.5e8 rows/h hardware ceiling on 3xA100 PCIe 40GB)
+#   - 32,768 global batch = 2 ranks x 2,048 microbatch x 8 grad_accum (pure fresh 1 epoch)
+#   - 4 workers/core overlapping TCP RTT (~1,664 workers on 416 cores, max_batch=512, wait=4ms)
+#   - Node-local /dev/shm hot shards + 1-round-delayed rank-0 cleanup (<2 GB RAM)
+#   - Cooling v2.1: actor LR 3.5e-4 (warmup 32 steps, tail cosine decay over final 40% of wall)
+#     with decoupled head_lr 1.2e-3, noncombat_log_barrier 0.002, ema_decay 0.999
+#   - Collision-free per-worker/attempt/episode seeds (R<start>W<slot>A<attempt>E)
+#
+# One-command dry-run / submit:
+#   launch.py --profile tools/friday/fastchain/rl6-stage3.toml --dry-run
+#   launch.py submit RUNTAG --profile tools/friday/fastchain/rl6-stage3.toml \
+#       --site SITE.toml --cards 3 --card-type A100-40 --no-shadow-parity
+schema = "spireagent/friday-fastchain-profile-1"
+base = "rl6-100m.toml"
+
+[knobs]
+
+[rl6]
+model = "mfast_192"
+character = "Defect"
+ascensions = "A0-A10"
+
+# --- Tier-2 GPU & Env throughput settings ----------------------------------
+batch_rows = 32768
+microbatch_rows = 2048
+grad_accum_steps = 8
+min_batch_rows = 32768
+max_batch_rows = 512
+max_wait_ms = 4.0
+workers_per_core = 4
+poll_seconds = 0.15
+max_policy_lag = 2
+ppo_epochs = 1
+fresh_only = true
+no_wrap = true
+compile_model = true
+freeze_text_encoder = true
+pin_memory = true
+tight_buckets = true
+sidecar_format = "bin"
+prefetch_workers = 4
+bf16_allreduce = true
+local_shards = true
+cleanup_consumed_shards = true
+
+# --- Stage-3 E2-PPO & Cooling v2.1 (first-principles tuned for B=32768) ----
+learning_rate = 3.5e-4
+head_lr = 1.2e-3
+warmup_steps = 32
+target_kl = 0.03
+clip = 0.20
+entropy_coef = 0.01
+noncombat_log_barrier = 0.002
+value_coef = 0.2
+terminal_coef = 0.1
+hp_coef = 0.1
+max_grad_norm = 1.0
+ema_decay = 0.999
+decay_mode = "time"
+decay_start_fraction = 0.6
+decay_min_ratio = 0.1
+
+# --- Long-run checkpoint retention -----------------------------------------
+publish_every = 1
+milestone_every = 500
+keep_recent = 8

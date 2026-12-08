@@ -50,8 +50,9 @@ export STPD_REMOTE_PREPARE_AUTH=$(cat "$FC_SITE_PREPARE_AUTH_FILE")
 mkdir -p $TMPDIR $TORCHINDUCTOR_CACHE_DIR
 # /dev/shm hand-off blocks left by a failed service exit: clear this user's blocks, but
 # only when no other job of this user runs on this node.
-shm_clean() { [ "$(squeue -u $USER -w $(hostname -s) -h -o %i | grep -vc "^$SLURM_JOB_ID$")" = 0 ] && \
-  echo "shm cleanup ($1): $(find /dev/shm -maxdepth 1 -user $USER -name 'psm_*' -print -delete | wc -l) blocks"; }
+shm_clean() { [ "$(squeue -u $USER -w $(hostname -s) -h -o %i | grep -vc "^$SLURM_JOB_ID$")" = 0 ] && {
+  echo "shm cleanup ($1): $(find /dev/shm -maxdepth 1 -user $USER -name 'psm_*' -print -delete | wc -l) blocks";
+  find /dev/shm -maxdepth 1 -user $USER -type d -name 'rl6-shards-*' -exec rm -rf {} + 2>/dev/null || true; }; }
 shm_clean start
 ulimit -n 65536 2>/dev/null || ulimit -n $(ulimit -Hn)
 echo "node=$(hostname -s) start=$(date -Is) job=$SLURM_JOB_ID run=$FC_RUNTAG src=$(cat $FC_SITE_SRC_DIR/REV 2>/dev/null || git -C $FC_SITE_SRC_DIR rev-parse HEAD) cpus=$(taskset -pc $$ | sed 's/.*: //')"
@@ -68,9 +69,36 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   export FC_LEARNER_GPUS=$LG FC_SERVICE_GPU=$SVCG
   echo "rl6 placement: inference card $SVCG; learner CUDA_VISIBLE_DEVICES=$LG (2 ranks)" | tee $RUN/rl6-placement.txt
   BG=()
+  RL6_LOCAL_SHARD_DIR=""
+  if [ "${FC_RL6_LOCAL_SHARDS:-0}" = 1 ]; then
+    SHM_FREE=$(df -P -B1 /dev/shm 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
+    if [ "${FC_RL6_CLEANUP_CONSUMED_SHARDS:-0}" = 1 ] && [ "${SHM_FREE:-0}" -ge 17179869184 ]; then
+      RL6_LOCAL_SHARD_DIR="/dev/shm/rl6-shards-${SLURM_JOB_ID:-$$}"
+    else
+      RL6_LOCAL_SHARD_DIR="$TMPDIR/rl6-shards"
+    fi
+    mkdir -p "$RL6_LOCAL_SHARD_DIR"
+    export FC_RL6_SHARD_DIR="$RL6_LOCAL_SHARD_DIR"
+    echo "rl6 local shards: $FC_RL6_SHARD_DIR (shm_free=${SHM_FREE:-0} cleanup=${FC_RL6_CLEANUP_CONSUMED_SHARDS:-0})"
+  fi
+  CPUS=($($PY -c "import os; print(' '.join(map(str, sorted(os.sched_getaffinity(0)))))" 2>/dev/null))
+  SCPU=""; LCPU=""; INF_DECODE_THREADS=""
+  if [ "${#CPUS[@]}" -ge 8 ] && command -v taskset >/dev/null 2>&1; then
+    SC=${FC_RL6_SERVICE_CORES:-0}
+    if [ "$SC" -le 0 ] 2>/dev/null; then
+      SC=$(( ${#CPUS[@]} / 3 ))
+      [ "$SC" -gt 16 ] && SC=16
+      [ "$SC" -lt 4 ] && SC=4
+    fi
+    if [ "$SC" -ge "${#CPUS[@]}" ]; then SC=$(( ${#CPUS[@]} / 2 )); fi
+    SCPU=$(IFS=,; echo "${CPUS[*]:0:$SC}")
+    LCPU=$(IFS=,; echo "${CPUS[*]:$SC}")
+    INF_DECODE_THREADS=$(( SC < 12 ? SC : 12 ))
+    echo "rl6 cpu pinning: service=[$SCPU] (decode_threads=$INF_DECODE_THREADS) learner=[$LCPU]"
+  fi
   # A reaped-but-not-yet-waited child is a zombie: `kill -0` still succeeds.
   rl6_alive() { local st; st=$(ps -o stat= -p "$1" 2>/dev/null); [ -n "$st" ] && [[ "$st" != *Z* ]]; }
-  rl6_cleanup() { rc=$?; echo $rc > "$RUN/gpu-rc"; kill "${BG[@]}" 2>/dev/null; }
+  rl6_cleanup() { rc=$?; echo $rc > "$RUN/gpu-rc"; kill "${BG[@]}" 2>/dev/null; [ -n "${RL6_LOCAL_SHARD_DIR:-}" ] && rm -rf "$RL6_LOCAL_SHARD_DIR"; }
   trap rl6_cleanup EXIT
   trap 'exit 143' TERM; trap 'exit 129' HUP; trap 'exit 130' INT
   # Direct native DHR1 serving: a Unix socket for a shared run directory or a
@@ -80,7 +108,11 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   NIC_IF=${FC_RL6_NIC_INTERFACE:-${FC_SITE_NIC_INTERFACE:-}}
   $PY -u $H/roles.py rl6-nic-sampler "$RUN" "$RUN/rl6-nic-samples.jsonl" ${NIC_IF:+"$NIC_IF"} > $RUN/rl6-nic-sampler.log 2>&1 &
   NS=$!; BG+=($NS)
-  CUDA_VISIBLE_DEVICES=$SVCG $PY -u $H/roles.py rl6-inference "$RUN" > $RUN/rl6-inference.log 2>&1 &
+  if [ -n "$SCPU" ]; then
+    CUDA_VISIBLE_DEVICES=$SVCG RL6_FAST_DECODE_THREADS=$INF_DECODE_THREADS taskset -c "$SCPU" $PY -u $H/roles.py rl6-inference "$RUN" > $RUN/rl6-inference.log 2>&1 &
+  else
+    CUDA_VISIBLE_DEVICES=$SVCG $PY -u $H/roles.py rl6-inference "$RUN" > $RUN/rl6-inference.log 2>&1 &
+  fi
   IP=$!; BG+=($IP)
   READY=0; T0=$(date +%s); LIMIT=${FC_RL6_READY_TIMEOUT_S%.*}; [ -n "$LIMIT" ] || LIMIT=300
   LISTENING=${FC_RL6_LISTENING_FILE:-$RUN/rl6-inference-listening}
@@ -133,7 +165,11 @@ print(ready)
     sleep 1; READY_WAIT=$(( READY_WAIT + 1 ))
   done
   date +%s.%N > "$RUN/rl6-window-start"
-  env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
+  if [ -n "$LCPU" ]; then
+    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=$LG taskset -c "$LCPU" $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
+  else
+    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
+  fi
   LP=$!; BG+=($LP)
   # An inference death mid-window must end the learner, not let it replay a stale buffer.
   ( while rl6_alive $LP; do

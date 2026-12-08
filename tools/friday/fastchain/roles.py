@@ -956,10 +956,13 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
     cpu = cpus[worker % len(cpus)]
     with contextlib.suppress(OSError, AttributeError):
         os.sched_setaffinity(0, {cpu})
+    from rl6_launch import format_rl6_worker_seed
+
     workers = max(1, rl6_int("FC_RL6_ENV_WORKERS_PER_NODE", 1))
     worker_slot = node_index * workers + worker
-    seed = rl6_int("FC_RL6_SEED_START",
-                   rl6_int("FC_SEED_START", 0)) + worker_slot
+    seed_start = rl6_int("FC_RL6_SEED_START", rl6_int("FC_SEED_START", 0))
+    attempt = rl6_int("FC_RL6_WORKER_ATTEMPT", 1)
+    seed = format_rl6_worker_seed(seed_start, worker_slot, attempt)
     asc_spec = (os.environ.get("FC_RL6_ASCENSIONS")
                 or str(config.get("ascensions") or "A0-A10")).strip().upper()
     asc_levels = [0]
@@ -1065,7 +1068,9 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
         if (RUN / "STOP").exists() or (RUN / "DRAIN").exists():
             break
         attempt += 1
-        child = subprocess.Popen(command)
+        child_env = dict(os.environ)
+        child_env["FC_RL6_WORKER_ATTEMPT"] = str(attempt)
+        child = subprocess.Popen(command, env=child_env)
         current[:] = [child]
         rl6_launch.write_json_atomic(pid_path, {
             "schema": "spireagent/friday-fastchain-rl6-worker-pid-1",

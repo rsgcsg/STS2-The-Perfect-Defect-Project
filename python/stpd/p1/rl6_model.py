@@ -629,6 +629,17 @@ class Rl6MFast(nn.Module):
             "entity_positions_default", torch.arange(_DEFAULT_POSITION_BUFFER,
                                                      dtype=torch.long),
             persistent=False)
+        # Pre-computed RoPE trig lookup tables (non-persistent: state_dict is
+        # unchanged).  Row 0 has angle 0 (cos=1, sin=0), so unordered tokens
+        # map to index 0 and skip transcendental cos/sin kernels every forward.
+        if cfg.use_rope and len(self.layers) > 0:
+            rope_pos = torch.arange(4096, dtype=torch.float32).unsqueeze(1)
+            rope_angles = rope_pos * self.layers[0].rope_inverse
+            self.register_buffer("rope_cos_table", rope_angles.cos(), persistent=False)
+            self.register_buffer("rope_sin_table", rope_angles.sin(), persistent=False)
+        else:
+            self.register_buffer("rope_cos_table", torch.empty(0), persistent=False)
+            self.register_buffer("rope_sin_table", torch.empty(0), persistent=False)
         # Runtime diagnostic only (no state, no gradient): 0 when no text fallback.
         self.text_encoder_calls = 0
         self.apply(_small_init)
@@ -647,6 +658,16 @@ class Rl6MFast(nn.Module):
         if length <= self.entity_positions_default.numel():
             return self.entity_positions_default[:length].expand(rows, length)
         return torch.arange(length, device=device, dtype=torch.long).expand(rows, length)
+
+    def _rope_table_lookup(self, positions: Tensor, pos_mask: Tensor,
+                           dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+        """O(1) RoPE (cos, sin) gather with zero host sync (angle 0 when masked)."""
+        limit = self.rope_cos_table.shape[0] - 1
+        eff_pos = torch.where(pos_mask, positions, torch.zeros_like(positions))
+        eff_pos = eff_pos.clamp(0, limit)
+        cosine = F.embedding(eff_pos, self.rope_cos_table).unsqueeze(2).to(dtype)
+        sine = F.embedding(eff_pos, self.rope_sin_table).unsqueeze(2).to(dtype)
+        return cosine, sine
 
     def freeze_text_encoder_for_closed_vocab(self) -> tuple[str, ...]:
         """Freeze the unknown-definition text encoder for a closed vocabulary.
@@ -779,7 +800,7 @@ class Rl6MFast(nn.Module):
                       if torch.is_autocast_enabled(device.type) else tokens.dtype)
         attention_mask = _attention_mask(scene_valid, mask_dtype)
         rope_cos_sin = (
-            _rope_cos_sin(positions, ordered, self.layers[0].rope_inverse, mask_dtype)
+            self._rope_table_lookup(positions, ordered, mask_dtype)
             if (cfg.use_rope and len(self.layers) > 0) else None)
         hidden = tokens
         for layer in self.layers:

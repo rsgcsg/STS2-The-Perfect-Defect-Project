@@ -80,6 +80,7 @@ from stpd.p1.rl6_forward import (
 from stpd.p1.rl6_model import (
     Rl6GpuBatch,
     Rl6MFast,
+    Rl6ModelConfig,
     analytical_parameter_count,
     estimate_flops_per_row,
 )
@@ -1566,7 +1567,144 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-projected-exit-zero", action="store_true",
                         help="explicit local CPU dry-run only: exit 0 although the "
                              "projected gate is not admitted")
+    parser.add_argument("--operator-floor", action="store_true",
+                        help="also measure on-device STREAM HBM copy bandwidth and "
+                             "isolated cuBLAS BF16 GEMM + SDPA operator floor for the "
+                             "exact model shape (proves hardware ceiling without ncu)")
     return parser
+
+
+def measure_operator_floor(
+    *, model_arch: str, device_name: str, microbatch: int,
+    scene_len: int, action_len: int, iters: int = 20, warmup: int = 5,
+    measured_step_ms: float | None = None,
+) -> dict[str, Any]:
+    """Measure the irreducible per-operator hardware floor on this GPU/CPU.
+
+    Without Nsight Compute hardware counters (``ERR_NVGPUCTRPERM``), comparing
+    the end-to-end training/inference step time against the sum of isolated
+    cuBLAS BF16 GEMMs + FlashAttention SDPA + STREAM HBM bandwidth proves how
+    close the model is to the card's real physical ceiling.
+    """
+    device = torch.device(device_name)
+    is_cuda = device.type == "cuda"
+    dtype = torch.bfloat16 if is_cuda else torch.float32
+    cfg = (Rl6ModelConfig.mfast_192() if model_arch == "mfast_192"
+           else Rl6ModelConfig.mfast_256())
+    b = max(1, int(microbatch))
+    s = max(1, int(scene_len)) + 1  # +1 global token
+    a = max(1, int(action_len))
+    d = cfg.d_model
+    f = cfg.ffn_dim
+    h = cfg.n_heads
+    hd = cfg.head_dim
+
+    def _sync() -> None:
+        if is_cuda:
+            torch.cuda.synchronize(device)
+
+    def _time_ms(fn: Any, n_warm: int = warmup, n_iter: int = iters) -> float:
+        for _ in range(n_warm):
+            fn()
+        _sync()
+        t0 = time.perf_counter()
+        for _ in range(n_iter):
+            fn()
+        _sync()
+        return (time.perf_counter() - t0) * 1000.0 / max(1, n_iter)
+
+    # 1. STREAM continuous HBM copy bandwidth (128 MiB on CUDA, 4 MiB on CPU).
+    copy_elems = (64 * 1024 * 1024) if is_cuda else (1 * 1024 * 1024)
+
+    def _measure_copy() -> float:
+        src = torch.empty(copy_elems, dtype=torch.bfloat16, device=device)
+        dst = torch.empty_like(src)
+        src.fill_(1.0)
+        return _time_ms(lambda: dst.copy_(src), n_warm=3, n_iter=max(5, iters // 2))
+
+    copy_ms = _measure_copy()
+    # Copy reads src + writes dst = 2 * copy_elems * 2 bytes.
+    copy_bytes = float(copy_elems * 2 * 2)
+    stream_hbm_gbps = (copy_bytes / (copy_ms / 1000.0)) / 1e9 if copy_ms > 0 else 0.0
+
+    # 2. Isolated BF16 GEMM floor for one scene layer + one action cross layer.
+    def _measure_gemms() -> float:
+        tok = torch.randn(b * s, d, dtype=dtype, device=device)
+        w_qkv = torch.randn(d, 3 * d, dtype=dtype, device=device)
+        w_out = torch.randn(d, d, dtype=dtype, device=device)
+        w_ff1 = torch.randn(d, f, dtype=dtype, device=device)
+        w_ff2 = torch.randn(f, d, dtype=dtype, device=device)
+        ff_mid = torch.randn(b * s, f, dtype=dtype, device=device)
+
+        def _scene_gemms() -> None:
+            _ = tok @ w_qkv
+            _ = tok @ w_out
+            _ = tok @ w_ff1
+            _ = ff_mid @ w_ff2
+
+        return _time_ms(_scene_gemms)
+
+    scene_gemm_fwd_ms = _measure_gemms()
+
+    # 3. Isolated FlashAttention SDPA floor (scene self-attn + action cross-attn).
+    def _measure_sdpa() -> tuple[float, float]:
+        q_s = torch.randn(b, h, s, hd, dtype=dtype, device=device)
+        k_s = torch.randn(b, h, s, hd, dtype=dtype, device=device)
+        v_s = torch.randn(b, h, s, hd, dtype=dtype, device=device)
+        q_a = torch.randn(b, h, a, hd, dtype=dtype, device=device)
+        self_ms = _time_ms(
+            lambda: torch.nn.functional.scaled_dot_product_attention(q_s, k_s, v_s))
+        cross_ms = _time_ms(
+            lambda: torch.nn.functional.scaled_dot_product_attention(q_a, k_s, v_s))
+        return self_ms, cross_ms
+
+    sdpa_self_fwd_ms, sdpa_cross_fwd_ms = _measure_sdpa()
+
+    # Forward floor across n_layers scene blocks + cross_layers action blocks.
+    fwd_floor_ms = (
+        cfg.n_layers * (scene_gemm_fwd_ms + sdpa_self_fwd_ms)
+        + cfg.action_cross_layers * sdpa_cross_fwd_ms
+    )
+    # Backward GEMMs + SDPA are ~2x forward compute/traffic (dX + dW).
+    fwd_bwd_floor_ms = 3.0 * fwd_floor_ms
+    # Analytical minimum HBM bytes per row (fwd+bwd) vs measured STREAM GB/s.
+    model_bytes = int(analytical_parameter_count(cfg)) * 2
+    bytes_fwd_bwd = _training_bytes_per_row(
+        cfg, model_bytes, b, scene_len, action_len)
+    hbm_floor_ms = (
+        (bytes_fwd_bwd * b) / (stream_hbm_gbps * 1e9) * 1000.0
+        if stream_hbm_gbps > 0 else 0.0
+    )
+    hardware_floor_ms = max(fwd_bwd_floor_ms, hbm_floor_ms)
+    eff_pct = (
+        (hardware_floor_ms / measured_step_ms * 100.0)
+        if (measured_step_ms is not None and measured_step_ms > 0) else None
+    )
+    return {
+        "device": str(device),
+        "model_arch": model_arch,
+        "microbatch": b,
+        "scene_len": scene_len,
+        "action_len": action_len,
+        "stream_hbm_gbps": stream_hbm_gbps,
+        "scene_gemm_fwd_ms": scene_gemm_fwd_ms,
+        "sdpa_self_fwd_ms": sdpa_self_fwd_ms,
+        "sdpa_cross_fwd_ms": sdpa_cross_fwd_ms,
+        "fwd_operator_floor_ms": fwd_floor_ms,
+        "fwd_bwd_operator_floor_ms": fwd_bwd_floor_ms,
+        "hbm_stream_floor_ms": hbm_floor_ms,
+        "hardware_floor_ms": hardware_floor_ms,
+        "single_card_floor_rows_per_hour": (
+            (b / (hardware_floor_ms / 1000.0)) * 3600.0
+            if hardware_floor_ms > 0 else 0.0
+        ),
+        "two_card_floor_rows_per_hour": (
+            (2.0 * b / (hardware_floor_ms / 1000.0)) * 3600.0
+            if hardware_floor_ms > 0 else 0.0
+        ),
+        "measured_step_ms": measured_step_ms,
+        "hardware_floor_efficiency_pct": eff_pct,
+    }
 
 
 def _ddp_environment() -> tuple[int, int]:
@@ -1696,6 +1834,20 @@ def main(argv: list[str] | None = None) -> int:
                 inference=gates["gate1_inference"], training=gates["gate2_training"],
                 profile=profile, evidence=evidence,
                 ncu_unavailable_reason=ncu_unavailable_reason)
+        operator_floor = None
+        if args.operator_floor:
+            ref_gate = gates.get("gate2_training") or gates.get("gate1_inference") or {}
+            ref_scene = int(ref_gate.get("scene_len") or args.scene_len or 96)
+            ref_action = int(ref_gate.get("action_len") or args.action_len or 16)
+            ref_step_ms = (
+                float(ref_gate["step_ms_median"]) / max(1, int(args.grad_accum_steps))
+                if "step_ms_median" in ref_gate else None
+            )
+            operator_floor = measure_operator_floor(
+                model_arch=model_arch, device_name=args.device,
+                microbatch=args.microbatch_rows,
+                scene_len=ref_scene, action_len=ref_action,
+                measured_step_ms=ref_step_ms)
         gate3 = gates.get("gate3_roofline")
         # With a complete 1i+2t audit, the report's pass fact is the hardware
         # Roofline gate itself; the isolated gate1/gate2 micro-benchmarks keep
@@ -1742,6 +1894,7 @@ def main(argv: list[str] | None = None) -> int:
                 },
             },
             "gates": gates,
+            "operator_floor": operator_floor,
             "system_evidence": evidence,
             "ncu_dram_evidence": bool(ncu),
             "ncu_unavailable_reason": ncu_unavailable_reason,

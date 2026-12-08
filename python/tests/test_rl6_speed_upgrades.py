@@ -589,3 +589,184 @@ def test_workers_per_core_launch_plan_and_benchmark_shape_override(tmp_path: Pat
         tight_buckets=True, scene_len_override=96, action_len_override=16)
     assert gate2["scene_len"] == 96
     assert gate2["action_len"] == 16
+
+
+def test_rope_table_lookup_exact_parity_and_state_dict_unchanged():
+    """Pre-computed RoPE lookup tables must match _rope_cos_sin to <= 1e-6 and
+    never leak into state_dict (checkpoint compatibility frozen)."""
+    from stpd.p1.rl6_model import Rl6MFast, Rl6ModelConfig, _rope_cos_sin
+
+    model = Rl6MFast(Rl6ModelConfig.mfast_192())
+    state_keys = set(model.state_dict().keys())
+    assert "rope_cos_table" not in state_keys
+    assert "rope_sin_table" not in state_keys
+
+    positions = torch.tensor([[0, 1, 5, 17, 128, 999], [0, 0, 3, 42, 255, 2048]])
+    pos_mask = torch.tensor([[False, True, True, False, True, True],
+                             [False, True, False, True, True, True]])
+    ref_cos, ref_sin = _rope_cos_sin(
+        positions, pos_mask, model.layers[0].rope_inverse, torch.float32)
+    lut_cos, lut_sin = model._rope_table_lookup(positions, pos_mask, torch.float32)
+    assert torch.allclose(lut_cos, ref_cos, atol=1e-6, rtol=0.0)
+    assert torch.allclose(lut_sin, ref_sin, atol=1e-6, rtol=0.0)
+    # Masked tokens (pos_mask=False) get exact identity rotation (cos=1, sin=0).
+    assert torch.equal(lut_cos[0, 0], torch.ones_like(lut_cos[0, 0]))
+    assert torch.equal(lut_sin[0, 0], torch.zeros_like(lut_sin[0, 0]))
+    assert torch.equal(lut_cos[0, 3], torch.ones_like(lut_cos[0, 3]))
+    assert torch.equal(lut_sin[0, 3], torch.zeros_like(lut_sin[0, 3]))
+
+
+def test_stage3_cli_flags_and_dataset_rows_65536_and_profile(tmp_path: Path):
+    """Cooling v2.1 / Stage-3 hyperparams and dataset_rows=65536 must round-trip
+    through rl6-stage3.toml, rl6_launch, and rl6_runner's parser."""
+    from stpd.rl.rl6_runner import build_parser
+    from stpd.rl.rl6_trainer import Rl6TrainConfig
+
+    cfg64k = Rl6TrainConfig(
+        dataset_rows=65536, microbatch_rows=2048, learning_rate=3.5e-4,
+        head_lr=1.2e-3, warmup_steps=32, decay_mode="time", decay_seconds=3600.0)
+    assert cfg64k.dataset_rows == 65536
+
+    sys.path.insert(0, str(FASTCHAIN))
+    try:
+        import rl6_launch
+        import run_profile
+    finally:
+        sys.path.remove(str(FASTCHAIN))
+
+    loaded = run_profile.load_profile(FASTCHAIN / "rl6-stage3.toml")
+    rl6 = loaded["rl6"]["value"]
+    assert rl6["model"] == "mfast_192"
+    assert rl6["batch_rows"] == 32768
+    assert rl6["microbatch_rows"] == 2048
+    assert rl6["grad_accum_steps"] == 8
+    assert rl6["workers_per_core"] == 4
+    assert rl6["learning_rate"] == pytest.approx(3.5e-4)
+    assert rl6["head_lr"] == pytest.approx(1.2e-3)
+    assert rl6["decay_mode"] == "time"
+    assert rl6["local_shards"] is True
+    assert rl6["cleanup_consumed_shards"] is True
+
+    site = {
+        "work_root": str(tmp_path / "runs"),
+        "src_dir": str(ROOT),
+        "python": sys.executable,
+        "env_partition": "cpu-fast",
+        "gpu_types": {"A100-40": {"partition": "gpu", "gres": "a100"}},
+    }
+    plan = rl6_launch.build_rl6_launch_plan(
+        loaded, site, tmp_path / "run-stage3", runtag="stage3",
+        card_type="A100-40", cards=3, env_cores=416, dry_run=True)
+    lrn_cmd = plan["roles_by_name"]["rl6-learner"]["command"]
+    assert "--learning-rate" in lrn_cmd and "0.00035" in lrn_cmd
+    assert "--head-lr" in lrn_cmd and "0.0012" in lrn_cmd
+    assert "--decay-mode" in lrn_cmd and "time" in lrn_cmd
+    assert "--cleanup-consumed-shards" in lrn_cmd
+    env_text = rl6_launch.job_env(plan)
+    assert "FC_RL6_LOCAL_SHARDS=1" in env_text
+    assert "FC_RL6_CLEANUP_CONSUMED_SHARDS=1" in env_text
+
+    # Every emitted learner flag must be accepted by rl6_runner.build_parser().
+    parser = build_parser()
+    idx = lrn_cmd.index("stpd.rl.rl6_runner") + 1
+    parsed = parser.parse_args(lrn_cmd[idx:])
+    assert parsed.learning_rate == pytest.approx(3.5e-4)
+    assert parsed.head_lr == pytest.approx(1.2e-3)
+    assert parsed.decay_mode == "time"
+    assert parsed.cleanup_consumed_shards is True
+
+
+def test_cleanup_consumed_shards_unlinks_retired_pages_safely(tmp_path: Path):
+    """cleanup_consumed=True must keep active round pages on disk and only unlink
+    prior-round (already closed) pages + sidecars when unlink_retired() runs."""
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    page, vocabulary = build_fixture_page(4, page_id="rl6-clean-vocab")
+    frames = [page.row(i) for i in range(4)]
+
+    runtime = Rl6InferenceRuntime(
+        "MFast-192", device="cpu", vocabulary=vocabulary,
+        shard_dir=shard_dir, require_commit_ack=True,
+        max_batch_rows=4, max_wait_ms=1.0,
+        episode_chunk_steps=4, sidecar_format="bin",
+        policy_version=1,
+    )
+
+    def emit_episode(ep: int) -> list[Path]:
+        runtime.policy_version = ep
+        for step in range(4):
+            terminal = step == 3
+            dec = runtime.process(
+                frames[step], snapshot_id=ep * 10 + step + 1,
+                control_token=ep, episode_id=f"ep-{ep}", step_index=step)
+            ack = CommitAckPayload(
+                receipt_id=dec.receipt_id,
+                commit_status=DirectReceiptStatus.Delivered,
+                terminal=terminal, outcome_class=0, ascension=0,
+                combat=True, reward=1.0 if terminal else 0.0,
+                hp_target=0.0, episode_id=ep, step_index=step)
+            runtime.acknowledge_commit(
+                ack, next_snapshot_id=0 if terminal else ep * 10 + step + 2,
+                control_token=dec.control_token)
+        runtime.flush()
+        return sorted(shard_dir.glob("*.p1v3page"))
+
+    try:
+        pages1 = emit_episode(1)
+        assert len(pages1) == 1
+        p1 = pages1[0]
+        s1 = Path(f"{p1}.rollout.bin")
+        assert p1.exists() and s1.exists()
+
+        source = Rl6LiveShardSource(
+            shard_dir, vocabulary=vocabulary, require_committed=True,
+            min_new_rows=1, cleanup_consumed=True)
+        ds1, new1 = source.refresh()
+        assert ds1 is not None and len(new1) == 4
+        # Round 1 is still active: unlink_retired() must NOT delete p1/s1 yet.
+        assert source.unlink_retired() == 0
+        assert p1.exists() and s1.exists()
+
+        # Round 2 ingests p2, closing ds1 and queueing p1/s1 for retirement.
+        pages2 = emit_episode(2)
+        p2 = next(p for p in pages2 if p != p1)
+        s2 = Path(f"{p2}.rollout.bin")
+        ds2, new2 = source.refresh()
+        assert ds2 is not None and len(new2) == 4
+        assert source.unlink_retired() == 1
+        assert not p1.exists() and not s1.exists()
+        assert p2.exists() and s2.exists()
+        assert source.pages_cleaned == 1
+        ds2.close()
+    finally:
+        runtime.close()
+
+
+def test_collision_free_worker_seed_stream_and_operator_floor():
+    """Worker seeds must be strictly injective across (seed_start, worker_slot,
+    attempt, episode_index) and operator_floor must report valid hardware metrics."""
+    sys.path.insert(0, str(FASTCHAIN))
+    try:
+        import rl6_benchmark
+        import rl6_launch
+    finally:
+        sys.path.remove(str(FASTCHAIN))
+
+    seen: set[str] = set()
+    for seed_start in (0, 1, 10):
+        for slot in (0, 1, 2, 10, 11, 100, 101, 1663):
+            for attempt in (1, 2, 10):
+                base = rl6_launch.format_rl6_worker_seed(seed_start, slot, attempt)
+                assert base.isalnum() and base == base.upper()
+                for ep in (0, 1, 2, 10, 11, 100):
+                    full = base if ep == 0 else f"{base}{ep}"
+                    assert full not in seen, f"seed collision: {full}"
+                    seen.add(full)
+
+    floor = rl6_benchmark.measure_operator_floor(
+        model_arch="mfast_192", device_name="cpu", microbatch=4,
+        scene_len=48, action_len=16, iters=2, warmup=1, measured_step_ms=10.0)
+    assert floor["stream_hbm_gbps"] > 0.0
+    assert floor["hardware_floor_ms"] > 0.0
+    assert floor["two_card_floor_rows_per_hour"] > 0.0
+    assert floor["hardware_floor_efficiency_pct"] > 0.0

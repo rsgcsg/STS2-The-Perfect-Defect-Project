@@ -50,7 +50,7 @@ from stpd.rl.rl6_heads import (
 )
 
 _ENTROPY_NORMALIZATIONS = ("nats", "ln_k")
-_DATASET_ROWS = (8192, 16384, 32768)
+_DATASET_ROWS = (8192, 16384, 32768, 65536)
 _LR_DECAY_MODES = ("none", "steps", "time")
 _HUBER_DELTA = 0.1
 _TEACHER_EPS = 1.0e-12
@@ -97,7 +97,7 @@ class Rl6TrainConfig:
 
     def __post_init__(self) -> None:
         if type(self.dataset_rows) is not int or self.dataset_rows not in _DATASET_ROWS:
-            raise ValueError("rl6_dataset_rows_must_be_8192_16384_or_32768")
+            raise ValueError("rl6_dataset_rows_must_be_8192_16384_32768_or_65536")
         if type(self.microbatch_rows) is not int or self.microbatch_rows <= 0:
             raise ValueError("rl6_invalid_microbatch_rows")
         if not isinstance(self.entropy_coef, (int, float)) or float(self.entropy_coef) < 0:

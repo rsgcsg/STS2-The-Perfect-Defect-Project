@@ -76,6 +76,9 @@ direct_timeout_ms = 60000
 max_wait_ms = 5.0
 poll_seconds = 0.25
 max_policy_lag = 2
+bf16_allreduce = true
+local_shards = true
+cleanup_consumed_shards = true
 
 # --- E2 on-policy PPO (Class-E2) -------------------------------------------
 entropy_normalization = "ln_k"
@@ -90,6 +93,14 @@ learning_rate = 3.0e-4
 head_lr = 1.0e-3
 head_lr_decoupled = true
 cooling = "v2.1"
+decay_mode = "none"
+decay_start_fraction = 0.6
+decay_min_ratio = 0.1
+value_coef = 0.2
+terminal_coef = 0.1
+hp_coef = 0.1
+max_grad_norm = 1.0
+ema_decay = 0.999
 outcome_classes = 53
 ascensions = "A0-A10"
 soft_td = true

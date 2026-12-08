@@ -79,6 +79,21 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "publish_dir": "--publish-dir", "model": "--model",
                  "dataset_rows": "--dataset-rows",
                  "microbatch_rows": "--microbatch-rows",
+                 "learning_rate": "--learning-rate",
+                 "head_lr": "--head-lr",
+                 "entropy_coef": "--entropy-coef",
+                 "noncombat_log_barrier": "--noncombat-log-barrier",
+                 "clip": "--clip",
+                 "value_coef": "--value-coef",
+                 "terminal_coef": "--terminal-coef",
+                 "hp_coef": "--hp-coef",
+                 "max_grad_norm": "--max-grad-norm",
+                 "ema_decay": "--ema-decay",
+                 "decay_mode": "--decay-mode",
+                 "decay_start_fraction": "--decay-start-fraction",
+                 "decay_min_ratio": "--decay-min-ratio",
+                 "decay_steps": "--decay-steps",
+                 "decay_seconds": "--decay-seconds",
                  "target_kl": "--target-kl", "mode": "--mode",
                  "teacher_json": "--teacher-json",
                  "distill_temperature": "--distill-temperature",
@@ -101,7 +116,9 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "freeze_text_encoder": "--freeze-text-encoder",
                  "warmup_steps": "--warmup-steps",
                  "tight_buckets": "--tight-buckets",
-                 "max_policy_lag": "--max-policy-lag"}
+                 "max_policy_lag": "--max-policy-lag",
+                 "no_bf16_allreduce": "--no-bf16-allreduce",
+                 "cleanup_consumed_shards": "--cleanup-consumed-shards"}
 
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _USER_AT_HOST = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
@@ -236,6 +253,17 @@ def _tcp_uri(host: str, port: int) -> str:
     return f"tcp://{rendered}:{int(port)}"
 
 
+def format_rl6_worker_seed(seed_start: int, worker_slot: int, attempt: int = 1) -> str:
+    """Collision-free uppercase alphanumeric base seed for NativeDirectMode.EpisodeSeed.
+
+    NativeDirectMode appends ``episodeIndex`` (empty on episode 0, ``"1"``, ``"2"``, ...)
+    directly onto the base seed, so bare integers collide across workers and restarts
+    (e.g. ``"1" + "0" == "10"``).  Encoding ``R<start>W<slot>A<attempt>E`` makes
+    ``(seed_start, worker_slot, attempt, episode_index)`` strictly injective.
+    """
+    return f"R{max(0, int(seed_start))}W{max(0, int(worker_slot))}A{max(1, int(attempt))}E"
+
+
 def _worker_command(*, dotnet: Path, dll: Path, cpu: int, numapin: bool,
                     numa: int) -> list[str]:
     """One pinned direct-host worker.  The C# process speaks DHR1 itself."""
@@ -306,6 +334,28 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
     max_policy_lag = int(rl6.get("max_policy_lag", 0))
     if max_policy_lag > 0:
         command += [LEARNER_FLAGS["max_policy_lag"], str(max_policy_lag)]
+    for key in ("learning_rate", "head_lr", "entropy_coef",
+                "noncombat_log_barrier", "clip", "value_coef",
+                "terminal_coef", "hp_coef", "max_grad_norm", "ema_decay"):
+        if key in rl6 and rl6[key] is not None:
+            command += [LEARNER_FLAGS[key], _number(rl6[key])]
+    decay_mode = str(rl6.get("decay_mode") or "none")
+    if decay_mode != "none":
+        command += [LEARNER_FLAGS["decay_mode"], decay_mode]
+        if "decay_start_fraction" in rl6:
+            command += [LEARNER_FLAGS["decay_start_fraction"],
+                        _number(rl6["decay_start_fraction"])]
+        if "decay_min_ratio" in rl6:
+            command += [LEARNER_FLAGS["decay_min_ratio"],
+                        _number(rl6["decay_min_ratio"])]
+        if int(rl6.get("decay_steps", 0)) > 0:
+            command += [LEARNER_FLAGS["decay_steps"], str(int(rl6["decay_steps"]))]
+        if float(rl6.get("decay_seconds", 0.0)) > 0:
+            command += [LEARNER_FLAGS["decay_seconds"], _number(rl6["decay_seconds"])]
+    if rl6.get("bf16_allreduce") is False:
+        command.append(LEARNER_FLAGS["no_bf16_allreduce"])
+    if bool(rl6.get("cleanup_consumed_shards", False)):
+        command.append(LEARNER_FLAGS["cleanup_consumed_shards"])
     return command
 
 
@@ -808,6 +858,9 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_CHARACTER": str(rl6.get("character") or "Defect"),
         "FC_RL6_ASCENSIONS": str(rl6.get("ascensions") or "A0-A10"),
         "FC_RL6_SHARD_DIR": plan["contract"]["shard_dir"],
+        "FC_RL6_LOCAL_SHARDS": int(bool(rl6.get("local_shards", False))),
+        "FC_RL6_CLEANUP_CONSUMED_SHARDS": int(bool(rl6.get("cleanup_consumed_shards", False))),
+        "FC_RL6_SERVICE_CORES": int(rl6.get("service_cores", 0)),
         "FC_RL6_PUBLISH_DIR": plan["contract"]["publish_dir"],
         "FC_RL6_SOCKET": inference["readiness"].get(
             "endpoint", inference["readiness"].get("path", "")),
