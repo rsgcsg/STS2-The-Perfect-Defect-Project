@@ -734,6 +734,7 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "world_size": world_size,
         "rank": rank,
         "ddp_active": bool(trainer.ddp is not None),
+        "bf16_allreduce_active": bool(trainer.bf16_allreduce_active),
         "ddp_requested": bool(ddp_requested),
         "rows": global_counted_rows,
         "rows_per_rank": counted_rows,
@@ -767,6 +768,7 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "admitted_bytes_per_row": admitted_bytes,
         "computing_flops_per_row": computing_flops,
         "optimizer_rows_per_step": rows_per_optimizer_step,
+        "step_ms_median": statistics.median(float(entry["update_ms"]) for entry in history),
         "step_breakdown_ms": breakdown,
         "training_bytes_per_row": training_bytes,
         "materialized_attention_bytes_per_row": materialized_bytes,
@@ -1876,7 +1878,7 @@ def main(argv: list[str] | None = None) -> int:
             ref_scene = int(ref_gate.get("scene_len") or args.scene_len or 96)
             ref_action = int(ref_gate.get("action_len") or args.action_len or 16)
             ref_step_ms = (
-                float(ref_gate["step_ms_median"]) / max(1, int(args.grad_accum_steps))
+                float(ref_gate["step_ms_median"]) / max(1, int(ref_gate["grad_accum_steps"]))
                 if "step_ms_median" in ref_gate else None
             )
             operator_floor = measure_operator_floor(

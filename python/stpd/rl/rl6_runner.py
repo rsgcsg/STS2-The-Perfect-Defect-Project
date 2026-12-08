@@ -2262,7 +2262,8 @@ class Rl6LiveTrainer:
                     in self.module.named_parameters()
                     if name.split(".", 1)[0] == "score_head")
 
-                def _rl6_bucket_hook(state: frozenset[int], bucket: Any) -> Any:
+                # DDP validates runtime bucket and return annotations.
+                def _rl6_bucket_hook(state: frozenset[int], bucket):
                     """Keep the strict-FP32 score head at FP32 wire precision.
 
                     A bucket that contains any score_head parameter is all-reduced
