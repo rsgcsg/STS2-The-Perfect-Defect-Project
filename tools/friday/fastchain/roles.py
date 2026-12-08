@@ -1039,7 +1039,8 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
         "STS2_HEADLESS_DIRECT_ASCENSION": str(ascension),
         "STS2_HEADLESS_DIRECT_CHARACTER": character,
         "STS2_HEADLESS_DIRECT_SAVE_STARTS_SHARE": str(
-            float(config.get("save_starts_share", 0.0) or 0.0)),
+            rl6_number("FC_RL6_SAVE_STARTS_SHARE",
+                       float(config.get("save_starts_share", 0.0) or 0.0))),
         "STS2_HEADLESS_DIRECT_DIED_LATER_WEIGHT": str(
             float(config.get("died_later_weight", 0.5))),
         "STS2_HEADLESS_DIRECT_USES_PER_SAVE": str(
@@ -1294,14 +1295,29 @@ def rl6_benchmark() -> int:
                        or os.environ.get("FC_SITE_NCU_UNAVAILABLE_REASON") or None)
     tight_buckets = bool(rl6_int(
         "FC_RL6_TIGHT_BUCKETS", int(bool(config.get("tight_buckets", False)))))
+    bench_microbatch = rl6_int("FC_RL6_MICROBATCH_ROWS",
+                               int(config.get("microbatch_rows", 256)))
+    bench_rows = rl6_int("FC_RL6_BENCHMARK_ROWS", 32)
+    if device == "cuda" and bench_rows < bench_microbatch:
+        bench_rows = bench_microbatch
+    bench_grad_accum = int(config.get("grad_accum_steps", 1) or 1)
+    bench_compile = bool(config.get("compile_model", False))
+    bench_freeze = bool(config.get("freeze_text_encoder", False))
     argv = rl6_launch.benchmark_command(
         profile if Path(profile).is_file() else None, output, evidence_path,
-        device=device, rows=rl6_int("FC_RL6_BENCHMARK_ROWS", 32),
+        device=device, rows=bench_rows,
         python=sys.executable, ddp=device == "cuda",
         tight_buckets=tight_buckets,
         model_arch=(os.environ.get("FC_RL6_MODEL_ARCH")
                     or str(config.get("model")
                            or config.get("primary_model") or "mfast_256")),
+        microbatch_rows=bench_microbatch if device == "cuda" else None,
+        grad_accum_steps=bench_grad_accum if device == "cuda" else None,
+        compile_model=bench_compile if device == "cuda" else False,
+        freeze_text_encoder=bench_freeze if device == "cuda" else False,
+        scene_len=96 if (device == "cuda" and tight_buckets) else None,
+        action_len=16 if (device == "cuda" and tight_buckets) else None,
+        operator_floor=(device == "cuda"),
         ncu_dram_json=ncu, ncu_unavailable_reason=ncu_unavailable)
     if not Path(profile).is_file():
         print(f"RL6 benchmark profile {profile!r} is not a file; using the built-in "

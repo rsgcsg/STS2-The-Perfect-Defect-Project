@@ -903,7 +903,8 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_MEM_GUARD_BYTES": int(plan["job_mem_g"] * (1024 ** 3)),
         "FC_MEM_HARD_BYTES": int(plan["job_mem_g"] * (1024 ** 3)),
         "FC_GENERATION": f"g-fc-{plan['runtag']}", "FC_NAME": plan["name"],
-        "FC_ENV_NODES": plan["env_nodes"], "FC_RESUME_CHECKPOINT": "",
+        "FC_ENV_NODES": plan["env_nodes"],
+        "FC_RESUME_CHECKPOINT": plan.get("resume_checkpoint") or "",
         "FC_RESUME_SOURCE": "", "FC_SEED_START": plan["seed_start"],
         "FC_EVAL_SEEDS_FILE": "",
         "FC_DRIVER_STEADY_SECONDS": knobs.get("driver_steady_seconds", 0),
@@ -2211,6 +2212,13 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
                       nproc_per_node: int = 2,
                       tight_buckets: bool = False,
                       model_arch: str | None = None,
+                      microbatch_rows: int | None = None,
+                      grad_accum_steps: int | None = None,
+                      compile_model: bool = False,
+                      freeze_text_encoder: bool = False,
+                      scene_len: int | None = None,
+                      action_len: int | None = None,
+                      operator_floor: bool | None = None,
                       ncu_dram_json: str | os.PathLike[str] | None = None,
                       ncu_unavailable_reason: str | None = None
                       ) -> list[str]:
@@ -2239,8 +2247,23 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
     # Pin the architecture explicitly: after the run, the benchmark would
     # otherwise re-read a profile whose base chain still names the other model.
     command += ["--model", str(model_arch)]
+    if microbatch_rows is not None and int(microbatch_rows) > 0:
+        command += ["--microbatch-rows", str(int(microbatch_rows))]
+    if grad_accum_steps is not None and int(grad_accum_steps) > 0:
+        command += ["--grad-accum-steps", str(int(grad_accum_steps))]
+    if compile_model:
+        command.append("--compile")
+    if freeze_text_encoder:
+        command.append("--freeze-text-encoder")
+    if scene_len is not None and int(scene_len) > 0:
+        command += ["--scene-len", str(int(scene_len))]
+    if action_len is not None and int(action_len) > 0:
+        command += ["--action-len", str(int(action_len))]
     if tight_buckets:
         command.append("--tight-buckets")
+    use_floor = (device == "cuda") if operator_floor is None else bool(operator_floor)
+    if use_floor:
+        command.append("--operator-floor")
     if profile:
         command += ["--profile", str(profile)]
     if ncu_dram_json:

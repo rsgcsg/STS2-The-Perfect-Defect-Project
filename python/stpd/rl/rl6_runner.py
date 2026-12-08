@@ -2792,9 +2792,9 @@ class Rl6LiveTrainer:
             a_buckets = tuple(action_buckets) if action_buckets else (16, 32)
             shapes = [(s_len, a_len) for s_len in s_buckets for a_len in a_buckets]
         elif self.config.tight_buckets:
-            # Real STS2 Defect shards land in 48/64/96x16 and 128x32.  Warm
-            # every admitted tight bucket so a live microbatch never recompiles.
-            shapes = [(48, 16), (64, 16), (96, 16), (128, 32)]
+            # Real STS2 Defect shards land in 48/64/96/128x16 and 96/128x32.
+            # Warm every common tight bucket so a live microbatch never stalls.
+            shapes = [(48, 16), (64, 16), (96, 16), (128, 16), (96, 32), (128, 32)]
         else:
             shapes = [(128, 32)]
         # The real microbatch can exceed 1024 rows (the 65,536-row recipe uses
