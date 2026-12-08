@@ -12,7 +12,8 @@
 #   - Cooling v2.1: actor LR 3.0e-4 with 64 warm-up steps and no decay,
 #     decoupled head_lr 1.2e-3, noncombat_log_barrier 0.005, EMA 0.9995
 #     (early-step bias calibration enabled), target_kl 0.03, clip 0.20
-#   - Pure A0, no distillation; B2 replay weight 1.0 (single fresh epoch)
+#   - Pure A0, no distillation; B2 problem rows carry a 1.5 per-row loss
+#     weight in the single fresh epoch (no resampling, no extra memory)
 #
 # One-command dry-run / submit:
 #   launch.py --profile tools/friday/fastchain/rl6-stage3.toml --dry-run
@@ -70,9 +71,20 @@ ema_decay = 0.9995
 ema_warmup = true
 decay_mode = "none"
 
-# --- Pure A0, no distillation / no B2 oversampling -------------------------
+# --- Pure A0, no distillation; B2 problem weighting in one fresh pass ------
 distillation_enabled = false
-replay_problem_weight = 1.0
+problem_replay_weight = 1.5
+replay_problem_weight = 1.5
+
+# --- Native in-process save starts + B2 died-later pool (RL5-E2 semantics) --
+save_starts_share = 0.5
+died_later_weight = 0.5
+uses_per_save = 8
+save_pool_max = 64
+
+# --- 5% greedy observation arm + rolling episode readout --------------------
+greedy_worker_fraction = 0.05
+episode_log = "rl6-episodes.jsonl"
 
 # --- Long-run checkpoint retention -----------------------------------------
 publish_every = 1

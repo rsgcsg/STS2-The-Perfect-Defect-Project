@@ -116,6 +116,34 @@ DEFAULT_PAGE_PACK_ROWS = 4096
 DEFAULT_PAGE_PACK_WAIT_MS = 500.0
 DEFAULT_WRITER_QUEUE_PAGES = 512
 DEFAULT_MAX_EPISODE_BUFFERS = 8192
+
+# Complete-checkpoint flags carried in ``CommitAck.next_flags``.  The values are
+# the locked C# ``DirectCommitAck`` constants (bit 0/1/2).
+HAS_SUCCESSOR_FLAG = 1
+PROBLEM_SAVE_FLAG = 2
+SAVE_START_FLAG = 4
+NEXT_FLAGS_MASK = HAS_SUCCESSOR_FLAG | PROBLEM_SAVE_FLAG | SAVE_START_FLAG
+WIN_OUTCOME_CLASS = 49
+
+
+def greedy_connection(connection_id: int, fraction: float) -> bool:
+    """Deterministic Bresenham arm assignment for one DHR1 connection.
+
+    Exactly ``floor(n * fraction)`` of connections ``1..n`` are greedy for any
+    worker count; ``fraction >= 1`` is all-greedy and ``<= 0`` all-control.
+    """
+    if not math.isfinite(fraction) or not 0.0 <= fraction <= 1.0:
+        raise ValueError("rl6_greedy_worker_fraction_must_be_in_0_1")
+    if type(connection_id) is not int or connection_id < 0:
+        raise ValueError("rl6_connection_id_must_be_non_negative")
+    if fraction <= 0.0:
+        return False
+    if fraction >= 1.0:
+        return True
+    return (math.floor(connection_id * fraction)
+            > math.floor((connection_id - 1) * fraction))
+
+
 _PROBE_ROWS = 4
 _ERROR_DETAIL_CHARS = 4096
 # One packed host row: outcome logits | outcome probs | hp | value | action |
@@ -320,6 +348,8 @@ class Rl6InferenceRuntime:
                  shard_dir: str | os.PathLike[str] | None = None,
                  page_prefix: str = "rl6",
                  action_selection: str = "sample",
+                 greedy_worker_fraction: float = 0.0,
+                 episode_log: str | os.PathLike[str] | None = None,
                  temperature: float = 1.0,
                  seed: int = 0,
                  request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
@@ -366,6 +396,21 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_max_frame_bytes_must_be_positive")
         if action_selection not in {"sample", "greedy"}:
             raise ValueError("rl6_action_selection_must_be_sample_or_greedy")
+        if isinstance(greedy_worker_fraction, bool):
+            raise ValueError("rl6_greedy_worker_fraction_must_be_in_0_1")
+        greedy_worker_fraction = float(greedy_worker_fraction)
+        if not math.isfinite(greedy_worker_fraction) \
+                or not 0.0 <= greedy_worker_fraction <= 1.0:
+            raise ValueError("rl6_greedy_worker_fraction_must_be_in_0_1")
+        if episode_log is not None and not isinstance(
+                episode_log, (str, os.PathLike)):
+            raise ValueError("rl6_episode_log_must_be_a_path")
+        if not require_commit_ack and (
+                greedy_worker_fraction > 0.0 or episode_log is not None):
+            # Without CommitAck there is no row ownership or terminal event to
+            # distinguish the observation arm / episode boundary, so the only
+            # safe behaviour is to refuse the configuration.
+            raise ValueError("rl6_observation_arm_requires_commit_ack")
         if type(temperature) not in (int, float) or not math.isfinite(temperature) \
                 or temperature <= 0:
             raise ValueError("rl6_temperature_must_be_positive")
@@ -387,6 +432,9 @@ class Rl6InferenceRuntime:
         self.request_timeout_s = float(request_timeout_s)
         self.max_frame_bytes = max_frame_bytes
         self.action_selection = action_selection
+        self.greedy_worker_fraction = greedy_worker_fraction
+        self.episode_log_path = (None if episode_log is None
+                                 else Path(episode_log))
         self.temperature = float(temperature)
         self.seed = seed
         self.policy_version = int(policy_version)
@@ -494,7 +542,22 @@ class Rl6InferenceRuntime:
             "page_write_failures": 0,
             "flush_error": None,
             "refused": {},
+            "greedy_rows_forwarded": 0,
+            "greedy_commits": 0,
+            "episode_log_rows": 0,
+            "episode_log_errors": 0,
+            "episode_log_dropped": 0,
         }
+        self._episode_log_queue: queue.Queue[dict[str, Any] | None] | None = None
+        self._episode_log_thread: threading.Thread | None = None
+        self._episode_log_error: BaseException | None = None
+        if self.episode_log_path is not None:
+            self.episode_log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._episode_log_queue = queue.Queue(maxsize=16384)
+            self._episode_log_thread = threading.Thread(
+                target=self._episode_log_loop, daemon=True,
+                name="rl6-episode-log")
+            self._episode_log_thread.start()
         self._thread: threading.Thread | None = None
         self._forward_thread: threading.Thread | None = None
         self._writer_thread = threading.Thread(
@@ -557,19 +620,9 @@ class Rl6InferenceRuntime:
                 "graph_captures": runner.captures, "graph_replays": runner.replays,
                 "capture_failures": runner.capture_failures}
 
-    def reload_weights(self, state_dict: Mapping[str, Any],
-                       policy_version: int) -> dict[str, Any]:
-        """Atomically install new weights and refresh per-version graph bindings.
-
-        The replacement module is built and moved on the side, then an
-        eager/bucketed probe (same new weights) must agree within
-        ``max|dlogp| <= 1e-4`` before the swap.  A failed gate leaves the old
-        model serving; nothing is partially bound.
-        """
-        if type(policy_version) is not int or policy_version <= self.policy_version:
-            raise Rl6InferenceError(
-                "reload_policy_version",
-                "policy_version must increase on a weight reload")
+    def _install_weights(self, state_dict: Mapping[str, Any],
+                         policy_version: int) -> dict[str, Any]:
+        """Swap one already-validated state dict; no version ordering rule."""
         replacement = Rl6MFast(self.config)
         replacement.load_state_dict(_normalise_state_dict(state_dict), strict=True)
         runner = self._new_runner(replacement)
@@ -592,6 +645,41 @@ class Rl6InferenceRuntime:
                 "parity": parity,
                 "graph_captures": runner.captures,
                 "graph_replays": runner.replays}
+
+    def reload_weights(self, state_dict: Mapping[str, Any],
+                       policy_version: int) -> dict[str, Any]:
+        """Atomically install new weights and refresh per-version graph bindings.
+
+        The replacement module is built and moved on the side, then an
+        eager/bucketed probe (same new weights) must agree within
+        ``max|dlogp| <= 1e-4`` before the swap.  A failed gate leaves the old
+        model serving; nothing is partially bound.
+        """
+        if type(policy_version) is not int or policy_version <= self.policy_version:
+            raise Rl6InferenceError(
+                "reload_policy_version",
+                "policy_version must increase on a weight reload")
+        return self._install_weights(state_dict, policy_version)
+
+    def load_initial_checkpoint(self, checkpoint_path: str | os.PathLike[str], *,
+                                use_ema: bool = False) -> dict[str, Any]:
+        """Install an evaluation checkpoint before serving starts.
+
+        Unlike a hot reload this also accepts a checkpoint whose version is the
+        same as the freshly constructed runtime (for example version 0); the
+        file is still contract-validated with ``Rl6Checkpoint.load`` first.
+        """
+        if type(use_ema) is not bool:
+            raise ValueError("rl6_use_ema_must_be_boolean")
+        from stpd.rl.rl6_checkpoint import load_checkpoint
+
+        checkpoint = load_checkpoint(checkpoint_path,
+                                     expected=self._checkpoint_contract())
+        state = checkpoint.ema_state if use_ema else checkpoint.model_state
+        report = self._install_weights(state, checkpoint.policy_version)
+        report["checkpoint"] = os.fspath(checkpoint_path)
+        report["use_ema"] = use_ema
+        return report
 
     # -- published checkpoint hot reload --------------------------------
     def _checkpoint_contract(self) -> Any:
@@ -1127,6 +1215,8 @@ class Rl6InferenceRuntime:
             "hp": float(ack.hp_target),
             "ascension": int(ack.ascension),
             "combat": bool(ack.combat),
+            "problem": bool(int(ack.next_flags) & PROBLEM_SAVE_FLAG),
+            "save_start": bool(int(ack.next_flags) & SAVE_START_FLAG),
             "episode_id": episode_id,
             "trajectory_id": episode_id,
             "step_index": step_index,
@@ -1143,6 +1233,40 @@ class Rl6InferenceRuntime:
             "bootstrap_value": None,
             "connection_id": effective_connection,
         })
+        arm = "greedy" if self._connection_is_greedy(effective_connection) \
+            else "control"
+        observation_arm = self._is_observation_arm(effective_connection)
+        draft["arm"] = arm
+        terminal_record: dict[str, Any] | None = None
+        if ack.terminal:
+            flags = int(ack.next_flags)
+            terminal_record = {
+                "t": time.time(),
+                "policy_version": int(draft["policy_version"]),
+                "episode_id": episode_id,
+                "arm": arm,
+                "ascension": int(ack.ascension),
+                "outcome_class": int(ack.outcome_class),
+                "won": int(ack.outcome_class) == WIN_OUTCOME_CLASS,
+                "reward": float(ack.reward),
+                "hp": float(ack.hp_target),
+                "steps": max(0, int(ack.step_index)) + 1,
+                "save_start": bool(flags & SAVE_START_FLAG),
+                "problem": bool(flags & PROBLEM_SAVE_FLAG),
+            }
+        if observation_arm:
+            # The 5% observation arm is scoring-only: its rows never enter a
+            # PPO shard, preserving one behaviour policy per training batch.
+            with self._stats_lock:
+                self._stats["commits_acked"] += 1
+                self._stats["greedy_commits"] = int(
+                    self._stats.get("greedy_commits", 0)) + 1
+            if terminal_record is not None:
+                self._enqueue_episode(terminal_record)
+            return {"accepted": True, "committed": True,
+                    "receipt_id": ack.receipt_id, "episode_id": episode_id,
+                    "step_index": step_index, "terminal": ack.terminal,
+                    "arm": arm, "trained": False}
         with self._commit_lock:
             effective_episode = self._resolve_episode_segment_locked(
                 episode_id, step_index)
@@ -1179,9 +1303,12 @@ class Rl6InferenceRuntime:
             self._stats["commits_acked"] += 1
             if admitted:
                 self._stats["rows"] += 1
+        if terminal_record is not None:
+            self._enqueue_episode(terminal_record)
         return {"accepted": True, "committed": True,
                 "receipt_id": ack.receipt_id, "episode_id": effective_episode,
-                "step_index": step_index, "terminal": ack.terminal}
+                "step_index": step_index, "terminal": ack.terminal,
+                "arm": arm, "trained": bool(admitted)}
 
     def _append_committed_locked(self, episode_id: str,
                                  frame: bytes, draft: dict[str, Any]) -> bool:
@@ -1589,6 +1716,8 @@ class Rl6InferenceRuntime:
             # Receipt ids are stable per request and key the sampling draw, so
             # two singleton batches never share batch-slot-0's uniform.
             receipt_ids = self._next_receipts(len(retained))
+            greedy_rows = [self._connection_is_greedy(item.connection_id)
+                           for item in retained]
             graph_before = (runner.captures, runner.replays, runner.eager_fallbacks)
             forward_started = time.perf_counter()
             try:
@@ -1598,7 +1727,7 @@ class Rl6InferenceRuntime:
                     # skipping the four-tensor clone avoids per-batch GPU copies.
                     output = runner.run(device_batch, validate=False, clone=False)
                     packed_host = self._score_and_fetch(
-                        device_batch, output, version, receipt_ids)
+                        device_batch, output, version, receipt_ids, greedy_rows)
             except Rl6InferenceError as error:
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
                 with self._stats_lock:
@@ -1679,6 +1808,7 @@ class Rl6InferenceRuntime:
                 # Canonical 4C aliases.
                 "action": action,
                 "old_logp": logp,
+                "arm": "greedy" if greedy_rows[index] else "control",
                 "step": item.step_index,
                 "trajectory_id": item.episode_id,
                 "outcome_probs": probs_payload,
@@ -1711,6 +1841,7 @@ class Rl6InferenceRuntime:
         with self._stats_lock:
             self._stats["batches"] += 1
             self._stats["rows_forwarded"] += len(retained)
+            self._stats["greedy_rows_forwarded"] += sum(greedy_rows)
             self._stats["forward_ms"] += forward_ms
         if self.require_commit_ack:
             # Decide answers immediately.  The row stays in flight until its
@@ -1750,12 +1881,18 @@ class Rl6InferenceRuntime:
 
     def _score_and_fetch(self, batch: Rl6GpuBatch, output: Any,
                          policy_version: int,
-                         receipt_ids: list[int]) -> torch.Tensor:
+                         receipt_ids: list[int],
+                         greedy_rows: list[bool] | None = None) -> torch.Tensor:
         """Score, sample and pack the whole batch, then one async D2H copy.
 
         Categorical sampling/argmax, selected logp, outcome probabilities and
         the expected value all run on the model device.  The returned host
         tensor is ``[rows, 2*classes+4]`` (see ``_PACKED_*``).
+
+        ``greedy_rows`` selects the arm per row *inside* this same forward: the
+        argmax and the seeded categorical draw are both computed from the one
+        score tensor, then blended with ``torch.where``.  No CUDA graph switch
+        and no additional device-to-host synchronization are introduced.
         """
         classes = self.config.outcome_classes
         scores = output.scores.float()
@@ -1764,19 +1901,34 @@ class Rl6InferenceRuntime:
         # ``validate_batch_host`` already refused a row without a legal action
         # before this batch moved to the device, so no host sync is needed here.
         valid = batch.action_valid
-        if self.action_selection == "greedy":
+        greedy = [bool(value) for value in (greedy_rows or [])]
+        if len(greedy) != batch.batch_size:
+            greedy = [self.action_selection == "greedy"] * batch.batch_size
+        if all(greedy):
             actions = logits.masked_fill(~valid, -torch.inf).argmax(-1)
         else:
-            uniforms = torch.tensor(
-                [self._uniform(receipt_id, policy_version) for receipt_id in receipt_ids],
-                dtype=torch.float32, device=logits.device)
-            cumulative = logp.exp().cumsum(-1)
-            actions = (cumulative < uniforms[:, None]).sum(-1).clamp(
-                max=logits.shape[-1] - 1)
-            last_legal = ((logits.shape[-1] - 1)
-                          - valid.flip(1).to(torch.int8).argmax(1))
-            legal_choice = valid.gather(1, actions[:, None]).squeeze(1)
-            actions = torch.where(legal_choice, actions, last_legal)
+            if self.action_selection == "greedy":
+                sampled = logits.masked_fill(~valid, -torch.inf).argmax(-1)
+            else:
+                uniforms = torch.tensor(
+                    [self._uniform(receipt_id, policy_version)
+                     for receipt_id in receipt_ids],
+                    dtype=torch.float32, device=logits.device)
+                cumulative = logp.exp().cumsum(-1)
+                sampled = (cumulative < uniforms[:, None]).sum(-1).clamp(
+                    max=logits.shape[-1] - 1)
+                last_legal = ((logits.shape[-1] - 1)
+                              - valid.flip(1).to(torch.int8).argmax(1))
+                legal_choice = valid.gather(1, sampled[:, None]).squeeze(1)
+                sampled = torch.where(legal_choice, sampled, last_legal)
+            if any(greedy):
+                greedy_mask = torch.tensor(greedy, dtype=torch.bool,
+                                           device=logits.device)
+                greedy_actions = logits.masked_fill(
+                    ~valid, -torch.inf).argmax(-1)
+                actions = torch.where(greedy_mask, greedy_actions, sampled)
+            else:
+                actions = sampled
         selected_logp = logp.gather(1, actions[:, None]).squeeze(1)
         outcome_logits = output.outcome_logits.float()
         # The forward masks unreachable classes with ``-inf``; softmax therefore
@@ -1825,6 +1977,56 @@ class Rl6InferenceRuntime:
         material = (f"{self.seed}:{policy_version}:{receipt_id}").encode()
         digest = hashlib.sha256(material).digest()
         return int.from_bytes(digest[:8], "big") / float(1 << 64)
+
+    def _connection_is_greedy(self, connection_id: int) -> bool:
+        """The per-connection action arm, including explicit all-greedy mode."""
+        return (self.action_selection == "greedy"
+                or greedy_connection(connection_id, self.greedy_worker_fraction))
+
+    def _is_observation_arm(self, connection_id: int) -> bool:
+        """True when this greedy row must never enter a training shard.
+
+        The 5% arm is enabled by a positive ``greedy_worker_fraction``.  A
+        legacy ``--greedy`` runtime that still writes shards is the sole policy
+        (it is how the old eval/test path trains), so it is not an observation
+        arm; eval-only has no shard directory and therefore never trains.
+        """
+        if not self._connection_is_greedy(connection_id):
+            return False
+        return self.greedy_worker_fraction > 0.0 or self.shard_dir is None
+
+    def _episode_log_loop(self) -> None:
+        """Append terminal episodes off the Decide/CommitAck hot path."""
+        assert self._episode_log_queue is not None
+        assert self.episode_log_path is not None
+        while True:
+            record = self._episode_log_queue.get()
+            if record is None:
+                return
+            try:
+                line = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                                  allow_nan=False)
+                with self.episode_log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+                    handle.flush()
+                with self._stats_lock:
+                    self._stats["episode_log_rows"] += 1
+            except (OSError, TypeError, ValueError) as error:
+                with self._stats_lock:
+                    self._stats["episode_log_errors"] += 1
+                self._episode_log_error = error
+
+    def _enqueue_episode(self, record: dict[str, Any]) -> None:
+        queue_ = self._episode_log_queue
+        if queue_ is None:
+            return
+        try:
+            queue_.put_nowait(record)
+        except queue.Full:
+            # The hot path never waits on disk.  A full queue is a bounded loss
+            # (counted in the report), never backpressure on native workers.
+            with self._stats_lock:
+                self._stats["episode_log_dropped"] += 1
 
     def _next_step(self, control_token: int) -> int:
         with self._step_lock:
@@ -2141,6 +2343,13 @@ class Rl6InferenceRuntime:
         writer = self._writer_thread
         if writer is not None and writer is not threading.current_thread():
             writer.join(timeout=60.0)
+        log_queue = self._episode_log_queue
+        log_thread = self._episode_log_thread
+        if log_queue is not None and log_thread is not None \
+                and log_thread is not threading.current_thread():
+            # Drain every terminal episode already queued, then stop the writer.
+            log_queue.put(None)
+            log_thread.join(timeout=30.0)
         return self.stats()
 
     def __enter__(self) -> Rl6InferenceRuntime:

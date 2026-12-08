@@ -51,6 +51,20 @@ public readonly record struct DirectCommitFacts(
     ulong StepIndex);
 
 /// <summary>
+/// Optional bridge extension carrying the current episode's start provenance.
+/// The session ORs these into <c>CommitAck.NextFlags</c>; a bridge that does
+/// not implement it keeps the legacy all-zero save flags.
+/// </summary>
+public interface INativeEpisodeMarkers
+{
+    /// <summary>True when this episode started by loading any map save.</summary>
+    bool EpisodeIsSaveStart { get; }
+
+    /// <summary>True when that save came from the B2 died-later pool.</summary>
+    bool EpisodeIsProblemSave { get; }
+}
+
+/// <summary>
 /// Optional bridge extension used when the native run is already terminal and
 /// therefore has no decision catalog to exchange.
 /// </summary>

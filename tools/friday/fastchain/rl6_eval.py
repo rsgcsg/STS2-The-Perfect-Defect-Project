@@ -1,0 +1,694 @@
+#!/usr/bin/env python3
+"""Lightweight fixed-seed RL6 evaluation and rolling-window readout.
+
+Two independent entry points, both Node.js-free:
+
+``eval``
+    Start one local ``rl6-dhr1 --eval-only`` inference service, assign an exact
+    seed list to parallel native ``Sts2Headless`` workers (each worker runs its
+    own list and exits), then summarize wins / floors / acts / Boss survival and
+    mean reward.  ``--weights both`` evaluates raw and EMA checkpoints in turn.
+    ``unknown`` games are excluded from the denominator, counted separately and
+    never retried.
+
+``rolling``
+    Read ``$RUN/rl6-episodes.jsonl`` and report the last N-minute sliding-window
+    win rate for the control and greedy arms, using natural new runs only
+    (``save_start == False``).
+
+The statistics are pure functions (:func:`summarize_episodes`,
+:func:`paired_bootstrap`, :func:`summarize_rolling`) so unit tests exercise the
+exact arithmetic without a GPU, game binary or cluster.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import signal
+import statistics
+import subprocess
+import sys
+import time
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+SCHEMA = "stpd/rl6-fast-eval-1"
+ROLLING_SCHEMA = "stpd/rl6-rolling-window-1"
+WIN_CLASS = 49
+OUTCOME_CLASSES = 53
+
+ROOT = Path(__file__).resolve().parents[3]
+PYTHON_ROOT = ROOT / "python"
+if str(PYTHON_ROOT) not in sys.path:
+    sys.path.insert(0, str(PYTHON_ROOT))
+DEFAULT_VOCAB = ROOT / "components" / "direct-host" / "fixtures" / "p1v3_vocab_sts2_v01110.json"
+DEFAULT_DLL = "src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
+
+
+# ---------------------------------------------------------------------------
+# pure statistics
+
+
+def _class_floor(outcome_class: int) -> int | None:
+    from stpd.rl.rl6_heads import CLASS_FLOORS
+
+    if not 0 <= outcome_class < OUTCOME_CLASSES:
+        return None
+    return int(CLASS_FLOORS[outcome_class])
+
+
+def _class_bosses(outcome_class: int, ascension: int) -> int | None:
+    from stpd.rl.rl6_heads import BOSS_TOTALS, CLASS_BOSS_WITNESSES
+
+    if outcome_class == WIN_CLASS:
+        return int(BOSS_TOTALS.get(ascension, 3))
+    if not 0 <= outcome_class < OUTCOME_CLASSES:
+        return None
+    return int(CLASS_BOSS_WITNESSES[outcome_class])
+
+
+def _completed(outcome_class: Any) -> bool:
+    return type(outcome_class) is int and 0 <= outcome_class < OUTCOME_CLASSES
+
+
+def summarize_episodes(episodes: Sequence[Mapping[str, Any]], *,
+                       ascension: int = 0) -> dict[str, Any]:
+    """Win rate, floor distribution, act/Boss survival and reward.
+
+    A game without an ``outcome_class`` (or with one outside ``0..52``) is
+    ``unknown``: it is counted, excluded from every denominator, and not
+    retried here.
+    """
+    if type(ascension) is not int or not 0 <= ascension <= 10:
+        raise ValueError("rl6_ascension_must_be_0_to_10")
+    wins = 0
+    losses = 0
+    unknown = 0
+    floors: list[int] = []
+    rewards: list[float] = []
+    act_counts: Counter[str] = Counter()
+    boss_counts: Counter[int] = Counter()
+    by_arm: dict[str, dict[str, Any]] = {}
+    natural = save_started = problems = 0
+    for episode in episodes:
+        if not isinstance(episode, Mapping):
+            unknown += 1
+            continue
+        outcome = episode.get("outcome_class")
+        arm = str(episode.get("arm") or "control")
+        bucket = by_arm.setdefault(arm, {"games": 0, "wins": 0, "completed": 0,
+                                         "unknown": 0, "reward_sum": 0.0})
+        bucket["games"] += 1
+        if episode.get("save_start"):
+            save_started += 1
+        else:
+            natural += 1
+        if episode.get("problem"):
+            problems += 1
+        if not _completed(outcome):
+            unknown += 1
+            bucket["unknown"] += 1
+            continue
+        completed_class = int(outcome)
+        floor = episode.get("floor")
+        if type(floor) is not int or floor < 0:
+            floor = _class_floor(completed_class)
+        bosses = episode.get("bosses_cleared")
+        if type(bosses) is not int or bosses < 0:
+            bosses = _class_bosses(completed_class, ascension)
+        reward = episode.get("reward")
+        if isinstance(reward, bool) or not isinstance(reward, (int, float)) \
+                or not math.isfinite(float(reward)):
+            reward = 0.0
+        reward = float(reward)
+        reward_record = episode.get("won")
+        won = (bool(reward_record) if isinstance(reward_record, bool)
+               else completed_class == WIN_CLASS)
+        bucket["completed"] += 1
+        bucket["reward_sum"] += reward
+        if won:
+            wins += 1
+            bucket["wins"] += 1
+            act_counts["win"] += 1
+        else:
+            losses += 1
+            if floor is not None:
+                if floor <= 17:
+                    act_counts["act1"] += 1
+                elif floor <= 33:
+                    act_counts["act2"] += 1
+                else:
+                    act_counts["act3"] += 1
+        if floor is not None:
+            floors.append(floor)
+        if bosses is not None:
+            boss_counts[bosses] += 1
+        rewards.append(reward)
+    completed = wins + losses
+    for bucket in by_arm.values():
+        games_completed = int(bucket["completed"])
+        bucket["win_rate"] = (bucket["wins"] / games_completed
+                              if games_completed else None)
+        bucket["mean_reward"] = (bucket["reward_sum"] / games_completed
+                                 if games_completed else None)
+        bucket.pop("reward_sum", None)
+    return {
+        "schema": "stpd/rl6-eval-summary-1",
+        "ascension": ascension,
+        "games": len(episodes),
+        "completed": completed,
+        "wins": wins,
+        "losses": losses,
+        "unknown": unknown,
+        "win_rate": (wins / completed if completed else None),
+        "mean_floor": (sum(floors) / len(floors) if floors else None),
+        "median_floor": (float(statistics.median(floors)) if floors else None),
+        "mean_reward": (sum(rewards) / len(rewards) if rewards else None),
+        "acts": dict(act_counts),
+        "bosses_cleared": {str(key): value
+                           for key, value in sorted(boss_counts.items())},
+        "natural_starts": natural,
+        "save_starts": save_started,
+        "problem_rows": problems,
+        "arms": by_arm,
+    }
+
+
+def _win_map(records: Mapping[Any, Any] | Iterable[Mapping[str, Any]]
+             ) -> dict[Any, int]:
+    """Normalise ``seed -> won`` mappings or episode records to ``seed -> 0/1``."""
+    out: dict[Any, int] = {}
+    if isinstance(records, Mapping):
+        items: Iterable[tuple[Any, Any]] = records.items()
+        for key, value in items:
+            if isinstance(value, Mapping):
+                outcome = value.get("outcome_class")
+                won = value.get("won")
+                if isinstance(won, bool):
+                    out[key] = int(won)
+                elif _completed(outcome):
+                    out[key] = int(int(outcome) == WIN_CLASS)
+                else:
+                    continue
+            elif isinstance(value, bool):
+                out[key] = int(value)
+            elif type(value) is int and value in (0, 1):
+                out[key] = value
+        return out
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        seed = record.get("seed")
+        if seed is None:
+            continue
+        won = record.get("won")
+        outcome = record.get("outcome_class")
+        if isinstance(won, bool):
+            out[seed] = int(won)
+        elif _completed(outcome):
+            out[seed] = int(int(outcome) == WIN_CLASS)
+    return out
+
+
+def paired_bootstrap(treatment: Mapping[Any, Any] | Iterable[Mapping[str, Any]],
+                     control: Mapping[Any, Any] | Iterable[Mapping[str, Any]], *,
+                     resamples: int = 10_000, seed: int = 20_261_206,
+                     confidence: float = 0.95) -> dict[str, Any]:
+    """Paired per-seed win-rate difference with a percentile bootstrap CI.
+
+    Only seeds present in both arms are paired; the point estimate is the exact
+    paired difference in percentage points (treatment - control).
+    """
+    if type(resamples) is not int or resamples < 100:
+        raise ValueError("rl6_bootstrap_resamples_must_be_at_least_100")
+    if type(seed) is not int:
+        raise ValueError("rl6_bootstrap_seed_must_be_an_integer")
+    if not 0.0 < confidence < 1.0:
+        raise ValueError("rl6_bootstrap_confidence_must_be_in_0_1")
+    treated = _win_map(treatment)
+    base = _win_map(control)
+    seeds = sorted(set(treated) & set(base), key=str)
+    if not seeds:
+        raise ValueError("rl6_bootstrap_requires_paired_seeds")
+    differences = [treated[key] - base[key] for key in seeds]
+    pairs = len(differences)
+    treatment_rate = sum(treated[key] for key in seeds) / pairs
+    control_rate = sum(base[key] for key in seeds) / pairs
+    observed = treatment_rate - control_rate
+    generator = random.Random(seed)
+    samples: list[float] = []
+    for _ in range(resamples):
+        total = 0
+        for _ in range(pairs):
+            total += differences[generator.randrange(pairs)]
+        samples.append(total / pairs)
+    samples.sort()
+    tail = (1.0 - confidence) / 2.0
+    low = samples[math.floor(tail * (resamples - 1))]
+    high = samples[math.ceil((1.0 - tail) * (resamples - 1))]
+    return {
+        "pairs": pairs,
+        "treatment_win_rate": treatment_rate,
+        "control_win_rate": control_rate,
+        "delta_pp": observed * 100.0,
+        "ci95_low_pp": low * 100.0,
+        "ci95_high_pp": high * 100.0,
+        "confidence": confidence,
+        "resamples": resamples,
+        "bootstrap_seed": seed,
+        "difference_counts": dict(Counter(differences)),
+    }
+
+
+def summarize_rolling(episodes: Sequence[Mapping[str, Any]], *,
+                      window_minutes: float = 30.0,
+                      now: float | None = None) -> dict[str, Any]:
+    """Sliding-window arm readout over natural new runs only."""
+    if isinstance(window_minutes, bool) or not isinstance(window_minutes, (int, float)) \
+            or not math.isfinite(float(window_minutes)) or window_minutes <= 0:
+        raise ValueError("rl6_rolling_window_must_be_positive")
+    stamps = [float(record["t"]) for record in episodes
+              if isinstance(record, Mapping)
+              and isinstance(record.get("t"), (int, float))]
+    end = float(now) if now is not None else (max(stamps) if stamps else time.time())
+    began = end - float(window_minutes) * 60.0
+    arms: dict[str, dict[str, Any]] = {
+        "control": {"games": 0, "completed": 0, "wins": 0, "reward_sum": 0.0,
+                    "steps_sum": 0},
+        "greedy": {"games": 0, "completed": 0, "wins": 0, "reward_sum": 0.0,
+                   "steps_sum": 0},
+    }
+    for record in episodes:
+        if not isinstance(record, Mapping):
+            continue
+        stamp = record.get("t")
+        if not isinstance(stamp, (int, float)) or not began <= float(stamp) <= end:
+            continue
+        if record.get("save_start"):
+            continue  # natural new openings only
+        arm = str(record.get("arm") or "control")
+        bucket = arms.setdefault(arm, {"games": 0, "completed": 0, "wins": 0,
+                                       "reward_sum": 0.0, "steps_sum": 0})
+        bucket["games"] += 1
+        if not _completed(record.get("outcome_class")):
+            continue
+        bucket["completed"] += 1
+        if (record.get("won") is True
+                or int(record["outcome_class"]) == WIN_CLASS):
+            bucket["wins"] += 1
+        reward = record.get("reward")
+        if isinstance(reward, (int, float)) and not isinstance(reward, bool):
+            bucket["reward_sum"] += float(reward)
+        steps = record.get("steps")
+        if type(steps) is int and steps >= 0:
+            bucket["steps_sum"] += steps
+    for bucket in arms.values():
+        completed = int(bucket["completed"])
+        bucket["win_rate"] = bucket["wins"] / completed if completed else None
+        bucket["mean_reward"] = (bucket["reward_sum"] / completed
+                                 if completed else None)
+        bucket["mean_steps"] = (bucket["steps_sum"] / completed
+                                if completed else None)
+        bucket.pop("reward_sum", None)
+        bucket.pop("steps_sum", None)
+    return {
+        "schema": ROLLING_SCHEMA,
+        "window_minutes": float(window_minutes),
+        "window_start": began,
+        "window_end": end,
+        "arms": arms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# files / workers
+
+
+def read_episodes(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    with Path(path).open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                value = json.loads(line)
+            except ValueError as error:
+                raise ValueError(f"{path}:{line_number}: invalid JSON: {error}") from None
+            if not isinstance(value, dict):
+                raise TypeError(f"{path}:{line_number}: episode must be an object")
+            records.append(value)
+    return records
+
+
+def parse_seed_spec(*, seeds_file: str | None, seed_prefix: str | None,
+                    num_seeds: int) -> list[str]:
+    """Exact ordered seed strings from a file or ``prefix + 1..N``."""
+    if seeds_file:
+        if seed_prefix:
+            raise ValueError("rl6_eval_takes_seeds_file_or_seed_prefix_not_both")
+        seeds: list[str] = []
+        for line in Path(seeds_file).read_text(encoding="utf-8").splitlines():
+            text = line.strip()
+            if not text or text.startswith("#"):
+                continue
+            seeds.append(text)
+        if not seeds:
+            raise ValueError("rl6_seed_file_is_empty")
+        if len(set(seeds)) != len(seeds):
+            raise ValueError("rl6_seed_file_has_duplicates")
+        return seeds
+    if type(num_seeds) is not int or num_seeds < 1:
+        raise ValueError("rl6_num_seeds_must_be_positive")
+    prefix = seed_prefix or "RL6EVAL"
+    return [f"{prefix}{index:06d}" for index in range(1, num_seeds + 1)]
+
+
+def _split(items: Sequence[str], workers: int) -> list[list[str]]:
+    if type(workers) is not int or workers < 1:
+        raise ValueError("rl6_eval_workers_must_be_positive")
+    count = min(workers, len(items))
+    return [list(items[index::count]) for index in range(count)]
+
+
+def _wait_ready(path: Path, process: subprocess.Popen[Any], timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.is_file():
+            return
+        if process.poll() is not None:
+            raise RuntimeError(f"inference service exited {process.returncode}")
+        time.sleep(0.1)
+    raise RuntimeError(f"inference service not ready after {timeout}s")
+
+
+def _worker_env(socket_path: Path, vocab: Path, seeds: Sequence[str], *,
+                ascension: int, character: str,
+                timeout_ms: int) -> dict[str, str]:
+    env = dict(os.environ)
+    env.update({
+        "STS2_HEADLESS_DIRECT": "1",
+        "STS2_HEADLESS_SHADOW": "0",
+        "STS2_HEADLESS_DIRECT_SOCKET": str(socket_path),
+        "STS2_HEADLESS_DIRECT_VOCAB": str(vocab),
+        "STS2_HEADLESS_DIRECT_CHARACTER": character,
+        "STS2_HEADLESS_DIRECT_ASCENSION": str(ascension),
+        "STS2_HEADLESS_DIRECT_SEED_LIST": ",".join(seeds),
+        "STS2_HEADLESS_DIRECT_MAX_EPISODES": "0",
+        "STS2_HEADLESS_DIRECT_TIMEOUT_MS": str(timeout_ms),
+        "STS2_HEADLESS_DIRECT_SAVE_STARTS_SHARE": "0.0",
+        "STS2_HEADLESS_DIRECT_NO_CONTROL": "1",
+        "STS2_HEADLESS_FAST_CHAIN": "1",
+        "STS2_HEADLESS_QUIET": "1",
+        "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+    })
+    return env
+
+
+def _parse_worker_output(text: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Map ``direct_episode`` seed ids to terminal ``direct_exit`` facts."""
+    seed_by_episode: dict[int, str] = {}
+    episodes: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for line in text.splitlines():
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        kind = payload.get("type")
+        if kind == "direct_episode":
+            episode_id = payload.get("episode_id")
+            seed = payload.get("seed")
+            if isinstance(episode_id, int) and isinstance(seed, str):
+                seed_by_episode[episode_id] = seed
+        elif kind == "direct_exit":
+            if payload.get("status") != "terminal":
+                errors.append(str(payload.get("status") or "direct_exit"))
+                continue
+            episode_id = payload.get("episode_id")
+            seed = seed_by_episode.get(episode_id) if isinstance(
+                episode_id, int) else None
+            episodes.append({
+                "seed": seed,
+                "outcome_class": payload.get("outcome_class"),
+                "won": (payload.get("outcome_class") == WIN_CLASS
+                        or payload.get("victory") is True),
+                "reward": payload.get("reward"),
+                "hp": payload.get("hp_target"),
+                "floor": payload.get("floor"),
+                "bosses_cleared": payload.get("bosses_cleared"),
+                "ascension": payload.get("ascension"),
+                "arm": "greedy",
+                "save_start": False,
+                "problem": False,
+            })
+        elif kind == "error":
+            errors.append(str(payload.get("message") or "worker_error"))
+    return episodes, errors
+
+
+def _parse_baseline(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
+    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(value, dict):
+        episodes = value.get("episodes")
+        if episodes is None:
+            episodes = value.get("games")
+        if episodes is None and "outcome_class" in value:
+            episodes = [value]
+        if episodes is None:
+            raise ValueError("rl6_baseline_json_has_no_episodes")
+        value = episodes
+    if not isinstance(value, list):
+        raise TypeError("rl6_baseline_json_must_hold_a_list")
+    return [dict(item) for item in value if isinstance(item, Mapping)]
+
+
+def _markdown(report: Mapping[str, Any]) -> str:
+    lines = ["# RL6 fixed-seed evaluation", ""]
+    lines.append(f"- checkpoint: `{report.get('checkpoint')}`")
+    lines.append(f"- weights: `{report.get('weights')}`  ascension: "
+                 f"A{report.get('ascension')}")
+    lines.append("")
+    lines.append("| metric | value |")
+    lines.append("|---|---|")
+    summary = report["summary"]
+    lines.append(f"| win rate | {_pct(summary.get('win_rate'))} "
+                 f"({summary['wins']}/{summary['completed']}) |")
+    lines.append(f"| unknown (excluded) | {summary['unknown']} |")
+    lines.append(f"| mean / median floor | {_num(summary.get('mean_floor'))} / "
+                 f"{_num(summary.get('median_floor'))} |")
+    lines.append(f"| mean reward | {_num(summary.get('mean_reward'))} |")
+    lines.append(f"| acts | `{json.dumps(summary.get('acts'), sort_keys=True)}` |")
+    lines.append("| Boss survival | `"
+                 + json.dumps(summary.get("bosses_cleared"), sort_keys=True) + "` |")
+    paired = report.get("paired_vs_baseline")
+    if paired and "error" not in paired:
+        lines.append("")
+        lines.append("Paired vs baseline: "
+                     f"{paired['pairs']} seeds, "
+                     f"{paired['delta_pp']:+.2f}pp "
+                     f"[{paired['ci95_low_pp']:+.2f}, "
+                     f"{paired['ci95_high_pp']:+.2f}]")
+    return "\n".join(lines) + "\n"
+
+
+def _pct(value: Any) -> str:
+    return "未量" if value is None else f"{float(value) * 100.0:.2f}%"
+
+
+def _num(value: Any) -> str:
+    return "未量" if value is None else f"{float(value):.3f}"
+
+
+def evaluate(args: argparse.Namespace) -> dict[str, Any]:
+    """Run one or both weight variants and write ``report.json``/``report.md``."""
+    output = Path(args.output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    seeds = parse_seed_spec(seeds_file=args.seeds_file,
+                            seed_prefix=args.seed_prefix,
+                            num_seeds=args.num_seeds)
+    dll = Path(args.headless_dll)
+    if not dll.is_file():
+        raise SystemExit(f"headless DLL not found: {dll}")
+    variants = ["raw", "ema"] if args.weights == "both" else [args.weights]
+    reports: list[dict[str, Any]] = []
+    for variant in variants:
+        reports.append(_evaluate_variant(args, seeds, dll, variant, output))
+    report: dict[str, Any] = {
+        "schema": SCHEMA,
+        "checkpoint": str(args.checkpoint),
+        "ascension": args.ascension,
+        "seeds": len(seeds),
+        "weights": args.weights,
+        "variants": reports,
+    }
+    # A single variant is also the top-level summary for convenience.
+    report.update({key: reports[0][key] for key in
+                   ("summary", "episodes", "paired_vs_baseline")})
+    (output / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True),
+                                        encoding="utf-8")
+    (output / "report.md").write_text(_markdown(report), encoding="utf-8")
+    return report
+
+
+def _evaluate_variant(args: argparse.Namespace, seeds: Sequence[str], dll: Path,
+                      variant: str, output: Path) -> dict[str, Any]:
+    socket_path = output / f"dhr1-{variant}.sock"
+    ready_file = output / f"ready-{variant}.json"
+    episode_log = output / f"episodes-{variant}.jsonl"
+    for path in (socket_path, ready_file):
+        path.unlink(missing_ok=True)
+    episode_log.unlink(missing_ok=True)
+    command = [
+        sys.executable, "-m", "stpd.p1.inference_service", "rl6-dhr1",
+        "--socket", str(socket_path), "--ready-file", str(ready_file),
+        "--eval-only", "--episode-log", str(episode_log),
+        "--checkpoint", str(args.checkpoint),
+        "--model", args.model, "--device", args.device,
+        "--vocabulary", str(args.vocab),
+    ]
+    if variant == "ema":
+        command.append("--use-ema")
+    service = subprocess.Popen(command, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+    episodes: list[dict[str, Any]] = []
+    worker_errors: list[str] = []
+    try:
+        _wait_ready(ready_file, service, args.startup_timeout)
+        chunks = _split(seeds, args.workers)
+        workers: list[tuple[subprocess.Popen[Any], list[str]]] = []
+        for chunk in chunks:
+            env = _worker_env(socket_path, Path(args.vocab), chunk,
+                              ascension=args.ascension, character=args.character,
+                              timeout_ms=args.direct_timeout_ms)
+            process = subprocess.Popen([args.dotnet, str(dll)], env=env,
+                                       stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True)
+            workers.append((process, list(chunk)))
+        for process, chunk in workers:
+            try:
+                text, _ = process.communicate(timeout=args.worker_timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                text, _ = process.communicate()
+                worker_errors.append(f"worker timeout after {args.worker_timeout}s")
+            found, errors = _parse_worker_output(text or "")
+            if process.returncode not in (0, None):
+                worker_errors.append(f"worker rc {process.returncode}")
+            worker_errors.extend(errors)
+            episodes.extend(found)
+            # A worker that died before naming its seed still contributes an
+            # unknown for the seed it was running; it is never retried.
+            seen = {episode.get("seed") for episode in found}
+            for seed in chunk:
+                if seed not in seen:
+                    episodes.append({"seed": seed, "arm": "greedy",
+                                     "save_start": False, "problem": False})
+    finally:
+        exited_before_stop = service.poll()
+        if exited_before_stop is None:
+            service.send_signal(signal.SIGTERM)
+            try:
+                service.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                service.kill()
+        service_output = service.stdout.read() if service.stdout is not None else ""
+        if exited_before_stop not in (0, None):
+            worker_errors.append(f"inference service rc {exited_before_stop}")
+    summary = summarize_episodes(episodes, ascension=args.ascension)
+    paired = None
+    if args.baseline_json:
+        baseline = _parse_baseline(args.baseline_json)
+        treatment = {episode["seed"]: episode for episode in episodes
+                     if episode.get("seed") is not None}
+        control = {episode["seed"]: episode for episode in baseline
+                   if episode.get("seed") is not None}
+        try:
+            paired = paired_bootstrap(treatment, control, resamples=args.resamples)
+        except ValueError as error:
+            paired = {"error": str(error)}
+    return {
+        "variant": variant,
+        "checkpoint": str(args.checkpoint),
+        "ascension": args.ascension,
+        "summary": summary,
+        "episodes": episodes,
+        "paired_vs_baseline": paired,
+        "worker_errors": worker_errors,
+        "service_output_tail": service_output[-4000:],
+        "episode_log": str(episode_log),
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    evaluate_parser = sub.add_parser("eval", help="fixed-seed checkpoint evaluation")
+    evaluate_parser.add_argument("--checkpoint", required=True)
+    evaluate_parser.add_argument("--weights", choices=("raw", "ema", "both"),
+                                 default="raw")
+    evaluate_parser.add_argument("--seeds-file", default=None)
+    evaluate_parser.add_argument("--seed-prefix", default=None)
+    evaluate_parser.add_argument("--num-seeds", type=int, default=600)
+    evaluate_parser.add_argument("--ascension", type=int, default=0)
+    evaluate_parser.add_argument("--workers", type=int, default=1)
+    evaluate_parser.add_argument("--device", default="cuda:0")
+    evaluate_parser.add_argument("--model", choices=("MFast-256", "MFast-192"),
+                                 default="MFast-192")
+    evaluate_parser.add_argument("--headless-dll", default=os.environ.get(
+        "STS2_HEADLESS_DLL", DEFAULT_DLL))
+    evaluate_parser.add_argument("--dotnet", default="dotnet")
+    evaluate_parser.add_argument("--vocab", default=str(DEFAULT_VOCAB))
+    evaluate_parser.add_argument("--character", default="Defect")
+    evaluate_parser.add_argument("--output-dir", required=True)
+    evaluate_parser.add_argument("--baseline-json", default=None)
+    evaluate_parser.add_argument("--resamples", type=int, default=10_000)
+    evaluate_parser.add_argument("--startup-timeout", type=float, default=300.0)
+    evaluate_parser.add_argument("--worker-timeout", type=float, default=86_400.0)
+    evaluate_parser.add_argument("--direct-timeout-ms", type=int, default=60_000)
+    rolling_parser = sub.add_parser("rolling", help="30-minute arm readout")
+    rolling_parser.add_argument("--run", default=None,
+                                help="run directory holding rl6-episodes.jsonl")
+    rolling_parser.add_argument("--episodes", default=None,
+                                help="explicit episode JSONL path")
+    rolling_parser.add_argument("--window-minutes", type=float, default=30.0)
+    rolling_parser.add_argument("--now", type=float, default=None)
+    rolling_parser.add_argument("--output", default=None)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "eval":
+        report = evaluate(args)
+        print(json.dumps({key: report[key] for key in
+                          ("schema", "checkpoint", "summary",
+                           "paired_vs_baseline")}, indent=2, sort_keys=True))
+        return 0
+    path = args.episodes
+    if path is None:
+        if not args.run:
+            raise SystemExit("rolling needs --run or --episodes")
+        path = str(Path(args.run) / "rl6-episodes.jsonl")
+    report = summarize_rolling(read_episodes(path),
+                               window_minutes=args.window_minutes, now=args.now)
+    text = json.dumps(report, indent=2, sort_keys=True)
+    if args.output:
+        Path(args.output).write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

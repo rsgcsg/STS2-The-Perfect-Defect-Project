@@ -8,11 +8,14 @@ namespace DirectHost.Tests;
 
 public sealed class DirectCommitAckTests
 {
-    private sealed class AckBridge : INativeGameBridge, INativeTerminalSource
+    private sealed class AckBridge : INativeGameBridge, INativeTerminalSource,
+        INativeEpisodeMarkers
     {
         public ulong SnapshotId { get; private set; } = 0x1111_2222_3333_4444UL;
         public ulong ControlToken { get; private set; } = 0x5555_6666_7777_8888UL;
         public bool IsTerminal { get; set; }
+        public bool EpisodeIsSaveStart { get; set; }
+        public bool EpisodeIsProblemSave { get; set; }
         public bool EmptyFrame { get; set; }
         public bool Refuse { get; set; }
         public DirectReceiptStatus RefuseStatus { get; set; } =
@@ -80,6 +83,24 @@ public sealed class DirectCommitAckTests
     }
 
     [Fact]
+    public void CommitAckCarriesSaveStartAndProblemFlagsInTheLockedLayout()
+    {
+        var ack = SampleAck() with
+        {
+            NextFlags = DirectCommitAck.SaveStartFlag | DirectCommitAck.ProblemSaveFlag,
+        };
+        var payload = new byte[DirectBinaryProtocol.CommitAckPayloadBytes];
+        DirectBinaryProtocol.WriteCommitAckPayload(payload, ack);
+        Assert.Equal(6u, BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(40)));
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(44)));
+        var decoded = DirectBinaryProtocol.ReadCommitAckPayload(payload);
+        Assert.True(decoded.SaveStart);
+        Assert.True(decoded.ProblemSave);
+        Assert.False(decoded.HasSuccessor);
+        Assert.Equal(ack, decoded);
+    }
+
+    [Fact]
     public void CommitAckRequestCarriesFlagsOneAndFrameLengthFortyEight()
     {
         var ack = SampleAck();
@@ -109,7 +130,8 @@ public sealed class DirectCommitAckTests
     [InlineData(12, 11)]
     [InlineData(13, 2)]
     [InlineData(14, 1)]
-    [InlineData(40, 2)]
+    [InlineData(40, 8)]
+    [InlineData(40, 16)]
     [InlineData(44, 1)]
     public void CommitAckPayloadRejectsInvalidFields(int offset, int value)
     {
@@ -211,6 +233,31 @@ public sealed class DirectCommitAckTests
         Assert.Equal(0UL, ack.StepIndex);
         Assert.Equal(bridge.ControlToken, ack.EpisodeId);
         Assert.Equal(21f, ack.HpTarget);
+    }
+
+    [Fact]
+    public void SessionWritesEpisodeMarkersIntoTheTerminalAck()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"dh-save-{Guid.NewGuid():N}.sock");
+        using var server = new UnixTestServer(path, 1, (_, _) =>
+            new DirectReceipt(DirectReceiptStatus.Delivered, 0, 44, string.Empty));
+        var bridge = new AckBridge
+        {
+            IsTerminal = true,
+            EpisodeIsSaveStart = true,
+            EpisodeIsProblemSave = true,
+            Facts = new DirectCommitFacts(true, 49, true, 0.8f, 4f, 9, 3),
+        };
+        using var transport = new DirectBinaryTransport(path);
+        using var writer = new P1v3WireWriter();
+        using var session = new DirectHostSession(bridge, transport, writer,
+            DefVocab.Standard());
+        session.Step();
+        var ack = DirectBinaryProtocol.ReadCommitAckPayload(
+            Assert.Single(server.CommitAckPayloads()));
+        Assert.True(ack.SaveStart);
+        Assert.True(ack.ProblemSave);
+        Assert.False(ack.HasSuccessor);
     }
 
     [Fact]

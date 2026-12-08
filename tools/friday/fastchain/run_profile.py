@@ -31,13 +31,14 @@ import math
 import re
 import shlex
 import sys
-import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import tomllib
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from learner_config import DECLARABLE, declared_knob_problems  # noqa: E402
+from learner_config import DECLARABLE, declared_knob_problems
 
 # evaluate.CLOSE_RESERVE_SECONDS (a test keeps them equal): wall kept after the last game start
 EVAL_CLOSE_RESERVE_SECONDS = 900
@@ -902,6 +903,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "soft_td": _bool,
     "discrete_lambda_targets": _bool,
     "replay_problem_weight": _num(0),
+    "problem_replay_weight": _num(0),
     "white_paper_from_scratch": _bool,
     "distillation_enabled": _bool,
     "distill_entry": _non_empty_str,
@@ -953,6 +955,12 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "milestone_dir": _str_or_empty,
     "local_publish": _bool,
     "episode_chunk_steps": _int(1, 4096),
+    "greedy_worker_fraction": _num(0, 1),
+    "episode_log": _str_or_empty,
+    "save_starts_share": _num(0, 1),
+    "died_later_weight": _num(0, 1),
+    "uses_per_save": _int(1, 1024),
+    "save_pool_max": _int(1, 4096),
     # RL6 launch plumbing: the one-command `1i+2t` plan.  These are paths and
     # booleans only (never a host, node or credential); site values stay in the
     # site profile.  `teacher_dir` is the distillation input directory the

@@ -36,8 +36,8 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import layout  # noqa: E402
-import learner_config  # noqa: E402
+import layout
+import learner_config
 
 MODE = sys.argv[1]
 RUN = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".")
@@ -514,11 +514,19 @@ def service() -> None:
     import torch
     from stpd.p1.fast_mu_follower import FastMuFollower
     from stpd.p1.frame_compiler import FrameCompiler
-    from stpd.p1.inference_service import FastInferenceService, NodeMuSource, python_env_sha256
+    from stpd.p1.inference_service import (
+        FastInferenceService,
+        NodeMuSource,
+        python_env_sha256,
+    )
     from stpd.p1.input import V2_R19_INPUT_SPEC
     from stpd.p1.vocabulary import public_vocabulary
     from stpd.rl.fast_assembly import FastSegmentAssembler
-    from stpd.rl.fast_handoff import DurableSegmentWriter, SegmentHandoff, ShmSegmentSender
+    from stpd.rl.fast_handoff import (
+        DurableSegmentWriter,
+        SegmentHandoff,
+        ShmSegmentSender,
+    )
     from stpd.rl.fast_source import build_instance_labels
 
     index = int(os.environ.get("SVC_INDEX", "0"))  # s1d: K services on one card (MPS)
@@ -789,6 +797,16 @@ def rl6_inference() -> int:
     weights = os.environ.get("FC_RL6_WEIGHTS")
     if weights:
         argv += ["--weights", weights]
+    fraction = os.environ.get("FC_RL6_GREEDY_WORKER_FRACTION")
+    if fraction in (None, ""):
+        fraction = str(config.get("greedy_worker_fraction", 0.0))
+    argv += ["--greedy-worker-fraction", str(float(fraction))]
+    episode_log = (os.environ.get("FC_RL6_EPISODE_LOG")
+                   or str(config.get("episode_log") or "")).strip()
+    if episode_log:
+        path = Path(episode_log)
+        argv += ["--episode-log",
+                 str(path if path.is_absolute() else RUN / path)]
     return rl6_forwarded(argv, RUN / "rl6-inference-rc")
 
 
@@ -1010,6 +1028,14 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
         "STS2_HEADLESS_DIRECT_SEED": str(seed),
         "STS2_HEADLESS_DIRECT_ASCENSION": str(ascension),
         "STS2_HEADLESS_DIRECT_CHARACTER": character,
+        "STS2_HEADLESS_DIRECT_SAVE_STARTS_SHARE": str(
+            float(config.get("save_starts_share", 0.0) or 0.0)),
+        "STS2_HEADLESS_DIRECT_DIED_LATER_WEIGHT": str(
+            float(config.get("died_later_weight", 0.5))),
+        "STS2_HEADLESS_DIRECT_USES_PER_SAVE": str(
+            int(config.get("uses_per_save", 8))),
+        "STS2_HEADLESS_DIRECT_SAVE_POOL_MAX": str(
+            int(config.get("save_pool_max", 64))),
         "STS2_HEADLESS_DIRECT_TIMEOUT_MS": str(
             rl6_int("FC_RL6_DIRECT_TIMEOUT_MS", int(config.get("direct_timeout_ms", 60000)))),
         "STS2_HEADLESS_FAST_CHAIN": "1",
@@ -1058,7 +1084,7 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
     def halt(signum: int, _frame: Any) -> None:
         del signum
         stop.set()
-        for child in list(current):
+        for child in list(current):  # noqa: PERF101 - snapshot before signals
             with contextlib.suppress(ProcessLookupError, OSError):
                 child.send_signal(signal.SIGTERM)
 

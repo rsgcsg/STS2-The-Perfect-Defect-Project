@@ -72,6 +72,16 @@ COMMIT_ACK_STRUCT = struct.Struct("<QBBHBBHffQQII")
 if COMMIT_ACK_STRUCT.size != COMMIT_ACK_BYTES:  # pragma: no cover - import invariant
     raise RuntimeError("dhr1_commit_ack_layout")
 
+# ``CommitAck.next_flags`` is a locked uint32 bit field.  The C# constants are
+# the source of truth; the Python codec validates the same mask so an unknown
+# bit is refused rather than silently ignored by one side only.
+COMMIT_ACK_HAS_SUCCESSOR_FLAG = 1
+COMMIT_ACK_PROBLEM_SAVE_FLAG = 2
+COMMIT_ACK_SAVE_START_FLAG = 4
+COMMIT_ACK_NEXT_FLAGS_MASK = (COMMIT_ACK_HAS_SUCCESSOR_FLAG
+                              | COMMIT_ACK_PROBLEM_SAVE_FLAG
+                              | COMMIT_ACK_SAVE_START_FLAG)
+
 REQUEST_HEADER = struct.Struct("<4sHHIQQI")
 RESPONSE_HEADER = struct.Struct("<4sHBBHHQI")
 
@@ -323,6 +333,10 @@ class CommitAckPayload:
             if type(value) is not int or not 0 <= value < limit:
                 raise Dhr1ProtocolError(
                     f"dhr1_commit_ack_{name}", f"invalid uint {value!r} for {name}")
+        if self.next_flags & ~COMMIT_ACK_NEXT_FLAGS_MASK:
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_next_flags",
+                f"unsupported next_flags bits {self.next_flags:#x}")
         for name in ("reward", "hp_target"):
             value = getattr(self, name)
             if isinstance(value, bool) or type(value) not in (int, float) \
@@ -1254,6 +1268,10 @@ class AsyncDhr1TcpClient(_AsyncDhr1Client):
 
 __all__ = [
     "COMMIT_ACK_BYTES",
+    "COMMIT_ACK_HAS_SUCCESSOR_FLAG",
+    "COMMIT_ACK_NEXT_FLAGS_MASK",
+    "COMMIT_ACK_PROBLEM_SAVE_FLAG",
+    "COMMIT_ACK_SAVE_START_FLAG",
     "COMMIT_ACK_STRUCT",
     "DHR1_MSG_COMMIT_ACK",
     "DHR1_MSG_DECIDE",

@@ -340,8 +340,9 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
                                "tcp://0.0.0.0:7000")
     parser.add_argument("--ready-file", default=None,
                         help="optional JSON readiness file written once the endpoint is bound")
-    parser.add_argument("--shard-dir", required=True,
-                        help="directory for immutable *.p1v3page + *.rollout.json shards")
+    parser.add_argument("--shard-dir", default=None,
+                        help="directory for immutable *.p1v3page + *.rollout.json "
+                             "shards (required unless --eval-only)")
     parser.add_argument("--model", choices=("MFast-256", "MFast-192"),
                         default="MFast-256")
     parser.add_argument("--vocabulary", default=None,
@@ -361,6 +362,17 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-connections", type=int, default=256)
     parser.add_argument("--greedy", action="store_true",
                         help="argmax instead of the seeded categorical draw")
+    parser.add_argument("--greedy-worker-fraction", type=float, default=0.0,
+                        help="deterministic Bresenham fraction of DHR1 connections "
+                             "that use argmax (default 0 = all control)")
+    parser.add_argument("--episode-log", default=None,
+                        help="append terminal-episode JSONL here (background writer)")
+    parser.add_argument("--eval-only", action="store_true",
+                        help="serve greedy weights only: no training shard writes")
+    parser.add_argument("--checkpoint", default=None,
+                        help="complete RL6 checkpoint to evaluate (no optimizer resume)")
+    parser.add_argument("--use-ema", action="store_true",
+                        help="evaluate checkpoint EMA weights instead of model weights")
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-cuda-graph", action="store_true")
@@ -452,6 +464,22 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     from .v3.transport import Dhr1TcpServer, Dhr1UnixServer
 
     endpoint = _rl6_dhr1_endpoint(arguments)
+    eval_only = bool(getattr(arguments, "eval_only", False))
+    checkpoint_path = getattr(arguments, "checkpoint", None)
+    use_ema = bool(getattr(arguments, "use_ema", False))
+    episode_log = getattr(arguments, "episode_log", None)
+    if use_ema and not checkpoint_path:
+        raise SystemExit("rl6-dhr1 --use-ema needs --checkpoint")
+    if checkpoint_path and getattr(arguments, "weights", None):
+        raise SystemExit("rl6-dhr1 takes --weights or --checkpoint, not both")
+    if eval_only:
+        if not episode_log:
+            raise SystemExit("rl6-dhr1 --eval-only needs --episode-log")
+        shard_dir = None
+    else:
+        shard_dir = arguments.shard_dir
+        if not shard_dir:
+            raise SystemExit("rl6-dhr1 needs --shard-dir unless --eval-only")
 
     publish_dir = getattr(arguments, "publish_dir", None)
     interval_s = float(getattr(arguments, "poll_interval_s", 2.0))
@@ -471,10 +499,18 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         buckets=(BucketSpec.tight() if getattr(arguments, "tight_buckets", False)
                  else BucketSpec.common()),
         sidecar_format=getattr(arguments, "sidecar_format", "json"),
-        shard_dir=arguments.shard_dir,
-        action_selection="greedy" if arguments.greedy else "sample",
+        shard_dir=shard_dir,
+        action_selection=("greedy" if (arguments.greedy or eval_only)
+                          else "sample"),
+        greedy_worker_fraction=float(getattr(
+            arguments, "greedy_worker_fraction", 0.0)),
+        episode_log=episode_log,
         temperature=arguments.temperature, seed=arguments.seed,
         max_frame_bytes=arguments.max_frame_bytes)
+    initial_checkpoint: dict[str, Any] | None = None
+    if checkpoint_path:
+        initial_checkpoint = runtime.load_initial_checkpoint(
+            checkpoint_path, use_ema=use_ema)
     poll_stop = threading.Event()
     poll_report: dict[str, Any] = {
         "enabled": publish_dir is not None,
@@ -550,7 +586,9 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     return {"schema": "stpd/p1-rl6-dhr1-service-1", "role": "rl6_dhr1_inference_service",
             "endpoint": endpoint.uri, "transport": endpoint.scheme,
             "server": server_report, "runtime": runtime_report,
-            "publication": poll_report, **({"samples": samples} if sample_metrics else {})}
+            "publication": poll_report,
+            "initial_checkpoint": initial_checkpoint,
+            **({"samples": samples} if sample_metrics else {})}
 
 
 def main_rl6_dhr1(argv: list[str] | None = None) -> dict[str, Any]:

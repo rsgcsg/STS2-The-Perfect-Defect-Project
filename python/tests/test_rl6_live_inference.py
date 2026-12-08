@@ -30,6 +30,14 @@ from pathlib import Path
 
 import pytest
 import torch
+from test_p1_v3_contract import (
+    combat_observation,
+    event_observation,
+    map_observation,
+    select_observation,
+    shop_observation,
+)
+
 from stpd.p1.fast_aggregator import Dhr1Aggregator
 from stpd.p1.inference_service import rl6_dhr1_parser
 from stpd.p1.rl6_inference import (
@@ -85,13 +93,6 @@ from stpd.rl.rl6_checkpoint import (
     Rl6WeightPublisher,
 )
 from stpd.rl.rl6_heads import OUTCOME_CLASSES
-from test_p1_v3_contract import (
-    combat_observation,
-    event_observation,
-    map_observation,
-    select_observation,
-    shop_observation,
-)
 
 ROOT = Path(__file__).resolve().parents[2]
 DIRECT_HOST = ROOT / "components" / "direct-host"
@@ -478,13 +479,13 @@ def test_commit_ack_payload_is_exactly_48_bytes_and_rejects_reserved() -> None:
         commit_status=DirectReceiptStatus.Delivered,
         terminal=True, outcome_class=0x1234, ascension=10, combat=True,
         reward=1.5, hp_target=22.25, episode_id=0x1112131415161718,
-        step_index=0x2122232425262728, next_flags=0x01020304)
+        step_index=0x2122232425262728, next_flags=0x7)
     assert COMMIT_ACK_STRUCT.size == COMMIT_ACK_BYTES == 48
     raw = ack.pack()
     assert len(raw) == 48
     assert COMMIT_ACK_STRUCT.unpack(raw) == (
         0x0102030405060708, 1, 1, 0x1234, 10, 1, 0, 1.5, 22.25,
-        0x1112131415161718, 0x2122232425262728, 0x01020304, 0)
+        0x1112131415161718, 0x2122232425262728, 0x7, 0)
     assert CommitAckPayload.unpack(raw) == ack
     # The locked layout puts reserved_u16 at 14 and reserved_u32 at 44.
     for offset in (14, 44):
@@ -503,6 +504,10 @@ def test_commit_ack_payload_is_exactly_48_bytes_and_rejects_reserved() -> None:
     bad_terminal[9] = 2
     with pytest.raises(Dhr1ProtocolError, match="flag"):
         CommitAckPayload.unpack(bad_terminal)
+    bad_flags = bytearray(raw)
+    bad_flags[40] = 8
+    with pytest.raises(Dhr1ProtocolError, match="next_flags"):
+        CommitAckPayload.unpack(bad_flags)
     with pytest.raises(Dhr1ProtocolError, match="reward"):
         CommitAckPayload(receipt_id=1, commit_status=DirectReceiptStatus.Delivered,
                         terminal=False, outcome_class=0, ascension=0, combat=False,
@@ -927,7 +932,7 @@ def test_dhr1_aggregator_serves_a_native_tcp_endpoint(
     runtime.close()
 
 
-def test_dhr1_cli_defaults_to_gpu_zero_and_requires_shards() -> None:
+def test_dhr1_cli_defaults_to_gpu_zero_and_eval_only_skips_shards() -> None:
     namespace = rl6_dhr1_parser().parse_args(
         ["--socket", "/tmp/dhr1.sock", "--shard-dir", "/tmp/dhr1-shards"])
     assert namespace.device == "cuda:0"
@@ -937,8 +942,12 @@ def test_dhr1_cli_defaults_to_gpu_zero_and_requires_shards() -> None:
     listen = rl6_dhr1_parser().parse_args(
         ["--listen", "tcp://0.0.0.0:7000", "--shard-dir", "/tmp/dhr1-shards"])
     assert listen.listen == "tcp://0.0.0.0:7000" and listen.socket is None
-    with pytest.raises(SystemExit):
-        rl6_dhr1_parser().parse_args(["--socket", "/tmp/dhr1.sock"])
+    # --eval-only is the one mode where --shard-dir may be omitted; the
+    # service still refuses a training mode without it (serve_rl6_dhr1).
+    eval_only = rl6_dhr1_parser().parse_args([
+        "--socket", "/tmp/dhr1.sock", "--eval-only",
+        "--episode-log", "/tmp/episodes.jsonl", "--checkpoint", "/tmp/cp"])
+    assert eval_only.shard_dir is None and eval_only.eval_only is True
     with pytest.raises(SystemExit):
         rl6_dhr1_parser().parse_args([
             "--socket", "/tmp/dhr1.sock", "--listen", "tcp://0.0.0.0:7000",

@@ -42,8 +42,16 @@ public readonly record struct DirectCommitAck(
     uint NextFlags)
 {
     public const uint HasSuccessorFlag = 1u;
+    /// <summary>Episode came from a B2 <c>died_later</c> problem save.</summary>
+    public const uint ProblemSaveFlag = 2u;
+    /// <summary>Episode started by loading any map save (general or problem).</summary>
+    public const uint SaveStartFlag = 4u;
+    public const uint SupportedNextFlags =
+        HasSuccessorFlag | ProblemSaveFlag | SaveStartFlag;
 
     public bool HasSuccessor => (NextFlags & HasSuccessorFlag) != 0;
+    public bool ProblemSave => (NextFlags & ProblemSaveFlag) != 0;
+    public bool SaveStart => (NextFlags & SaveStartFlag) != 0;
 }
 
 public sealed class DirectBinaryProtocolException : DirectHostSessionException
@@ -427,7 +435,7 @@ public static class DirectBinaryProtocol
             throw new ArgumentOutOfRangeException(nameof(ack),
                 "commit ack reward/hp must be finite");
         }
-        if ((ack.NextFlags & ~DirectCommitAck.HasSuccessorFlag) != 0)
+        if ((ack.NextFlags & ~DirectCommitAck.SupportedNextFlags) != 0)
         {
             throw new ArgumentOutOfRangeException(nameof(ack),
                 "next_flags has unsupported bits");
@@ -488,7 +496,7 @@ public static class DirectBinaryProtocol
             throw new DirectBinaryProtocolException("commit ack reward/hp is not finite");
         }
         var nextFlags = BinaryPrimitives.ReadUInt32LittleEndian(payload[40..]);
-        if ((nextFlags & ~DirectCommitAck.HasSuccessorFlag) != 0)
+        if ((nextFlags & ~DirectCommitAck.SupportedNextFlags) != 0)
         {
             throw new DirectBinaryProtocolException("commit ack next_flags has unknown bits");
         }

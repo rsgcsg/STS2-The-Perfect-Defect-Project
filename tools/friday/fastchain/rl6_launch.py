@@ -42,8 +42,8 @@ REPO_ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 sys.path.append(str(REPO_ROOT / "python"))
 
-import layout as layouts  # noqa: E402
-import run_profile  # noqa: E402
+import layout as layouts
+import run_profile
 
 RL6_PLAN_SCHEMA = "spireagent/friday-fastchain-rl6-plan-1"
 RL6_HEALTH_SCHEMA = "spireagent/friday-fastchain-rl6-health-1"
@@ -75,6 +75,8 @@ INFERENCE_FLAGS = {"vocab_path": "--vocabulary", "shard_dir": "--shard-dir",
                    "use_cuda_graph": "--no-cuda-graph",
                    "sidecar_format": "--sidecar-format",
                    "tight_buckets": "--tight-buckets",
+                   "greedy_worker_fraction": "--greedy-worker-fraction",
+                   "episode_log": "--episode-log",
                    "ready_file": "--ready-file",
                    "report": "--report"}
 LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
@@ -110,6 +112,7 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "milestone_dir": "--milestone-dir",
                  "ema_warmup": "--ema-warmup",
                  "checkpoint": "--checkpoint",
+                 "problem_replay_weight": "--problem-replay-weight",
                  "output": "--output", "steps": "--steps",
                  "wall_seconds": "--wall-seconds", "seed": "--seed",
                  "live": "--live", "grad_accum_steps": "--grad-accum-steps",
@@ -322,6 +325,13 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
         command += [INFERENCE_FLAGS["sidecar_format"], sidecar_format]
     if bool(rl6.get("tight_buckets", False)):
         command.append(INFERENCE_FLAGS["tight_buckets"])
+    fraction = float(rl6.get("greedy_worker_fraction", 0.0) or 0.0)
+    command += [INFERENCE_FLAGS["greedy_worker_fraction"], _number(fraction)]
+    episode_log = str(rl6.get("episode_log") or "").strip()
+    if episode_log:
+        path = Path(episode_log)
+        command += [INFERENCE_FLAGS["episode_log"],
+                    str(path if path.is_absolute() else run / path)]
     return command
 
 
@@ -366,6 +376,11 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
                 "terminal_coef", "hp_coef", "max_grad_norm", "ema_decay"):
         if key in rl6 and rl6[key] is not None:
             command += [LEARNER_FLAGS[key], _number(rl6[key])]
+    problem_weight = rl6.get("problem_replay_weight",
+                             rl6.get("replay_problem_weight"))
+    if problem_weight is not None:
+        command += [LEARNER_FLAGS["problem_replay_weight"],
+                    _number(problem_weight)]
     decay_mode = str(rl6.get("decay_mode") or "none")
     if decay_mode != "none":
         command += [LEARNER_FLAGS["decay_mode"], decay_mode]
@@ -635,6 +650,18 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "STS2_HEADLESS_DIRECT_VOCAB": str(vocab_path),
         "STS2_HEADLESS_DIRECT_CHARACTER": str(rl6.get("character") or "Defect"),
         "STS2_HEADLESS_DIRECT_MAX_EPISODES": str(RL6_DIRECT_MAX_EPISODES),
+        "STS2_HEADLESS_DIRECT_SAVE_STARTS_SHARE": _number(
+            float(rl6.get("save_starts_share", 0.0) or 0.0)),
+        "STS2_HEADLESS_DIRECT_DIED_LATER_WEIGHT": _number(
+            float(rl6.get("died_later_weight", 0.5))),
+        "STS2_HEADLESS_DIRECT_USES_PER_SAVE": str(
+            int(rl6.get("uses_per_save", 8))),
+        "STS2_HEADLESS_DIRECT_SAVE_POOL_MAX": str(
+            int(rl6.get("save_pool_max", 64))),
+        "FC_RL6_GREEDY_WORKER_FRACTION": _number(
+            float(rl6.get("greedy_worker_fraction", 0.0) or 0.0)),
+        "FC_RL6_EPISODE_LOG": (str(run / str(rl6.get("episode_log")))
+                               if rl6.get("episode_log") else ""),
         "STS2_HEADLESS_DIRECT_TIMEOUT_MS": str(int(rl6.get("direct_timeout_ms", 60000))),
         "STS2_HEADLESS_FAST_CHAIN": "1",
         "STS2_HEADLESS_QUIET": "1",
@@ -732,8 +759,8 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                                  knobs.get("ready_rows_h") or {}),
         "producer_identity": knobs.get("producer_identity", "checkout"),
         "checkpoints_void": knobs.get("producer_identity") == "placeholder",
-        "why": ["RL6 1i+2t plan: DHR1 inference card 0, torchrun cards 1-2, "
-                "pinned direct-host env workers"],
+        "why": [("RL6 1i+2t plan: DHR1 inference card 0, torchrun cards 1-2, "
+                 "pinned direct-host env workers")],
         "gpu_nodes_free_now": [],
         "requested": {"cards": RL6_CARDS, "card_type": card_type,
                       "layout": RL6_LAYOUT, "env_cores": env_cores,
@@ -767,7 +794,8 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                    "combat_end_kappa", "gae_lambda", "ema_kl", "learning_rate",
                    "head_lr", "head_lr_decoupled", "target_kl", "outcome_classes",
                    "ascensions", "soft_td", "discrete_lambda_targets",
-                   "replay_problem_weight", "gradient_accumulation",
+                   "replay_problem_weight", "problem_replay_weight",
+                   "gradient_accumulation",
                    "packed_microbatches", "strict_fp32_score_head")
     plan["recipe"] = {key: rl6[key] for key in recipe_keys if key in rl6}
     plan["recipe"].setdefault("target_kl", 0.03)
@@ -848,8 +876,8 @@ def job_env(plan: dict[str, Any]) -> str:
     """`job-env.sh` for the RL6 jobs. Paths and knobs only; no secret values."""
     knobs, site, run = plan["knobs"], plan["site"], plan["run"]
     rl6 = plan["rl6"]
-    lines = ["# written by launch.py (RL6); jobs source this file. "
-             "No secret values here."]
+    lines = [("# written by launch.py (RL6); jobs source this file. "
+              "No secret values here.")]
     lines += run_profile.env_lines({name: value for name, value in knobs.items()
                                     if name != "rl6"})
     for key, value in sorted(site.items()):
@@ -1782,6 +1810,29 @@ def aggregate_env_resources(run: str | os.PathLike[str], start: float,
 # Supervise-side telemetry
 
 
+def _last_rl6_step_metrics(run: Path) -> dict[str, Any] | None:
+    """The last rank-0 step telemetry line, read from a bounded tail."""
+    path = run / "rl6-steps-rank0.jsonl"
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            handle.seek(max(0, size - 65536))
+            tail = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
 def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
            now: float | None = None) -> dict[str, Any]:
     """Cheap health facts from the run's own files (never from a guessed node).
@@ -1847,9 +1898,42 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
         fatal.append(f"rl6 inference exited {inference_rc}")
     if failed_workers:
         fatal.append(f"{len(failed_workers)} direct-host worker(s) exited nonzero")
+    # Lag/stall diagnostics.  These are warnings, never fatal: the first PPO
+    # window is allowed to be long and a fresh shard directory is normal.
+    metrics = _last_rl6_step_metrics(run)
+    stalled = False
+    policy_age = None
+    if policy_mtime is not None:
+        policy_age = max(0.0, stamp - policy_mtime)
+    if (policy_version is not None and policy_version > 0
+            and policy_age is not None and not learner_report
+            and (metrics is not None or pages)):
+        stall_seconds = max(120.0, 20.0 * float(
+            rl6.get("max_wait_ms", 5.0) or 5.0) / 1000.0)
+        stalled = policy_age > stall_seconds
+    warnings: list[str] = []
+    stale_pages = (metrics or {}).get("stale_pages_skipped")
+    dropped_tail = (metrics or {}).get("dropped_tail_rows")
+    if (stalled and isinstance(stale_pages, int) and stale_pages > 0):
+        warnings.append(
+            f"stale_pages_skipped={stale_pages} while policy v{policy_version} "
+            f"has not advanced for {policy_age:.0f}s")
+    if isinstance(dropped_tail, int) and dropped_tail > 0:
+        step = (metrics or {}).get("step")
+        rows = (metrics or {}).get("rows")
+        trained_rows = (int(step) * int(rows)
+                        if type(step) is int and type(rows) is int else 0)
+        if dropped_tail > max(1000, int(trained_rows * 0.01)):
+            warnings.append(
+                f"dropped_tail_rows={dropped_tail} exceeds 1% of "
+                f"{trained_rows} trained rows")
     return {
         "schema": RL6_HEALTH_SCHEMA, "t": stamp, "ok": not fatal,
-        "fatal": fatal,
+        "fatal": fatal, "warnings": warnings,
+        "stall": {"stalled": stalled, "policy_age_seconds": policy_age,
+                  "stale_pages_skipped": stale_pages,
+                  "dropped_tail_rows": dropped_tail,
+                  "last_step": (metrics or {}).get("step")},
         "inference": {"ready": ready_file.is_file(), "rc": inference_rc,
                       "transport": transport, "endpoint": endpoint,
                       "socket": (socket.exists() if transport == "unix" else None),
@@ -1944,7 +2028,7 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
             if open_page is not None:
                 with open_page(page_path) as page:
                     rows += int(page.row_count)
-        except Exception:  # noqa: BLE001 - a half-written page is skipped
+        except Exception:  # noqa: BLE001, S112 - a half-written page is skipped
             continue
     inference: dict[str, Any] = {}
     inference_report = run / "rl6-inference-report.json"

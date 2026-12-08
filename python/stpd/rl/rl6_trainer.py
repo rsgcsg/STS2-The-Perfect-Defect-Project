@@ -222,6 +222,10 @@ class Rl6PpoTargets:
     hp_mask: Tensor | None = None
     noncombat: Tensor | None = None
     outcome_soft: Tensor | None = None
+    # Optional per-row loss weight (B2 problem rows in a single fresh pass).
+    # The loss renormalizes it to a mean of one, so the overall effective
+    # learning rate is unchanged and no row is duplicated or replayed.
+    sample_weights: Tensor | None = None
 
     def validate(self, batch: Rl6GpuBatch, config: Rl6TrainConfig) -> None:
         del config  # the validation is contract-level, not recipe-level
@@ -303,6 +307,12 @@ class Rl6PpoTargets:
         if self.noncombat is not None and (
                 self.noncombat.shape != (rows,) or self.noncombat.dtype is not torch.bool):
             raise ValueError("rl6_targets_noncombat_must_be_bool")
+        if self.sample_weights is not None:
+            weights = self.sample_weights
+            if weights.shape != (rows,) or not weights.is_floating_point():
+                raise ValueError("rl6_targets_sample_weights_shape_or_dtype")
+            if not bool(torch.isfinite(weights).all()) or not bool((weights > 0).all()):
+                raise ValueError("rl6_targets_sample_weights_invalid")
 
     def batch_action_mask(self, batch: Rl6GpuBatch) -> Tensor:
         index = self.actions.long().clamp(min=0, max=batch.action_kind.shape[1] - 1)
@@ -517,7 +527,16 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
     if policy_mask.dtype is not torch.bool:
         raise ValueError("rl6_ppo_policy_mask_must_be_bool")
     policy_rows = policy_mask.sum().clamp_min(1)
-    weights = policy_mask.float() / policy_rows.float()
+    sample_weights = targets.sample_weights
+    if sample_weights is None:
+        normalizer = policy_rows.float()
+        weights = policy_mask.float() / normalizer
+    else:
+        # Mean-one renormalization keeps the total policy gradient (and the
+        # effective learning rate) identical to the unweighted batch.
+        normalizer = (policy_mask.float() * sample_weights.float()).sum()
+        weights = (policy_mask.float() * sample_weights.float()) \
+            / normalizer.clamp_min(1.0e-12)
     advantage = targets.advantages
     surrogate = torch.minimum(
         ratio * advantage,
@@ -571,11 +590,25 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
     # A pure TD row may carry a placeholder class whose hard CE is +inf; it is
     # not part of hard/terminal supervision, so never let it poison the loss.
     terminal_ce = torch.where(terminal_mask, hard_ce, torch.zeros_like(hard_ce))
-    terminal_loss = terminal_ce.sum() / terminal_mask.sum().clamp_min(1).float()
-    value_loss = td_ce.sum() / td_mask.sum().clamp_min(1).float()
+    if sample_weights is None:
+        terminal_loss = terminal_ce.sum() / terminal_mask.sum().clamp_min(1).float()
+        value_loss = td_ce.sum() / td_mask.sum().clamp_min(1).float()
+    else:
+        terminal_weights = terminal_mask.float() * sample_weights.float()
+        terminal_loss = (terminal_ce * terminal_weights).sum() \
+            / terminal_weights.sum().clamp_min(1.0e-12)
+        td_weights = td_mask.float() * sample_weights.float()
+        value_loss = (td_ce * td_weights).sum() \
+            / td_weights.sum().clamp_min(1.0e-12)
     hp_huber = F.huber_loss(output.hp.float(), targets.hp_targets.float(),
                             delta=_HUBER_DELTA, reduction="none")
-    hp_loss = (hp_huber * hp_mask.float()).sum() / hp_mask.sum().clamp_min(1).float()
+    if sample_weights is None:
+        hp_loss = (hp_huber * hp_mask.float()).sum() \
+            / hp_mask.sum().clamp_min(1).float()
+    else:
+        hp_weights = hp_mask.float() * sample_weights.float()
+        hp_loss = (hp_huber * hp_weights).sum() \
+            / hp_weights.sum().clamp_min(1.0e-12)
     loss = (policy_component + config.value_coef * value_loss
             + config.terminal_coef * terminal_loss + config.hp_coef * hp_loss)
     with torch.no_grad():

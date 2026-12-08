@@ -109,6 +109,13 @@ discrete_lambda_targets = true
 # --- B2 natural-problem replay weighting -----------------------------------
 replay_problem_weight = 2.0
 
+# --- Stage-3 chassis defaults (RL6-100m keeps both off) ---------------------
+save_starts_share = 0.0
+died_later_weight = 0.5
+uses_per_save = 8
+save_pool_max = 64
+greedy_worker_fraction = 0.0
+
 # --- entry point 1: white-paper from scratch -------------------------------
 white_paper_from_scratch = true
 

@@ -708,7 +708,13 @@ def test_stage3_65k_profile_episode_chunk_and_launch_plumbing(tmp_path: Path):
     assert rl6["local_publish"] is True
     assert rl6["bf16_allreduce"] is True
     assert rl6["distillation_enabled"] is False
-    assert rl6["replay_problem_weight"] == pytest.approx(1.0)
+    assert rl6["replay_problem_weight"] == pytest.approx(1.5)
+    assert rl6["problem_replay_weight"] == pytest.approx(1.5)
+    assert rl6["save_starts_share"] == pytest.approx(0.5)
+    assert rl6["died_later_weight"] == pytest.approx(0.5)
+    assert rl6["uses_per_save"] == 8
+    assert rl6["greedy_worker_fraction"] == pytest.approx(0.05)
+    assert rl6["episode_log"] == "rl6-episodes.jsonl"
     assert rl6["milestone_every"] == 500
     assert rl6["keep_recent"] == 8
 

@@ -421,9 +421,12 @@ def test_supervise_resumes_from_the_newest_published_checkpoint(tmp_path):
     generations = []
     for index, (version, created) in enumerate(((3, 10.0), (9, 30.0))):
         run = tmp_path / f"run-g{index}"
-        (run / "published" / f"versions/rl6-{version:08d}").mkdir(parents=True)
+        checkpoint = (run / "published" / f"versions/rl6-{version:08d}"
+                      / "checkpoint.safetensors")
+        checkpoint.parent.mkdir(parents=True)
+        checkpoint.write_bytes(b"checkpoint")
         (run / "published" / "latest.json").write_text(json.dumps({
-            "policy_version": version, "created_unix": created,
+            "policy_version": version, "created_unix": created, "full": True,
             "checkpoint": f"versions/rl6-{version:08d}/checkpoint.safetensors"}))
         generations.append({"run": str(run)})
     chain = types.SimpleNamespace(rl6={"layout": "1i+2t"}, state={

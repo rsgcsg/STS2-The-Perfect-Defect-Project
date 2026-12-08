@@ -248,7 +248,7 @@ index 6ae28c8..3c5b364 100644
              && value.GetType().GetGenericTypeDefinition() == typeof(PowerVar<>);
 diff --git a/src/Sts2Headless/NativeDirectCapture.cs b/src/Sts2Headless/NativeDirectCapture.cs
 new file mode 100644
-index 0000000..b39a2cc
+index 0000000..40b66e4
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectCapture.cs
 @@ -0,0 +1,738 @@
@@ -1296,13 +1296,15 @@ index 0000000..c17d8db
 +}
 diff --git a/src/Sts2Headless/NativeDirectMode.cs b/src/Sts2Headless/NativeDirectMode.cs
 new file mode 100644
-index 0000000..f553ca3
+index 0000000..ac883e2
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectMode.cs
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,830 @@
 +using System;
++using System.Collections.Generic;
 +using System.Diagnostics;
 +using System.Globalization;
++using System.Linq;
 +using System.IO;
 +using System.Text.Json;
 +using System.Threading;
@@ -1437,6 +1439,17 @@ index 0000000..f553ca3
 +    }
 +
 +#if STS2_DIRECT_HOST
++    private static string[]? SeedList;
++
++    /// <summary>Current episode start provenance, read by the bridge markers.</summary>
++    internal static bool CurrentEpisodeIsSaveStart { get; private set; }
++    internal static bool CurrentEpisodeIsProblemSave { get; private set; }
++
++    private static DirectSavePool? SavePool;
++    private static readonly List<string> RecentSaves = new();
++    private static string? LastPreBattleSave;
++    private static int LastCapturedFloor;
++
 +    internal static int Run(RunSimulator sim)
 +    {
 +        var selfTest = Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_SELFTEST");
@@ -1448,7 +1461,9 @@ index 0000000..f553ca3
 +        }
 +        var vocab = LoadVocab();
 +        var start = StartConfiguration.FromEnvironment();
-+        var startResult = sim.StartRun(start.Character, start.Ascension, start.Seed, start.Lang);
++        SeedList = ParseSeedList();
++        var initialSeed = SeedList is { Length: > 0 } ? SeedList[0] : start.Seed;
++        var startResult = sim.StartRun(start.Character, start.Ascension, initialSeed, start.Lang);
 +        if (IsError(startResult))
 +        {
 +            WriteJson(new()
@@ -1465,6 +1480,10 @@ index 0000000..f553ca3
 +
 +        var profile = DirectHostProfile.FromEnvironment();
 +        var bridge = new Sts2NativeBridge(sim, vocab, Shadow, profile);
++        SavePool = DirectSavePool.FromEnvironment();
++        CurrentEpisodeIsSaveStart = false;
++        CurrentEpisodeIsProblemSave = false;
++        ClearEpisodeCapture();
 +        var control = Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_NO_CONTROL") == "1"
 +            ? null : new NativeDirectControl(socket);
 +        var timeoutMs = int.TryParse(Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_TIMEOUT_MS"),
@@ -1485,7 +1504,10 @@ index 0000000..f553ca3
 +            ["snapshot"] = bridge.SnapshotId,
 +            ["control_token"] = bridge.ControlToken,
 +            ["shadow"] = Shadow,
++            ["save_starts_share"] = SavePool?.Share ?? 0.0,
++            ["save_pool"] = SavePool is not null,
 +        });
++        WriteEpisode(bridge, 1, initialSeed, false, false);
 +        var maxEpisodes = MaxEpisodes();
 +        var episode = 1;
 +        while (true)
@@ -1518,6 +1540,7 @@ index 0000000..f553ca3
 +            if (bridge.IsTerminal)
 +            {
 +                WriteTerminalExit(bridge, profile, episode);
++                PromoteProblemSave(bridge);
 +                if (!TryStartNextEpisode(session, bridge, start, ref episode,
 +                        maxEpisodes, out var nextExit))
 +                    return nextExit;
@@ -1568,6 +1591,7 @@ index 0000000..f553ca3
 +            if (outcome.Terminal || bridge.IsTerminal)
 +            {
 +                WriteTerminalExit(bridge, profile, episode);
++                PromoteProblemSave(bridge);
 +                if (!TryStartNextEpisode(session, bridge, start, ref episode,
 +                        maxEpisodes, out var nextExit))
 +                    return nextExit;
@@ -1582,6 +1606,211 @@ index 0000000..f553ca3
 +            // Unix socket while its accept thread is parked can block shutdown;
 +            // the accept thread is background, so process exit closes it.
 +            _ = control;
++        }
++    }
++
++    private static string[]? ParseSeedList()
++    {
++        var text = Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_SEED_LIST");
++        if (string.IsNullOrWhiteSpace(text)) return null;
++        var seeds = text.Split(',', StringSplitOptions.RemoveEmptyEntries
++            | StringSplitOptions.TrimEntries);
++        if (seeds.Length == 0) return null;
++        if (seeds.Distinct(StringComparer.Ordinal).Count() != seeds.Length)
++            throw new InvalidOperationException(
++                "STS2_HEADLESS_DIRECT_SEED_LIST contains duplicate seeds");
++        return seeds;
++    }
++
++    private static void WriteEpisode(Sts2NativeBridge bridge, int episode,
++        string? seed, bool saveStart, bool problem)
++    {
++        WriteJson(new()
++        {
++            ["type"] = "direct_episode",
++            ["episode"] = episode,
++            ["episode_id"] = bridge.EpisodeId,
++            ["seed"] = seed,
++            ["snapshot"] = bridge.SnapshotId,
++            ["control_token"] = bridge.ControlToken,
++            ["save_start"] = saveStart,
++            ["problem"] = problem,
++        });
++    }
++
++    private static void ClearEpisodeCapture()
++    {
++        RecentSaves.Clear();
++        LastPreBattleSave = null;
++        LastCapturedFloor = 0;
++    }
++
++    /// <summary>
++    /// Called from the bridge after capturing a <c>map_select</c> decision.
++    /// Only natural openings collect saves; one of the latest two map points is
++    /// kept in the general ring and the newest one remains the died-later
++    /// candidate for this episode.
++    /// </summary>
++    internal static void CaptureMapBoundary(RunSimulator sim)
++    {
++        if (SavePool is null || CurrentEpisodeIsSaveStart) return;
++        var floor = sim.NativeDirectTotalFloor;
++        if (floor <= LastCapturedFloor) return;
++        if (!sim.TryCaptureMapSaveInProcess(out var saveJson)) return;
++        LastCapturedFloor = floor;
++        LastPreBattleSave = saveJson;
++        RecentSaves.Add(saveJson);
++        if (RecentSaves.Count >= 2)
++        {
++            SavePool.AddGeneral(RecentSaves[Random.Shared.Next(RecentSaves.Count)]);
++            RecentSaves.Clear();
++        }
++    }
++
++    private static void PromoteProblemSave(Sts2NativeBridge bridge)
++    {
++        if (SavePool is null || CurrentEpisodeIsSaveStart) return;
++        if (bridge.LastCommitFacts.Victory) return;
++        if (string.IsNullOrEmpty(LastPreBattleSave)) return;
++        SavePool.PromoteProblem(LastPreBattleSave!);
++        LastPreBattleSave = null;
++    }
++
++    /// <summary>
++    /// Process-local native map-save pool.  Enabled only when the share is
++    /// positive, so the default path allocates nothing and never serializes.
++    /// Both rings are bounded (<see cref="Max"/> entries each) and every entry
++    /// carries a remaining-use counter; a zero-use save is dropped.
++    /// </summary>
++    private sealed class DirectSavePool
++    {
++        internal sealed class Entry
++        {
++            internal Entry(string json, int uses, bool problem)
++            {
++                Json = json;
++                RemainingUses = uses;
++                Problem = problem;
++            }
++
++            internal string Json { get; }
++            internal int RemainingUses { get; set; }
++            internal bool Problem { get; }
++        }
++
++        private readonly List<Entry> _general = new();
++        private readonly List<Entry> _problem = new();
++        private readonly object _lock = new();
++
++        internal double Share { get; }
++        internal double DiedLaterWeight { get; }
++        internal int UsesPerSave { get; }
++        internal int Max { get; }
++        internal long LoadFailures { get; private set; }
++        internal int GeneralCount { get { lock (_lock) return _general.Count; } }
++        internal int ProblemCount { get { lock (_lock) return _problem.Count; } }
++        internal bool HasAny => GeneralCount + ProblemCount > 0;
++
++        private DirectSavePool(double share, double diedLaterWeight,
++            int usesPerSave, int max)
++        {
++            Share = share;
++            DiedLaterWeight = diedLaterWeight;
++            UsesPerSave = usesPerSave;
++            Max = max;
++        }
++
++        internal static DirectSavePool? FromEnvironment()
++        {
++            var share = ParseNumber("STS2_HEADLESS_DIRECT_SAVE_STARTS_SHARE", 0.0);
++            if (share <= 0.0) return null;  // the default path is zero overhead
++            var died = ParseNumber("STS2_HEADLESS_DIRECT_DIED_LATER_WEIGHT", 0.5);
++            var uses = ParseInteger("STS2_HEADLESS_DIRECT_USES_PER_SAVE", 8);
++            var max = ParseInteger("STS2_HEADLESS_DIRECT_SAVE_POOL_MAX", 64);
++            if (share > 1.0 || died < 0.0 || died > 1.0 || uses < 1 || max < 1)
++                throw new InvalidOperationException(
++                    "[direct] invalid save-start pool environment values");
++            return new DirectSavePool(share, died, uses, max);
++        }
++
++        private static double ParseNumber(string name, double fallback)
++        {
++            var text = Environment.GetEnvironmentVariable(name);
++            if (string.IsNullOrWhiteSpace(text)) return fallback;
++            if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture,
++                    out var value) || !double.IsFinite(value) || value < 0.0)
++                throw new InvalidOperationException($"[direct] {name} must be a non-negative number");
++            return value;
++        }
++
++        private static int ParseInteger(string name, int fallback)
++        {
++            var text = Environment.GetEnvironmentVariable(name);
++            if (string.IsNullOrWhiteSpace(text)) return fallback;
++            if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture,
++                    out var value) || value < 1)
++                throw new InvalidOperationException($"[direct] {name} must be a positive integer");
++            return value;
++        }
++
++        internal void AddGeneral(string json)
++        {
++            lock (_lock)
++            {
++                Add(_general, new Entry(json, UsesPerSave, problem: false));
++            }
++        }
++
++        internal void PromoteProblem(string json)
++        {
++            lock (_lock)
++            {
++                Add(_problem, new Entry(json, UsesPerSave, problem: true));
++            }
++        }
++
++        private void Add(List<Entry> ring, Entry entry)
++        {
++            foreach (var existing in ring)
++            {
++                if (string.Equals(existing.Json, entry.Json, StringComparison.Ordinal))
++                    return;
++            }
++            ring.Add(entry);
++            while (ring.Count > Max)
++                ring.RemoveAt(0);
++        }
++
++        internal bool TryChoose(out Entry entry)
++        {
++            entry = null!;
++            if (Random.Shared.NextDouble() >= Share) return false;
++            lock (_lock)
++            {
++                if (_general.Count == 0 && _problem.Count == 0) return false;
++                bool wantProblem = _problem.Count > 0
++                    && (_general.Count == 0
++                        || Random.Shared.NextDouble() < DiedLaterWeight);
++                var ring = wantProblem ? _problem : _general;
++                if (ring.Count == 0) ring = wantProblem ? _general : _problem;
++                if (ring.Count == 0) return false;
++                var chosen = ring[^1];
++                ring.RemoveAt(ring.Count - 1);
++                chosen.RemainingUses--;
++                if (chosen.RemainingUses > 0)
++                    ring.Insert(0, chosen);  // keep the remaining uses available
++                entry = chosen;
++                return true;
++            }
++        }
++
++        internal void RecordLoadFailure(string detail)
++        {
++            lock (_lock)
++            {
++                LoadFailures++;
++            }
++            Console.Error.WriteLine("[direct] save load failed: " + detail);
 +        }
 +    }
 +
@@ -1618,9 +1847,46 @@ index 0000000..f553ca3
 +    {
 +        exitCode = 0;
 +        if (maxEpisodes != 0 && episode >= maxEpisodes) return false;
++
++        // A seeded evaluation list always means clean starts: exact seed order
++        // is the contract there.  A training generation may draw one pooled
++        // save; a refused load falls back to a clean start immediately.
++        if (SeedList == null && SavePool is not null
++            && SavePool.TryChoose(out var entry))
++        {
++            session.ResetEpisode();
++            try
++            {
++                session.LoadMapSave(System.Text.Encoding.UTF8.GetBytes(entry.Json));
++                episode++;
++                CurrentEpisodeIsSaveStart = true;
++                CurrentEpisodeIsProblemSave = entry.Problem;
++                ClearEpisodeCapture();
++                WriteEpisode(bridge, episode, null, true, entry.Problem);
++                return true;
++            }
++            catch (Exception error)
++            {
++                SavePool.RecordLoadFailure(error.Message);
++                // The session is already reset; the clean start below reuses it.
++            }
++        }
++
++        string? seed;
++        if (SeedList is { Length: > 0 } seeds)
++        {
++            if (episode >= seeds.Length) return false;
++            seed = seeds[episode];
++        }
++        else
++        {
++            seed = EpisodeSeed(start.Seed, episode);
++        }
 +        session.ResetEpisode();
 +        episode++;
-+        var seed = EpisodeSeed(start.Seed, episode - 1);
++        CurrentEpisodeIsSaveStart = false;
++        CurrentEpisodeIsProblemSave = false;
++        ClearEpisodeCapture();
 +        if (!bridge.StartRunInProcess(start.Character, start.Ascension, seed, start.Lang))
 +        {
 +            WriteJson(new()
@@ -1631,15 +1897,7 @@ index 0000000..f553ca3
 +            exitCode = 2;
 +            return false;
 +        }
-+        WriteJson(new()
-+        {
-+            ["type"] = "direct_episode",
-+            ["episode"] = episode,
-+            ["episode_id"] = bridge.EpisodeId,
-+            ["seed"] = seed,
-+            ["snapshot"] = bridge.SnapshotId,
-+            ["control_token"] = bridge.ControlToken,
-+        });
++        WriteEpisode(bridge, episode, seed, false, false);
 +        return true;
 +    }
 +
@@ -1647,23 +1905,22 @@ index 0000000..f553ca3
 +        Sts2NativeBridge bridge, StartConfiguration start)
 +    {
 +        session.ResetEpisode();
++        CurrentEpisodeIsSaveStart = false;
++        CurrentEpisodeIsProblemSave = false;
++        ClearEpisodeCapture();
 +        var ok = bridge.StartRunInProcess(start.Character, start.Ascension,
 +            start.Seed, start.Lang);
 +        if (ok)
-+            WriteJson(new()
-+            {
-+                ["type"] = "direct_episode",
-+                ["episode_id"] = bridge.EpisodeId,
-+                ["seed"] = start.Seed,
-+                ["snapshot"] = bridge.SnapshotId,
-+                ["control_token"] = bridge.ControlToken,
-+            });
++            WriteEpisode(bridge, 0, start.Seed, false, false);
 +        return ok;
 +    }
 +
 +    private static bool LoadSaveThroughSession(DirectHostSession session, string saveJson)
 +    {
 +        session.LoadMapSave(System.Text.Encoding.UTF8.GetBytes(saveJson));
++        CurrentEpisodeIsSaveStart = true;
++        CurrentEpisodeIsProblemSave = false;
++        ClearEpisodeCapture();
 +        return true;
 +    }
 +
@@ -1686,6 +1943,9 @@ index 0000000..f553ca3
 +            ["ascension"] = facts.Ascension,
 +            ["floor"] = facts.TotalFloor,
 +            ["bosses_cleared"] = facts.BossesCleared,
++            ["save_start"] = CurrentEpisodeIsSaveStart,
++            ["problem"] = CurrentEpisodeIsProblemSave,
++            ["save_load_failures"] = SavePool?.LoadFailures ?? 0,
 +            ["shadow_samples"] = bridge.Parity.Samples,
 +            ["shadow_compared"] = bridge.Parity.Compared,
 +            ["profile"] = profile?.Report().ToJsonObject(),
@@ -3636,7 +3896,7 @@ index 0000000..f405709
 +#endif
 diff --git a/src/Sts2Headless/NativeDirectTypedCapture.cs b/src/Sts2Headless/NativeDirectTypedCapture.cs
 new file mode 100644
-index 0000000..340e82a
+index 0000000..fc8eb79
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectTypedCapture.cs
 @@ -0,0 +1,1134 @@
@@ -5970,7 +6230,7 @@ index 4e289df..6ee6c61 100644
  
          string? line;
 diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
-index 22c69d3..6242f94 100644
+index 22c69d3..67431e0 100644
 --- a/src/Sts2Headless/RunSimulator.cs
 +++ b/src/Sts2Headless/RunSimulator.cs
 @@ -3,6 +3,7 @@ using System.Reflection;
@@ -6935,7 +7195,7 @@ index 22c69d3..6242f94 100644
          }
          if (executor.IsRunning)
              throw new TimeoutException("The previous run ActionExecutor did not stop during cleanup.");
-@@ -5421,9 +5629,581 @@ public class RunSimulator
+@@ -5421,9 +5629,643 @@ public class RunSimulator
          _combatHandlersAttached = false;
      }
  
@@ -7006,6 +7266,68 @@ index 22c69d3..6242f94 100644
 +    internal bool IsNativeDirectTerminal =>
 +        RunManager.Instance.IsGameOver
 +        || _runState?.Players?.FirstOrDefault()?.Creature?.IsDead == true;
++
++    /// <summary>The public native floor of the current run (0 with no run).</summary>
++    internal int NativeDirectTotalFloor => _runState?.TotalFloor ?? 0;
++
++    /// <summary>
++    /// Serialize one quiet map-boundary save entirely in memory.  This is the
++    /// exact boundary <see cref="SaveCheckpoint"/> already admits: either the
++    /// current room is a real <see cref="MapRoom"/>, or the native map
++    /// presentation is open over a completed, quiescent room.  No file is
++    /// written and any native/reflection failure is reported as <c>false</c>.
++    /// </summary>
++    internal bool TryCaptureMapSaveInProcess(out string saveJson)
++    {
++        saveJson = string.Empty;
++        try
++        {
++            if (_runState == null || RunManager.Instance.IsGameOver)
++                return false;
++            var currentRoom = _runState.CurrentRoom;
++            if (!_mapPresentationOpen && currentRoom is not MapRoom)
++                return false;
++            if (_mapPresentationOpen)
++            {
++                var player = _runState.Players[0];
++                bool roomCompleted = currentRoom switch
++                {
++                    CombatRoom => _rewardsProcessed && !CombatManager.Instance.IsInProgress,
++                    RestSiteRoom rest => ReferenceEquals(_restSiteProceedRoom, rest),
++                    MerchantRoom merchant => merchant.GetLocalInventory() is { } inventory
++                        && _merchantPresentation?.Matches(merchant, inventory, player) == true
++                        && !_merchantPresentation.IsOpen,
++                    EventRoom eventRoom => eventRoom.LocalMutableEvent?.IsFinished == true,
++                    TreasureRoom treasure => ReferenceEquals(_treasurePresentationRoom, treasure)
++                        && _treasureChestOpened && _treasureRelicResolved
++                        && RunManager.Instance.TreasureRoomRelicSynchronizer.CurrentRelics
++                            is not { Count: > 0 },
++                    MapRoom => true,
++                    _ => false
++                };
++                bool pending = RunManager.Instance.ActionExecutor.IsRunning
++                    || _pendingHostOperation is { IsCompleted: false }
++                    || _cardSelector.HasPending || _cardSelector.HasPendingReward
++                    || _relicChoices?.HasPending == true
++                    || _rewardsSelector.PendingSet != null
++                    || _pendingBundles != null
++                    || _pendingBundleTcs is { Task.IsCompleted: false };
++                if (!roomCompleted || pending)
++                    return false;
++            }
++            var serializableRun = RunManager.Instance.ToSave(new MapRoom());
++            var json = SaveManager.ToJson(serializableRun);
++            if (string.IsNullOrEmpty(json))
++                return false;
++            saveJson = json;
++            return true;
++        }
++        catch
++        {
++            saveJson = string.Empty;
++            return false;
++        }
++    }
 +
 +    internal NativeDirectCommitFacts CaptureNativeCommitFacts(bool committed,
 +        bool combat)
@@ -7533,10 +7855,10 @@ index 967a609..ff7262c 100644
  </Project>
 diff --git a/src/Sts2Headless/Sts2NativeBridge.cs b/src/Sts2Headless/Sts2NativeBridge.cs
 new file mode 100644
-index 0000000..9087900
+index 0000000..fd3cebb
 --- /dev/null
 +++ b/src/Sts2Headless/Sts2NativeBridge.cs
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,494 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Buffers.Binary;
@@ -7559,7 +7881,7 @@ index 0000000..9087900
 +/// an operand and never retries an unknown delivery.
 +/// </summary>
 +internal sealed class Sts2NativeBridge : INativeGameBridge, INativeIntentSource,
-+    INativeTerminalSource, INativeLoadSaveDiagnostics
++    INativeTerminalSource, INativeLoadSaveDiagnostics, INativeEpisodeMarkers
 +{
 +    private readonly RunSimulator _sim;
 +    private readonly DefVocab _vocab;
@@ -7599,6 +7921,8 @@ index 0000000..9087900
 +    internal ulong EpisodeId => _episode;
 +    public string LastLoadSaveError { get; private set; } = string.Empty;
 +    public bool IsTerminal => _sim.IsNativeDirectTerminal;
++    public bool EpisodeIsSaveStart => NativeDirectMode.CurrentEpisodeIsSaveStart;
++    public bool EpisodeIsProblemSave => NativeDirectMode.CurrentEpisodeIsProblemSave;
 +
 +    public P1v3Frame BuildFrame(P1v3FrameBuilder builder, DefVocab vocab)
 +    {
@@ -7610,6 +7934,8 @@ index 0000000..9087900
 +        NativeCardProjectionMemo.BeginFrame();
 +        long captureStarted = NativeDirectMode.Profile ? Stopwatch.GetTimestamp() : 0;
 +        var capture = _sim.CaptureNativeDirectDecision();
++        if (string.Equals(capture.Decision, "map_select", StringComparison.Ordinal))
++            NativeDirectMode.CaptureMapBoundary(_sim);
 +        _profile?.Add(DirectProfilePhase.Markov, _sim.LastMarkovTicks);
 +        _profile?.Add(DirectProfilePhase.Preview, _sim.LastPreviewTicks);
 +        long projectStarted = NativeDirectMode.Profile ? Stopwatch.GetTimestamp() : 0;

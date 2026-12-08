@@ -19,7 +19,15 @@ writes one version directory with ``tmp`` + ``fsync`` + ``os.replace`` and only
 then atomically replaces ``latest.json``, so a service either sees the previous
 complete version or the next complete version, never a partial file.  Retention
 keeps the newest ``keep_recent`` versions plus every milestone checkpoint and
-never removes the version ``latest.json`` points at.
+never removes the version ``latest.json`` or ``latest-full.json`` points at.
+
+``latest.json`` is the inference hot-reload pointer: an asynchronous weight-only
+publication writes it with ``"full": false``.  A complete checkpoint (model +
+EMA + AdamW) additionally atomically writes ``latest-full.json`` with
+``"full": true``; the async path never touches that file.  Automatic resume
+reads only ``latest-full.json`` (or a legacy ``latest.json`` explicitly marked
+full/milestone), so it can never mistake a weights-only handoff for resumable
+training state.
 """
 from __future__ import annotations
 
@@ -663,6 +671,10 @@ class Rl6WeightPublisher:
     def latest_path(self) -> Path:
         return self.root / "latest.json"
 
+    @property
+    def latest_full_path(self) -> Path:
+        return self.root / "latest-full.json"
+
     def version_directory(self, version: int) -> Path:
         if type(version) is not int or version < 0:
             raise Rl6CheckpointError("rl6_invalid_policy_version", repr(version))
@@ -682,10 +694,24 @@ class Rl6WeightPublisher:
         version = checkpoint.policy_version
         final = self.version_directory(version)
         if final.exists():
-            raise Rl6CheckpointError("rl6_version_already_published", str(version))
+            # A live trainer publishes non-milestone versions through the
+            # weight-only async path.  A later normal shutdown must still leave a
+            # complete resumable checkpoint for that same policy version, so a
+            # full publish may replace an explicitly weights-only directory.
+            # Anything else (a real full version, or a legacy record that does
+            # not declare its kind) stays immutable.
+            existing = self._read_version_record(final)
+            if existing is None or existing.get("full") is not False:
+                raise Rl6CheckpointError("rl6_version_already_published",
+                                         str(version))
+            final = self.versions / f"{final.name}-full"
+            if final.exists():
+                raise Rl6CheckpointError("rl6_version_already_published",
+                                         f"{version}-full")
         decided = (version % self.milestone_every == 0
                    if milestone is None and self.milestone_every > 0
                    else bool(milestone))
+        is_full = bool(checkpoint.optimizer_state) and bool(checkpoint.ema_state)
         self.versions.mkdir(parents=True, exist_ok=True)
         temporary = self.versions / f".tmp-{uuid.uuid4().hex}"
         temporary.mkdir()
@@ -708,6 +734,7 @@ class Rl6WeightPublisher:
                 "optimizer_step": checkpoint.optimizer_step,
                 "total_rows": checkpoint.total_rows,
                 "milestone": decided,
+                "full": is_full,
                 "sha256": digest,
                 "bytes": len(raw),
                 "created_unix": float(checkpoint.created_unix),
@@ -731,12 +758,24 @@ class Rl6WeightPublisher:
                 **record,
                 "schema": RL6_LATEST_SCHEMA,
             }
+            latest["full"] = is_full
             _atomic_write_json(self.latest_path, latest, fsync=self.fsync)
+            if is_full:
+                _atomic_write_json(self.latest_full_path,
+                                   {**latest, "full": True}, fsync=self.fsync)
             self.prune()
             return latest
         except BaseException:
             shutil.rmtree(temporary, ignore_errors=True)
             raise
+
+    def _read_version_record(self, directory: Path) -> dict[str, Any] | None:
+        """The version metadata, or ``None`` when it is missing/corrupt."""
+        try:
+            record = json.loads((directory / "version.json").read_bytes())
+        except (OSError, ValueError):
+            return None
+        return record if isinstance(record, dict) else None
 
     # -- asynchronous lightweight publication ---------------------------
     def _raise_async_error(self) -> None:
@@ -944,6 +983,7 @@ class Rl6WeightPublisher:
                 "optimizer_step": job.optimizer_step,
                 "total_rows": job.total_rows,
                 "milestone": False,
+                "full": False,
                 "sha256": digest,
                 "bytes": len(raw),
                 "created_unix": float(job.created_unix),
@@ -1064,6 +1104,57 @@ class Rl6WeightPublisher:
                 raise Rl6CheckpointError(problems[0], "; ".join(problems))
         return checkpoint
 
+    def latest_full(self, *, verify: bool = True) -> dict[str, Any] | None:
+        """The complete-checkpoint pointer, or ``None`` before the first one.
+
+        A file that is not explicitly ``"full": true`` is refused: resume must
+        never be handed a weights-only inference publication.
+        """
+        path = self.latest_full_path
+        if not path.exists():
+            return None
+        try:
+            record = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            raise Rl6CheckpointError("rl6_corrupt_latest_full_pointer") from None
+        if not isinstance(record, dict) or record.get("schema") != RL6_LATEST_SCHEMA:
+            raise Rl6CheckpointError("rl6_unsupported_latest_full_schema")
+        if record.get("full") is not True:
+            raise Rl6CheckpointError("rl6_latest_full_is_not_full")
+        relative = record.get("checkpoint")
+        if not isinstance(relative, str) or relative.startswith("/") or ".." in Path(
+                relative).parts:
+            raise Rl6CheckpointError("rl6_invalid_latest_full_pointer")
+        target = (self.root / relative).resolve()
+        if self.root.resolve() not in target.parents:
+            raise Rl6CheckpointError("rl6_latest_full_pointer_escapes_root")
+        if not target.is_file():
+            raise Rl6CheckpointError("rl6_latest_full_checkpoint_missing", relative)
+        if not verify:
+            return record
+        if target.stat().st_size != record.get("bytes"):
+            raise Rl6CheckpointError("rl6_latest_full_size_mismatch")
+        if _sha256_file(target) != record.get("sha256"):
+            raise Rl6CheckpointError("rl6_latest_full_digest_mismatch")
+        return record
+
+    def load_latest_full(self, *, expected: Rl6Contract | None = None
+                         ) -> Rl6Checkpoint | None:
+        """Read the verified complete checkpoint ``latest-full.json`` names."""
+        record = self.latest_full()
+        if record is None:
+            return None
+        checkpoint = load_checkpoint(self.root / cast(str, record["checkpoint"]))
+        contract = expected if expected is not None else self.expected_contract
+        if contract is not None:
+            problems = contract.problems_with(checkpoint.contract)
+            if problems:
+                raise Rl6CheckpointError(problems[0], "; ".join(problems))
+        if not checkpoint.optimizer_state.get("param_groups"):
+            raise Rl6CheckpointError("rl6_resume_requires_full_checkpoint",
+                                     "latest-full.json is weights-only")
+        return checkpoint
+
     def published_versions(self) -> list[int]:
         if not self.versions.is_dir():
             return []
@@ -1077,14 +1168,22 @@ class Rl6WeightPublisher:
     def prune(self) -> list[int]:
         """Delete versions outside the newest window, never milestones or latest.
 
-        Returns the policy versions removed.  The target of ``latest.json`` is
-        resolved first and always kept, even if a stale pointer names an old
-        version (an operator replaced versions out of order).
+        Returns the policy versions removed.  The targets of both
+        ``latest.json`` and ``latest-full.json`` are resolved first and always
+        kept, even if a stale pointer names an old version (an operator replaced
+        versions out of order).
         """
-        latest = self.latest(verify=False)
-        keep_path: Path | None = None
-        if latest is not None:
-            keep_path = (self.root / latest["checkpoint"]).resolve().parent
+        keep_paths: set[Path] = set()
+        for path, code in ((self.latest_path, "latest"),
+                           (self.latest_full_path, "latest-full")):
+            try:
+                record = json.loads(path.read_bytes())
+                relative = record["checkpoint"]
+                keep_paths.add((self.root / str(relative)).resolve().parent)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, KeyError, TypeError):
+                raise Rl6CheckpointError(f"rl6_corrupt_{code}_pointer") from None
         versions = self.published_versions()
         recent = set(sorted(versions, reverse=True)[:self.keep_recent])
         removed: list[int] = []
@@ -1094,7 +1193,7 @@ class Rl6WeightPublisher:
                 continue
             if (directory / "MILESTONE").is_file():
                 continue
-            if keep_path is not None and directory.resolve() == keep_path:
+            if directory.resolve() in keep_paths:
                 continue
             resolved = directory.resolve()
             if resolved.parent != self.versions.resolve():

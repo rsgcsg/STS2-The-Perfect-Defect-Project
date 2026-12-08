@@ -47,6 +47,7 @@ import math
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -870,6 +871,7 @@ class Rl6TrainingBatch:
             hp_mask=move(self.targets.hp_mask),
             noncombat=move(self.targets.noncombat),
             outcome_soft=move(self.targets.outcome_soft),
+            sample_weights=move(self.targets.sample_weights),
         )
         return replace(self, batch=self.batch.to(target), targets=targets)
 
@@ -903,6 +905,7 @@ class Rl6BatchPrefetcher:
 
     def __init__(self, dataset: Rl6ShardDataset, *, workers: int = 2,
                  maxsize: int = 4, pin_memory: bool = False,
+                 problem_replay_weight: float = 1.0,
                  name: str = "rl6-prefetch") -> None:
         if not isinstance(dataset, Rl6ShardDataset):
             raise TypeError("Rl6BatchPrefetcher requires an Rl6ShardDataset")
@@ -913,6 +916,10 @@ class Rl6BatchPrefetcher:
         self.dataset = dataset
         self.workers = workers
         self.pin_memory = bool(pin_memory)
+        self.problem_replay_weight = float(problem_replay_weight)
+        if not math.isfinite(self.problem_replay_weight) \
+                or self.problem_replay_weight <= 0:
+            raise Rl6RunnerError("rl6_invalid_problem_replay_weight")
         self.maxsize = maxsize
         self._work: queue.Queue[Rl6PrefetchJob | None] = queue.Queue(maxsize=maxsize)
         self._threads = [threading.Thread(target=self._worker, daemon=True,
@@ -956,8 +963,9 @@ class Rl6BatchPrefetcher:
             if job is None:
                 return
             try:
-                prepared = self.dataset.batch(list(job.indices),
-                                              pin_memory=self.pin_memory)
+                prepared = self.dataset.batch(
+                    list(job.indices), pin_memory=self.pin_memory,
+                    problem_replay_weight=self.problem_replay_weight)
             except BaseException as error:  # noqa: BLE001 - re-raised on the consumer
                 job._slot.put((False, error))
                 continue
@@ -1034,6 +1042,7 @@ def _pin_training_batch(prepared: Rl6TrainingBatch) -> Rl6TrainingBatch:
         hp_mask=pin(prepared.targets.hp_mask),
         noncombat=pin(prepared.targets.noncombat),
         outcome_soft=pin(prepared.targets.outcome_soft),
+        sample_weights=pin(prepared.targets.sample_weights),
     )
     fields = {name: pin(value) for name, value in prepared.batch.__dict__.items()}
     return replace(prepared, batch=replace(prepared.batch, **fields), targets=targets,
@@ -1515,7 +1524,8 @@ class Rl6ShardDataset:
         return value
 
     def batch(self, indices: Sequence[int], *, device: str | torch.device = "cpu",
-              pin_memory: bool = False) -> Rl6TrainingBatch:
+              pin_memory: bool = False,
+              problem_replay_weight: float = 1.0) -> Rl6TrainingBatch:
         """Decode/pack the selected rows into one microbatch (all CPU first).
 
         The fast path hands the page's raw ``memoryview`` frames straight to
@@ -1585,6 +1595,12 @@ class Rl6ShardDataset:
             hp_mask=torch.ones(len(chosen), dtype=torch.bool, device=batch_device),
             noncombat=~torch.from_numpy(self._arr_combat[idx].copy()).to(batch_device),
             outcome_soft=soft,
+            sample_weights=(
+                torch.tensor(
+                    [problem_replay_weight if row.problem else 1.0 for row in chosen],
+                    dtype=torch.float32, device=batch_device)
+                if not math.isclose(problem_replay_weight, 1.0)
+                and any(row.problem for row in chosen) else None),
         )
         page_ids = tuple(self.page_ids[row.page_index] for row in chosen)
         prepared = Rl6TrainingBatch(batch=batch, targets=targets, rows=len(chosen),
@@ -2266,6 +2282,16 @@ class Rl6LiveTrainer:
                        "decay_seconds", "decay_head")
 
     def restore(self, checkpoint: Rl6Checkpoint) -> None:
+        # Resume is a training operation: a weights-only inference handoff has
+        # no AdamW moments, so accepting it would silently restart the optimizer
+        # (and previously crashed later with a raw KeyError).  Refuse it here
+        # with one stable code the launcher can report.
+        if (not checkpoint.optimizer_state
+                or not checkpoint.optimizer_state.get("param_groups")):
+            raise Rl6RunnerError(
+                "rl6_resume_requires_full_checkpoint",
+                f"checkpoint {checkpoint.policy_version} carries no optimizer "
+                "param_groups")
         problems = self.contract.problems_with(checkpoint.contract)
         if problems:
             raise Rl6CheckpointError(problems[0], "; ".join(problems))
@@ -2372,6 +2398,43 @@ class Rl6LiveTrainer:
             self.milestone_publisher.publish(checkpoint, milestone=True)
         self.published_version = checkpoint.policy_version
         return record
+
+    def _ensure_final_full_checkpoint(self) -> dict[str, Any] | None:
+        """Leave the newest complete checkpoint (and pointer) at a normal exit.
+
+        Live publication is asynchronous and weights-only between milestones, so
+        the hottest version may never have been written as resumable state.  On a
+        normal generation end (STOP/wall/steps) rank 0 writes one final milestone
+        checkpoint into the hot root and the persistent root (when configured).
+        Re-running it when both roots already name this policy version is a
+        no-op, so an idle or immediately-restored generation does not duplicate.
+        """
+        if self.rank != 0 or self.optimizer_step <= 0:
+            return None
+        publishers = [publisher for publisher in
+                      (self.publisher, self.milestone_publisher)
+                      if publisher is not None]
+        if not publishers:
+            return None
+        checkpoint: Rl6Checkpoint | None = None
+        records: list[dict[str, Any]] = []
+        for publisher in publishers:
+            if hasattr(publisher, "flush_async"):
+                publisher.flush_async()
+            existing = publisher.latest_full(verify=False)
+            if (existing is not None
+                    and existing.get("policy_version") == self.policy_version):
+                continue
+            if checkpoint is None:
+                checkpoint = self.snapshot()
+            record = publisher.publish(checkpoint, milestone=True)
+            records.append(record)
+            if self.published_version < self.policy_version:
+                self.published_version = self.policy_version
+        if not records:
+            return {"published": False, "policy_version": self.policy_version}
+        return {"published": True, "policy_version": self.policy_version,
+                "publishers": len(records)}
 
     # -- optimizer instrumentation --------------------------------------
     def _step_pre_hook(self, optimizer: torch.optim.Optimizer,
@@ -2748,13 +2811,16 @@ class Rl6LiveTrainer:
             torch.distributed.barrier()
         return (time.perf_counter() - started) * 1000.0
 
-    def _prefetcher(self, dataset: Rl6ShardDataset) -> Rl6BatchPrefetcher | None:
+    def _prefetcher(self, dataset: Rl6ShardDataset, *,
+                    problem_replay_weight: float = 1.0
+                    ) -> Rl6BatchPrefetcher | None:
         if not self.config.prefetch_workers:
             return None
         workers = self.config.prefetch_workers
         return Rl6BatchPrefetcher(
             dataset, workers=workers, maxsize=max(4, workers * 2),
-            pin_memory=self.config.pin_memory or self.device.type == "cuda")
+            pin_memory=self.config.pin_memory or self.device.type == "cuda",
+            problem_replay_weight=problem_replay_weight)
 
     def _distributed_row_counts(self, local_rows: int,
                                 local_successful: int) -> tuple[int, int]:
@@ -2886,7 +2952,8 @@ class Rl6LiveTrainer:
                  source: Rl6LiveShardSource | None = None,
                  progress: Callable[[dict[str, Any]], None] | None = None,
                  step_metrics_dir: str | None = None, fresh_only: bool = False,
-                 min_new_rows: int = 0, no_wrap: bool = False
+                 min_new_rows: int = 0, no_wrap: bool = False,
+                 stop_event: threading.Event | None = None
                  ) -> dict[str, Any]:
         """PPO over a live shard directory, rescanning it on every iteration.
 
@@ -2960,7 +3027,9 @@ class Rl6LiveTrainer:
         try:
             while step < max_steps:
                 elapsed = time.monotonic() - began
-                timed_out = wall_seconds is not None and elapsed >= wall_seconds
+                timed_out = bool(stop_event is not None and stop_event.is_set())
+                timed_out = timed_out or (wall_seconds is not None
+                                          and elapsed >= wall_seconds)
                 new_indices: list[int] = []
                 if distributed:
                     payload: dict[str, Any] = {
@@ -3030,21 +3099,31 @@ class Rl6LiveTrainer:
                         else poll_seconds)))
                     continue
                 idle_polls = 0
-                if prefetcher is not None and prefetcher_dataset is not dataset:
-                    prefetcher.close()
-                    prefetcher = None
-                if prefetcher is None:
-                    prefetcher = self._prefetcher(dataset)
-                    prefetcher_dataset = dataset
                 # Rank-independent order + optional B2 natural-problem replay
                 # weighting (when any ingested row is marked as a problem slice).
-                has_problem_rows = (
-                    not fresh_only and not math.isclose(self.config.problem_replay_weight, 1.0)
+                # ``fresh_only`` is one on-policy pass: replaying a row would
+                # break that contract, so the same weight becomes a per-row loss
+                # weight instead (zero duplicate rows, zero extra device work).
+                problem_rows = (
+                    not math.isclose(self.config.problem_replay_weight, 1.0)
                     and any(dataset.rows[idx].problem or dataset.rows[idx].natural_problem
                             for idx in new_indices)
                 )
+                has_problem_rows = problem_rows and not fresh_only
+                loss_problem_weight = (self.config.problem_replay_weight
+                                       if problem_rows and fresh_only else 1.0)
                 batch_rows_slice = ([dataset.rows[idx] for idx in new_indices]
                                     if has_problem_rows else None)
+                if prefetcher is not None and (
+                        prefetcher_dataset is not dataset
+                        or not math.isclose(prefetcher.problem_replay_weight,
+                                            loss_problem_weight)):
+                    prefetcher.close()
+                    prefetcher = None
+                if prefetcher is None:
+                    prefetcher = self._prefetcher(
+                        dataset, problem_replay_weight=loss_problem_weight)
+                    prefetcher_dataset = dataset
                 ppo_epochs = max(1, int(self.config.ppo_epochs))
                 for epoch in range(ppo_epochs):
                     if step >= max_steps:
@@ -3108,9 +3187,10 @@ class Rl6LiveTrainer:
                                 is not None else []
                             pending_jobs = []
                         else:
-                            batches = [dataset.batch(group,
-                                                     pin_memory=self.config.pin_memory)
-                                       for group in groups_at(local_step)]
+                            batches = [dataset.batch(
+                                group, pin_memory=self.config.pin_memory,
+                                problem_replay_weight=loss_problem_weight)
+                                for group in groups_at(local_step)]
                         # Decode the next step while this one trains.
                         if prefetcher is not None and local_step + 1 < round_steps:
                             pending_jobs = prefetcher.submit_many(groups_at(local_step + 1))
@@ -3139,6 +3219,7 @@ class Rl6LiveTrainer:
                                 "update_ms": telemetry["update_ms"],
                                 "scheduled_model_flops": flops,
                                 "b2_resampled": has_problem_rows,
+                                "b2_loss_weighted": loss_problem_weight != 1.0,
                                 "dropped_tail_rows": dropped_tail_rows,
                                 "stale_pages_skipped": source.stale_pages_skipped,
                                 "stale_rows_skipped": source.stale_rows_skipped,
@@ -3168,6 +3249,7 @@ class Rl6LiveTrainer:
                 metrics.close()
         elapsed = time.monotonic() - began
         produced = self.total_rows - start_rows
+        final_full = self._ensure_final_full_checkpoint()
         global_rows, global_successful = self._distributed_row_counts(
             produced, produced)
         summary = {
@@ -3219,6 +3301,7 @@ class Rl6LiveTrainer:
                 "ddp_rank_zero_broadcast": distributed,
             },
             "replay_problem_weight": self.config.problem_replay_weight,
+            "final_full_checkpoint": final_full,
             "published_version": self.published_version,
             "last": history[-1] if history else None,
         }
@@ -3901,7 +3984,8 @@ def run_learner(config: Any, work: Path, io: Any, *, initialize_only: bool = Fal
                 target_rows=rl6.get("dataset_rows"),
                 steps=rl6.get("steps"), wall_seconds=wall_seconds,
                 poll_seconds=poll_seconds,
-                seed=int(getattr(config, "seed", 1)))
+                seed=int(getattr(config, "seed", 1)),
+                stop_event=_install_stop_signals())
             summary["vocabulary_digest"] = vocabulary.digest
     finally:
         if dataset is not None:
@@ -3914,6 +3998,19 @@ def run_learner(config: Any, work: Path, io: Any, *, initialize_only: bool = Fal
 
 # ---------------------------------------------------------------------------
 # CLI
+
+
+def _install_stop_signals() -> threading.Event:
+    """A SIGTERM/SIGINT flag the live loop turns into a clean final checkpoint."""
+    stop = threading.Event()
+
+    def request_stop(_signum: int, _frame: Any) -> None:
+        stop.set()
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError):
+            signal.signal(signum, request_stop)
+    return stop
 
 
 def _default_run_dir(prefix: str) -> Path:
@@ -3975,6 +4072,7 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         max_policy_lag=int(args.max_policy_lag),
         bf16_allreduce=not bool(args.no_bf16_allreduce),
         cleanup_consumed_shards=bool(args.cleanup_consumed_shards),
+        problem_replay_weight=float(args.problem_replay_weight),
         advantage=Rl6AdvantageConfig(
             norm=args.advantage_norm, gae_lambda=args.gae_lambda,
             combat_end_kappa=args.combat_end_kappa))
@@ -3987,7 +4085,8 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
             target_rows=args.rows, steps=args.steps or None,
             wall_seconds=args.wall_seconds or None, seed=args.seed,
             step_metrics_dir=args.step_metrics_dir, fresh_only=args.fresh_only,
-            min_new_rows=args.min_new_rows, no_wrap=args.no_wrap)
+            min_new_rows=args.min_new_rows, no_wrap=args.no_wrap,
+            stop_event=_install_stop_signals())
     assert dataset is not None
     return trainer.run(dataset=dataset, rows=args.rows, steps=args.steps or None,
                        wall_seconds=args.wall_seconds or None, seed=args.seed)
@@ -4126,7 +4225,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=str, default=None)
     parser.add_argument("--step-metrics-dir", type=str, default=None)
     parser.add_argument("--fresh-only", action="store_true",
-                        help="consume each new row once without B2 resampling or batch padding")
+                        help="consume each new row once: no B2 resampling or batch "
+                             "padding; problem rows use a per-row loss weight")
+    parser.add_argument("--problem-replay-weight", type=float, default=2.0,
+                        help="B2 weight for rows marked problem: sampling weight when "
+                             "replaying, else a normalized per-row loss weight")
     parser.add_argument("--min-new-rows", type=int, default=0,
                         help="minimum fresh rows per live PPO round (0 = any)")
     parser.add_argument("--no-wrap", action="store_true",

@@ -137,11 +137,11 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import cp_retention  # noqa: E402
-import launch  # noqa: E402
-import readout  # noqa: E402
-import rl6_launch  # noqa: E402
-import run_profile  # noqa: E402
+import cp_retention
+import launch
+import readout
+import rl6_launch
+import run_profile
 
 SCHEMA = "spireagent/friday-fastchain-chain-1"
 RESUMABLE = ("input_owner_fenced_restore_last_checkpoint",)
@@ -228,6 +228,24 @@ def outcome(run: Path) -> dict[str, Any]:
             "input_failure": (report or {}).get("input_failure")}
 
 
+def _rl6_checkpoint_from_pointer(
+        root: Path, name: str, *, require_full: bool
+) -> tuple[float, int, str] | None:
+    """One verified RL6 pointer candidate; ``None`` means absent or weights-only."""
+    try:
+        record = json.loads((root / name).read_text())
+        full = record.get("full") is True or record.get("milestone") is True
+        if require_full and not full:
+            return None
+        checkpoint = root / str(record["checkpoint"])
+        if not checkpoint.is_file() or checkpoint.stat().st_size <= 0:
+            return None
+        return (float(record.get("created_unix", 0.0)),
+                int(record.get("policy_version", 0)), str(checkpoint))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 class Chain:
     def __init__(self, args: argparse.Namespace, *, clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep,
@@ -241,7 +259,8 @@ class Chain:
         self.args, self.clock, self.sleep, self.launch_main = args, clock, sleep, launch_main
         self.squeue = squeue or live_jobs
         self.scancel = scancel or (lambda ids: subprocess.run(["scancel", *ids],
-                                                              capture_output=True, text=True))
+                                                              capture_output=True, text=True,
+                                                              check=False))
         self.site = run_profile.load_site(args.site)
         self.knobs = run_profile.values(run_profile.load_profile(args.profile, args.set))
         # RL6 is opt-in: every branch below is a no-op for an RL5 profile.
@@ -259,7 +278,7 @@ class Chain:
         self.spawn = spawn or (lambda cmd, log: subprocess.Popen(
             cmd, stdout=log.open("a"), stderr=subprocess.STDOUT, start_new_session=True))
         self.check = check or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True,
-                                                          timeout=600))
+                                                          timeout=600, check=False))
         self.end_watcher = end_watcher or end_watcher_group
         self.dir = Path(self.site["work_root"]) / f"chain-{args.chain}"
         self.state_path = self.dir / "state.json"
@@ -518,23 +537,24 @@ class Chain:
         return None if produced_only else self.state["start_checkpoint"]
 
     def newest_rl6_checkpoint(self, *, produced_only: bool = False) -> str | None:
-        """Newest published RL6 checkpoint file in this chain's run directories.
+        """Newest published *full* RL6 checkpoint in this chain's run directories.
 
-        RL6 publishes `published/versions/.../checkpoint.safetensors` through
-        its atomic weight publisher, not the RL5 peer exchange: resume reads the
-        newest `latest.json` the trainer actually wrote.
+        RL6 publishes a weights-only ``latest.json`` for inference hot reload
+        and a complete ``latest-full.json`` (model + EMA + AdamW) for resume.
+        Resume reads the full pointer first; a legacy ``latest.json`` is accepted
+        only when it explicitly says ``full: true`` or ``milestone: true``.  A
+        pure inference pointer must never reach ``--checkpoint``.
         """
         candidates: list[tuple[float, int, str]] = []
         for generation in self.state["generations"]:
             root = Path(generation["run"]) / "published"
-            try:
-                record = json.loads((root / "latest.json").read_text())
-                checkpoint = root / str(record["checkpoint"])
-                candidates.append((float(record.get("created_unix", 0.0)),
-                                   int(record.get("policy_version", 0)),
-                                   str(checkpoint)))
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
+            checkpoint = _rl6_checkpoint_from_pointer(
+                root, "latest-full.json", require_full=False)
+            if checkpoint is None:
+                checkpoint = _rl6_checkpoint_from_pointer(
+                    root, "latest.json", require_full=True)
+            if checkpoint is not None:
+                candidates.append(checkpoint)
         if candidates:
             return max(candidates)[2]
         return None if produced_only else self.state.get("start_checkpoint")
@@ -1170,7 +1190,7 @@ class Chain:
             projected = True
             try:
                 completed = subprocess.run(command, capture_output=True, text=True,
-                                           timeout=1800)
+                                           timeout=1800, check=False)
                 self.note("rl6_benchmark_ran", command=command,
                           code=completed.returncode,
                           stdout=completed.stdout[-4000:],
@@ -1297,7 +1317,7 @@ class Chain:
 def end_watcher_group(pid: int) -> str:
     """End a watcher's process group (its own session) if `pid` is still fast_eval.py."""
     out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
-                         text=True)
+                         text=True, check=False)
     if "fast_eval.py" not in out.stdout:
         return f"pid {pid} not running here (already ended, or another login node)"
     os.killpg(pid, signal.SIGTERM)
@@ -1309,7 +1329,7 @@ def live_jobs(ids: list[str]) -> set[str] | None:
     if not ids:
         return set()
     out = subprocess.run(["squeue", "-h", "-j", ",".join(ids), "-o", "%F %i"],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, check=False)
     if out.returncode != 0 and "Invalid job id" not in out.stderr:
         return None
     alive = set()

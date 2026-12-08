@@ -301,6 +301,13 @@ public sealed class DirectHostSession : IDisposable
                         _bridge.SnapshotId == commit.SuccessorSnapshotId
             ? DirectCommitAck.HasSuccessorFlag
             : 0u;
+        if (_bridge is INativeEpisodeMarkers markers)
+        {
+            if (markers.EpisodeIsSaveStart)
+                nextFlags |= DirectCommitAck.SaveStartFlag;
+            if (markers.EpisodeIsProblemSave)
+                nextFlags |= DirectCommitAck.ProblemSaveFlag;
+        }
         var status = commit.Delivered ? DirectReceiptStatus.Delivered : commit.CommitStatus;
         var reward = terminal && float.IsFinite(facts.Reward) ? facts.Reward : 0f;
         var hpTarget = float.IsFinite(facts.HpTarget) ? facts.HpTarget : 0f;
