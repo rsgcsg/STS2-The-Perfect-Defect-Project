@@ -67,7 +67,8 @@ UNIX_PATH_MAX = 107
 # imports both parsers and pins this table, so a flag rename cannot drift.
 INFERENCE_FLAGS = {"vocab_path": "--vocabulary", "shard_dir": "--shard-dir",
                    "publish_dir": "--publish-dir", "model": "--model",
-                   "max_batch_rows": "--max-batch-rows", "socket": "--socket",
+                   "max_batch_rows": "--max-batch-rows",
+                   "max_wait_ms": "--max-wait-ms", "socket": "--socket",
                    "device": "--device", "poll_interval_s": "--poll-interval-s",
                    "use_cuda_graph": "--no-cuda-graph",
                    "sidecar_format": "--sidecar-format",
@@ -99,7 +100,8 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "pin_memory": "--pin-memory",
                  "freeze_text_encoder": "--freeze-text-encoder",
                  "warmup_steps": "--warmup-steps",
-                 "tight_buckets": "--tight-buckets"}
+                 "tight_buckets": "--tight-buckets",
+                 "max_policy_lag": "--max-policy-lag"}
 
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _USER_AT_HOST = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
@@ -254,6 +256,7 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
                INFERENCE_FLAGS["vocab_path"], str(paths["vocab_path"]),
                INFERENCE_FLAGS["model"], service_model(arch),
                INFERENCE_FLAGS["max_batch_rows"], str(int(paths["max_batch_rows"])),
+               INFERENCE_FLAGS["max_wait_ms"], _number(paths["max_wait_ms"]),
                "--max-connections", str(int(paths["max_connections"])),
                INFERENCE_FLAGS["poll_interval_s"], _number(paths["poll_interval_s"]),
                "--seed", str(int(rl6.get("seed", 1))),
@@ -300,6 +303,9 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
         command += [LEARNER_FLAGS["warmup_steps"], str(warmup_steps)]
     if bool(rl6.get("tight_buckets", False)):
         command.append(LEARNER_FLAGS["tight_buckets"])
+    max_policy_lag = int(rl6.get("max_policy_lag", 0))
+    if max_policy_lag > 0:
+        command += [LEARNER_FLAGS["max_policy_lag"], str(max_policy_lag)]
     return command
 
 
@@ -448,10 +454,12 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
             tcp_host = tcp_bind
     shadow = bool(rl6.get("shadow_parity", False))
     numa_pinning = bool(rl6.get("numa_pinning", True))
-    workers_per_node = int(rl6.get("workers_per_node", 16))
+    cores_per_node = int(rl6.get("workers_per_node", 16))
+    workers_per_core = max(1, int(rl6.get("workers_per_core", 1)))
+    spawned_workers_per_node = cores_per_node * workers_per_core
     total_cores = int(env_cores if env_cores is not None
                       else rl6.get("env_cores", 304))
-    env_nodes = max(1, math.ceil(total_cores / workers_per_node))
+    env_nodes = max(1, math.ceil(total_cores / cores_per_node))
     numa_nodes = max(1, int(rl6.get("numa_nodes", 2)))
     placement = layouts.place(RL6_LAYOUT, RL6_CARDS, card_type,
                               service_cores=int(knobs.get("service_cores", 16)),
@@ -470,9 +478,10 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "publish_dir": _inside_run(rl6.get("publish_dir"), run, "published"),
         "checkpoint_dir": _inside_run(rl6.get("checkpoint_dir"), run, "checkpoints"),
         "vocab_path": vocab_path,
-        "max_connections": max(256, 2 * env_nodes * workers_per_node),
+        "max_connections": max(256, 2 * env_nodes * spawned_workers_per_node),
         "max_batch_rows": int(rl6.get("max_batch_rows")
                               or rl6.get("microbatch_rows", 256)),
+        "max_wait_ms": float(rl6.get("max_wait_ms", 2.0)),
         "poll_interval_s": float(rl6.get("poll_seconds", 2.0)),
         "dataset_rows": int(rl6.get("batch_rows", 16384)),
         "microbatch_rows": int(rl6.get("microbatch_rows", 256)),
@@ -531,9 +540,9 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         torchrun=torchrun, rl6=rl6, arch=arch, mode=mode, paths=paths,
         teacher_json=teacher_json, run=run)
     worker_commands = []
-    for worker in range(workers_per_node):
-        cpu = worker % max(1, workers_per_node)
-        numa = min(numa_nodes - 1, (cpu * numa_nodes) // max(1, workers_per_node))
+    for worker in range(spawned_workers_per_node):
+        cpu = worker % max(1, cores_per_node)
+        numa = min(numa_nodes - 1, (cpu * numa_nodes) // max(1, cores_per_node))
         worker_commands.append(_worker_command(
             dotnet=dotnet, dll=dll, cpu=cpu, numapin=numa_pinning, numa=numa))
     env: dict[str, str] = {
@@ -555,7 +564,8 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "STS2_DIRECT_SOCKET": env_endpoint,
         "STS2_DIRECT_VOCAB": str(vocab_path),
         "STS2_DIRECT_MAX_EPISODES": str(RL6_DIRECT_MAX_EPISODES),
-        "RL6_WORKERS_PER_NODE": str(workers_per_node),
+        "RL6_WORKERS_PER_NODE": str(spawned_workers_per_node),
+        "RL6_WORKERS_PER_CORE": str(workers_per_core),
         "RL6_WORKER_RESTART_MAX": str(RL6_WORKER_RESTART_MAX),
     }
     if transport == "tcp":
@@ -602,7 +612,9 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                             "--teacher-json records file"},
          "contract": dict(shared_contract)},
         {"role": RL6_ROLE_ENV, "nodes": env_nodes,
-         "workers_per_node": workers_per_node,
+         "cores_per_node": cores_per_node,
+         "workers_per_core": workers_per_core,
+         "workers_per_node": spawned_workers_per_node,
          "pinning": {"numa_pinning": numa_pinning, "numa_nodes": numa_nodes,
                      "cpus_per_worker": 1},
          "command": list(worker_commands[0]),
@@ -628,8 +640,11 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                 if transport == "tcp" else None),
         "teacher": ({"dir": str(rl6.get("teacher_dir") or ""),
                      "json": str(teacher_json)} if teacher_json is not None else None),
-        "env_nodes": env_nodes, "env_workers_per_node": workers_per_node,
-        "env_cores": env_nodes * workers_per_node,
+        "env_nodes": env_nodes, "env_cores_per_node": cores_per_node,
+        "env_workers_per_core": workers_per_core,
+        "env_workers_per_node": spawned_workers_per_node,
+        "env_workers": env_nodes * spawned_workers_per_node,
+        "env_cores": env_nodes * cores_per_node,
         "wall_seconds": wall,
         # The readout/run-record helpers read the same layout facts as an RL5
         # plan; RL6 has no RL5 target table, so it carries the card count only.
@@ -644,7 +659,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                       "layout": RL6_LAYOUT, "env_cores": env_cores,
                       "fallback": False},
         "smoke": bool(smoke), "long_run": bool(long_run),
-        "env_nodes_max": env_nodes, "env_cores_max": env_nodes * workers_per_node,
+        "env_nodes_max": env_nodes, "env_cores_max": env_nodes * cores_per_node,
         "gpu_partition": gpu["partition"], "gpu_gres": gpu["gres"],
         "gpu_constraint": gpu.get("constraint", ""),
         "gpu_nodelist": gpu.get("nodelist"),
@@ -661,7 +676,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "prep_lead_seconds": 0,
         "seed_start": (chain or {}).get("seed_start", 0),
         # One stream per direct-host worker; supervise advances the start at a resume.
-        "seed_stride": env_nodes * workers_per_node,
+        "seed_stride": env_nodes * spawned_workers_per_node,
         "chain": chain,
         "resume_checkpoint": (str(paths["checkpoint"])
                               if paths.get("checkpoint") else None),
@@ -736,11 +751,12 @@ def commands(plan: dict[str, Any]) -> dict[str, list[str]]:
            f"--time={_time(plan['gpu_minutes'])}", "--no-requeue",
            f"--output={run}/slurm-gpu-%j.out", export, f"{harness}/gpu.sh"]
     constraint = "|".join(plan["env_machine_types"]) or ""
+    env_cpus = plan.get("env_cores_per_node", plan["env_workers_per_node"])
     env = ["sbatch", "--parsable", f"--job-name=fc-env-{plan['runtag']}",
            f"--partition={plan['env_partition']}",
            f"--array=0-{plan['env_nodes'] - 1}",
            *([f"--constraint={constraint}"] if constraint else []),
-           "--nodes=1", f"--cpus-per-task={plan['env_workers_per_node']}",
+           "--nodes=1", f"--cpus-per-task={env_cpus}",
            f"--mem={plan['env_node_mem_g']}G",
            f"--time={_time(plan['env_minutes'])}", "--no-requeue",
            "--signal=B:USR1@120", f"--output={run}/slurm-env-%A_%a.out",
@@ -809,7 +825,9 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_WORKER_RESTART_MAX": RL6_WORKER_RESTART_MAX,
         "FC_RL6_WORKER_RESTART_BACKOFF_S": RL6_WORKER_RESTART_BACKOFF_S,
         "FC_RL6_ENV_WORKERS_PER_NODE": plan["env_workers_per_node"],
-        "FC_RL6_MAX_CONNECTIONS": max(256, 2 * plan["env_cores"]),
+        "FC_RL6_ENV_CORES_PER_NODE": plan.get("env_cores_per_node", plan["env_workers_per_node"]),
+        "FC_RL6_ENV_WORKERS_PER_CORE": plan.get("env_workers_per_core", 1),
+        "FC_RL6_MAX_CONNECTIONS": max(256, 2 * plan.get("env_workers", plan["env_cores"])),
         "FC_RL6_ENV_NODES": plan["env_nodes"],
         # The measured NIC interface: an operator-configured site value wins,
         # otherwise the sampler auto-detects the default-route interface.
@@ -830,6 +848,7 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_SHADOW_PARITY": int(plan["contract"]["shadow_parity"]),
         "FC_RL6_MAX_BATCH_ROWS": int(rl6.get("max_batch_rows")
                                      or rl6.get("microbatch_rows", 256)),
+        "FC_RL6_MAX_WAIT_MS": float(rl6.get("max_wait_ms", 2.0)),
         "FC_RL6_POLL_INTERVAL_S": float(rl6.get("poll_seconds", 2.0)),
         "FC_RL6_READY_TIMEOUT_S": float(rl6.get("ready_timeout_s", 300.0)),
         "FC_RL6_WALL": plan["wall_seconds"],
@@ -1895,7 +1914,10 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
     interface, nic_samples = load_nic_samples(run / "rl6-nic-samples.jsonl")
     nic = (summarize_nic_window(nic_samples, window["start_unix"], window["end_unix"],
                                 interface=interface) if window else None)
-    measured_env_cores = env_resources.get("workers") or None
+    workers_per_core = max(1, int(rl6.get("workers_per_core", 1)))
+    measured_workers = env_resources.get("workers") or None
+    measured_env_cores = (max(1, int(measured_workers) // workers_per_core)
+                          if measured_workers else None)
     if measured_env_cores is None and isinstance(rl6.get("env_cores"), (int, float)):
         measured_env_cores = int(rl6["env_cores"])
     sources = {

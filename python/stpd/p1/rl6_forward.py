@@ -67,15 +67,17 @@ def isolate_compile_cache(rank: int | None = None) -> tuple[Path, Path]:
 def enable_torch_compile(model: nn.Module, *, enabled: bool = False,
                          device: torch.device | str | None = None,
                          mode: str = "default",
+                         dynamic: bool | None = False,
                          rank: int | None = None) -> bool:
     """Compile ``model`` in place on CUDA; a harmless no-op everywhere else.
 
     The A100 step is dominated by hundreds of tiny kernels (RMSNorm, RoPE,
     SwiGLU, ``_NumericTables``, ``_flag_vectors``).  ``torch.compile`` fuses
     them without changing parameter shapes, ``state_dict`` keys or the strict
-    FP32 score head.  Compilation is attempted only on CUDA and failure falls
-    back to eager (returns ``False``) so a CPU test or a torch build without
-    Dynamo keeps the exact previous path.
+    FP32 score head.  ``dynamic=False`` keeps static bucket graphs and avoids
+    Inductor symbolic-shape ``CantSplit`` crashes; ``cache_size_limit`` is
+    raised to cover all static bucket shapes.  Compilation is attempted only on
+    CUDA and failure falls back to eager (returns ``False``).
     """
     if not enabled:
         return False
@@ -87,8 +89,16 @@ def enable_torch_compile(model: nn.Module, *, enabled: bool = False,
     if not hasattr(torch, "compile") or not hasattr(model, "compile"):
         return False
     isolate_compile_cache(rank=rank)
+    dynamo = getattr(torch, "_dynamo", None)
+    dynamo_cfg = getattr(dynamo, "config", None)
+    if dynamo_cfg is not None and hasattr(dynamo_cfg, "cache_size_limit"):
+        with contextlib.suppress(Exception):
+            dynamo_cfg.cache_size_limit = max(int(dynamo_cfg.cache_size_limit), 64)
     try:
-        model.compile(mode=mode)
+        try:
+            model.compile(mode=mode, dynamic=dynamic)
+        except TypeError:
+            model.compile(mode=mode)
     except (RuntimeError, TypeError, ValueError):
         return False
     return True

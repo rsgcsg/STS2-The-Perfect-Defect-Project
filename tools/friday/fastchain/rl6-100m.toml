@@ -73,6 +73,9 @@ tight_buckets = true
 warmup_steps = 16
 prefetch_workers = 4
 direct_timeout_ms = 60000
+max_wait_ms = 5.0
+poll_seconds = 0.25
+max_policy_lag = 2
 
 # --- E2 on-policy PPO (Class-E2) -------------------------------------------
 entropy_normalization = "ln_k"

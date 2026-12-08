@@ -766,6 +766,7 @@ def rl6_inference() -> int:
             "--vocabulary", os.environ["FC_RL6_VOCAB_PATH"],
             "--model", os.environ["FC_RL6_SERVICE_MODEL"],
             "--max-batch-rows", str(rl6_int("FC_RL6_MAX_BATCH_ROWS", 256)),
+            "--max-wait-ms", str(rl6_number("FC_RL6_MAX_WAIT_MS", 2.0)),
             "--max-connections", str(rl6_int("FC_RL6_MAX_CONNECTIONS", 256)),
             "--poll-interval-s", str(rl6_number("FC_RL6_POLL_INTERVAL_S", 2.0)),
             "--seed", str(rl6_int("FC_RL6_SEED", 1)),
@@ -1016,8 +1017,7 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
     command = [str(dotnet), str(dll)]
     if rl6_int("FC_RL6_NUMA_PINNING", 0) and shutil.which("numactl"):
         numa_nodes = max(1, rl6_int("FC_RL6_NUMA_NODES", 2))
-        numa = min(numa_nodes - 1,
-                   (cpu * numa_nodes) // max(1, rl6_int("FC_RL6_ENV_WORKERS_PER_NODE", 1)))
+        numa = min(numa_nodes - 1, (cpu * numa_nodes) // max(1, len(cpus)))
         command = ["numactl", f"--cpunodebind={numa}", f"--physcpubind={cpu}", *command]
     print(json.dumps({"rl6_worker": worker, "node": node_index, "cpu": cpu,
                       "socket": socket, "seed": seed, "ascension": ascension,

@@ -341,6 +341,8 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
                        hbm_evidence: dict[str, Any] | None = None,
                        use_compile: bool = False,
                        tight_buckets: bool = False,
+                       scene_len_override: int = 0,
+                       action_len_override: int = 0,
                        hbm_bytes_per_second: float = A100_HBM_BYTES_PER_S,
                        hbm_deliverable_bytes_per_second: float = (
                            A100_HBM_DELIVERABLE_BYTES_PER_S),
@@ -357,7 +359,14 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     if device.type == "cuda" and not torch.cuda.is_available():
         raise Rl6RunnerError("rl6_benchmark_cuda_unavailable")
     config = model_config_for_arch(model_arch)
-    bucket_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
+    if scene_len_override > 0 or action_len_override > 0:
+        base_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
+        bucket_spec = BucketSpec(
+            scene=(scene_len_override,) if scene_len_override > 0 else base_spec.scene,
+            action=(action_len_override,) if action_len_override > 0 else base_spec.action,
+        )
+    else:
+        bucket_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
     rows = max(1, rows)
     microbatch = max(1, min(microbatch, rows))
     page, vocabulary = build_fixture_page(rows, page_id="rl6-bench-inference")
@@ -553,6 +562,8 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
                       prefetch_workers: int = 0,
                       pin_memory: bool = False,
                       tight_buckets: bool = False,
+                      scene_len_override: int = 0,
+                      action_len_override: int = 0,
                       hbm_bytes_per_second: float = A100_HBM_BYTES_PER_S,
                       hbm_deliverable_bytes_per_second: float = (
                           A100_HBM_DELIVERABLE_BYTES_PER_S),
@@ -580,7 +591,14 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
                              repr(grad_accum_steps))
     fixture_root = Path(tempfile.mkdtemp(prefix="rl6-bench-train-"))
     fixture = write_fixture_run(fixture_root, rows=max(rows, 64), page_size=64)
-    bucket_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
+    if scene_len_override > 0 or action_len_override > 0:
+        base_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
+        bucket_spec = BucketSpec(
+            scene=(scene_len_override,) if scene_len_override > 0 else base_spec.scene,
+            action=(action_len_override,) if action_len_override > 0 else base_spec.action,
+        )
+    else:
+        bucket_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
     dataset = fixture.dataset(bucket_spec=bucket_spec)
     config = Rl6LiveConfig(
         model_arch=model_arch,
@@ -1512,6 +1530,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="pin Gate 2 microbatches for async H2D")
     parser.add_argument("--tight-buckets", action="store_true",
                         help="use tight (48..256)x(16..64) length buckets")
+    parser.add_argument("--scene-len", type=int, default=0,
+                        help="optional fixed scene bucket length (e.g. 96 for real STS2)")
+    parser.add_argument("--action-len", type=int, default=0,
+                        help="optional fixed action bucket length (e.g. 16 for real STS2)")
     parser.add_argument("--queue-depth", type=int, default=4)
     parser.add_argument("--train-steps", type=int, default=2)
     parser.add_argument("--output-dir", type=str, default=None)
@@ -1643,6 +1665,8 @@ def main(argv: list[str] | None = None) -> int:
                 hbm_evidence=(ncu or {}).get("inference"),
                 use_compile=args.use_compile,
                 tight_buckets=tight_buckets,
+                scene_len_override=int(args.scene_len),
+                action_len_override=int(args.action_len),
                 hbm_bytes_per_second=hbm_peak,
                 hbm_deliverable_bytes_per_second=hbm_deliverable)
         if args.mode in ("train", "ddp", "all"):
@@ -1659,6 +1683,8 @@ def main(argv: list[str] | None = None) -> int:
                 prefetch_workers=args.prefetch_workers,
                 pin_memory=args.pin_memory,
                 tight_buckets=tight_buckets,
+                scene_len_override=int(args.scene_len),
+                action_len_override=int(args.action_len),
                 hbm_bytes_per_second=hbm_peak,
                 hbm_deliverable_bytes_per_second=hbm_deliverable)
             if rank == 0:

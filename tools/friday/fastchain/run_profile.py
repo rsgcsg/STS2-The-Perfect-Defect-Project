@@ -950,6 +950,9 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "shard_dir": _str,
     "checkpoint_dir": _str,
     "workers_per_node": _int(1, 1024),
+    "workers_per_core": _int(1, 16),
+    "max_wait_ms": _num(0.01, 1000.0),
+    "max_policy_lag": _int(0, 10000),
     "shadow_parity": _bool,
     "transport": _choice("unix", "tcp"),
     "tcp_bind": _str,
@@ -1024,6 +1027,9 @@ def _load_rl6_section(path: Path, overrides: list[str],
     # Launch defaults are part of the validated section, so every role and every
     # `--set rl6.*` sees the same value.  They are portable (no site value).
     current.setdefault("workers_per_node", 16)
+    current.setdefault("workers_per_core", 1)
+    current.setdefault("max_wait_ms", 2.0)
+    current.setdefault("max_policy_lag", 0)
     current.setdefault("shadow_parity", False)
     current.setdefault("transport", "unix")
     current.setdefault("numa_pinning", True)

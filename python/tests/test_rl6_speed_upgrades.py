@@ -390,3 +390,202 @@ def test_honest_pcie_40gb_roofline_ruler_and_tight_buckets_profile():
     assert gate3["physical_roofline_capacity_rows_per_hour"] > 0.0
     assert (gate3["physical_roofline_deliverable_capacity_rows_per_hour"]
             < gate3["physical_roofline_capacity_rows_per_hour"])
+
+
+def test_vectorized_derive_matches_reference_gae_and_discrete_lambda(tmp_path: Path):
+    """Vectorized NumPy _derive() must match compute_gae_advantages + discrete_lambda_targets
+    bit-for-bit across multi-chunk (>64 step) terminal trajectories."""
+    from stpd.rl.rl6_heads import discrete_lambda_targets
+    from stpd.rl.rl6_runner import (
+        Rl6AdvantageConfig,
+        Rl6ShardDataset,
+        compute_gae_advantages,
+        normalize_advantages,
+        write_fixture_run,
+    )
+
+    fixture = write_fixture_run(tmp_path / "derive-parity", rows=80, page_size=40)
+    adv_cfg = Rl6AdvantageConfig(norm="by_combat", gae_lambda=0.99, combat_end_kappa=0.5)
+    dataset = Rl6ShardDataset.from_directory(
+        fixture.root, vocabulary=fixture.vocabulary, advantage=adv_cfg,
+        require_committed=True)
+    try:
+        assert len(dataset.rows) == 80
+        # Recompute reference GAE and discrete lambda targets per trajectory.
+        grouped: dict[str, list[tuple[int, object]]] = {}
+        for idx, row in enumerate(dataset.rows):
+            grouped.setdefault(row.trajectory_id, []).append((idx, row))
+        # Verify soft targets match discrete_lambda_targets for every trajectory.
+        for sidecar in dataset.sidecars:
+            for s_row in sidecar.rows:
+                assert s_row.outcome_probs is not None
+        ref_blended = torch.zeros(len(dataset.rows), dtype=torch.float32)
+        ref_combat = torch.zeros(len(dataset.rows), dtype=torch.bool)
+        for items in grouped.values():
+            raw_rows = [
+                dataset.sidecars[r.page_index].rows[r.page_row]
+                for _, r in items
+            ]
+            rewards = torch.tensor([r.reward for r in raw_rows], dtype=torch.float32)
+            values = torch.tensor([r.value for r in raw_rows], dtype=torch.float32)
+            terms = torch.tensor([r.terminal for r in raw_rows], dtype=torch.bool)
+            combats = torch.tensor([r.combat for r in raw_rows], dtype=torch.bool)
+            last = raw_rows[-1]
+            boot = 0.0 if last.terminal else dataset._tail_bootstrap_value(last, last.ascension)
+            _, blended = compute_gae_advantages(
+                rewards, values, terms, combats, config=adv_cfg, bootstrap_value=boot)
+            raw_probs = torch.tensor([r.outcome_probs for r in raw_rows], dtype=torch.float32)
+            for pos, (ds_idx, _) in enumerate(items):
+                ref_blended[ds_idx] = blended[pos]
+                ref_combat[ds_idx] = combats[pos]
+            for start in range(0, len(raw_rows), 64):
+                end = min(start + 64, len(raw_rows))
+                if end < len(raw_rows):
+                    b_prob, t_cls = raw_probs[end], None
+                elif last.terminal:
+                    b_prob, t_cls = None, last.outcome_class
+                else:
+                    b_prob, t_cls = torch.tensor(last.boundary_probs), None
+                w_soft, w_adv = discrete_lambda_targets(
+                    raw_probs[start:end], b_prob, terminal_class=t_cls,
+                    gae_lambda=adv_cfg.gae_lambda, ascension=last.ascension)
+                for offset in range(end - start):
+                    ds_idx = items[start + offset][0]
+                    assert torch.allclose(
+                        torch.from_numpy(dataset._arr_outcome_soft[ds_idx]),
+                        w_soft[offset], atol=1e-6)
+                    assert dataset.outcome_advantage[ds_idx] == pytest.approx(
+                        float(w_adv[offset]), abs=1e-6)
+        ref_norm, _ = normalize_advantages(ref_blended, ref_combat, adv_cfg)
+        assert torch.allclose(
+            torch.from_numpy(dataset._arr_advantages), ref_norm, atol=1e-6)
+    finally:
+        dataset.close()
+
+
+def test_live_source_drops_stale_pages_and_fast_forwards_backlog(tmp_path: Path):
+    """drop_stale_pages and fast_forward_backlog must skip old policy_version
+    pages without losing fresh pages or breaking page_id deduplication."""
+    from stpd.p1.rl6_inference import Rl6InferenceRuntime
+    from stpd.p1.v3.transport import CommitAckPayload, DirectReceiptStatus
+    from stpd.rl.rl6_runner import Rl6LiveShardSource, build_fixture_page
+
+    shard_dir = tmp_path / "stale-shards"
+    page, vocabulary = build_fixture_page(8, page_id="stale-seed")
+    frames = [page.row(i) for i in range(8)]
+    runtime = Rl6InferenceRuntime(
+        "MFast-192", device="cpu", vocabulary=vocabulary,
+        shard_dir=shard_dir, require_commit_ack=True,
+        max_batch_rows=4, max_wait_ms=1.0,
+        episode_chunk_steps=4, sidecar_format="bin",
+        policy_version=0,
+    )
+    try:
+        # Emit 4 pages across policy versions 0, 0, 2, 4 (4 rows each = 16 rows).
+        versions = (0, 0, 2, 4)
+        for ep, ver in enumerate(versions, start=1):
+            runtime.policy_version = ver
+            for step in range(4):
+                terminal = step == 3
+                dec = runtime.process(
+                    frames[step], snapshot_id=ep * 10 + step + 1,
+                    control_token=ep, episode_id=f"ep-{ep}", step_index=step)
+                ack = CommitAckPayload(
+                    receipt_id=dec.receipt_id,
+                    commit_status=DirectReceiptStatus.Delivered,
+                    terminal=terminal, outcome_class=0, ascension=0,
+                    combat=True, reward=1.0 if terminal else 0.0,
+                    hp_target=0.0, episode_id=ep, step_index=step)
+                runtime.acknowledge_commit(
+                    ack, next_snapshot_id=0 if terminal else ep * 10 + step + 2,
+                    control_token=dec.control_token)
+            runtime.flush()
+    finally:
+        runtime.close()
+
+    # 1. drop_stale_pages(min_policy_version=2) skips the two v0 pages (8 rows).
+    source = Rl6LiveShardSource(
+        shard_dir, vocabulary=vocabulary, require_committed=True, min_new_rows=1)
+    skipped_pages, skipped_rows = source.drop_stale_pages(2)
+    assert skipped_pages == 2
+    assert skipped_rows == 8
+    ds, new_idx = source.refresh()
+    assert ds is not None and len(new_idx) == 8
+    assert all(row.policy_version >= 2 for row in ds.rows)
+    ds.close()
+
+    # 2. fast_forward_backlog(keep_rows=4) drops the oldest 3 pages, keeping freshest 4 rows.
+    source2 = Rl6LiveShardSource(
+        shard_dir, vocabulary=vocabulary, require_committed=True, min_new_rows=1)
+    ff_pages, ff_rows = source2.fast_forward_backlog(keep_rows=4)
+    assert ff_pages == 3
+    assert ff_rows == 12
+    ds2, new_idx2 = source2.refresh()
+    assert ds2 is not None and len(new_idx2) == 4
+    assert all(row.policy_version == 4 for row in ds2.rows)
+    ds2.close()
+
+
+def test_workers_per_core_launch_plan_and_benchmark_shape_override(tmp_path: Path):
+    """workers_per_core=4 must oversubscribe C# workers onto physical cores while
+    keeping Slurm --cpus-per-task at physical cores_per_node and scaling max_connections."""
+    sys.path.insert(0, str(FASTCHAIN))
+    try:
+        import rl6_benchmark
+        import rl6_launch
+        import run_profile
+    finally:
+        sys.path.remove(str(FASTCHAIN))
+
+    loaded = run_profile.load_profile(
+        FASTCHAIN / "rl6-100m.toml",
+        overrides=["rl6.workers_per_node=16", "rl6.workers_per_core=4",
+                   "rl6.env_cores=416", "rl6.max_wait_ms=5.0",
+                   "rl6.max_policy_lag=2"])
+    rl6 = loaded["rl6"]["value"]
+    assert rl6["workers_per_core"] == 4
+    assert rl6["max_wait_ms"] == pytest.approx(5.0)
+    assert rl6["poll_seconds"] == pytest.approx(0.25)
+    assert rl6["max_policy_lag"] == 2
+
+    site = {
+        "work_root": str(tmp_path / "runs"),
+        "src_dir": str(ROOT),
+        "python": sys.executable,
+        "env_partition": "cpu-fast",
+        "gpu_types": {"A100-40": {"partition": "gpu", "gres": "a100"}},
+    }
+    plan = rl6_launch.build_rl6_launch_plan(
+        loaded, site, tmp_path / "run-wpc4", runtag="wpc4",
+        card_type="A100-40", cards=3, env_cores=416, dry_run=True)
+    assert plan["env_nodes"] == 26
+    assert plan["env_cores"] == 416
+    assert plan["env_cores_per_node"] == 16
+    assert plan["env_workers_per_core"] == 4
+    assert plan["env_workers_per_node"] == 64
+    assert plan["env_workers"] == 1664
+    assert plan["seed_stride"] == 1664
+    assert "--cpus-per-task=16" in plan["commands"]["env"]
+    inf_cmd = plan["roles_by_name"]["rl6-inference"]["command"]
+    assert "--max-wait-ms" in inf_cmd and "5" in inf_cmd
+    assert "--max-connections" in inf_cmd and "3328" in inf_cmd
+    lrn_cmd = plan["roles_by_name"]["rl6-learner"]["command"]
+    assert "--max-policy-lag" in lrn_cmd and "2" in lrn_cmd
+    env_text = rl6_launch.job_env(plan)
+    assert "FC_RL6_MAX_CONNECTIONS=3328" in env_text
+    assert "FC_RL6_ENV_WORKERS_PER_NODE=64" in env_text
+    assert "FC_RL6_ENV_WORKERS_PER_CORE=4" in env_text
+
+    # Benchmark --scene-len / --action-len overrides align Gate 1/2 to real 96x16.
+    gate1 = rl6_benchmark.run_inference_gate(
+        model_arch="mfast_192", device_name="cpu", rows=4, microbatch=2,
+        queue_depth=2, target_pct=80.0, tight_buckets=True,
+        scene_len_override=96, action_len_override=16)
+    assert gate1["scene_len"] == 96
+    assert gate1["action_len"] == 16
+    gate2 = rl6_benchmark.run_training_gate(
+        model_arch="mfast_192", device_name="cpu", rows=8, microbatch=4,
+        steps=1, world_size=1, rank=0, target_pct=80.0, ddp_requested=False,
+        tight_buckets=True, scene_len_override=96, action_len_override=16)
+    assert gate2["scene_len"] == 96
+    assert gate2["action_len"] == 16

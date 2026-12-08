@@ -1593,7 +1593,10 @@ class Rl6InferenceRuntime:
             forward_started = time.perf_counter()
             try:
                 with torch.no_grad(), precision_scope(self.device, self.use_bf16):
-                    output = runner.run(device_batch, validate=False)
+                    # ``_model_lock`` serializes graph replay and ``_score_and_fetch``
+                    # consumes every output tensor immediately before returning, so
+                    # skipping the four-tensor clone avoids per-batch GPU copies.
+                    output = runner.run(device_batch, validate=False, clone=False)
                     packed_host = self._score_and_fetch(
                         device_batch, output, version, receipt_ids)
             except Rl6InferenceError as error:

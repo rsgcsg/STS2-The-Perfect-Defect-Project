@@ -307,7 +307,12 @@ _VOCAB_CACHE_LOCK = threading.Lock()
 _VOCAB_CACHE: dict[tuple[int, int, int], tuple[ctypes.Array[Any], ctypes.Array[Any]]] = {}
 _DECODE_POOL_LOCK = threading.Lock()
 _DECODE_POOL: ThreadPoolExecutor | None = None
-_DECODE_WORKERS = max(1, min(4, int(os.environ.get("RL6_FAST_DECODE_THREADS", "4") or "4")))
+_DEFAULT_DECODE_WORKERS = min(12, max(4, (os.cpu_count() or 4) // 2))
+_DECODE_WORKERS = max(
+    1,
+    min(16, int(os.environ.get("RL6_FAST_DECODE_THREADS", str(_DEFAULT_DECODE_WORKERS))
+                or str(_DEFAULT_DECODE_WORKERS))),
+)
 
 
 def _get_decode_pool() -> ThreadPoolExecutor:
@@ -477,9 +482,9 @@ def decode_frames_to_numpy(
         max_tt = int(max_text_tokens)
         cap_i = int(capacity)
 
-        use_parallel = (capacity == 0 and batch >= 64 and _DECODE_WORKERS > 1)
+        use_parallel = (capacity == 0 and batch >= 32 and _DECODE_WORKERS > 1)
         if use_parallel:
-            chunks = min(_DECODE_WORKERS, batch // 32)
+            chunks = min(_DECODE_WORKERS, max(1, batch // 16))
             bounds: list[tuple[int, int]] = []
             for ci in range(chunks):
                 lo = ci * batch // chunks
