@@ -7881,10 +7881,10 @@ index 967a609..ff7262c 100644
  </Project>
 diff --git a/src/Sts2Headless/Sts2NativeBridge.cs b/src/Sts2Headless/Sts2NativeBridge.cs
 new file mode 100644
-index 0000000..fd3cebb
+index 0000000..56afcc1
 --- /dev/null
 +++ b/src/Sts2Headless/Sts2NativeBridge.cs
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,550 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Buffers.Binary;
@@ -8010,6 +8010,7 @@ index 0000000..fd3cebb
 +            var legacyActionCount = 0;
 +            var legacyCatalogDigest = string.Empty;
 +            var legacyObservationDigest = string.Empty;
++            var directObservationDigest = P1v3ShadowDigest.Observation(projection.Frame);
 +            try
 +            {
 +                var legacyProjection = NativeDirectProjector.Project(legacyBuilder, _vocab,
@@ -8018,6 +8019,10 @@ index 0000000..fd3cebb
 +                legacyCatalogDigest = legacyProjection.CatalogDigest;
 +                legacyObservationDigest = P1v3ShadowDigest.Observation(
 +                    legacyProjection.Frame);
++                if (!string.Equals(legacyObservationDigest,
++                        directObservationDigest, StringComparison.Ordinal))
++                    Console.Error.WriteLine("shadow_observation_field:" + direct.Decision + ":" +
++                        FirstPublicDifference(projection.Frame, legacyProjection.Frame));
 +            }
 +            finally
 +            {
@@ -8034,7 +8039,7 @@ index 0000000..fd3cebb
 +                wireBytes,
 +                legacyCatalogDigest,
 +                legacyActionCount,
-+                ObservationDigest: P1v3ShadowDigest.Observation(projection.Frame),
++                ObservationDigest: directObservationDigest,
 +                LegacyObservationDigest: legacyObservationDigest));
 +        }
 +        catch (ShadowParityException) { throw; }
@@ -8050,6 +8055,57 @@ index 0000000..fd3cebb
 +        }
 +    }
 +
++
++    // On an actual mismatch report schema field names only. The existing digest
++    // and sticky failure remain the authority, including for text differences.
++    private static string FirstPublicDifference(P1v3Frame direct, P1v3Frame legacy)
++    {
++        return
++            DifferentRows("Entities", direct.Entities, legacy.Entities) ??
++            DifferentRows("Cards", direct.Cards, legacy.Cards) ??
++            DifferentRows("Views", direct.Views, legacy.Views) ??
++            DifferentRows("Scene", direct.Scene, legacy.Scene) ??
++            DifferentRows("Combat", direct.Combat, legacy.Combat) ??
++            DifferentRows("Enemies", direct.Enemies, legacy.Enemies) ??
++            DifferentRows("Statuses", direct.Statuses, legacy.Statuses) ??
++            DifferentRows("Orbs", direct.Orbs, legacy.Orbs) ??
++            DifferentRows("Companions", direct.Companions, legacy.Companions) ??
++            DifferentRows("Players", direct.Players, legacy.Players) ??
++            DifferentRows("Relics", direct.Relics, legacy.Relics) ??
++            DifferentRows("Potions", direct.Potions, legacy.Potions) ??
++            DifferentRows("Run", direct.Run, legacy.Run) ??
++            DifferentRows("RunBosses", direct.RunBosses, legacy.RunBosses) ??
++            DifferentRows("Shop", direct.Shop, legacy.Shop) ??
++            DifferentRows("ShopOffers", direct.ShopOffers, legacy.ShopOffers) ??
++            DifferentRows("Event", direct.Event, legacy.Event) ??
++            DifferentRows("EventOptions", direct.EventOptions, legacy.EventOptions) ??
++            DifferentRows("Select", direct.Select, legacy.Select) ??
++            DifferentRows("SelectCandidates", direct.SelectCandidates, legacy.SelectCandidates) ??
++            DifferentRows("Map", direct.Map, legacy.Map) ??
++            DifferentRows("MapNodes", direct.MapNodes, legacy.MapNodes) ??
++            DifferentRows("MapEdges", direct.MapEdges, legacy.MapEdges) ??
++            DifferentRows("Targets", direct.Targets, legacy.Targets) ??
++            DifferentRows("Extensions", direct.Extensions, legacy.Extensions) ??
++            DifferentRows("Objects", direct.Objects, legacy.Objects) ??
++            "Texts";
++    }
++
++    private static string? DifferentRows<T>(string table, ReadOnlySpan<T> direct,
++        ReadOnlySpan<T> legacy) where T : struct
++    {
++        if (direct.Length != legacy.Length)
++            return table + ".Length";
++        for (var i = 0; i < direct.Length; i++)
++        {
++            if (EqualityComparer<T>.Default.Equals(direct[i], legacy[i])) continue;
++            var left = direct[i];
++            var right = legacy[i];
++            var field = typeof(T).GetFields().FirstOrDefault(member =>
++                !Equals(member.GetValue(left), member.GetValue(right)));
++            return table + "." + (field?.Name ?? "Row") + "." + i;
++        }
++        return null;
++    }
 +
 +    private DirectCommitFacts CoreFacts(NativeDirectCommitFacts facts,
 +        ulong stepIndex) => new(
