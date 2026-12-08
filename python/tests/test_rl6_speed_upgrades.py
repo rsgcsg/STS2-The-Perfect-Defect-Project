@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import torch
+
 from stpd.p1.rl6_forward import BucketSpec
 from stpd.p1.rl6_inference import Rl6InferenceRuntime
 from stpd.p1.rl6_model import Rl6MFast, Rl6ModelConfig, _attention_mask
@@ -338,6 +339,37 @@ def test_double_buffered_inference_binary_sidecar_and_live_trainer_loop(tmp_path
     assert summary["policy_version"] >= 2
     assert trainer.optimizer_step == 2
     assert trainer.config.tight_buckets is True
+    # Tail/stale/cleanup accounting is always present, even when zero.
+    assert summary["dropped_tail_rows"] == 0
+    assert summary["stale_pages_skipped"] == 0
+    assert summary["stale_rows_skipped"] == 0
+    assert summary["pages_cleaned"] == 0
+    assert summary["live_shards"]["pages_cleaned"] == 0
+    assert summary["bf16_allreduce_active"] is False
+
+
+def test_live_static_rounds_account_for_dropped_tail_rows(tmp_path: Path):
+    """A fixed-shape compiled round may only train whole rows_per_step slices;
+    the unconsumed remainder must be reported, not silently lost."""
+    from stpd.rl.rl6_runner import Rl6LiveConfig, Rl6LiveTrainer, Rl6TrainConfig
+
+    fixture = write_fixture_run(tmp_path / "tail", rows=20, page_size=20,
+                                trajectory_rows=4)
+    config = Rl6LiveConfig(
+        model_arch="mfast_192",
+        train=Rl6TrainConfig(dataset_rows=8192, microbatch_rows=8,
+                             target_kl=0.0, learning_rate=3e-4, head_lr=1e-3),
+        device="cpu", seed=3, grad_accum_steps=1)
+    trainer = Rl6LiveTrainer(config, vocabulary=fixture.vocabulary)
+    # Force the torch.compile static-round branch without CUDA: 20 fresh rows
+    # at rows_per_step=8 train two full rounds and leave a four-row tail.
+    trainer.compiled = True
+    summary = trainer.run_live(
+        shard_root=fixture.root, vocabulary=fixture.vocabulary, steps=2,
+        poll_seconds=0.01, seed=3, fresh_only=True, min_new_rows=1, no_wrap=True)
+    assert summary["rows"] == 16
+    assert summary["dropped_tail_rows"] == 4
+    assert summary["live_shards"]["dropped_tail_rows"] == 4
 
 
 def test_honest_pcie_40gb_roofline_ruler_and_tight_buckets_profile():
@@ -438,17 +470,32 @@ def test_vectorized_derive_matches_reference_gae_and_discrete_lambda(tmp_path: P
             for pos, (ds_idx, _) in enumerate(items):
                 ref_blended[ds_idx] = blended[pos]
                 ref_combat[ds_idx] = combats[pos]
-            for start in range(0, len(raw_rows), 64):
-                end = min(start + 64, len(raw_rows))
-                if end < len(raw_rows):
-                    b_prob, t_cls = raw_probs[end], None
-                elif last.terminal:
-                    b_prob, t_cls = None, last.outcome_class
+            ds_hp = [dataset.rows[ds_idx].hp_target for ds_idx, _ in items]
+            if raw_rows[0].combat:
+                # Every row of one contiguous combat segment predicts the HP
+                # after that fight: the segment's last row target.
+                assert ds_hp == [raw_rows[-1].hp_target] * len(raw_rows)
+            else:
+                assert ds_hp == [row.hp_target for row in raw_rows]
+            # Reconstruct the whole-episode soft TD with the frozen <=64-row
+            # primitive, carrying each suffix's computed target as the next
+            # segment's boundary.  This is equivalent to one continuous
+            # recursion and proves the >64-step horizon is not truncated.
+            soft = torch.empty_like(raw_probs)
+            end = len(raw_rows)
+            while end > 0:
+                start = max(0, end - 64)
+                if end == len(raw_rows):
+                    if last.terminal:
+                        b_prob, t_cls = None, last.outcome_class
+                    else:
+                        b_prob, t_cls = torch.tensor(last.boundary_probs), None
                 else:
-                    b_prob, t_cls = torch.tensor(last.boundary_probs), None
+                    b_prob, t_cls = soft[end], None
                 w_soft, w_adv = discrete_lambda_targets(
                     raw_probs[start:end], b_prob, terminal_class=t_cls,
                     gae_lambda=adv_cfg.gae_lambda, ascension=last.ascension)
+                soft[start:end] = w_soft
                 for offset in range(end - start):
                     ds_idx = items[start + offset][0]
                     assert torch.allclose(
@@ -456,6 +503,7 @@ def test_vectorized_derive_matches_reference_gae_and_discrete_lambda(tmp_path: P
                         w_soft[offset], atol=1e-6)
                     assert dataset.outcome_advantage[ds_idx] == pytest.approx(
                         float(w_adv[offset]), abs=1e-6)
+                end = start
         ref_norm, _ = normalize_advantages(ref_blended, ref_combat, adv_cfg)
         assert torch.allclose(
             torch.from_numpy(dataset._arr_advantages), ref_norm, atol=1e-6)
@@ -616,16 +664,17 @@ def test_rope_table_lookup_exact_parity_and_state_dict_unchanged():
     assert torch.equal(lut_sin[0, 3], torch.zeros_like(lut_sin[0, 3]))
 
 
-def test_stage3_cli_flags_and_dataset_rows_65536_and_profile(tmp_path: Path):
-    """Cooling v2.1 / Stage-3 hyperparams and dataset_rows=65536 must round-trip
-    through rl6-stage3.toml, rl6_launch, and rl6_runner's parser."""
+def test_stage3_65k_profile_episode_chunk_and_launch_plumbing(tmp_path: Path):
+    """The approved 65,536-row sweet spot round-trips through the profile,
+    the DHR1 CLI, the learner CLI and the generated job environment."""
+    from stpd.p1.inference_service import rl6_dhr1_parser
     from stpd.rl.rl6_runner import build_parser
     from stpd.rl.rl6_trainer import Rl6TrainConfig
 
-    cfg64k = Rl6TrainConfig(
-        dataset_rows=65536, microbatch_rows=2048, learning_rate=3.5e-4,
-        head_lr=1.2e-3, warmup_steps=32, decay_mode="time", decay_seconds=3600.0)
-    assert cfg64k.dataset_rows == 65536
+    cfg = Rl6TrainConfig(
+        dataset_rows=65536, microbatch_rows=2048, learning_rate=3.0e-4,
+        head_lr=1.2e-3, warmup_steps=64, decay_mode="none")
+    assert cfg.dataset_rows == 65536
 
     sys.path.insert(0, str(FASTCHAIN))
     try:
@@ -637,15 +686,31 @@ def test_stage3_cli_flags_and_dataset_rows_65536_and_profile(tmp_path: Path):
     loaded = run_profile.load_profile(FASTCHAIN / "rl6-stage3.toml")
     rl6 = loaded["rl6"]["value"]
     assert rl6["model"] == "mfast_192"
-    assert rl6["batch_rows"] == 32768
+    assert rl6["character"] == "Defect" and rl6["ascensions"] == "A0"
+    assert rl6["batch_rows"] == 65536
     assert rl6["microbatch_rows"] == 2048
-    assert rl6["grad_accum_steps"] == 8
-    assert rl6["workers_per_core"] == 4
-    assert rl6["learning_rate"] == pytest.approx(3.5e-4)
+    assert rl6["grad_accum_steps"] == 16
+    assert rl6["min_batch_rows"] == 65536
+    assert rl6["episode_chunk_steps"] == 32
+    assert rl6["env_cores"] == 416 and rl6["workers_per_core"] == 4
+    assert rl6["max_batch_rows"] == 512
+    assert rl6["max_wait_ms"] == pytest.approx(4.0)
+    assert rl6["poll_seconds"] == pytest.approx(0.15)
+    assert rl6["max_policy_lag"] == 6
+    assert rl6["learning_rate"] == pytest.approx(3.0e-4)
     assert rl6["head_lr"] == pytest.approx(1.2e-3)
-    assert rl6["decay_mode"] == "time"
+    assert rl6["warmup_steps"] == 64
+    assert rl6["decay_mode"] == "none"
+    assert rl6["ema_decay"] == pytest.approx(0.9995)
+    assert rl6["noncombat_log_barrier"] == pytest.approx(0.005)
     assert rl6["local_shards"] is True
     assert rl6["cleanup_consumed_shards"] is True
+    assert rl6["local_publish"] is True
+    assert rl6["bf16_allreduce"] is True
+    assert rl6["distillation_enabled"] is False
+    assert rl6["replay_problem_weight"] == pytest.approx(1.0)
+    assert rl6["milestone_every"] == 500
+    assert rl6["keep_recent"] == 8
 
     site = {
         "work_root": str(tmp_path / "runs"),
@@ -657,23 +722,107 @@ def test_stage3_cli_flags_and_dataset_rows_65536_and_profile(tmp_path: Path):
     plan = rl6_launch.build_rl6_launch_plan(
         loaded, site, tmp_path / "run-stage3", runtag="stage3",
         card_type="A100-40", cards=3, env_cores=416, dry_run=True)
+    inf_cmd = plan["roles_by_name"]["rl6-inference"]["command"]
     lrn_cmd = plan["roles_by_name"]["rl6-learner"]["command"]
-    assert "--learning-rate" in lrn_cmd and "0.00035" in lrn_cmd
-    assert "--head-lr" in lrn_cmd and "0.0012" in lrn_cmd
-    assert "--decay-mode" in lrn_cmd and "time" in lrn_cmd
-    assert "--cleanup-consumed-shards" in lrn_cmd
+    assert inf_cmd[inf_cmd.index("--episode-chunk-steps") + 1] == "32"
+    assert inf_cmd[inf_cmd.index("--model") + 1] == "MFast-192"
+    assert lrn_cmd[lrn_cmd.index("--dataset-rows") + 1] == "65536"
+    assert lrn_cmd[lrn_cmd.index("--microbatch-rows") + 1] == "2048"
+    assert lrn_cmd[lrn_cmd.index("--grad-accum-steps") + 1] == "16"
+    assert "--ema-warmup" in lrn_cmd
     env_text = rl6_launch.job_env(plan)
     assert "FC_RL6_LOCAL_SHARDS=1" in env_text
     assert "FC_RL6_CLEANUP_CONSUMED_SHARDS=1" in env_text
+    assert "FC_RL6_LOCAL_PUBLISH=1" in env_text
+    assert "FC_RL6_EPISODE_CHUNK_STEPS=32" in env_text
 
-    # Every emitted learner flag must be accepted by rl6_runner.build_parser().
+    # Every emitted inference/learner flag must be accepted by its real parser.
+    assert rl6_dhr1_parser().parse_args(
+        ["--shard-dir", str(tmp_path / "shards"), "--episode-chunk-steps", "32"]
+    ).episode_chunk_steps == 32
     parser = build_parser()
     idx = lrn_cmd.index("stpd.rl.rl6_runner") + 1
     parsed = parser.parse_args(lrn_cmd[idx:])
-    assert parsed.learning_rate == pytest.approx(3.5e-4)
-    assert parsed.head_lr == pytest.approx(1.2e-3)
-    assert parsed.decay_mode == "time"
-    assert parsed.cleanup_consumed_shards is True
+    assert parsed.dataset_rows == 65536
+    assert parsed.microbatch_rows == 2048
+    assert parsed.grad_accum_steps == 16
+    assert parsed.ema_warmup is True
+    assert parsed.milestone_every == 500
+    # The post-window benchmark pins the profile's actual model.
+    bench = rl6_launch.benchmark_command(
+        FASTCHAIN / "rl6-stage3.toml", tmp_path / "bench",
+        tmp_path / "evidence.json", device="cpu", rows=4,
+        model_arch="mfast_192")
+    assert bench[bench.index("--model") + 1] == "mfast_192"
+
+
+def test_health_reads_the_gpu_job_active_shard_and_publish_dirs(tmp_path: Path):
+    """gpu.sh relocates shards/weights per job; health must read the recorded
+    effective roots, not the empty persistent profile directories."""
+    sys.path.insert(0, str(FASTCHAIN))
+    try:
+        import rl6_launch
+    finally:
+        sys.path.remove(str(FASTCHAIN))
+
+    run = tmp_path / "run"
+    run.mkdir()
+    shards = tmp_path / "shm-shards"
+    shards.mkdir()
+    (shards / "page-000.p1v3page").write_bytes(b"page")
+    publish = tmp_path / "shm-publish"
+    publish.mkdir()
+    (publish / "latest.json").write_text(json.dumps({"policy_version": 7}))
+    (run / "rl6-active-shard-dir").write_text(str(shards) + "\n")
+    (run / "rl6-active-publish-dir").write_text(str(publish) + "\n")
+    config = {"shard_dir": str(run / "shards"),
+              "publish_dir": str(run / "published"),
+              "socket_path": str(run / "dhr1.sock")}
+    status = rl6_launch.health(run, config)
+    assert status["shards"]["pages"] == 1
+    assert status["policy"]["version"] == 7
+
+    # A missing marker keeps the exact profile/default behaviour.
+    (run / "rl6-active-shard-dir").unlink()
+    (run / "rl6-active-publish-dir").unlink()
+    fallback = rl6_launch.health(run, config)
+    assert fallback["shards"]["pages"] == 0
+    assert fallback["policy"]["version"] is None
+
+
+def test_milestone_dir_receives_full_checkpoints_and_bf16_summary(tmp_path: Path):
+    """A persistent --milestone-dir gets the same full milestone checkpoint as
+    the hot publish dir; the summary reports the DDP hook state honestly."""
+    from stpd.rl.rl6_runner import Rl6LiveConfig, Rl6LiveTrainer, Rl6TrainConfig
+
+    fixture = write_fixture_run(tmp_path / "milestone", rows=8, page_size=8,
+                                trajectory_rows=4)
+    hot = tmp_path / "published-hot"
+    milestone = tmp_path / "published-milestone"
+    config = Rl6LiveConfig(
+        model_arch="mfast_192",
+        train=Rl6TrainConfig(
+            dataset_rows=8192, microbatch_rows=4, target_kl=0.0,
+            learning_rate=3e-4, head_lr=1e-3),
+        device="cpu", publish_dir=str(hot), milestone_dir=str(milestone),
+        publish_every=1, milestone_every=1, async_publish=False)
+    trainer = Rl6LiveTrainer(config, vocabulary=fixture.vocabulary)
+    dataset = fixture.dataset()
+    try:
+        summary = trainer.run(dataset=dataset, rows=8, steps=1)
+    finally:
+        dataset.close()
+    assert summary["milestone_dir"] == str(milestone)
+    assert summary["bf16_allreduce_active"] is False
+    version = summary["published_version"]
+    assert version >= 1
+    for root in (hot, milestone):
+        version_dir = root / "versions" / f"rl6-{version:08d}"
+        assert (version_dir / "checkpoint.safetensors").is_file()
+        assert (version_dir / "MILESTONE").is_file()
+    # The hot directory's latest record still points at the same weights.
+    latest = json.loads((hot / "latest.json").read_text())
+    assert latest["policy_version"] == version
 
 
 def test_cleanup_consumed_shards_unlinks_retired_pages_safely(tmp_path: Path):
@@ -740,6 +889,74 @@ def test_cleanup_consumed_shards_unlinks_retired_pages_safely(tmp_path: Path):
         ds2.close()
     finally:
         runtime.close()
+
+
+def test_operator_floor_is_an_honest_eighty_percent_gate_with_ncu_denied():
+    """With ERR_NVGPUCTRPERM, a real CUDA operator floor is the measured ruler:
+    passing means >=80% of the card's physical floor and >=100M rows/h, not a
+    fabricated HBM percentage."""
+    sys.path.insert(0, str(FASTCHAIN))
+    try:
+        import rl6_benchmark
+    finally:
+        sys.path.remove(str(FASTCHAIN))
+
+    rate = 100_000_000.0 / 3600.0
+    capacity = rate / 0.60
+    inference = {
+        "model_arch": "mfast_192", "rows_per_second": rate,
+        "rows_per_hour": rate * 3600.0,
+        "computing_flops_per_row": 312.0e12 / capacity,
+        "inference_bytes_per_row": 1.0e6,
+        "admitted_bytes_per_row": 1.0e6,
+        "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": "analytical_estimate", "admitted": False},
+    }
+    training = {
+        "model_arch": "mfast_192", "rows_per_second": rate,
+        "rows_per_hour": rate * 3600.0, "world_size": 2, "ddp_active": True,
+        "computing_flops_per_row": 2 * 312.0e12 / capacity,
+        "training_bytes_per_row": 1.0e7,
+        "admitted_bytes_per_row": 1.0e7,
+        "evidence_kind": "measured_cuda",
+        "hbm_evidence": {"kind": "analytical_estimate", "admitted": False},
+    }
+    evidence = {
+        "kind": "measured_concurrent_1i2t", "window_seconds": 3600.0,
+        "successful_optimizer_td_rows": 100_000_000,
+        "commit_ack_delivered": 100_000_000,
+        "env_core_ms": 0.5, "env_cpu_source": "proc_stat_worker_cpu",
+        "env_cores": 416, "nic_counter_source": "sysfs_delta",
+        "nic_peak_dir_bytes_per_s": rate * 4096.0 * 1.1,
+        "training_rows_per_second": rate,
+    }
+    profile = {
+        "target_roofline_pct": 80.0, "reference_rows_per_hour": 1e8,
+        "env_cores": 416.0, "target_env_core_ms": 5.0,
+        "wire_bytes_per_row": 4096.0,
+    }
+    floor = {
+        "device": "cuda:0", "measured_step_ms": 5.0,
+        "two_card_floor_rows_per_hour": 120_000_000.0,
+    }
+    report = rl6_benchmark.run_system_gate(
+        inference=inference, training=training, profile=profile,
+        evidence=evidence, ncu_unavailable_reason="ERR_NVGPUCTRPERM",
+        operator_floor=floor)
+    expected = 100.0 * 100_000_000.0 / 120_000_000.0
+    assert report["operator_floor_util_pct"] == pytest.approx(expected)
+    assert report["operator_floor_source"] == "measured_operator_floor_cuda"
+    assert report["hardware_roofline_util_pct"] == pytest.approx(expected)
+    assert report["hardware_tightest_bound"] == "operator_floor_pct"
+    assert report["reference_cleared"] is True
+    assert report["verdict"] == "ADMITTED" and report["passed"] is True
+
+    # Without the permission waiver, the same floor can never admit the gate.
+    no_waiver = rl6_benchmark.run_system_gate(
+        inference=inference, training=training, profile=profile,
+        evidence=evidence, operator_floor=floor)
+    assert no_waiver["operator_floor_util_pct"] is None
+    assert no_waiver["passed"] is False
 
 
 def test_collision_free_worker_seed_stream_and_operator_floor():

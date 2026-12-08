@@ -38,8 +38,8 @@ from pathlib import Path
 from typing import Any, NamedTuple, Protocol, cast
 
 import torch
-from spireagent.json_boundary import BoundaryError
 
+from spireagent.json_boundary import BoundaryError
 from stpd.rl.heads import value_config_vector
 
 from .data import digest, json_bytes
@@ -354,6 +354,8 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
                              "the learner's first published v1 is applied")
     parser.add_argument("--max-batch-rows", type=int, default=256)
     parser.add_argument("--max-wait-ms", type=float, default=2.0)
+    parser.add_argument("--episode-chunk-steps", type=int, default=64,
+                        help="rows per non-terminal episode page flush (default 64)")
     parser.add_argument("--queue-rows", type=int, default=None)
     parser.add_argument("--max-frame-bytes", type=int, default=1 << 20)
     parser.add_argument("--max-connections", type=int, default=256)
@@ -463,6 +465,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         policy_version=arguments.policy_version,
         max_batch_rows=arguments.max_batch_rows,
         max_wait_ms=arguments.max_wait_ms,
+        episode_chunk_steps=arguments.episode_chunk_steps,
         queue_capacity=arguments.queue_rows,
         use_cuda_graph=not arguments.no_cuda_graph,
         buckets=(BucketSpec.tight() if getattr(arguments, "tight_buckets", False)

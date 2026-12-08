@@ -251,7 +251,7 @@ new file mode 100644
 index 0000000..b39a2cc
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectCapture.cs
-@@ -0,0 +1,720 @@
+@@ -0,0 +1,738 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -633,9 +633,15 @@ index 0000000..b39a2cc
 +            card.EnergyCost.CostsX ? int.MinValue
 +                : card.EnergyCost.GetWithModifiers(CostModifiers.All), card.HasStarCostX);
 +        var reusable = CanReuseFace(card);
-+        if (reusable && _staticFaces.TryGetValue(key, out var cached)) return cached;
++        if (reusable && _staticFaces.TryGetValue(key, out var cached))
++        {
++            // The rendered text is reusable, but a growing card's BaseValue can
++            // change while every other cache key stays identical.  Rebuild only
++            // the order key from the live card; no SmartFormat call is made.
++            return cached with { OrderKey = OrderKey(card, cached, includeDynamicVars: true) };
++        }
 +        var face = hudSurface ? Render(card, pile, cardRef) : DeckFace(card, cardRef);
-+        if (hudSurface) face = face with { OrderKey = OrderKey(card, face) };
++        if (hudSurface) face = face with { OrderKey = OrderKey(card, face, includeDynamicVars: true) };
 +        if (reusable)
 +        {
 +            if (_staticFaces.Count >= MaxFaces) _staticFaces.Clear();
@@ -747,17 +753,29 @@ index 0000000..b39a2cc
 +        return left;
 +    }
 +
-+    private static string OrderKey(CardModel card, NativeTypedCard face)
++    private static string OrderKey(CardModel card, NativeTypedCard face,
++        bool includeDynamicVars = false)
 +    {
 +        var keywords = string.Join(",", (card.Keywords ?? Enumerable.Empty<CardKeyword>())
 +            .Select(keyword => (int)keyword).OrderBy(value => value));
++        // Growing cards (Claw, Genetic Algorithm, ...) share the same visible
++        // id/name/cost yet differ in their dynamic base values.  The draw-pile
++        // order key must distinguish them without invoking SmartFormat: read
++        // only the already-computed BaseValue decimals, in name order.
++        var dynamicVars = includeDynamicVars
++            ? string.Join(",", card.DynamicVars.Values
++                .OrderBy(variable => variable.Name, StringComparer.Ordinal)
++                .Select(variable => variable.Name + "="
++                    + variable.BaseValue.ToString(
++                        System.Globalization.CultureInfo.InvariantCulture)))
++            : string.Empty;
 +        return string.Join("|", face.Id, face.Type ?? string.Empty,
 +            face.Rarity ?? string.Empty, face.CostText ?? string.Empty,
 +            face.IsUpgraded ? "1" : "0", face.EnchantId ?? string.Empty,
 +            face.EnchantAmount?.ToString() ?? string.Empty,
 +            face.AfflictionId ?? string.Empty,
 +            face.AfflictionAmount?.ToString() ?? string.Empty,
-+            face.Name, face.Description, keywords);
++            face.Name, face.Description, keywords, dynamicVars);
 +    }
 +
 +    private static NativeTypedCard FastKnownFace(CardModel card, string cardRef, bool withOrderKey)
@@ -784,7 +802,7 @@ index 0000000..b39a2cc
 +            Type = card.Type.ToString(),
 +            Rarity = card.Rarity.ToString(),
 +        };
-+        return withOrderKey ? face with { OrderKey = OrderKey(card, face) } : face;
++        return withOrderKey ? face with { OrderKey = OrderKey(card, face, includeDynamicVars: true) } : face;
 +    }
 +
 +    /// <summary>
@@ -824,7 +842,7 @@ index 0000000..b39a2cc
 +            Type = card.Type.ToString(),
 +            Rarity = card.Rarity.ToString(),
 +        };
-+        return face with { OrderKey = OrderKey(card, face) };
++        return face with { OrderKey = OrderKey(card, face, includeDynamicVars: true) };
 +    }
 +
 +    private static string Strip(string? value) =>
@@ -966,7 +984,7 @@ index 0000000..b39a2cc
 +            Type = Str(card.GetValueOrDefault("type")),
 +            Rarity = Str(card.GetValueOrDefault("rarity")),
 +        };
-+        return face with { OrderKey = OrderKey(source, face) };
++        return face with { OrderKey = OrderKey(source, face, includeDynamicVars: true) };
 +    }
 +
 +    private static bool ContainsRichText(string? value) =>

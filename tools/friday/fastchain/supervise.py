@@ -1164,7 +1164,9 @@ class Chain:
             output.mkdir(parents=True, exist_ok=True)
             command = rl6_launch.benchmark_command(
                 Path(self.args.profile).resolve(), output, evidence_path, device="cpu",
-                rows=int(self.rl6.get("benchmark_rows", 32)))
+                rows=int(self.rl6.get("benchmark_rows", 32)),
+                model_arch=str(self.rl6.get("model")
+                               or self.rl6.get("primary_model") or "mfast_256"))
             projected = True
             try:
                 completed = subprocess.run(command, capture_output=True, text=True,

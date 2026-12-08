@@ -1,15 +1,18 @@
-# RL6 Stage-3 + Tier-2 Speed Production Profile (Defect A0 -> A10 on 1i+2t).
+# RL6 Stage-3 + Tier-2 Speed Production Profile (Defect A0 only, 1i+2t).
 #
 # Inherits the frozen RL6 contract and Roofline constants from rl6-100m.toml,
-# and applies the first-principles Tier-2 throughput + E2-PPO Stage-3 launch
-# recipe:
-#   - MFast-192 (8.0M params, ~2.0-2.5e8 rows/h hardware ceiling on 3xA100 PCIe 40GB)
-#   - 32,768 global batch = 2 ranks x 2,048 microbatch x 8 grad_accum (pure fresh 1 epoch)
-#   - 4 workers/core overlapping TCP RTT (~1,664 workers on 416 cores, max_batch=512, wait=4ms)
-#   - Node-local /dev/shm hot shards + 1-round-delayed rank-0 cleanup (<2 GB RAM)
-#   - Cooling v2.1: actor LR 3.5e-4 (warmup 32 steps, tail cosine decay over final 40% of wall)
-#     with decoupled head_lr 1.2e-3, noncombat_log_barrier 0.002, ema_decay 0.999
-#   - Collision-free per-worker/attempt/episode seeds (R<start>W<slot>A<attempt>E)
+# and applies the approved 2e8 rows/h sweet-spot + pure-A0 recipe:
+#   - MFast-192 (8.0M params) served/learned on 3xA100 PCIe 40GB
+#   - 65,536 global batch = 2 ranks x 2,048 microbatch x 16 grad_accum
+#   - 416 env cores x 4 workers/core, max_batch=512 rows, 4 ms collect wait,
+#     poll_seconds=0.15, max_policy_lag=6
+#   - episode_chunk_steps=32 keeps live pages small enough for a 65k batch
+#   - Node-local /dev/shm shards + /dev/shm hot weights (local_publish); every
+#     500-step full milestone still lands in the persistent publish dir
+#   - Cooling v2.1: actor LR 3.0e-4 with 64 warm-up steps and no decay,
+#     decoupled head_lr 1.2e-3, noncombat_log_barrier 0.005, EMA 0.9995
+#     (early-step bias calibration enabled), target_kl 0.03, clip 0.20
+#   - Pure A0, no distillation; B2 replay weight 1.0 (single fresh epoch)
 #
 # One-command dry-run / submit:
 #   launch.py --profile tools/friday/fastchain/rl6-stage3.toml --dry-run
@@ -23,18 +26,20 @@ base = "rl6-100m.toml"
 [rl6]
 model = "mfast_192"
 character = "Defect"
-ascensions = "A0-A10"
+ascensions = "A0"
 
 # --- Tier-2 GPU & Env throughput settings ----------------------------------
-batch_rows = 32768
+batch_rows = 65536
 microbatch_rows = 2048
-grad_accum_steps = 8
-min_batch_rows = 32768
+grad_accum_steps = 16
+min_batch_rows = 65536
+episode_chunk_steps = 32
 max_batch_rows = 512
 max_wait_ms = 4.0
 workers_per_core = 4
+env_cores = 416
 poll_seconds = 0.15
-max_policy_lag = 2
+max_policy_lag = 6
 ppo_epochs = 1
 fresh_only = true
 no_wrap = true
@@ -47,23 +52,27 @@ prefetch_workers = 4
 bf16_allreduce = true
 local_shards = true
 cleanup_consumed_shards = true
+local_publish = true
 
-# --- Stage-3 E2-PPO & Cooling v2.1 (first-principles tuned for B=32768) ----
-learning_rate = 3.5e-4
+# --- Stage-3 E2-PPO & Cooling v2.1 (first-principles tuned for B=65536) ----
+learning_rate = 3.0e-4
 head_lr = 1.2e-3
-warmup_steps = 32
+warmup_steps = 64
 target_kl = 0.03
 clip = 0.20
 entropy_coef = 0.01
-noncombat_log_barrier = 0.002
+noncombat_log_barrier = 0.005
 value_coef = 0.2
 terminal_coef = 0.1
 hp_coef = 0.1
 max_grad_norm = 1.0
-ema_decay = 0.999
-decay_mode = "time"
-decay_start_fraction = 0.6
-decay_min_ratio = 0.1
+ema_decay = 0.9995
+ema_warmup = true
+decay_mode = "none"
+
+# --- Pure A0, no distillation / no B2 oversampling -------------------------
+distillation_enabled = false
+replay_problem_weight = 1.0
 
 # --- Long-run checkpoint retention -----------------------------------------
 publish_every = 1

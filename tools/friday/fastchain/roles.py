@@ -767,6 +767,9 @@ def rl6_inference() -> int:
             "--model", os.environ["FC_RL6_SERVICE_MODEL"],
             "--max-batch-rows", str(rl6_int("FC_RL6_MAX_BATCH_ROWS", 256)),
             "--max-wait-ms", str(rl6_number("FC_RL6_MAX_WAIT_MS", 2.0)),
+            "--episode-chunk-steps", str(rl6_int(
+                "FC_RL6_EPISODE_CHUNK_STEPS",
+                int(rl6_config().get("episode_chunk_steps", 64)))),
             "--max-connections", str(rl6_int("FC_RL6_MAX_CONNECTIONS", 256)),
             "--poll-interval-s", str(rl6_number("FC_RL6_POLL_INTERVAL_S", 2.0)),
             "--seed", str(rl6_int("FC_RL6_SEED", 1)),
@@ -871,6 +874,11 @@ def rl6_learner() -> int:
             "--keep-recent", str(rl6_int("FC_RL6_KEEP_RECENT", 5)),
             "--seed", str(rl6_int("FC_RL6_SEED", 1)),
             "--output", str(RUN / "learner-summary.json")]
+    milestone_dir = os.environ.get("FC_RL6_MILESTONE_DIR")
+    if milestone_dir:
+        argv += ["--milestone-dir", milestone_dir]
+    if rl6_int("FC_RL6_EMA_WARMUP", int(bool(config.get("ema_warmup", False)))):
+        argv.append("--ema-warmup")
     argv += learner_execution_flags(config, mode)
     if os.environ.get("FC_RL6_SAMPLE_METRICS") == "1":
         argv += ["--step-metrics-dir", str(RUN)]
@@ -1255,6 +1263,9 @@ def rl6_benchmark() -> int:
         device=device, rows=rl6_int("FC_RL6_BENCHMARK_ROWS", 32),
         python=sys.executable, ddp=device == "cuda",
         tight_buckets=tight_buckets,
+        model_arch=(os.environ.get("FC_RL6_MODEL_ARCH")
+                    or str(config.get("model")
+                           or config.get("primary_model") or "mfast_256")),
         ncu_dram_json=ncu, ncu_unavailable_reason=ncu_unavailable)
     if not Path(profile).is_file():
         print(f"RL6 benchmark profile {profile!r} is not a file; using the built-in "

@@ -52,7 +52,8 @@ mkdir -p $TMPDIR $TORCHINDUCTOR_CACHE_DIR
 # only when no other job of this user runs on this node.
 shm_clean() { [ "$(squeue -u $USER -w $(hostname -s) -h -o %i | grep -vc "^$SLURM_JOB_ID$")" = 0 ] && {
   echo "shm cleanup ($1): $(find /dev/shm -maxdepth 1 -user $USER -name 'psm_*' -print -delete | wc -l) blocks";
-  find /dev/shm -maxdepth 1 -user $USER -type d -name 'rl6-shards-*' -exec rm -rf {} + 2>/dev/null || true; }; }
+  find /dev/shm -maxdepth 1 -user $USER -type d -name 'rl6-shards-*' -exec rm -rf {} + 2>/dev/null || true;
+  find /dev/shm -maxdepth 1 -user $USER -type d -name 'rl6-pub-*' -exec rm -rf {} + 2>/dev/null || true; }; }
 shm_clean start
 ulimit -n 65536 2>/dev/null || ulimit -n $(ulimit -Hn)
 echo "node=$(hostname -s) start=$(date -Is) job=$SLURM_JOB_ID run=$FC_RUNTAG src=$(cat $FC_SITE_SRC_DIR/REV 2>/dev/null || git -C $FC_SITE_SRC_DIR rev-parse HEAD) cpus=$(taskset -pc $$ | sed 's/.*: //')"
@@ -79,7 +80,26 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     fi
     mkdir -p "$RL6_LOCAL_SHARD_DIR"
     export FC_RL6_SHARD_DIR="$RL6_LOCAL_SHARD_DIR"
+    # The effective shard root is /dev/shm or TMPDIR, not the persistent
+    # profile path; record it so launch health/evidence read the real pages.
+    printf '%s\n' "$FC_RL6_SHARD_DIR" > "$RUN/rl6-active-shard-dir"
     echo "rl6 local shards: $FC_RL6_SHARD_DIR (shm_free=${SHM_FREE:-0} cleanup=${FC_RL6_CLEANUP_CONSUMED_SHARDS:-0})"
+  fi
+  RL6_LOCAL_PUBLISH_DIR=""
+  if [ "${FC_RL6_LOCAL_PUBLISH:-0}" = 1 ]; then
+    PUB_SHM_FREE=$(df -P -B1 /dev/shm 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
+    if [ "${PUB_SHM_FREE:-0}" -ge 17179869184 ] && [ "${FC_RL6_MILESTONE_EVERY:-0}" -gt 0 ]; then
+      RL6_LOCAL_PUBLISH_DIR="/dev/shm/rl6-pub-${SLURM_JOB_ID:-$$}"
+      mkdir -p "$RL6_LOCAL_PUBLISH_DIR"
+      # Hot weights stay on this node for low-latency reloads; every 500-step
+      # full milestone still lands in the persistent profile publish dir.
+      export FC_RL6_MILESTONE_DIR="${FC_RL6_PUBLISH_DIR:-}"
+      export FC_RL6_PUBLISH_DIR="$RL6_LOCAL_PUBLISH_DIR"
+      printf '%s\n' "$FC_RL6_PUBLISH_DIR" > "$RUN/rl6-active-publish-dir"
+      echo "rl6 local publish: $FC_RL6_PUBLISH_DIR (milestone=$FC_RL6_MILESTONE_DIR shm_free=${PUB_SHM_FREE:-0})"
+    else
+      echo "rl6 local publish skipped (shm_free=${PUB_SHM_FREE:-0} milestone_every=${FC_RL6_MILESTONE_EVERY:-0})"
+    fi
   fi
   CPUS=($($PY -c "import os; print(' '.join(map(str, sorted(os.sched_getaffinity(0)))))" 2>/dev/null))
   SCPU=""; LCPU=""; INF_DECODE_THREADS=""
@@ -98,7 +118,9 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   fi
   # A reaped-but-not-yet-waited child is a zombie: `kill -0` still succeeds.
   rl6_alive() { local st; st=$(ps -o stat= -p "$1" 2>/dev/null); [ -n "$st" ] && [[ "$st" != *Z* ]]; }
-  rl6_cleanup() { rc=$?; echo $rc > "$RUN/gpu-rc"; kill "${BG[@]}" 2>/dev/null; [ -n "${RL6_LOCAL_SHARD_DIR:-}" ] && rm -rf "$RL6_LOCAL_SHARD_DIR"; }
+  rl6_cleanup() { rc=$?; echo $rc > "$RUN/gpu-rc"; kill "${BG[@]}" 2>/dev/null;
+    [ -n "${RL6_LOCAL_SHARD_DIR:-}" ] && rm -rf "$RL6_LOCAL_SHARD_DIR"
+    [ -n "${RL6_LOCAL_PUBLISH_DIR:-}" ] && rm -rf "$RL6_LOCAL_PUBLISH_DIR"; }
   trap rl6_cleanup EXIT
   trap 'exit 143' TERM; trap 'exit 129' HUP; trap 'exit 130' INT
   # Direct native DHR1 serving: a Unix socket for a shared run directory or a

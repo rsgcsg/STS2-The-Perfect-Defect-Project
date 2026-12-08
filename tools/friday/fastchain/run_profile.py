@@ -946,9 +946,13 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "freeze_text_encoder": _bool,
     "poll_seconds": _num(0),
     "target_kl": _num(0),
+    "ema_warmup": _bool,
     "keep_recent": _int(1),
     "publish_every": _int(1),
     "milestone_every": _int(0),
+    "milestone_dir": _str_or_empty,
+    "local_publish": _bool,
+    "episode_chunk_steps": _int(1, 4096),
     # RL6 launch plumbing: the one-command `1i+2t` plan.  These are paths and
     # booleans only (never a host, node or credential); site values stay in the
     # site profile.  `teacher_dir` is the distillation input directory the

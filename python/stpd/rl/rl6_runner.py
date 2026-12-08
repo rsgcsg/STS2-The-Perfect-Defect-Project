@@ -146,7 +146,7 @@ RL6_DEFAULT_VOCAB_PATH = "components/direct-host/fixtures/p1v3_vocab_sts2_v01110
 # self-describing teacher-supervision payload this learner consumes directly.
 RL6_TEACHER_FILENAME = "teacher.json"
 RL6_DISTILL_ENTRIES = frozenset({"distill", "distill_5m", "distill_then_ppo"})
-RL6_MAX_EPISODE_TARGET_ROWS = 64  # categorical_lambda_targets' frozen window
+RL6_MAX_EPISODE_TARGET_ROWS = 64  # frozen primitive per-call window; _derive uses the whole episode
 
 
 class Rl6RunnerError(ValueError):
@@ -1365,36 +1365,49 @@ class Rl6ShardDataset:
 
             soft_slice = arr_soft[cursor:cursor + count]
             adv_slice = arr_outcome_adv[cursor:cursor + count]
-            # Exact frozen gamma=1 discrete lambda target recursion in NumPy
-            # (chunked at <=64 rows, matching discrete_lambda_targets exactly).
-            for start in range(0, count, RL6_MAX_EPISODE_TARGET_ROWS):
-                end = min(start + RL6_MAX_EPISODE_TARGET_ROWS, count)
-                if end < count:
-                    tail = raw_probs[end]
-                elif last_row.terminal:
-                    tail = np.zeros(OUTCOME_CLASSES, dtype=np.float32)
-                    tail[last_row.outcome_class] = 1.0
+            # The frozen gamma=1 discrete-lambda target recursion over the WHOLE
+            # episode.  The old <=64-row chunking restarted the recursion from
+            # the next chunk's raw distribution, truncating the value head's
+            # horizon exactly where an episode crossed 64 steps.
+            if last_row.terminal:
+                tail = np.zeros(OUTCOME_CLASSES, dtype=np.float32)
+                tail[last_row.outcome_class] = 1.0
+            else:
+                tail = np.asarray(last_row.boundary_probs, dtype=np.float32)
+                if (tail.shape != (OUTCOME_CLASSES,)
+                        or not bool(np.isfinite(tail).all())
+                        or float(tail.min()) < 0.0
+                        or not math.isclose(float(tail.sum()), 1.0, abs_tol=1e-5)):
+                    raise ValueError("rl6_invalid_segment_probability_mass")
+            soft_slice[count - 1] = tail
+            for index in range(count - 2, -1, -1):
+                soft_slice[index] = (
+                    one_minus_lambda * raw_probs[index + 1]
+                    + gae_lambda * soft_slice[index + 1]
+                )
+            adv_slice[:] = (soft_slice - raw_probs) @ reward_vec
+
+            # The HP head predicts the surviving HP AFTER each fight.  Every row
+            # of one contiguous combat segment therefore shares that segment's
+            # last row (the combat end/death row) target; non-combat rows keep
+            # their own row target.  This is the RL5-E2 label contract and adds
+            # no new feature.
+            next_combat_hp: float | None = None
+            for index in range(count - 1, -1, -1):
+                row = entries[index][2]
+                if row.combat:
+                    if next_combat_hp is None:
+                        next_combat_hp = float(row.hp_target)
+                    arr_hp_targets[cursor + index] = next_combat_hp
                 else:
-                    tail = np.asarray(last_row.boundary_probs, dtype=np.float32)
-                    if (tail.shape != (OUTCOME_CLASSES,)
-                            or not bool(np.isfinite(tail).all())
-                            or float(tail.min()) < 0.0
-                            or not math.isclose(float(tail.sum()), 1.0, abs_tol=1e-5)):
-                        raise ValueError("rl6_invalid_segment_probability_mass")
-                soft_slice[end - 1] = tail
-                for index in range(end - 2, start - 1, -1):
-                    soft_slice[index] = (
-                        one_minus_lambda * raw_probs[index + 1]
-                        + gae_lambda * soft_slice[index + 1]
-                    )
-                adv_slice[start:end] = (soft_slice[start:end] - raw_probs[start:end]) @ reward_vec
+                    next_combat_hp = None
+                    arr_hp_targets[cursor + index] = row.hp_target
 
             for position, (page_index, page_row, row) in enumerate(entries):
                 pos = cursor + position
                 arr_actions[pos] = row.action
                 arr_old_logp[pos] = row.old_logp
                 arr_outcome_classes[pos] = row.outcome_class
-                arr_hp_targets[pos] = row.hp_target
                 arr_terminal[pos] = row.terminal
                 arr_combat[pos] = row.combat
                 ordered_entries.append((page_index, page_row, trajectory, row))
@@ -1418,7 +1431,7 @@ class Rl6ShardDataset:
                 advantage=norm_list[index],
                 outcome_advantage=out_adv_list[index],
                 outcome_class=row.outcome_class,
-                hp_target=row.hp_target,
+                hp_target=float(arr_hp_targets[index]),
                 terminal=row.terminal,
                 combat=row.combat,
                 outcome_soft=tuple(soft_lists[index]),
@@ -1937,6 +1950,9 @@ class Rl6LiveConfig:
     rank: int = 0
     backend: str | None = None
     publish_dir: str | None = None
+    # Optional persistent full-checkpoint root.  Hot-weights publish_dir may be
+    # /dev/shm; every scheduled milestone is also written here for NFS recovery.
+    milestone_dir: str | None = None
     keep_recent: int = 5
     milestone_every: int = 0
     publish_every: int = 1
@@ -1973,6 +1989,8 @@ class Rl6LiveConfig:
             raise Rl6RunnerError("rl6_invalid_rank")
         if type(self.publish_every) is not int or self.publish_every < 1:
             raise Rl6RunnerError("rl6_invalid_publish_every")
+        if self.milestone_dir is not None and not isinstance(self.milestone_dir, str):
+            raise Rl6RunnerError("rl6_invalid_milestone_dir", repr(self.milestone_dir))
         if type(self.threads) is not int or not 0 <= self.threads <= 1024:
             raise Rl6RunnerError("rl6_invalid_threads")
         if self.problem_replay_weight <= 0:
@@ -2060,6 +2078,8 @@ class Rl6LiveTrainer:
         self._last_allreduce_ms = 0.0
         self._last_telemetry: dict[str, Any] = {}
         self.publisher: Rl6WeightPublisher | None = None
+        self.milestone_publisher: Rl6WeightPublisher | None = None
+        self.bf16_allreduce_active = False
         self._distributed = False
         self.compiled = False
         self.static_graph_primes = 0
@@ -2109,6 +2129,14 @@ class Rl6LiveTrainer:
                 config.publish_dir, keep_recent=config.keep_recent,
                 milestone_every=config.milestone_every,
                 expected_contract=self.contract)
+        if config.milestone_dir is not None:
+            hot = (Path(config.publish_dir).resolve()
+                   if config.publish_dir is not None else None)
+            if hot == Path(config.milestone_dir).resolve():
+                raise Rl6RunnerError("rl6_milestone_dir_must_differ_from_publish_dir")
+            self.milestone_publisher = Rl6WeightPublisher(
+                config.milestone_dir, keep_recent=config.keep_recent,
+                milestone_every=0, expected_contract=self.contract)
 
     # -- construction helpers -------------------------------------------
     @staticmethod
@@ -2189,11 +2217,32 @@ class Rl6LiveTrainer:
             output_device=(self.local_rank if device_ids is not None else None),
             broadcast_buffers=False,
             find_unused_parameters=not frozen, static_graph=use_static_graph)
+        hook_registered = False
         if self.device.type == "cuda" and self.config.bf16_allreduce:
-            with contextlib.suppress(Exception):
+            try:
                 from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
 
-                self.ddp.register_comm_hook(state=None, hook=default_hooks.bf16_compress_hook)
+                score_head_ids = frozenset(
+                    id(parameter) for name, parameter
+                    in self.module.named_parameters()
+                    if name.split(".", 1)[0] == "score_head")
+
+                def _rl6_bucket_hook(state: frozenset[int], bucket: Any) -> Any:
+                    """Keep the strict-FP32 score head at FP32 wire precision.
+
+                    A bucket that contains any score_head parameter is all-reduced
+                    in its native FP32; every other bucket keeps DDP's BF16
+                    compression.  No host sync and no graph break are added.
+                    """
+                    if any(id(parameter) in state for parameter in bucket.parameters()):
+                        return default_hooks.allreduce_hook(None, bucket)
+                    return default_hooks.bf16_compress_hook(None, bucket)
+
+                self.ddp.register_comm_hook(state=score_head_ids,
+                                            hook=_rl6_bucket_hook)
+                hook_registered = True
+            except Exception:  # noqa: BLE001 - a missing hook falls back to FP32
+                hook_registered = False
         try:
             self.ddp.__class__ = _ddp_view_class(Rl6MFast)
             self.model = self.ddp
@@ -2201,6 +2250,10 @@ class Rl6LiveTrainer:
             # A torch build that refuses the view still trains correctly: the
             # pre-step hook all-reduces every gradient explicitly.
             self.model = self.module
+        # Only the real DDP reducer uses the registered BF16/FP32 hook; the
+        # explicit fallback path above all-reduces FP32 and must report that.
+        self.bf16_allreduce_active = bool(
+            hook_registered and self.model is self.ddp)
         self._distributed = True
 
     # -- restoration / publication --------------------------------------
@@ -2312,6 +2365,11 @@ class Rl6LiveTrainer:
             self.publisher.flush_async()
         checkpoint = self.snapshot()
         record = self.publisher.publish(checkpoint, milestone=milestone)
+        if is_milestone and self.milestone_publisher is not None:
+            # Same full checkpoint, second atomic write into the persistent
+            # root.  A crash between the two leaves the hot copy usable and the
+            # milestone copy either complete or absent, never torn.
+            self.milestone_publisher.publish(checkpoint, milestone=True)
         self.published_version = checkpoint.policy_version
         return record
 
@@ -2338,6 +2396,14 @@ class Rl6LiveTrainer:
 
     def _update_ema(self) -> None:
         decay = float(self.train_config.ema_decay)
+        if self.train_config.ema_warmup:
+            # A zero-initialized shadow at step 1 would otherwise stay biased
+            # toward zero for ~1/(1-decay) updates.  Calibrate the first steps
+            # (1, 2, ... -> 0.1, ...) until the configured long-horizon decay
+            # takes over.  Gated because the frozen default recipe asserts the
+            # exact historical first-step value.
+            step = float(self.optimizer_step)
+            decay = min(decay, (1.0 + step) / (10.0 + step))
         targets = dict(self.ema.named_parameters())
         shadow: list[Tensor] = []
         live: list[Tensor] = []
@@ -2630,13 +2696,14 @@ class Rl6LiveTrainer:
             a_buckets = tuple(action_buckets) if action_buckets else (16, 32)
             shapes = [(s_len, a_len) for s_len in s_buckets for a_len in a_buckets]
         elif self.config.tight_buckets:
-            # Real STS2 Defect shards land overwhelmingly in 96x16 (~97%) and
-            # 128x32 (~3%) plus occasional 64x16. Warming only the real shapes
-            # cuts compile warmup from ~175s to ~15s while keeping zero stalls.
-            shapes = [(64, 16), (96, 16), (128, 32)]
+            # Real STS2 Defect shards land in 48/64/96x16 and 128x32.  Warm
+            # every admitted tight bucket so a live microbatch never recompiles.
+            shapes = [(48, 16), (64, 16), (96, 16), (128, 32)]
         else:
             shapes = [(128, 32)]
-        rows = min(max(2, self.train_config.microbatch_rows), 1024)
+        # The real microbatch can exceed 1024 rows (the 65,536-row recipe uses
+        # 2,048); a capped warm-up shape would compile a second graph mid-run.
+        rows = max(2, self.train_config.microbatch_rows)
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
         for s_len, a_len in shapes:
@@ -2792,6 +2859,8 @@ class Rl6LiveTrainer:
             "ppo_epochs": int(self.config.ppo_epochs),
             "compiled": bool(self.compiled),
             "prefetch_workers": int(self.config.prefetch_workers),
+            "bf16_allreduce_active": bool(self.bf16_allreduce_active),
+            "milestone_dir": self.config.milestone_dir,
             "head_lr_at_step_zero": self.head_lr_at_step_zero,
             "head_lr_decoupled": True,
             "advantage": asdict(self.config.advantage),
@@ -2879,6 +2948,10 @@ class Rl6LiveTrainer:
         history: list[dict[str, Any]] = []
         step = 0
         idle_polls = 0
+        # Rows a fixed-shape (torch.compile static) round could not fit into a
+        # full rows_per_step slice.  They are consumed pages, so they cannot be
+        # trained later; account for them instead of silently losing the tail.
+        dropped_tail_rows = 0
         dataset = source.dataset
         prefetcher: Rl6BatchPrefetcher | None = None
         prefetcher_dataset: Rl6ShardDataset | None = None
@@ -3009,6 +3082,7 @@ class Rl6LiveTrainer:
                         # at the exact static batch size `microbatch` so Dynamo
                         # never recompiles on varying 982/1009/977 chunk sizes.
                         local_static = local[:static_full_rounds * rows_per_step]
+                        dropped_tail_rows += len(local) - len(local_static)
                         rounds = static_full_rounds
                         groups_at = functools.partial(
                             _live_microbatch_groups, local_static,
@@ -3065,6 +3139,10 @@ class Rl6LiveTrainer:
                                 "update_ms": telemetry["update_ms"],
                                 "scheduled_model_flops": flops,
                                 "b2_resampled": has_problem_rows,
+                                "dropped_tail_rows": dropped_tail_rows,
+                                "stale_pages_skipped": source.stale_pages_skipped,
+                                "stale_rows_skipped": source.stale_rows_skipped,
+                                "pages_cleaned": source.pages_cleaned,
                             }) + "\n")
                             metrics.flush()
                         if progress is not None and self.rank == 0:
@@ -3118,6 +3196,12 @@ class Rl6LiveTrainer:
             "ppo_epochs": int(self.config.ppo_epochs),
             "compiled": bool(self.compiled),
             "prefetch_workers": int(self.config.prefetch_workers),
+            "bf16_allreduce_active": bool(self.bf16_allreduce_active),
+            "milestone_dir": self.config.milestone_dir,
+            "dropped_tail_rows": dropped_tail_rows,
+            "stale_pages_skipped": source.stale_pages_skipped,
+            "stale_rows_skipped": source.stale_rows_skipped,
+            "pages_cleaned": source.pages_cleaned,
             "head_lr_at_step_zero": self.head_lr_at_step_zero,
             "head_lr_decoupled": True,
             "advantage": asdict(self.config.advantage),
@@ -3129,6 +3213,8 @@ class Rl6LiveTrainer:
                 "poll_cycles": source.poll_cycles,
                 "stale_pages_skipped": source.stale_pages_skipped,
                 "stale_rows_skipped": source.stale_rows_skipped,
+                "pages_cleaned": source.pages_cleaned,
+                "dropped_tail_rows": dropped_tail_rows,
                 "dedupe_key": "page_id",
                 "ddp_rank_zero_broadcast": distributed,
             },
@@ -3223,6 +3309,8 @@ class Rl6LiveTrainer:
             "optimizer_step": self.optimizer_step,
             "distill_rows": self.distill_rows,
             "total_rows": self.total_rows,
+            "bf16_allreduce_active": bool(self.bf16_allreduce_active),
+            "milestone_dir": self.config.milestone_dir,
             "first_kl": history[0].get("student_kl") if history else None,
             "last_kl": history[-1].get("student_kl") if history else None,
             "published_version": self.published_version,
@@ -3672,6 +3760,7 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         hp_coef=rl6.get("hp_coef", 0.1),
         target_kl=rl6.get("target_kl", 0.03),
         ema_decay=rl6.get("ema_decay", 0.999),
+        ema_warmup=bool(rl6.get("ema_warmup", False)),
         learning_rate=rl6.get("learning_rate", getattr(config, "lr", 3.0e-4)),
         head_lr=rl6.get("head_lr", 1.0e-3),
         max_grad_norm=rl6.get("max_grad_norm", 1.0),
@@ -3699,6 +3788,8 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         rank=rank,
         backend=rl6.get("backend"),
         publish_dir=str(publish),
+        milestone_dir=(str(rl6["milestone_dir"])
+                       if rl6.get("milestone_dir") else None),
         keep_recent=int(rl6.get("keep_recent", 5)),
         milestone_every=int(rl6.get("milestone_every", 0)),
         publish_every=int(rl6.get("publish_every", 1)),
@@ -3857,6 +3948,7 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         terminal_coef=args.terminal_coef,
         hp_coef=args.hp_coef,
         target_kl=args.target_kl, ema_decay=args.ema_decay,
+        ema_warmup=bool(args.ema_warmup),
         learning_rate=args.learning_rate,
         head_lr=args.head_lr,
         max_grad_norm=args.max_grad_norm,
@@ -3870,7 +3962,8 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         model_arch=args.model, train=train, device=args.device, seed=args.seed,
         world_size=max(1, int(os.environ.get("WORLD_SIZE", "1"))),
         rank=int(os.environ.get("RANK", "0")),
-        publish_dir=args.publish_dir, publish_every=args.publish_every,
+        publish_dir=args.publish_dir, milestone_dir=args.milestone_dir,
+        publish_every=args.publish_every,
         milestone_every=args.milestone_every, keep_recent=args.keep_recent,
         compile_model=args.compile_model,
         grad_accum_steps=args.grad_accum_steps,
@@ -3921,7 +4014,8 @@ def _distill_cli(args: argparse.Namespace) -> dict[str, Any]:
         distill_decay_steps=args.distill_decay_steps)
     config = Rl6LiveConfig(
         model_arch=args.model, train=train, device=args.device, seed=args.seed,
-        publish_dir=args.publish_dir, publish_every=args.publish_every,
+        publish_dir=args.publish_dir, milestone_dir=args.milestone_dir,
+        publish_every=args.publish_every,
         milestone_every=args.milestone_every, keep_recent=args.keep_recent)
     trainer = Rl6LiveTrainer(config, vocabulary=vocabulary)
     if args.checkpoint:
@@ -3977,6 +4071,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--decay-steps", type=int, default=0)
     parser.add_argument("--decay-seconds", type=float, default=0.0)
     parser.add_argument("--ema-decay", type=float, default=0.999)
+    parser.add_argument("--ema-warmup", action="store_true",
+                        help="calibrate early EMA steps with "
+                             "min(decay, (1+step)/(10+step))")
     parser.add_argument("--distill-temperature", type=float, default=3.0)
     parser.add_argument("--distill-decay-steps", type=int, default=1000)
     parser.add_argument("--advantage-norm", choices=("joint", "by_combat"),
@@ -4020,6 +4117,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--teacher-json", type=str, default=None)
     parser.add_argument("--fixture-rows", type=int, default=64)
     parser.add_argument("--publish-dir", type=str, default=None)
+    parser.add_argument("--milestone-dir", type=str, default=None,
+                        help="optional persistent root for full milestone checkpoints")
     parser.add_argument("--publish-every", type=int, default=1)
     parser.add_argument("--milestone-every", type=int, default=0)
     parser.add_argument("--keep-recent", type=int, default=5)

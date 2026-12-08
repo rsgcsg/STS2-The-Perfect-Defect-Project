@@ -945,7 +945,9 @@ def _starvation_diagnostics(*, env_cpu_util_pct: float,
 def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
                     profile: dict[str, Any],
                     evidence: dict[str, Any] | None = None,
-                    ncu_unavailable_reason: str | None = None) -> dict[str, Any]:
+                    ncu_unavailable_reason: str | None = None,
+                    operator_floor: dict[str, Any] | None = None
+                    ) -> dict[str, Any]:
     """Gate 3: the ``1i+2t`` hardware Roofline audit and CPU supply diagnostics.
 
     ``passed=True`` needs all of:
@@ -977,6 +979,13 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
     When Env CPU is at/above the target while the hardware Roofline is below it,
     the verdict is ``CPU_STARVING_GPU`` and the exact additional fast cores (or
     the target ``env_core_ms`` at the current cores) are reported.
+
+    With ``ERR_NVGPUCTRPERM`` and an on-device ``--operator-floor`` measurement,
+    ``operator_floor_util_pct = 100 * system_rows_per_hour /
+    two_card_floor_rows_per_hour`` joins the measured hardware Roofline
+    (source ``measured_operator_floor_cuda``).  That is the honest 80% ruler
+    when ncu counters are denied; without the flag the previous behaviour is
+    byte-for-byte unchanged.
     """
     target = float(profile.get("target_roofline_pct", DEFAULT_TARGET_ROOFLINE_PCT))
     reference = float(profile.get("reference_rows_per_hour",
@@ -1026,6 +1035,23 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         inference.get("hbm_evidence", {}).get("admitted")
         and training.get("hbm_evidence", {}).get("admitted"))
     hbm_waived = bool(permission_blocked and not hbm_counters)
+    # An honest on-device operator floor is the second-best physical ruler when
+    # ncu hardware counters are denied.  Only a CUDA-measured floor counts, and
+    # only in the same ERR_NVGPUCTRPERM path: without the waiver the analytical
+    # Compute/NIC bounds already own the verdict.
+    floor = operator_floor if isinstance(operator_floor, dict) else None
+    floor_device = str((floor or {}).get("device") or "").lower()
+    floor_two_card_rows = _required_number(
+        (floor or {}).get("two_card_floor_rows_per_hour"))
+    floor_measured_step = _required_number((floor or {}).get("measured_step_ms"))
+    operator_floor_measured = bool(
+        permission_blocked and not hbm_counters and hbm_waived
+        and floor_device.startswith("cuda")
+        and floor_two_card_rows is not None
+        and floor_measured_step is not None)
+    operator_floor_rate = (floor_two_card_rows / 3600.0
+                           if operator_floor_measured and floor_two_card_rows
+                           else None)
     if hbm_counters:
         hbm_evidence: dict[str, Any] = {
             "kind": "measured_ncu_dram",
@@ -1114,6 +1140,10 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         system_per_second = min(inference_per_second, training_per_second)
         ethernet_measured = None
     system_per_hour = system_per_second * 3600.0
+    operator_floor_util_pct = (
+        100.0 * system_per_hour / floor_two_card_rows
+        if (admitted and operator_floor_measured and floor_two_card_rows)
+        else None)
     env_core_ms = measured["env_core_ms"]
     capacity_env_core_ms = env_core_ms if admitted else None
     capacities = {
@@ -1182,11 +1212,14 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         "gpu_hbm_ncu_util_pct": gpu_hbm_ncu,
         "nic_10gbe_util_pct": nic_util,
     }
+    if operator_floor_util_pct is not None:
+        hardware_values["operator_floor_pct"] = operator_floor_util_pct
     available_hardware = {name: value for name, value in hardware_values.items()
                           if value is not None}
     measured_hardware = _hardware_sources(
         inference, training, hbm_counters,
         bool(nic_counters and admitted))
+    measured_hardware["operator_floor"] = bool(operator_floor_util_pct is not None)
     # Only a measured hardware bound may satisfy the pass, but the audit still
     # reports the projected compute utilization so a starved run is diagnosable.
     hardware_roofline = max(available_hardware.values()) if available_hardware else 0.0
@@ -1196,6 +1229,7 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         capacities["compute"],
         capacities["hbm"] if hbm_counters else capacities["compute"],
         capacities["ethernet"],
+        operator_floor_rate if operator_floor_rate is not None else float("inf"),
     )
     measured_env_cores = _required_number(supplied.get("env_cores"))
     if measured_env_cores is None:
@@ -1294,6 +1328,11 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
                                      if reference > 0 else 0.0),
         "hardware_roofline_util_pct": hardware_roofline,
         "hardware_tightest_bound": hardware_tightest,
+        "operator_floor": floor,
+        "operator_floor_util_pct": operator_floor_util_pct,
+        "operator_floor_source": ("measured_operator_floor_cuda"
+                                  if operator_floor_measured else None),
+        "operator_floor_two_card_rows_per_hour": floor_two_card_rows,
         "gpu_compute_mfu_pct": gpu_compute_mfu,
         "gpu_hbm_ncu_util_pct": gpu_hbm_ncu,
         "physical_hbm_analytical_util_pct": physical_hbm_analytical,
@@ -1727,7 +1766,9 @@ def main(argv: list[str] | None = None) -> int:
             profile["target_env_core_ms"] = args.env_core_ms
         if args.env_cores is not None:
             profile["env_cores"] = args.env_cores
-        model_arch = args.model or str(profile.get("primary_model", "mfast_256"))
+        model_arch = args.model or str(
+            profile.get("model")
+            or profile.get("primary_model", "mfast_256"))
         if model_arch not in RL6_ARCHITECTURE_FLOPS:
             raise Rl6RunnerError("rl6_benchmark_unknown_model", model_arch)
         world, rank = _ddp_environment()
@@ -1829,11 +1870,6 @@ def main(argv: list[str] | None = None) -> int:
                 gates["gate2_training"] = training
         if rank != 0:
             return 0
-        if "gate1_inference" in gates and "gate2_training" in gates:
-            gates["gate3_roofline"] = run_system_gate(
-                inference=gates["gate1_inference"], training=gates["gate2_training"],
-                profile=profile, evidence=evidence,
-                ncu_unavailable_reason=ncu_unavailable_reason)
         operator_floor = None
         if args.operator_floor:
             ref_gate = gates.get("gate2_training") or gates.get("gate1_inference") or {}
@@ -1848,6 +1884,12 @@ def main(argv: list[str] | None = None) -> int:
                 microbatch=args.microbatch_rows,
                 scene_len=ref_scene, action_len=ref_action,
                 measured_step_ms=ref_step_ms)
+        if "gate1_inference" in gates and "gate2_training" in gates:
+            gates["gate3_roofline"] = run_system_gate(
+                inference=gates["gate1_inference"], training=gates["gate2_training"],
+                profile=profile, evidence=evidence,
+                ncu_unavailable_reason=ncu_unavailable_reason,
+                operator_floor=operator_floor)
         gate3 = gates.get("gate3_roofline")
         # With a complete 1i+2t audit, the report's pass fact is the hardware
         # Roofline gate itself; the isolated gate1/gate2 micro-benchmarks keep
@@ -1919,6 +1961,8 @@ def main(argv: list[str] | None = None) -> int:
             "tightest_bound": gate3["tightest_bound"] if gate3 is not None else None,
             "hardware_roofline_util_pct": (gate3["hardware_roofline_util_pct"]
                                            if gate3 is not None else None),
+            "operator_floor_util_pct": (gate3.get("operator_floor_util_pct")
+                                        if gate3 is not None else None),
             "hardware_tightest_bound": (gate3["hardware_tightest_bound"]
                                         if gate3 is not None else None),
             "env_cpu_util_pct": (gate3["env_cpu_util_pct"]

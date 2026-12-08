@@ -79,6 +79,10 @@ class Rl6TrainConfig:
     hp_coef: float = 0.1
     target_kl: float = 0.03
     ema_decay: float = 0.999
+    # Optional early-step bias calibration: eff_decay =
+    # min(ema_decay, (1 + step) / (10 + step)).  Off by default so every
+    # frozen recipe and unit assertion keeps its exact historical EMA.
+    ema_warmup: bool = False
     learning_rate: float = 3.0e-4
     head_lr: float = 1.0e-3
     max_grad_norm: float = 1.0
@@ -114,6 +118,8 @@ class Rl6TrainConfig:
             raise ValueError("rl6_invalid_target_kl")
         if not 0.0 <= float(self.ema_decay) < 1.0:
             raise ValueError("rl6_invalid_ema_decay")
+        if not isinstance(self.ema_warmup, bool):
+            raise ValueError("rl6_invalid_ema_warmup")
         if float(self.learning_rate) <= 0 or float(self.head_lr) <= 0:
             raise ValueError("rl6_invalid_learning_rate")
         if float(self.max_grad_norm) <= 0:

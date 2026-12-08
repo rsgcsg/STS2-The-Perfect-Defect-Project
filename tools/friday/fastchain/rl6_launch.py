@@ -68,7 +68,9 @@ UNIX_PATH_MAX = 107
 INFERENCE_FLAGS = {"vocab_path": "--vocabulary", "shard_dir": "--shard-dir",
                    "publish_dir": "--publish-dir", "model": "--model",
                    "max_batch_rows": "--max-batch-rows",
-                   "max_wait_ms": "--max-wait-ms", "socket": "--socket",
+                   "max_wait_ms": "--max-wait-ms",
+                   "episode_chunk_steps": "--episode-chunk-steps",
+                   "socket": "--socket",
                    "device": "--device", "poll_interval_s": "--poll-interval-s",
                    "use_cuda_graph": "--no-cuda-graph",
                    "sidecar_format": "--sidecar-format",
@@ -104,7 +106,10 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "combat_end_kappa": "--combat-end-kappa",
                  "publish_every": "--publish-every",
                  "milestone_every": "--milestone-every",
-                 "keep_recent": "--keep-recent", "checkpoint": "--checkpoint",
+                 "keep_recent": "--keep-recent",
+                 "milestone_dir": "--milestone-dir",
+                 "ema_warmup": "--ema-warmup",
+                 "checkpoint": "--checkpoint",
                  "output": "--output", "steps": "--steps",
                  "wall_seconds": "--wall-seconds", "seed": "--seed",
                  "live": "--live", "grad_accum_steps": "--grad-accum-steps",
@@ -193,6 +198,24 @@ def _as_run_path(value: str | os.PathLike[str] | None, run: Path,
         path = Path(str(value)).expanduser()
         return path if path.is_absolute() else run / path
     return run / default
+
+
+def _active_run_path(run: Path, marker: str, value: str | os.PathLike[str] | None,
+                     default: str) -> Path:
+    """The effective per-job directory recorded by gpu.sh, else the profile path.
+
+    ``gpu.sh`` may relocate shards to ``/dev/shm`` or weights to a hot publish
+    directory.  The stable profile path then names a directory that will stay
+    empty; the one-line marker is the only truthful source.  An absent/empty
+    marker preserves the previous profile/default behaviour exactly.
+    """
+    try:
+        recorded = (run / marker).read_text(encoding="utf-8").strip()
+    except OSError:
+        recorded = ""
+    if recorded:
+        return Path(recorded).expanduser()
+    return _as_run_path(value, run, default)
 
 
 def _scrub_repo(value: Any) -> Any:
@@ -285,6 +308,8 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
                INFERENCE_FLAGS["model"], service_model(arch),
                INFERENCE_FLAGS["max_batch_rows"], str(int(paths["max_batch_rows"])),
                INFERENCE_FLAGS["max_wait_ms"], _number(paths["max_wait_ms"]),
+               INFERENCE_FLAGS["episode_chunk_steps"],
+               str(int(paths["episode_chunk_steps"])),
                "--max-connections", str(int(paths["max_connections"])),
                INFERENCE_FLAGS["poll_interval_s"], _number(paths["poll_interval_s"]),
                "--seed", str(int(rl6.get("seed", 1))),
@@ -329,6 +354,8 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
     warmup_steps = int(rl6.get("warmup_steps", 0))
     if warmup_steps > 0:
         command += [LEARNER_FLAGS["warmup_steps"], str(warmup_steps)]
+    if bool(rl6.get("ema_warmup", False)):
+        command.append(LEARNER_FLAGS["ema_warmup"])
     if bool(rl6.get("tight_buckets", False)):
         command.append(LEARNER_FLAGS["tight_buckets"])
     max_policy_lag = int(rl6.get("max_policy_lag", 0))
@@ -356,6 +383,8 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
         command.append(LEARNER_FLAGS["no_bf16_allreduce"])
     if bool(rl6.get("cleanup_consumed_shards", False)):
         command.append(LEARNER_FLAGS["cleanup_consumed_shards"])
+    if rl6.get("milestone_dir"):
+        command += [LEARNER_FLAGS["milestone_dir"], str(rl6["milestone_dir"])]
     return command
 
 
@@ -532,6 +561,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "max_batch_rows": int(rl6.get("max_batch_rows")
                               or rl6.get("microbatch_rows", 256)),
         "max_wait_ms": float(rl6.get("max_wait_ms", 2.0)),
+        "episode_chunk_steps": int(rl6.get("episode_chunk_steps", 64)),
         "poll_interval_s": float(rl6.get("poll_seconds", 2.0)),
         "dataset_rows": int(rl6.get("batch_rows", 16384)),
         "microbatch_rows": int(rl6.get("microbatch_rows", 256)),
@@ -860,6 +890,10 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_SHARD_DIR": plan["contract"]["shard_dir"],
         "FC_RL6_LOCAL_SHARDS": int(bool(rl6.get("local_shards", False))),
         "FC_RL6_CLEANUP_CONSUMED_SHARDS": int(bool(rl6.get("cleanup_consumed_shards", False))),
+        "FC_RL6_LOCAL_PUBLISH": int(bool(rl6.get("local_publish", False))),
+        "FC_RL6_EPISODE_CHUNK_STEPS": int(rl6.get("episode_chunk_steps", 64)),
+        "FC_RL6_MILESTONE_DIR": str(rl6.get("milestone_dir") or ""),
+        "FC_RL6_EMA_WARMUP": int(bool(rl6.get("ema_warmup", False))),
         "FC_RL6_SERVICE_CORES": int(rl6.get("service_cores", 0)),
         "FC_RL6_PUBLISH_DIR": plan["contract"]["publish_dir"],
         "FC_RL6_SOCKET": inference["readiness"].get(
@@ -1764,8 +1798,10 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
     tcp_port = int(rl6.get("tcp_port") or 0)
     endpoint = (_tcp_uri(tcp_bind, tcp_port) if transport == "tcp"
                 else str(socket))
-    publish = _as_run_path(rl6.get("publish_dir"), run, "published")
-    shard = _as_run_path(rl6.get("shard_dir"), run, "shards")
+    publish = _active_run_path(run, "rl6-active-publish-dir",
+                               rl6.get("publish_dir"), "published")
+    shard = _active_run_path(run, "rl6-active-shard-dir",
+                             rl6.get("shard_dir"), "shards")
     ready_file = run / "rl6-inference-ready"
     listening_file = run / "rl6-inference-listening"
     policy_version = None
@@ -1894,7 +1930,8 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
     counts.
     """
     run = Path(run)
-    shard = _as_run_path(rl6.get("shard_dir"), run, "shards")
+    shard = _active_run_path(run, "rl6-active-shard-dir",
+                             rl6.get("shard_dir"), "shards")
     rows = 0
     page_bytes = 0
     try:
@@ -2060,6 +2097,7 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
                       python: str | None = None, ddp: bool = False,
                       nproc_per_node: int = 2,
                       tight_buckets: bool = False,
+                      model_arch: str | None = None,
                       ncu_dram_json: str | os.PathLike[str] | None = None,
                       ncu_unavailable_reason: str | None = None
                       ) -> list[str]:
@@ -2077,6 +2115,17 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
                "--output-dir", str(output_dir),
                "--system-evidence", str(evidence_path),
                "--rows", str(int(rows)), "--train-steps", train_steps]
+    if model_arch is None:
+        model_arch = "mfast_256"
+        if profile is not None:
+            with contextlib.suppress(Exception):
+                loaded = run_profile.load_profile(Path(profile))
+                rl6 = loaded["rl6"]["value"]
+                model_arch = str(rl6.get("model")
+                                 or rl6.get("primary_model") or model_arch)
+    # Pin the architecture explicitly: after the run, the benchmark would
+    # otherwise re-read a profile whose base chain still names the other model.
+    command += ["--model", str(model_arch)]
     if tight_buckets:
         command.append("--tight-buckets")
     if profile:

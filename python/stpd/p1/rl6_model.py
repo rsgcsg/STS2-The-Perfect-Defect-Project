@@ -308,6 +308,11 @@ class Rl6GpuBatch:
                 raise ValueError("rl6_batch_entity_pos_shape")
             if bool((self.entity_pos < 0).any()):
                 raise ValueError("rl6_batch_entity_pos_negative")
+            # The non-persistent RoPE lookup table holds positions 0..4095.
+            # Rejecting an explicit out-of-table position at the batch boundary
+            # prevents the fast path from silently clamping it.
+            if bool((self.entity_pos >= _DEFAULT_POSITION_BUFFER).any()):
+                raise ValueError("rl6_batch_entity_pos_exceeds_rope_table")
         if self.pos_mask is not None and (
                 self.pos_mask.shape != (batch, scene)
                 or self.pos_mask.dtype is not torch.bool):
@@ -799,9 +804,18 @@ class Rl6MFast(nn.Module):
         mask_dtype = (torch.get_autocast_dtype(device.type)
                       if torch.is_autocast_enabled(device.type) else tokens.dtype)
         attention_mask = _attention_mask(scene_valid, mask_dtype)
-        rope_cos_sin = (
-            self._rope_table_lookup(positions, ordered, mask_dtype)
-            if (cfg.use_rope and len(self.layers) > 0) else None)
+        rope_table = self.rope_cos_table.shape[0]
+        if cfg.use_rope and len(self.layers) > 0:
+            if positions.shape[1] <= rope_table:
+                # Zero-sync 4096-row lookup fast path for every real STS2 frame.
+                rope_cos_sin = self._rope_table_lookup(positions, ordered, mask_dtype)
+            else:
+                # Never clamp a longer sequence into the table: compute the exact
+                # angles for this forward instead (correct, slightly slower).
+                rope_cos_sin = _rope_cos_sin(
+                    positions, ordered, self.layers[0].rope_inverse, mask_dtype)
+        else:
+            rope_cos_sin = None
         hidden = tokens
         for layer in self.layers:
             hidden = layer(hidden, scene_valid, positions, ordered,
