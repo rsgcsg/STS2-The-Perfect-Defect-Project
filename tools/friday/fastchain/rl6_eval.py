@@ -23,6 +23,7 @@ exact arithmetic without a GPU, game binary or cluster.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -39,6 +40,7 @@ from typing import Any
 
 SCHEMA = "stpd/rl6-fast-eval-1"
 ROLLING_SCHEMA = "stpd/rl6-rolling-window-1"
+SEED_MANIFEST_SCHEMA = "stpd/evaluation-suite-v1"
 WIN_CLASS = 49
 OUTCOME_CLASSES = 53
 
@@ -192,26 +194,50 @@ def summarize_episodes(episodes: Sequence[Mapping[str, Any]], *,
     }
 
 
+_RESULT_WIN = frozenset(("win", "won", "victory", "true"))
+_RESULT_LOSS = frozenset(("loss", "lost", "defeat", "false"))
+
+
+def _record_won(record: Mapping[str, Any]) -> int | None:
+    """One episode record's win bit from every admitted result vocabulary."""
+    won = record.get("won")
+    if isinstance(won, bool):
+        return int(won)
+    outcome = record.get("outcome_class")
+    if _completed(outcome):
+        return int(int(outcome) == WIN_CLASS)
+    for key in ("winner", "victory"):
+        value = record.get(key)
+        if isinstance(value, bool):
+            return int(value)
+    result = record.get("result")
+    if isinstance(result, str):
+        normalised = result.strip().lower()
+        if normalised in _RESULT_WIN:
+            return 1
+        if normalised in _RESULT_LOSS:
+            return 0
+    return None
+
+
 def _win_map(records: Mapping[Any, Any] | Iterable[Mapping[str, Any]]
              ) -> dict[Any, int]:
     """Normalise ``seed -> won`` mappings or episode records to ``seed -> 0/1``."""
     out: dict[Any, int] = {}
     if isinstance(records, Mapping):
-        items: Iterable[tuple[Any, Any]] = records.items()
-        for key, value in items:
+        for key, value in records.items():
             if isinstance(value, Mapping):
-                outcome = value.get("outcome_class")
-                won = value.get("won")
-                if isinstance(won, bool):
-                    out[key] = int(won)
-                elif _completed(outcome):
-                    out[key] = int(int(outcome) == WIN_CLASS)
-                else:
-                    continue
+                bit = _record_won(value)
+                if bit is not None:
+                    out[key] = bit
             elif isinstance(value, bool):
                 out[key] = int(value)
             elif type(value) is int and value in (0, 1):
                 out[key] = value
+            elif isinstance(value, str):
+                bit = _record_won({"result": value})
+                if bit is not None:
+                    out[key] = bit
         return out
     for record in records:
         if not isinstance(record, Mapping):
@@ -219,12 +245,9 @@ def _win_map(records: Mapping[Any, Any] | Iterable[Mapping[str, Any]]
         seed = record.get("seed")
         if seed is None:
             continue
-        won = record.get("won")
-        outcome = record.get("outcome_class")
-        if isinstance(won, bool):
-            out[seed] = int(won)
-        elif _completed(outcome):
-            out[seed] = int(int(outcome) == WIN_CLASS)
+        bit = _record_won(record)
+        if bit is not None:
+            out[seed] = bit
     return out
 
 
@@ -401,14 +424,102 @@ def rolling_episode_paths(run: str | os.PathLike[str]) -> list[Path]:
     return sorted(Path(run).glob("rl6-episodes*.jsonl"))
 
 
-def parse_seed_spec(*, seeds_file: str | None, seed_prefix: str | None,
-                    num_seeds: int) -> list[str]:
-    """Exact ordered seed strings from a file or ``prefix + 1..N``."""
+def _looks_like_json_seed_file(path: Path) -> bool:
+    """A ``.json`` suffix or a first non-space byte ``{`` selects the manifest."""
+    if path.suffix.lower() == ".json":
+        return True
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(4096)
+    except OSError:
+        return False
+    return head.lstrip().startswith(b"{")
+
+
+def load_seed_manifest(path: str | os.PathLike[str], *, ascension: int = 0,
+                       character: str = "Defect"
+                       ) -> tuple[list[str], dict[str, Any]]:
+    """Read one frozen ``stpd/evaluation-suite-v1`` seed manifest.
+
+    The manifest is the RL5 permanent holdout list.  Its ``ascension`` and
+    ``character`` are a contract: asking for a different arm must refuse rather
+    than silently evaluate the wrong suite.  The raw-file SHA-256 is returned so
+    the evaluation report can name the exact list it consumed.
+    """
+    raw = Path(path).read_bytes()
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError("rl6_seed_manifest_invalid_json") from None
+    if not isinstance(document, dict):
+        raise TypeError("rl6_seed_manifest_must_be_an_object")
+    schema = document.get("schema")
+    if schema != SEED_MANIFEST_SCHEMA:
+        raise ValueError(f"rl6_seed_manifest_unsupported_schema:{schema}")
+    values = document.get("seeds")
+    if not isinstance(values, list) or not values:
+        raise ValueError("rl6_seed_manifest_is_empty")
+    seeds: list[str] = []
+    for index, value in enumerate(values):
+        if isinstance(value, str) and value.strip():
+            seeds.append(value.strip())
+        elif type(value) is int:
+            seeds.append(str(value))
+        else:
+            raise ValueError(f"rl6_seed_manifest_seed_{index}_invalid")
+    if len(set(seeds)) != len(seeds):
+        raise ValueError("rl6_seed_manifest_has_duplicates")
+    manifest_ascension = document.get("ascension")
+    if manifest_ascension is not None:
+        if type(manifest_ascension) is not int:
+            raise ValueError("rl6_seed_manifest_ascension_invalid")
+        if manifest_ascension != ascension:
+            raise ValueError(
+                "rl6_seed_manifest_ascension_mismatch:"
+                f"{manifest_ascension}!={ascension}")
+    manifest_character = document.get("character")
+    if manifest_character is not None:
+        if not isinstance(manifest_character, str):
+            raise ValueError("rl6_seed_manifest_character_invalid")
+        if manifest_character != character:
+            raise ValueError(
+                "rl6_seed_manifest_character_mismatch:"
+                f"{manifest_character}!={character}")
+    episode_count = document.get("episode_count")
+    if episode_count is not None and type(episode_count) is not int:
+        raise ValueError("rl6_seed_manifest_episode_count_invalid")
+    metadata = {
+        "schema": schema,
+        "suite_id": (document.get("suite_id")
+                     if isinstance(document.get("suite_id"), str) else None),
+        "version": (document.get("version")
+                    if isinstance(document.get("version"), str) else None),
+        "game_version": (document.get("game_version")
+                         if isinstance(document.get("game_version"), str) else None),
+        "ascension": manifest_ascension,
+        "character": manifest_character,
+        "episode_count": episode_count,
+        "seeds": seeds,
+        "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    return seeds, {key: value for key, value in metadata.items()
+                   if value is not None}
+
+
+def _seed_spec(*, seeds_file: str | None, seed_prefix: str | None,
+               num_seeds: int, ascension: int = 0,
+               character: str = "Defect"
+               ) -> tuple[list[str], dict[str, Any] | None]:
     if seeds_file:
         if seed_prefix:
             raise ValueError("rl6_eval_takes_seeds_file_or_seed_prefix_not_both")
+        path = Path(seeds_file)
+        if _looks_like_json_seed_file(path):
+            seeds, manifest = load_seed_manifest(
+                path, ascension=ascension, character=character)
+            return seeds, manifest
         seeds: list[str] = []
-        for line in Path(seeds_file).read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8").splitlines():
             text = line.strip()
             if not text or text.startswith("#"):
                 continue
@@ -417,11 +528,25 @@ def parse_seed_spec(*, seeds_file: str | None, seed_prefix: str | None,
             raise ValueError("rl6_seed_file_is_empty")
         if len(set(seeds)) != len(seeds):
             raise ValueError("rl6_seed_file_has_duplicates")
-        return seeds
+        return seeds, None
     if type(num_seeds) is not int or num_seeds < 1:
         raise ValueError("rl6_num_seeds_must_be_positive")
     prefix = seed_prefix or "RL6EVAL"
-    return [f"{prefix}{index:06d}" for index in range(1, num_seeds + 1)]
+    return [f"{prefix}{index:06d}" for index in range(1, num_seeds + 1)], None
+
+
+def parse_seed_spec(*, seeds_file: str | None, seed_prefix: str | None,
+                    num_seeds: int, ascension: int = 0,
+                    character: str = "Defect") -> list[str]:
+    """Exact ordered seed strings from a text list, a JSON manifest or a prefix.
+
+    A JSON ``--seeds-file`` is an RL5 ``stpd/evaluation-suite-v1`` manifest; a
+    plain text file keeps the historical one-seed-per-line contract byte for
+    byte.
+    """
+    return _seed_spec(seeds_file=seeds_file, seed_prefix=seed_prefix,
+                      num_seeds=num_seeds, ascension=ascension,
+                      character=character)[0]
 
 
 def _split(items: Sequence[str], workers: int) -> list[list[str]]:
@@ -527,20 +652,85 @@ def _parse_worker_output(text: str) -> tuple[list[dict[str, Any]], list[str]]:
     return episodes, errors
 
 
+def _records_from_mapping(container: Mapping[Any, Any]) -> list[dict[str, Any]]:
+    """``seed -> record/bool/0-1/result-string`` as episode records."""
+    out: list[dict[str, Any]] = []
+    for seed, item in container.items():
+        if isinstance(item, Mapping):
+            record = dict(item)
+            record.setdefault("seed", seed)
+        elif isinstance(item, bool):
+            record = {"seed": seed, "won": item}
+        elif type(item) is int and item in (0, 1):
+            record = {"seed": seed, "won": bool(item)}
+        elif isinstance(item, str):
+            record = {"seed": seed, "result": item}
+        else:
+            continue
+        out.append(record)
+    return out
+
+
+def _baseline_records(value: Any) -> list[dict[str, Any]] | None:
+    """Episode records from the shapes an RL5/RL6 result file may use.
+
+    Admitted containers: a list of records; a ``seed -> record`` mapping; the
+    aligned ``{"seeds": [...], "results": [...]}`` form; and the nested
+    ``table.games`` mapping of an RL5-E2 permanent evaluation result.  Scalar
+    result values (``true``/``false``, ``0``/``1``, ``"win"``/``"loss"``) are
+    wrapped as one-field records so :func:`_win_map` stays the single decoder.
+    """
+    if isinstance(value, list):
+        return [dict(item) for item in value if isinstance(item, Mapping)]
+    if not isinstance(value, Mapping):
+        return None
+    seeds = value.get("seeds")
+    aligned = value.get("results")
+    if isinstance(seeds, list) and seeds \
+            and all(isinstance(seed, (str, int)) for seed in seeds) \
+            and isinstance(aligned, list) and len(aligned) == len(seeds):
+        out: list[dict[str, Any]] = []
+        for seed, result in zip(seeds, aligned):
+            if isinstance(result, Mapping):
+                record = dict(result)
+                record.setdefault("seed", seed)
+            elif isinstance(result, bool):
+                record = {"seed": seed, "won": result}
+            elif type(result) is int and result in (0, 1):
+                record = {"seed": seed, "won": bool(result)}
+            elif isinstance(result, str):
+                record = {"seed": seed, "result": result}
+            else:
+                continue
+            out.append(record)
+        return out
+    if isinstance(seeds, Mapping):
+        return _records_from_mapping(seeds)
+    for key in ("episodes", "games", "results"):
+        if key not in value:
+            continue
+        container = value[key]
+        if isinstance(container, Mapping):
+            return _records_from_mapping(container)
+        if isinstance(container, list):
+            return [dict(item) for item in container if isinstance(item, Mapping)]
+    if isinstance(seeds, list) and all(isinstance(item, Mapping) for item in seeds):
+        return [dict(item) for item in seeds]
+    return None
+
+
 def _parse_baseline(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
     value = json.loads(Path(path).read_text(encoding="utf-8"))
-    if isinstance(value, dict):
-        episodes = value.get("episodes")
-        if episodes is None:
-            episodes = value.get("games")
-        if episodes is None and "outcome_class" in value:
-            episodes = [value]
-        if episodes is None:
-            raise ValueError("rl6_baseline_json_has_no_episodes")
-        value = episodes
-    if not isinstance(value, list):
-        raise TypeError("rl6_baseline_json_must_hold_a_list")
-    return [dict(item) for item in value if isinstance(item, Mapping)]
+    records = _baseline_records(value)
+    if records is None and isinstance(value, Mapping):
+        table = value.get("table")
+        if isinstance(table, Mapping):
+            records = _baseline_records(table)
+    if records is None and isinstance(value, Mapping) and "outcome_class" in value:
+        records = [dict(value)]
+    if records is None:
+        raise ValueError("rl6_baseline_json_has_no_episodes")
+    return records
 
 
 def _markdown(report: Mapping[str, Any]) -> str:
@@ -548,6 +738,9 @@ def _markdown(report: Mapping[str, Any]) -> str:
     lines.append(f"- checkpoint: `{report.get('checkpoint')}`")
     lines.append(f"- weights: `{report.get('weights')}`  ascension: "
                  f"A{report.get('ascension')}")
+    if report.get("manifest_sha256"):
+        lines.append(f"- seed manifest: `{report.get('suite_id')}` "
+                     f"sha256 `{report['manifest_sha256']}`")
     lines.append("")
     lines.append("| metric | value |")
     lines.append("|---|---|")
@@ -597,9 +790,10 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     """Run one or both weight variants and write ``report.json``/``report.md``."""
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    seeds = parse_seed_spec(seeds_file=args.seeds_file,
-                            seed_prefix=args.seed_prefix,
-                            num_seeds=args.num_seeds)
+    seeds, seed_manifest = _seed_spec(
+        seeds_file=args.seeds_file, seed_prefix=args.seed_prefix,
+        num_seeds=args.num_seeds, ascension=args.ascension,
+        character=args.character)
     if type(args.max_steps_per_episode) is not int \
             or args.max_steps_per_episode < 0:
         raise SystemExit("--max-steps-per-episode must be 0 or a positive integer")
@@ -614,10 +808,16 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
         "schema": SCHEMA,
         "checkpoint": str(args.checkpoint),
         "ascension": args.ascension,
+        "character": args.character,
         "seeds": len(seeds),
         "weights": args.weights,
         "variants": reports,
     }
+    if seed_manifest is not None:
+        report["seed_manifest"] = seed_manifest
+        report["manifest_sha256"] = seed_manifest["manifest_sha256"]
+        report["suite_id"] = seed_manifest.get("suite_id")
+        report["seed_schema"] = seed_manifest["schema"]
     # A single variant is also the top-level summary for convenience.
     report.update({key: reports[0][key] for key in
                    ("summary", "episodes", "paired_vs_baseline")})

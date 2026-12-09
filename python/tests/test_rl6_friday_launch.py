@@ -13,8 +13,10 @@ import inspect
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -193,6 +195,9 @@ def test_plan_wires_the_three_roles_with_one_shared_contract(tmp_path):
     assert plan["paths"]["checkpoint_dir"].endswith("/checkpoints")
     gpu = plan["commands"]["gpu"]
     assert any(part.startswith("--gres=gpu:") and part.endswith(":3") for part in gpu)
+    # Slurm must deliver TERM 120 s before SIGKILL so gpu.sh can wait for the
+    # learner's final full checkpoint at a wall-time/preemption boundary.
+    assert "--signal=B:TERM@120" in gpu
     env = plan["commands"]["env"]
     assert any(part.startswith("--array=0-") for part in env)
     assert gpu[-1].endswith("/harness/gpu.sh") and env[-1].endswith("/harness/env.sh")
@@ -331,6 +336,9 @@ def test_rl5_profiles_never_enter_an_rl6_branch(profile_path, tmp_path):
     assert plan["schema"] == "spireagent/friday-fastchain-plan-1"
     assert "rl6" not in plan
     assert "rl6" not in launch.commands(plan)
+    # RL5 keeps its exact sbatch arguments: the RL6 TERM grace is opt-in.
+    assert not any(part.startswith("--signal=B:TERM")
+                   for part in launch.commands(plan)["gpu"])
     environment = launch.job_env(plan)
     assert not any(line.startswith("export FC_RL6") for line in environment.splitlines())
     assert not any("rl6" in name for name in launch.HARNESS)
@@ -1327,20 +1335,29 @@ raise SystemExit(0)
 
 def _run_gpu_rl6_branch(tmp_path: Path, workers: int, *,
                         mps_works: bool,
-                        pin: bool = False) -> subprocess.CompletedProcess[str]:
-    """Run gpu.sh's RL6 block under `set -u` with stub roles and no GPU."""
+                        pin: bool = False,
+                        roles_stub: str = _GPU_ROLES_STUB,
+                        extra_env: dict[str, str] | None = None,
+                        popen: bool = False):
+    """Run gpu.sh's RL6 block under `set -u` with stub roles and no GPU.
+
+    ``popen=True`` returns the live ``Popen`` so a test can send SIGTERM to the
+    batch shell (the Slurm preemption path) and observe the learner grace wait.
+    """
     text = (FASTCHAIN / "gpu.sh").read_text()
     block = text[text.index("# --- RL6 opt-in branch"):
                  text.index("# --- end RL6 branch ---")]
     # All waits are bounded seconds; shorten them so the test exercises the
     # exact control flow without spending a minute on stub shutdown.
+    # Keep the one-second learner-grace poll real (the SIGTERM test depends on
+    # it); every other wait here completes immediately with the stub roles.
     block = block.replace("sleep 5", "sleep 0.02").replace(
-        "sleep 2", "sleep 0.02").replace("sleep 1", "sleep 0.02")
+        "sleep 2", "sleep 0.02")
     run = tmp_path / "run"
     run.mkdir(parents=True)
     harness = tmp_path / "harness"
     harness.mkdir()
-    (harness / "roles.py").write_text(_GPU_ROLES_STUB)
+    (harness / "roles.py").write_text(roles_stub)
     shard = tmp_path / "shards"
     shard.mkdir()
     tmpdir = tmp_path / "tmp"
@@ -1433,13 +1450,18 @@ def _run_gpu_rl6_branch(tmp_path: Path, workers: int, *,
         "FC_RL6_SERVICE_CORES": "0",
         "FC_RL6_MILESTONE_EVERY": "0",
     }
+    if extra_env:
+        env.update(extra_env)
     prefix = ("set -u\n"
               f"stop_once() {{ printf '%s\\n' \"$1\" > \"$RUN/STOP\"; }}\n"
               f"PY={python_path}\n"
               f"H={harness}\n")
-    return subprocess.run(
-        ["bash", "-c", prefix + block],
-        env=env, capture_output=True, text=True, timeout=120)
+    command = ["bash", "-c", prefix + block]
+    if popen:
+        return subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+    return subprocess.run(command, env=env, capture_output=True, text=True,
+                          timeout=120)
 
 
 @pytest.mark.parametrize("workers,pin", [(1, False), (2, False),
@@ -1477,6 +1499,65 @@ def test_gpu_sh_rl6_branch_falls_back_without_mps(tmp_path: Path) -> None:
     assert "unbound variable" not in combined
     assert "mps control did not answer" in out.stdout
     assert "rl6 inference ready" in out.stdout
+
+
+_GPU_TERM_LEARNER_STUB = r'''
+import json, os, signal, sys, time
+from pathlib import Path
+role = sys.argv[1]
+def stop(*_args):
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+if role == "rl6-nic-sampler":
+    while True:
+        time.sleep(1)
+if role == "rl6-inference":
+    Path(os.environ["FC_RL6_LISTENING_FILE"]).write_text("ready\n")
+    Path(os.environ["FC_RL6_SHARD_DIR"], "stub.p1v3page").write_bytes(b"x")
+    while True:
+        time.sleep(1)
+if role == "rl6-learner":
+    Path(os.environ["FC_RUN"], "learner-started").write_text("1\n")
+    final = Path(os.environ["FC_RUN"], "final-written")
+    def finish(*_args):
+        # A real learner spends part of the grace window writing.
+        time.sleep(0.5)
+        final.write_text("latest-full\n")
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, finish)
+    while True:
+        time.sleep(0.05)
+raise SystemExit(0)
+'''
+
+
+def test_gpu_sh_sigterm_waits_for_the_learner_final_checkpoint(tmp_path: Path) -> None:
+    """Slurm preemption: TERM reaches the learner and gpu.sh waits for its file.
+
+    The old `trap 'exit 143' TERM` took the EXIT cleanup at once, killing the
+    learner before it could write `latest-full.json`; this exercises the real
+    RL6 block with only the roles stubbed.
+    """
+    process = _run_gpu_rl6_branch(
+        tmp_path, 1, mps_works=False, roles_stub=_GPU_TERM_LEARNER_STUB,
+        extra_env={"FC_RL6_TERM_GRACE_S": "3"}, popen=True)
+    started = tmp_path / "run" / "learner-started"
+    deadline = time.monotonic() + 20
+    while not started.exists() and process.poll() is None \
+            and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert started.exists(), "the stub learner never started"
+    process.send_signal(signal.SIGTERM)
+    try:
+        output, _ = process.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        output, _ = process.communicate()
+        pytest.fail(f"gpu.sh did not exit after SIGTERM:\n{output[-4000:]}")
+    assert process.returncode == 143, output[-4000:]
+    assert (tmp_path / "run" / "final-written").is_file(), output[-4000:]
+    assert (tmp_path / "run" / "gpu-rc").read_text().strip() == "143"
+    assert "SIGTERM: learner pid=" in output
 
 
 def test_gpu_sh_has_valid_syntax_and_no_removed_ip_scalar() -> None:

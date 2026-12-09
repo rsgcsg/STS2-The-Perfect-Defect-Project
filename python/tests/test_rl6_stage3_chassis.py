@@ -1,6 +1,7 @@
 """RL6 Stage-3 chassis: full-checkpoint resume, greedy arm, flags and readout."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -347,6 +348,39 @@ def test_supervise_skips_weights_only_latest(tmp_path: Path) -> None:
         "full": True, "checkpoint": "full.safetensors",
         "created_unix": 11.0}))
     assert chain.newest_rl6_checkpoint() == str(published / "full.safetensors")
+
+
+def test_supervise_resumes_newest_persistent_full_across_generations(
+        tmp_path: Path) -> None:
+    """`local_publish=true` writes hot weights to /dev/shm but every full
+    milestone stays in the persistent run/published directory.  A later
+    generation must resume from the newest such pointer, never a weights-only
+    hot `latest.json` or a stale earlier generation."""
+    generations = []
+    for number, version in ((0, 500), (1, 1000)):
+        run = tmp_path / f"run-g{number}"
+        published = run / "published"
+        published.mkdir(parents=True)
+        checkpoint = published / f"rl6-{version:08d}-full" / "checkpoint.safetensors"
+        checkpoint.parent.mkdir()
+        checkpoint.write_bytes(b"full")
+        (published / "latest-full.json").write_text(json.dumps({
+            "schema": "stpd/rl6-latest-1", "full": True,
+            "policy_version": version, "created_unix": float(version),
+            "checkpoint": str(checkpoint.relative_to(published))}))
+        # The hot weights-only pointer is newer by wall clock but not resumable.
+        (published / "latest.json").write_text(json.dumps({
+            "schema": "stpd/rl6-latest-1", "full": False,
+            "policy_version": version + 1, "created_unix": float(version + 1),
+            "checkpoint": "hot/weights.safetensors"}))
+        generations.append({"run": str(run)})
+    chain = object.__new__(supervise.Chain)
+    chain.state = {"generations": generations,
+                   "start_checkpoint": "start.safetensors"}
+    newest = chain.newest_rl6_checkpoint()
+    assert newest == str(tmp_path / "run-g1" / "published"
+                         / "rl6-00001000-full" / "checkpoint.safetensors")
+    assert chain.newest_rl6_checkpoint(produced_only=True) == newest
 
 
 def test_resume_inference_command_gets_the_full_checkpoint(
@@ -728,6 +762,134 @@ def test_seed_spec_is_exact_and_ordered(tmp_path: Path) -> None:
                                     num_seeds=3) == ["Q000001", "Q000002", "Q000003"]
 
 
+def _suite_manifest() -> dict:
+    return {
+        "schema": "stpd/evaluation-suite-v1",
+        "suite_id": "managed-rl5-holdout-600-a0",
+        "version": "1.0.0",
+        "game_version": "v0.111.0",
+        "character": "Defect",
+        "ascension": 0,
+        "episode_count": 2,
+        "seeds": ["STPD-A", "STPD-B"],
+    }
+
+
+def test_json_seed_manifest_is_loaded_with_sha_and_suite(tmp_path: Path) -> None:
+    path = tmp_path / "suite.json"
+    path.write_text(json.dumps(_suite_manifest()))
+    seeds = rl6_eval.parse_seed_spec(seeds_file=str(path), seed_prefix=None,
+                                     num_seeds=0)
+    assert seeds == ["STPD-A", "STPD-B"]
+    parsed, manifest = rl6_eval._seed_spec(
+        seeds_file=str(path), seed_prefix=None, num_seeds=0,
+        ascension=0, character="Defect")
+    assert parsed == seeds
+    assert manifest == {
+        "schema": "stpd/evaluation-suite-v1",
+        "suite_id": "managed-rl5-holdout-600-a0",
+        "version": "1.0.0",
+        "game_version": "v0.111.0",
+        "ascension": 0,
+        "character": "Defect",
+        "episode_count": 2,
+        "seeds": ["STPD-A", "STPD-B"],
+        "manifest_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+    # A suffixless file whose first non-space byte is `{` is a manifest too.
+    bare = tmp_path / "suite-list"
+    bare.write_text("\n  " + json.dumps(_suite_manifest()))
+    assert rl6_eval.parse_seed_spec(seeds_file=str(bare), seed_prefix=None,
+                                    num_seeds=0) == seeds
+
+
+def test_json_seed_manifest_refuses_a_different_arm(tmp_path: Path) -> None:
+    path = tmp_path / "suite.json"
+    path.write_text(json.dumps(_suite_manifest()))
+    with pytest.raises(ValueError, match="ascension_mismatch"):
+        rl6_eval.parse_seed_spec(seeds_file=str(path), seed_prefix=None,
+                                 num_seeds=0, ascension=10)
+    with pytest.raises(ValueError, match="character_mismatch"):
+        rl6_eval.parse_seed_spec(seeds_file=str(path), seed_prefix=None,
+                                 num_seeds=0, character="Ironclad")
+
+
+def test_json_seed_manifest_validates_nonempty_and_unique(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps({**_suite_manifest(), "seeds": []}))
+    with pytest.raises(ValueError, match="empty"):
+        rl6_eval.parse_seed_spec(seeds_file=str(empty), seed_prefix=None,
+                                 num_seeds=0)
+    duplicate = tmp_path / "duplicate.json"
+    duplicate.write_text(json.dumps(
+        {**_suite_manifest(), "seeds": ["S", "S"]}))
+    with pytest.raises(ValueError, match="duplicates"):
+        rl6_eval.parse_seed_spec(seeds_file=str(duplicate), seed_prefix=None,
+                                 num_seeds=0)
+
+
+def test_evaluate_records_the_seed_manifest_sha_on_disk(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = tmp_path / "suite.json"
+    manifest.write_text(json.dumps(_suite_manifest()))
+    dll = tmp_path / "Sts2Headless.dll"
+    dll.write_bytes(b"stub")
+
+    def fake_variant(args, seeds, dll_path, variant, output):
+        return {"variant": variant, "summary": {
+            "wins": 0, "completed": 0, "unknown": 2, "max_steps": 0,
+            "win_rate": None, "mean_floor": None},
+            "episodes": [], "paired_vs_baseline": None}
+
+    monkeypatch.setattr(rl6_eval, "_evaluate_variant", fake_variant)
+    args = SimpleNamespace(
+        output_dir=str(tmp_path / "out"), seeds_file=str(manifest),
+        seed_prefix=None, num_seeds=0, max_steps_per_episode=4096,
+        headless_dll=str(dll), weights="raw", checkpoint="cp.safetensors",
+        ascension=0, character="Defect")
+    rl6_eval.evaluate(args)
+    report = json.loads((tmp_path / "out" / "report.json").read_text())
+    assert report["manifest_sha256"] == hashlib.sha256(
+        manifest.read_bytes()).hexdigest()
+    assert report["suite_id"] == "managed-rl5-holdout-600-a0"
+    assert report["seed_schema"] == "stpd/evaluation-suite-v1"
+    assert report["seed_manifest"]["seeds"] == ["STPD-A", "STPD-B"]
+
+
+@pytest.mark.parametrize("shape", ("table-games", "results", "aligned", "seeds-map"))
+def test_paired_bootstrap_reads_rl5_permanent_result_shapes(
+        tmp_path: Path, shape: str) -> None:
+    if shape == "table-games":
+        payload = {"table": {"games": {
+            "S1": {"status": "finished", "result": "win"},
+            "S2": {"status": "finished", "result": "loss"},
+            "S3": {"status": "unknown"}}}}
+    elif shape == "results":
+        payload = {"results": {
+            "S1": {"won": True}, "S2": {"outcome_class": 10},
+            "S3": {"result": "win"}}}
+    elif shape == "seeds-map":
+        payload = {"seeds": {
+            "S1": {"won": True}, "S2": {"outcome_class": 10},
+            "S3": {"result": "win"}}}
+    else:
+        payload = {"seeds": ["S1", "S2", "S3"],
+                   "results": ["win", "loss", "win"]}
+    path = tmp_path / f"{shape}.json"
+    path.write_text(json.dumps(payload))
+    baseline = rl6_eval._parse_baseline(path)
+    assert {record["seed"] for record in baseline} >= {"S1", "S2"}
+    treatment = {"S1": {"won": False}, "S2": {"won": True},
+                 "S3": {"won": True}}
+    report = rl6_eval.paired_bootstrap(treatment, baseline, resamples=200,
+                                       seed=1)
+    if shape == "table-games":
+        # S3 has neither a result nor an outcome_class: it can never be paired.
+        assert report["pairs"] == 2
+    else:
+        assert report["pairs"] == 3
+
+
 # ---------------------------------------------------------------------------
 # 3. next_flags, binary sidecar problem bit and fresh-only loss weighting
 
@@ -872,6 +1034,31 @@ def test_health_does_not_flag_a_fresh_start(tmp_path: Path) -> None:
     report = rl6_launch.health(run, {}, now=time.time())
     assert report["ok"] is True
     assert report["warnings"] == []
+
+
+def test_health_falls_back_to_the_persistent_full_and_step_metrics(
+        tmp_path: Path) -> None:
+    """`local_publish=true` puts the hot pointer on a node-local /dev/shm path
+    the login node cannot read; the hourly readout must still show the version
+    from the persistent `published/latest-full.json`, then from rank-0 steps."""
+    run = tmp_path / "run"
+    published = run / "published"
+    published.mkdir(parents=True)
+    (run / "rl6-active-publish-dir").write_text(str(tmp_path / "dev-shm-gone") + "\n")
+    (published / "latest-full.json").write_text(json.dumps({
+        "schema": "stpd/rl6-latest-1", "full": True,
+        "policy_version": 3, "checkpoint": "v3/checkpoint.safetensors"}))
+    config = {"publish_dir": str(published), "shard_dir": str(run / "shards"),
+              "socket_path": str(run / "dhr1.sock")}
+    report = rl6_launch.health(run, config, now=time.time())
+    assert report["policy"]["version"] == 3
+
+    (published / "latest-full.json").unlink()
+    (run / "rl6-steps-rank0.jsonl").write_text(json.dumps({
+        "step": 4, "rows": 8, "policy_version": 2,
+        "stale_pages_skipped": 0}) + "\n")
+    report = rl6_launch.health(run, config, now=time.time())
+    assert report["policy"]["version"] == 2
 
 
 @pytest.mark.parametrize("profile", ("rl6-100m.toml", "rl6-stage3.toml"))

@@ -128,7 +128,30 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     [ -n "${RL6_LOCAL_SHARD_DIR:-}" ] && rm -rf "$RL6_LOCAL_SHARD_DIR"
     [ -n "${RL6_LOCAL_PUBLISH_DIR:-}" ] && rm -rf "$RL6_LOCAL_PUBLISH_DIR"; }
   trap rl6_cleanup EXIT
-  trap 'exit 143' TERM; trap 'exit 129' HUP; trap 'exit 130' INT
+  # A preemption / time-limit SIGTERM must not throw the learning window away:
+  # the learner installs its own SIGTERM handler, writes the final full
+  # checkpoint and exits.  Ask it to do that, wait up to the grace bound, then
+  # exit 143 into rl6_cleanup (which stops inference/MPS/tmpfs).  Without this
+  # the old `trap 'exit 143' TERM` killed the learner immediately, losing up to
+  # one window of training at a Slurm wall-time boundary.
+  rl6_on_term() {
+    local pid=${LP:-} grace=${FC_RL6_TERM_GRACE_S:-90} waited=0
+    if [ -n "$pid" ] && rl6_alive "$pid"; then
+      echo "SIGTERM: learner pid=$pid writes its final checkpoint (grace ${grace}s) $(date -Is)"
+      kill -TERM "$pid" 2>/dev/null || true
+      while rl6_alive "$pid" && [ "$waited" -lt "$grace" ]; do
+        sleep 1; waited=$(( waited + 1 ))
+      done
+      if rl6_alive "$pid"; then
+        echo "learner pid=$pid still alive after ${grace}s; killing $(date -Is)"
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+      wait "$pid" 2>/dev/null || true
+      echo "learner pid=$pid stopped after ${waited}s $(date -Is)"
+    fi
+    exit 143
+  }
+  trap rl6_on_term TERM; trap 'exit 129' HUP; trap 'exit 130' INT
   # Direct native DHR1 serving: a Unix socket for a shared run directory or a
   # real tcp:// listen endpoint for cross-node workers.  There is no bridge.
   # Real /sys/class/net counters for the hardware Roofline gate.  The learner
@@ -252,9 +275,9 @@ print(ready)
   done
   date +%s.%N > "$RUN/rl6-window-start"
   if [ -n "$LCPU" ]; then
-    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=$LG taskset -c "$LCPU" $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
+    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG taskset -c "$LCPU" $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
   else
-    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
+    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
   fi
   LP=$!; BG+=($LP)
   # An inference death mid-window must end the learner, not let it replay a stale buffer.

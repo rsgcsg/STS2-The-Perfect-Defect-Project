@@ -1030,6 +1030,9 @@ def commands(plan: dict[str, Any]) -> dict[str, list[str]]:
            f"--gres=gpu:{plan['gpu_gres']}:{RL6_CARDS}", "--nodes=1",
            f"--cpus-per-task={plan['gpu_cores']}", f"--mem={plan['job_mem_g']}G",
            f"--time={_time(plan['gpu_minutes'])}", "--no-requeue",
+           # Slurm signals the batch shell 120 s before SIGKILL; gpu.sh turns
+           # that TERM into a learner final-checkpoint grace window.
+           "--signal=B:TERM@120",
            f"--output={run}/slurm-gpu-%j.out", export, f"{harness}/gpu.sh"]
     constraint = "|".join(plan["env_machine_types"]) or ""
     env_cpus = plan.get("env_cores_per_node", plan["env_workers_per_node"])
@@ -2102,6 +2105,30 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
             policy_mtime = latest.stat().st_mtime
         except (OSError, ValueError, TypeError):
             policy_version = None
+    # `local_publish=true` moves the hot weights to the GPU node's /dev/shm.
+    # The login-node supervisor cannot see that path, so fall back to the
+    # persistent full milestone (written every `milestone_every` steps and at
+    # every clean stop) and then to the rank-0 step telemetry.  Without this
+    # the hourly readout showed policy_version=None for a healthy run.
+    metrics = _last_rl6_step_metrics(run)
+    if policy_version is None:
+        persistent_publish = _as_run_path(
+            rl6.get("publish_dir"), run, "published")
+        full = persistent_publish / "latest-full.json"
+        if full.is_file():
+            try:
+                record = json.loads(full.read_text())
+                value = record.get("policy_version")
+                policy_version = int(value) if isinstance(value, int) else None
+                # Deliberately keep `policy_mtime` from the hot pointer: a
+                # milestone is only written every `milestone_every` steps, so
+                # its mtime would fake a stall warning while training is fine.
+            except (OSError, ValueError, TypeError):
+                policy_version = None
+    if policy_version is None:
+        value = (metrics or {}).get("policy_version")
+        if type(value) is int:
+            policy_version = value
     pages = sorted(shard.glob("*.p1v3page")) if shard.is_dir() else []
     shard_bytes = 0
     for page in pages:
@@ -2147,7 +2174,6 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
         fatal.append(f"{len(failed_workers)} direct-host worker(s) exited nonzero")
     # Lag/stall diagnostics.  These are warnings, never fatal: the first PPO
     # window is allowed to be long and a fresh shard directory is normal.
-    metrics = _last_rl6_step_metrics(run)
     stalled = False
     policy_age = None
     if policy_mtime is not None:
