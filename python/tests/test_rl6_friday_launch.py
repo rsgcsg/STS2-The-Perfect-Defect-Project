@@ -175,6 +175,8 @@ def test_plan_wires_the_three_roles_with_one_shared_contract(tmp_path):
     # Continuous in-process episodes: the worker does not exit after one game.
     assert environment["env"]["STS2_HEADLESS_DIRECT_MAX_EPISODES"] == "0"
     assert environment["env"]["STS2_DIRECT_MAX_EPISODES"] == "0"
+    assert environment["env"]["STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE"] == "4096"
+    assert environment["env"]["STS2_DIRECT_MAX_STEPS_PER_EPISODE"] == "4096"
     for worker_command in environment["worker_commands"]:
         assert any("Sts2Headless.dll" in part for part in worker_command)
         assert "taskset" in worker_command
@@ -255,6 +257,7 @@ def test_resume_checkpoint_path_reaches_the_learner(tmp_path):
     assert plan["paths"]["checkpoint"] == str(checkpoint)
     environment = launch.job_env(plan).splitlines()
     assert f"export FC_RL6_CHECKPOINT={checkpoint}" in environment
+    assert "export FC_RL6_MAX_STEPS_PER_EPISODE=4096" in environment
 
 
 def test_plan_validator_refuses_contract_drift_and_a_host_leak(tmp_path):

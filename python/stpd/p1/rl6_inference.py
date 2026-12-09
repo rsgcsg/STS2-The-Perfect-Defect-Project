@@ -129,19 +129,21 @@ WIN_OUTCOME_CLASS = 49
 def greedy_connection(connection_id: int, fraction: float) -> bool:
     """Deterministic Bresenham arm assignment for one DHR1 connection.
 
-    Exactly ``floor(n * fraction)`` of connections ``1..n`` are greedy for any
-    worker count; ``fraction >= 1`` is all-greedy and ``<= 0`` all-control.
+    Exactly ``ceil(n * fraction)`` of connections ``1..n`` are greedy for any
+    worker count, so 1, 21, 41, ... are greedy at 5%.  Connection ``0`` is the
+    server-local "no connection" sentinel and is never greedy;
+    ``fraction >= 1`` is all-greedy and ``<= 0`` all-control.
     """
     if not math.isfinite(fraction) or not 0.0 <= fraction <= 1.0:
         raise ValueError("rl6_greedy_worker_fraction_must_be_in_0_1")
     if type(connection_id) is not int or connection_id < 0:
         raise ValueError("rl6_connection_id_must_be_non_negative")
-    if fraction <= 0.0:
+    if fraction <= 0.0 or connection_id == 0:
         return False
     if fraction >= 1.0:
         return True
-    return (math.floor(connection_id * fraction)
-            > math.floor((connection_id - 1) * fraction))
+    return (math.ceil(connection_id * fraction)
+            > math.ceil((connection_id - 1) * fraction))
 
 
 _PROBE_ROWS = 4

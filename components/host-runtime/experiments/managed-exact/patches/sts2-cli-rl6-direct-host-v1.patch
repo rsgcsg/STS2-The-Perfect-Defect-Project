@@ -1125,10 +1125,10 @@ index 0000000..969322a
 +}
 diff --git a/src/Sts2Headless/NativeDirectMode.cs b/src/Sts2Headless/NativeDirectMode.cs
 new file mode 100644
-index 0000000..49aa6e0
+index 0000000..dc4eeeb
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectMode.cs
-@@ -0,0 +1,872 @@
+@@ -0,0 +1,917 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Diagnostics;
@@ -1354,7 +1354,9 @@ index 0000000..49aa6e0
 +        });
 +        WriteEpisode(bridge, 1, initialSeed, false, false);
 +        var maxEpisodes = MaxEpisodes();
++        var maxSteps = MaxStepsPerEpisode();
 +        var episode = 1;
++        var currentSeed = initialSeed;
 +        while (true)
 +        {
 +            if (control?.TryTake(out var request) == true)
@@ -1370,6 +1372,8 @@ index 0000000..49aa6e0
 +                        _ => throw new InvalidOperationException(
 +                            $"unknown direct control command {request.Command}"),
 +                    };
++                    if (ok)
++                        currentSeed = request.Command == "reset" ? start.Seed : null;
 +                    request.Completion.SetResult(JsonSerializer.Serialize(new { ok }));
 +                }
 +                catch (Exception error)
@@ -1387,8 +1391,29 @@ index 0000000..49aa6e0
 +                WriteTerminalExit(bridge, profile, episode);
 +                PromoteProblemSave(bridge);
 +                if (!TryStartNextEpisode(session, bridge, start, ref episode,
-+                        maxEpisodes, out var nextExit))
++                        maxEpisodes, out var nextExit, out var nextSeed))
 +                    return nextExit;
++                currentSeed = nextSeed;
++                continue;
++            }
++            if (maxSteps > 0 && bridge.StepIndex >= (ulong)maxSteps)
++            {
++                WriteJson(new()
++                {
++                    ["type"] = "direct_exit",
++                    ["status"] = "max_steps",
++                    ["episode"] = episode,
++                    ["seed"] = currentSeed,
++                    ["steps"] = bridge.StepIndex,
++                    ["episode_id"] = bridge.EpisodeId,
++                    ["save_start"] = CurrentEpisodeIsSaveStart,
++                    ["problem"] = CurrentEpisodeIsProblemSave,
++                    ["profile"] = profile?.Report().ToJsonObject(),
++                });
++                if (!TryStartNextEpisode(session, bridge, start, ref episode,
++                        maxEpisodes, out var nextExit, out var nextSeed))
++                    return nextExit;
++                currentSeed = nextSeed;
 +                continue;
 +            }
 +            DirectStepOutcome outcome;
@@ -1438,8 +1463,9 @@ index 0000000..49aa6e0
 +                WriteTerminalExit(bridge, profile, episode);
 +                PromoteProblemSave(bridge);
 +                if (!TryStartNextEpisode(session, bridge, start, ref episode,
-+                        maxEpisodes, out var nextExit))
++                        maxEpisodes, out var nextExit, out var nextSeed))
 +                    return nextExit;
++                currentSeed = nextSeed;
 +                continue;
 +            }
 +        }
@@ -1691,6 +1717,22 @@ index 0000000..49aa6e0
 +        return value;
 +    }
 +
++    private static int MaxStepsPerEpisode()
++    {
++        var text = Environment.GetEnvironmentVariable(
++            "STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE");
++        if (string.IsNullOrWhiteSpace(text))
++            return 0;  // default: unlimited, the historical behaviour
++        if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture,
++                out var value) || value < 0)
++        {
++            Console.Error.WriteLine(
++                "[direct] STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE must be 0 or a positive integer");
++            return 1;
++        }
++        return value;
++    }
++
 +    /// <summary>
 +    /// Episode seeds stay inside the native seed alphabet: the first episode
 +    /// keeps the configured seed exactly, later episodes append their integer
@@ -1706,9 +1748,10 @@ index 0000000..49aa6e0
 +
 +    private static bool TryStartNextEpisode(DirectHostSession session,
 +        Sts2NativeBridge bridge, StartConfiguration start, ref int episode,
-+        int maxEpisodes, out int exitCode)
++        int maxEpisodes, out int exitCode, out string? episodeSeed)
 +    {
 +        exitCode = 0;
++        episodeSeed = null;
 +        if (maxEpisodes != 0 && episode >= maxEpisodes) return false;
 +
 +        // A seeded evaluation list always means clean starts: exact seed order
@@ -1730,6 +1773,7 @@ index 0000000..49aa6e0
 +                CurrentEpisodeIsProblemSave = entry.Problem;
 +                ClearEpisodeCapture();
 +                WriteEpisode(bridge, episode, null, true, entry.Problem);
++                episodeSeed = null;
 +                return true;
 +            }
 +            catch (Exception error)
@@ -1765,6 +1809,7 @@ index 0000000..49aa6e0
 +            return false;
 +        }
 +        WriteEpisode(bridge, episode, seed, false, false);
++        episodeSeed = seed;
 +        return true;
 +    }
 +
@@ -8174,10 +8219,10 @@ index 967a609..ff7262c 100644
  </Project>
 diff --git a/src/Sts2Headless/Sts2NativeBridge.cs b/src/Sts2Headless/Sts2NativeBridge.cs
 new file mode 100644
-index 0000000..9ecaea5
+index 0000000..7755de9
 --- /dev/null
 +++ b/src/Sts2Headless/Sts2NativeBridge.cs
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,606 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Buffers.Binary;
@@ -8243,6 +8288,7 @@ index 0000000..9ecaea5
 +    internal ShadowParityChecker Parity => _parity;
 +    internal NativeDirectCommitFacts LastCommitFacts => _lastFacts;
 +    internal ulong EpisodeId => _episode;
++    internal ulong StepIndex => _stepIndex;
 +    public string LastLoadSaveError { get; private set; } = string.Empty;
 +    public bool IsTerminal => _sim.IsNativeDirectTerminal;
 +    public bool EpisodeIsSaveStart => NativeDirectMode.CurrentEpisodeIsSaveStart;

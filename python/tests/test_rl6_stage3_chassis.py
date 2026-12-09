@@ -451,12 +451,17 @@ def test_loaded_resume_checkpoint_serves_its_version_and_page_is_not_stale(
 
 
 def test_greedy_fraction_is_exact_bresenham() -> None:
-    for slots, fraction, expected in ((20, 0.05, 1), (1664, 0.05, 83),
+    for slots, fraction, expected in ((20, 0.05, 1), (21, 0.05, 2),
+                                      (41, 0.05, 3), (1664, 0.05, 84),
                                       (20, 0.5, 10), (7, 1.0, 7),
                                       (7, 0.0, 0)):
         assert sum(greedy_connection(index, fraction)
                    for index in range(1, slots + 1)) == expected
-    assert greedy_connection(0, 0.05) is True
+    # 1, 21, 41, ... are the greedy connections at 5%; 0 is never greedy.
+    assert [index for index in range(1, 42)
+            if greedy_connection(index, 0.05)] == [1, 21, 41]
+    assert greedy_connection(0, 0.05) is False
+    assert greedy_connection(0, 1.0) is False
     with pytest.raises(ValueError):
         greedy_connection(1, 1.5)
 
@@ -468,7 +473,8 @@ def test_greedy_rows_never_enter_the_training_buffer(
         require_commit_ack=True, max_batch_rows=2, max_wait_ms=1.0,
         shard_dir=None, greedy_worker_fraction=0.5, use_cuda_graph=False)
     try:
-        control = runtime.process(combat_frame, connection_id=1)
+        # At 50%, connection 1 is greedy and connection 2 is control.
+        control = runtime.process(combat_frame, connection_id=2)
         control_ack = runtime.acknowledge_commit(
             CommitAckPayload(
                 receipt_id=control.receipt_id,
@@ -476,10 +482,10 @@ def test_greedy_rows_never_enter_the_training_buffer(
                 outcome_class=49, ascension=0, combat=True, reward=1.0,
                 hp_target=1.0, episode_id=7, step_index=0,
                 next_flags=COMMIT_ACK_SAVE_START_FLAG),
-            connection_id=1)
+            connection_id=2)
         assert control_ack["trained"] is True
         assert runtime._stats["rows"] == 1
-        greedy = runtime.process(combat_frame, connection_id=2)
+        greedy = runtime.process(combat_frame, connection_id=1)
         greedy_ack = runtime.acknowledge_commit(
             CommitAckPayload(
                 receipt_id=greedy.receipt_id,
@@ -487,7 +493,7 @@ def test_greedy_rows_never_enter_the_training_buffer(
                 outcome_class=49, ascension=0, combat=True, reward=1.0,
                 hp_target=1.0, episode_id=8, step_index=0,
                 next_flags=COMMIT_ACK_PROBLEM_SAVE_FLAG),
-            connection_id=2)
+            connection_id=1)
         assert greedy_ack["arm"] == "greedy"
         assert greedy_ack["trained"] is False
         stats = runtime.stats()
@@ -508,17 +514,18 @@ def test_episode_log_records_arm_and_flags(tmp_path: Path,
         shard_dir=None, greedy_worker_fraction=0.5, episode_log=log,
         use_cuda_graph=False)
     try:
-        for connection in (1, 2):
+        # Connection 1 is greedy at 50%, connection 2 is control.
+        for connection, won in ((2, True), (1, False)):
             decision = runtime.process(combat_frame, connection_id=connection)
             runtime.acknowledge_commit(
                 CommitAckPayload(
                     receipt_id=decision.receipt_id,
                     commit_status=DirectReceiptStatus.Delivered, terminal=True,
-                    outcome_class=49 if connection == 1 else 10,
-                    ascension=0, combat=True, reward=1.0 if connection == 1 else 0.2,
+                    outcome_class=49 if won else 10,
+                    ascension=0, combat=True, reward=1.0 if won else 0.2,
                     hp_target=1.0, episode_id=connection, step_index=3,
                     next_flags=COMMIT_ACK_SAVE_START_FLAG
-                    if connection == 1 else COMMIT_ACK_PROBLEM_SAVE_FLAG),
+                    if won else COMMIT_ACK_PROBLEM_SAVE_FLAG),
                 connection_id=connection)
     finally:
         runtime.close()
@@ -600,6 +607,66 @@ def test_summarize_episodes_excludes_unknown_and_maps_classes() -> None:
     assert summary["median_floor"] == pytest.approx(33)
     assert summary["acts"] == {"act1": 1, "act2": 1, "win": 1}
     assert summary["arms"]["greedy"]["wins"] == 1
+
+
+def test_max_steps_exit_is_an_unknown_never_an_error() -> None:
+    text = "\n".join([
+        json.dumps({"type": "direct_episode", "episode_id": 1,
+                    "seed": "SEED-A"}),
+        json.dumps({"type": "direct_exit", "status": "max_steps",
+                    "episode": 1, "episode_id": 1, "seed": "SEED-A",
+                    "steps": 4096}),
+        json.dumps({"type": "direct_episode", "episode_id": 2,
+                    "seed": "SEED-B"}),
+        json.dumps({"type": "direct_exit", "status": "terminal",
+                    "episode_id": 2, "outcome_class": 49, "victory": True,
+                    "seed": "SEED-B", "floor": 49, "reward": 1.0}),
+    ])
+    episodes, errors = rl6_eval._parse_worker_output(text)
+    assert errors == []
+    assert len(episodes) == 2
+    assert episodes[0]["max_steps"] is True and episodes[0]["steps"] == 4096
+    summary = rl6_eval.summarize_episodes(episodes, ascension=0)
+    assert summary["games"] == 2
+    assert summary["completed"] == 1
+    assert summary["unknown"] == 1
+    assert summary["max_steps"] == 1
+    assert summary["max_steps_seeds"] == ["SEED-A"]
+    assert summary["win_rate"] == 1.0
+    assert summary["arms"]["greedy"]["max_steps"] == 1
+
+
+def test_markdown_lists_both_weight_variants() -> None:
+    summary = {
+        "wins": 0, "completed": 4, "unknown": 8, "max_steps": 8,
+        "win_rate": 0.0, "mean_floor": 7.25, "median_floor": 7.0,
+        "mean_reward": 0.01, "acts": {"act1": 4},
+        "bosses_cleared": {"0": 4},
+    }
+    report = {
+        "checkpoint": "/tmp/cp", "weights": "both", "ascension": 0,
+        "summary": summary,
+        "variants": [
+            {"variant": "raw", "summary": summary},
+            {"variant": "ema", "summary": {**summary, "completed": 0,
+                                           "win_rate": None, "unknown": 12,
+                                           "max_steps": 12}},
+        ],
+    }
+    text = rl6_eval._markdown(report)
+    assert "| raw | 0.00% (0/4) | 8 | 8 | 7.250 |" in text
+    assert "| ema | 未量 (0/0) | 12 | 12 | 7.250 |" in text
+
+
+def test_worker_env_passes_the_episode_step_guard() -> None:
+    env = rl6_eval._worker_env(
+        Path("/tmp/dhr1.sock"), VOCAB_FILE, ["SEED-A"],
+        ascension=0, character="Defect", timeout_ms=1000,
+        max_steps_per_episode=4096)
+    assert env["STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE"] == "4096"
+    args = rl6_eval.build_parser().parse_args(
+        ["eval", "--checkpoint", "/tmp/cp", "--output-dir", "/tmp/out"])
+    assert args.max_steps_per_episode == 4096
 
 
 def test_win_fallback_uses_the_witness_cap_not_the_boss_total() -> None:

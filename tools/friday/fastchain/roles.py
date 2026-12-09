@@ -1035,6 +1035,9 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
         "STS2_HEADLESS_DIRECT_VOCAB": os.environ["FC_RL6_VOCAB_PATH"],
         "STS2_HEADLESS_DIRECT_MAX_EPISODES": str(
             rl6_int("FC_RL6_DIRECT_MAX_EPISODES", 0)),
+        "STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE": str(
+            rl6_int("FC_RL6_MAX_STEPS_PER_EPISODE",
+                    int(config.get("max_steps_per_episode", 4096)))),
         "STS2_HEADLESS_DIRECT_SEED": str(seed),
         "STS2_HEADLESS_DIRECT_ASCENSION": str(ascension),
         "STS2_HEADLESS_DIRECT_CHARACTER": character,
@@ -1058,6 +1061,9 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
         "STS2_DIRECT_SOCKET": socket,
         "STS2_DIRECT_VOCAB": os.environ["FC_RL6_VOCAB_PATH"],
         "STS2_DIRECT_MAX_EPISODES": str(rl6_int("FC_RL6_DIRECT_MAX_EPISODES", 0)),
+        "STS2_DIRECT_MAX_STEPS_PER_EPISODE": str(
+            rl6_int("FC_RL6_MAX_STEPS_PER_EPISODE",
+                    int(config.get("max_steps_per_episode", 4096)))),
     })
     if transport == "tcp":
         # The optional local reset/load listener accepts a Unix path only.

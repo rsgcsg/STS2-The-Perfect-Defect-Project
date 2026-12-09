@@ -97,6 +97,8 @@ def summarize_episodes(episodes: Sequence[Mapping[str, Any]], *,
     boss_counts: Counter[int] = Counter()
     by_arm: dict[str, dict[str, Any]] = {}
     natural = save_started = problems = 0
+    max_steps = 0
+    max_steps_seeds: list[str] = []
     for episode in episodes:
         if not isinstance(episode, Mapping):
             unknown += 1
@@ -104,8 +106,15 @@ def summarize_episodes(episodes: Sequence[Mapping[str, Any]], *,
         outcome = episode.get("outcome_class")
         arm = str(episode.get("arm") or "control")
         bucket = by_arm.setdefault(arm, {"games": 0, "wins": 0, "completed": 0,
-                                         "unknown": 0, "reward_sum": 0.0})
+                                         "unknown": 0, "max_steps": 0,
+                                         "reward_sum": 0.0})
         bucket["games"] += 1
+        if episode.get("max_steps"):
+            max_steps += 1
+            bucket["max_steps"] += 1
+            seed = episode.get("seed")
+            if seed is not None:
+                max_steps_seeds.append(str(seed))
         if episode.get("save_start"):
             save_started += 1
         else:
@@ -177,6 +186,8 @@ def summarize_episodes(episodes: Sequence[Mapping[str, Any]], *,
         "natural_starts": natural,
         "save_starts": save_started,
         "problem_rows": problems,
+        "max_steps": max_steps,
+        "max_steps_seeds": sorted(max_steps_seeds),
         "arms": by_arm,
     }
 
@@ -391,7 +402,8 @@ def _wait_ready(path: Path, process: subprocess.Popen[Any], timeout: float) -> N
 
 def _worker_env(socket_path: Path, vocab: Path, seeds: Sequence[str], *,
                 ascension: int, character: str,
-                timeout_ms: int) -> dict[str, str]:
+                timeout_ms: int, max_steps_per_episode: int = 4096
+                ) -> dict[str, str]:
     env = dict(os.environ)
     env.update({
         "STS2_HEADLESS_DIRECT": "1",
@@ -402,6 +414,8 @@ def _worker_env(socket_path: Path, vocab: Path, seeds: Sequence[str], *,
         "STS2_HEADLESS_DIRECT_ASCENSION": str(ascension),
         "STS2_HEADLESS_DIRECT_SEED_LIST": ",".join(seeds),
         "STS2_HEADLESS_DIRECT_MAX_EPISODES": "0",
+        "STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE": str(
+            max_steps_per_episode),
         "STS2_HEADLESS_DIRECT_TIMEOUT_MS": str(timeout_ms),
         "STS2_HEADLESS_DIRECT_SAVE_STARTS_SHARE": "0.0",
         "STS2_HEADLESS_DIRECT_NO_CONTROL": "1",
@@ -431,10 +445,25 @@ def _parse_worker_output(text: str) -> tuple[list[dict[str, Any]], list[str]]:
             if isinstance(episode_id, int) and isinstance(seed, str):
                 seed_by_episode[episode_id] = seed
         elif kind == "direct_exit":
-            if payload.get("status") != "terminal":
-                errors.append(str(payload.get("status") or "direct_exit"))
-                continue
+            status = payload.get("status")
             episode_id = payload.get("episode_id")
+            if status == "max_steps":
+                seed = payload.get("seed")
+                if not isinstance(seed, str):
+                    seed = seed_by_episode.get(episode_id) if isinstance(
+                        episode_id, int) else None
+                episodes.append({
+                    "seed": seed,
+                    "arm": "greedy",
+                    "save_start": False,
+                    "problem": False,
+                    "max_steps": True,
+                    "steps": payload.get("steps"),
+                })
+                continue
+            if status != "terminal":
+                errors.append(str(status or "direct_exit"))
+                continue
             seed = seed_by_episode.get(episode_id) if isinstance(
                 episode_id, int) else None
             episodes.append({
@@ -484,6 +513,7 @@ def _markdown(report: Mapping[str, Any]) -> str:
     lines.append(f"| win rate | {_pct(summary.get('win_rate'))} "
                  f"({summary['wins']}/{summary['completed']}) |")
     lines.append(f"| unknown (excluded) | {summary['unknown']} |")
+    lines.append(f"| max steps (unknown) | {summary['max_steps']} |")
     lines.append(f"| mean / median floor | {_num(summary.get('mean_floor'))} / "
                  f"{_num(summary.get('median_floor'))} |")
     lines.append(f"| mean reward | {_num(summary.get('mean_reward'))} |")
@@ -498,6 +528,18 @@ def _markdown(report: Mapping[str, Any]) -> str:
                      f"{paired['delta_pp']:+.2f}pp "
                      f"[{paired['ci95_low_pp']:+.2f}, "
                      f"{paired['ci95_high_pp']:+.2f}]")
+    variants = report.get("variants")
+    if isinstance(variants, list) and len(variants) > 1:
+        lines += ["", "## Variants", "",
+                  "| variant | win rate | unknown | max steps | mean floor |",
+                  "|---|---|---|---|---|"]
+        for item in variants:
+            summary = item["summary"]
+            lines.append(
+                f"| {item['variant']} | {_pct(summary.get('win_rate'))} "
+                f"({summary['wins']}/{summary['completed']}) | "
+                f"{summary['unknown']} | {summary['max_steps']} | "
+                f"{_num(summary.get('mean_floor'))} |")
     return "\n".join(lines) + "\n"
 
 
@@ -516,6 +558,9 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     seeds = parse_seed_spec(seeds_file=args.seeds_file,
                             seed_prefix=args.seed_prefix,
                             num_seeds=args.num_seeds)
+    if type(args.max_steps_per_episode) is not int \
+            or args.max_steps_per_episode < 0:
+        raise SystemExit("--max-steps-per-episode must be 0 or a positive integer")
     dll = Path(args.headless_dll)
     if not dll.is_file():
         raise SystemExit(f"headless DLL not found: {dll}")
@@ -559,61 +604,82 @@ def _service_command(args: argparse.Namespace, socket_path: Path,
     return command
 
 
+def _read_tail(path: Path, limit: int = 4000) -> str:
+    """Bounded tail of one service log; a diagnostic never re-reads to RAM."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - limit * 4))
+            return handle.read().decode("utf-8", "replace")[-limit:]
+    except OSError:
+        return ""
+
+
 def _evaluate_variant(args: argparse.Namespace, seeds: Sequence[str], dll: Path,
                       variant: str, output: Path) -> dict[str, Any]:
     socket_path = output / f"dhr1-{variant}.sock"
     ready_file = output / f"ready-{variant}.json"
     episode_log = output / f"episodes-{variant}.jsonl"
+    service_log = output / f"service-{variant}.log"
     for path in (socket_path, ready_file):
         path.unlink(missing_ok=True)
     episode_log.unlink(missing_ok=True)
+    service_log.unlink(missing_ok=True)
     command = _service_command(args, socket_path, ready_file, episode_log, variant)
-    service = subprocess.Popen(command, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, text=True)
     episodes: list[dict[str, Any]] = []
     worker_errors: list[str] = []
-    try:
-        _wait_ready(ready_file, service, args.startup_timeout)
-        chunks = _split(seeds, args.workers)
-        workers: list[tuple[subprocess.Popen[Any], list[str]]] = []
-        for chunk in chunks:
-            env = _worker_env(socket_path, Path(args.vocab), chunk,
-                              ascension=args.ascension, character=args.character,
-                              timeout_ms=args.direct_timeout_ms)
-            process = subprocess.Popen([args.dotnet, str(dll)], env=env,
-                                       stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT, text=True)
-            workers.append((process, list(chunk)))
-        for process, chunk in workers:
-            try:
-                text, _ = process.communicate(timeout=args.worker_timeout)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                text, _ = process.communicate()
-                worker_errors.append(f"worker timeout after {args.worker_timeout}s")
-            found, errors = _parse_worker_output(text or "")
-            if process.returncode not in (0, None):
-                worker_errors.append(f"worker rc {process.returncode}")
-            worker_errors.extend(errors)
-            episodes.extend(found)
-            # A worker that died before naming its seed still contributes an
-            # unknown for the seed it was running; it is never retried.
-            seen = {episode.get("seed") for episode in found}
-            for seed in chunk:
-                if seed not in seen:
-                    episodes.append({"seed": seed, "arm": "greedy",
-                                     "save_start": False, "problem": False})
-    finally:
-        exited_before_stop = service.poll()
-        if exited_before_stop is None:
-            service.send_signal(signal.SIGTERM)
-            try:
-                service.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                service.kill()
-        service_output = service.stdout.read() if service.stdout is not None else ""
-        if exited_before_stop not in (0, None):
-            worker_errors.append(f"inference service rc {exited_before_stop}")
+    # A file handle, never an unread PIPE: service output above ~64 KiB would
+    # fill the pipe buffer and block the service while this process waited for
+    # workers, which looked exactly like a checkpoint/forward hang.
+    with service_log.open("w", encoding="utf-8") as service_handle:
+        service = subprocess.Popen(command, stdout=service_handle,
+                                   stderr=subprocess.STDOUT)
+        try:
+            _wait_ready(ready_file, service, args.startup_timeout)
+            chunks = _split(seeds, args.workers)
+            workers: list[tuple[subprocess.Popen[Any], list[str]]] = []
+            for chunk in chunks:
+                env = _worker_env(
+                    socket_path, Path(args.vocab), chunk,
+                    ascension=args.ascension, character=args.character,
+                    timeout_ms=args.direct_timeout_ms,
+                    max_steps_per_episode=args.max_steps_per_episode)
+                process = subprocess.Popen([args.dotnet, str(dll)], env=env,
+                                           stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT, text=True)
+                workers.append((process, list(chunk)))
+            for process, chunk in workers:
+                try:
+                    text, _ = process.communicate(timeout=args.worker_timeout)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    text, _ = process.communicate()
+                    worker_errors.append(
+                        f"worker timeout after {args.worker_timeout}s")
+                found, errors = _parse_worker_output(text or "")
+                if process.returncode not in (0, None):
+                    worker_errors.append(f"worker rc {process.returncode}")
+                worker_errors.extend(errors)
+                episodes.extend(found)
+                # A worker that died before naming its seed still contributes
+                # an unknown for the seed it was running; it is never retried.
+                seen = {episode.get("seed") for episode in found}
+                for seed in chunk:
+                    if seed not in seen:
+                        episodes.append({"seed": seed, "arm": "greedy",
+                                         "save_start": False, "problem": False})
+        finally:
+            exited_before_stop = service.poll()
+            if exited_before_stop is None:
+                service.send_signal(signal.SIGTERM)
+                try:
+                    service.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    service.kill()
+            if exited_before_stop not in (0, None):
+                worker_errors.append(f"inference service rc {exited_before_stop}")
+    service_output = _read_tail(service_log)
     summary = summarize_episodes(episodes, ascension=args.ascension)
     paired = None
     if args.baseline_json:
@@ -669,6 +735,9 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate_parser.add_argument("--startup-timeout", type=float, default=300.0)
     evaluate_parser.add_argument("--worker-timeout", type=float, default=86_400.0)
     evaluate_parser.add_argument("--direct-timeout-ms", type=int, default=60_000)
+    evaluate_parser.add_argument(
+        "--max-steps-per-episode", type=int, default=4096,
+        help="native per-episode step guard (default 4096; 0 = unlimited)")
     rolling_parser = sub.add_parser("rolling", help="30-minute arm readout")
     rolling_parser.add_argument("--run", default=None,
                                 help="run directory holding rl6-episodes.jsonl")

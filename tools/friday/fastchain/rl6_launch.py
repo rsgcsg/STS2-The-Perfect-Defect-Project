@@ -59,6 +59,9 @@ CANDIDATE_DLL = "src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
 DISTILL_ENTRIES = ("distill", "distill_5m", "distill_then_ppo")
 # Continuous in-process direct-host episodes for a steady concurrent window.
 RL6_DIRECT_MAX_EPISODES = 0
+# A normal STS2 run is 300-900 native steps; 4096 is far beyond that and cuts a
+# greedy no-progress loop without touching a legitimate long episode.
+RL6_DIRECT_MAX_STEPS_PER_EPISODE = 4096
 RL6_WORKER_RESTART_MAX = 12
 RL6_WORKER_RESTART_BACKOFF_S = 1.0
 # Linux sockaddr_un.sun_path is 108 bytes including the trailing NUL.
@@ -650,6 +653,9 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "STS2_HEADLESS_DIRECT_VOCAB": str(vocab_path),
         "STS2_HEADLESS_DIRECT_CHARACTER": str(rl6.get("character") or "Defect"),
         "STS2_HEADLESS_DIRECT_MAX_EPISODES": str(RL6_DIRECT_MAX_EPISODES),
+        "STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE": str(
+            int(rl6.get("max_steps_per_episode",
+                        RL6_DIRECT_MAX_STEPS_PER_EPISODE))),
         "STS2_HEADLESS_DIRECT_SAVE_STARTS_SHARE": _number(
             float(rl6.get("save_starts_share", 0.0) or 0.0)),
         "STS2_HEADLESS_DIRECT_DIED_LATER_WEIGHT": _number(
@@ -671,6 +677,9 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "STS2_DIRECT_SOCKET": env_endpoint,
         "STS2_DIRECT_VOCAB": str(vocab_path),
         "STS2_DIRECT_MAX_EPISODES": str(RL6_DIRECT_MAX_EPISODES),
+        "STS2_DIRECT_MAX_STEPS_PER_EPISODE": str(
+            int(rl6.get("max_steps_per_episode",
+                        RL6_DIRECT_MAX_STEPS_PER_EPISODE))),
         "RL6_WORKERS_PER_NODE": str(spawned_workers_per_node),
         "RL6_WORKERS_PER_CORE": str(workers_per_core),
         "RL6_WORKER_RESTART_MAX": str(RL6_WORKER_RESTART_MAX),
@@ -938,6 +947,8 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_TCP_PORT": (plan["tcp"] or {}).get("port", 0),
         "FC_RL6_TCP_ENDPOINT": (plan["tcp"] or {}).get("endpoint", ""),
         "FC_RL6_DIRECT_MAX_EPISODES": RL6_DIRECT_MAX_EPISODES,
+        "FC_RL6_MAX_STEPS_PER_EPISODE": int(
+            rl6.get("max_steps_per_episode", RL6_DIRECT_MAX_STEPS_PER_EPISODE)),
         "FC_RL6_WORKER_RESTART_MAX": RL6_WORKER_RESTART_MAX,
         "FC_RL6_WORKER_RESTART_BACKOFF_S": RL6_WORKER_RESTART_BACKOFF_S,
         "FC_RL6_ENV_WORKERS_PER_NODE": plan["env_workers_per_node"],

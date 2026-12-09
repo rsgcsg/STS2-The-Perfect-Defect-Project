@@ -85,6 +85,10 @@ save_pool_max = 16
 # --- 5% greedy observation arm + rolling episode readout --------------------
 greedy_worker_fraction = 0.05
 episode_log = "rl6-episodes.jsonl"
+# A normal run is 300-900 native steps.  4096 is a hard per-episode loop guard:
+# the worker exits "max_steps", resets, and runs the next seed instead of
+# wedging its whole slot on a greedy no-progress cycle.
+max_steps_per_episode = 4096
 
 # --- Long-run checkpoint retention -----------------------------------------
 publish_every = 1

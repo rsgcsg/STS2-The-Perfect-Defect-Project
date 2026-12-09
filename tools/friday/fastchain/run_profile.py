@@ -955,6 +955,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "milestone_dir": _str_or_empty,
     "local_publish": _bool,
     "episode_chunk_steps": _int(1, 4096),
+    "max_steps_per_episode": _int(0, 1_000_000),
     "greedy_worker_fraction": _num(0, 1),
     "episode_log": _str_or_empty,
     "save_starts_share": _num(0, 1),

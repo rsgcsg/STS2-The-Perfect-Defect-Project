@@ -126,6 +126,16 @@ first episode keeps the configured seed; later episodes append the episode index
 two-episode real local run produced terminal acks for episode ids `1` and `2`
 with seeds `RL6MULTI` and `RL6MULTI1`, return code 0, and one persistent socket.
 
+`STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE` is a per-episode step guard:
+`0` (default) is unlimited; `N > 0` emits one
+`{"type":"direct_exit","status":"max_steps","episode":...,"seed":...,"steps":N}`
+line when the episode reaches N decisions, then resets the same session and
+continues with the next seed. A normal STS2 run is 300-900 steps, so 4096
+catches a greedy no-progress cycle without touching a legitimate long run.
+`rl6_eval.py`, `rl6-stage3.toml` and `roles.py` set 4096. The eval parser counts
+a `max_steps` row as `unknown` (excluded from the win-rate denominator, counted
+separately, never retried) while the worker keeps playing its remaining seeds.
+
 `DirectBinaryTransport` accepts a Unix socket path, `unix:///path/to.sock`, or a
 cross-node `tcp://host:port` endpoint. TCP uses `TCP_NODELAY`, the same pooled
 `ArrayPool<byte>` request buffer, the unchanged 32-byte request header, 48-byte
