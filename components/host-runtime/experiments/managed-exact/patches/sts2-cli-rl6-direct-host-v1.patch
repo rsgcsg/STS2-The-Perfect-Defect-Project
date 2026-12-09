@@ -7881,10 +7881,10 @@ index 967a609..ff7262c 100644
  </Project>
 diff --git a/src/Sts2Headless/Sts2NativeBridge.cs b/src/Sts2Headless/Sts2NativeBridge.cs
 new file mode 100644
-index 0000000..56afcc1
+index 0000000..a3d82c6
 --- /dev/null
 +++ b/src/Sts2Headless/Sts2NativeBridge.cs
-@@ -0,0 +1,550 @@
+@@ -0,0 +1,589 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Buffers.Binary;
@@ -8087,7 +8087,46 @@ index 0000000..56afcc1
 +            DifferentRows("Targets", direct.Targets, legacy.Targets) ??
 +            DifferentRows("Extensions", direct.Extensions, legacy.Extensions) ??
 +            DifferentRows("Objects", direct.Objects, legacy.Objects) ??
-+            "Texts";
++            DifferentTextOwners(direct, legacy);
++    }
++
++    private static string DifferentTextOwners(P1v3Frame direct, P1v3Frame legacy)
++    {
++        for (var reference = 1; reference < Math.Min(direct.Texts.Count, legacy.Texts.Count); reference++)
++        {
++            if (string.Equals(direct.Texts.Text(reference), legacy.Texts.Text(reference),
++                    StringComparison.Ordinal))
++                continue;
++            var owners = new List<string>();
++            AddTextOwners("Cards", direct.Cards, reference, owners);
++            AddTextOwners("Orbs", direct.Orbs, reference, owners);
++            AddTextOwners("Statuses", direct.Statuses, reference, owners);
++            AddTextOwners("Enemies", direct.Enemies, reference, owners);
++            AddTextOwners("Potions", direct.Potions, reference, owners);
++            AddTextOwners("Relics", direct.Relics, reference, owners);
++            AddTextOwners("Actions", direct.Actions, reference, owners);
++            AddTextOwners("Extensions", direct.Extensions, reference, owners);
++            AddTextOwners("Scene", direct.Scene, reference, owners);
++            AddTextOwners("Run", direct.Run, reference, owners);
++            AddTextOwners("MapNodes", direct.MapNodes, reference, owners);
++            AddTextOwners("EventOptions", direct.EventOptions, reference, owners);
++            return "Texts." + string.Join(".", owners.Take(12));
++        }
++        return "Texts.Length";
++    }
++
++    private static void AddTextOwners<T>(string table, ReadOnlySpan<T> rows, int reference,
++        List<string> owners) where T : struct
++    {
++        var fields = typeof(T).GetFields().Where(member =>
++            member.Name.EndsWith("Ref", StringComparison.Ordinal) && member.FieldType == typeof(uint));
++        foreach (var member in fields)
++            for (var index = 0; index < rows.Length; index++)
++                if (member.GetValue(rows[index]) is uint value && value == reference)
++                {
++                    owners.Add(table + "." + member.Name + "." + index);
++                    break;
++                }
 +    }
 +
 +    private static string? DifferentRows<T>(string table, ReadOnlySpan<T> direct,
