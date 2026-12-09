@@ -49,7 +49,7 @@ block still refuses with ``HBM_COUNTERS_REQUIRED``.  The CLI exits non-zero
     python tools/friday/fastchain/rl6_benchmark.py --mode inference --device cuda
     torchrun --nproc_per_node=2 tools/friday/fastchain/rl6_benchmark.py --mode ddp
 """
-# ruff: noqa: E402 -- the stpd imports follow the explicit sys.path bootstrap.
+
 from __future__ import annotations
 
 import argparse
@@ -61,10 +61,11 @@ import statistics
 import sys
 import tempfile
 import time
-import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT / "python") not in sys.path:
@@ -591,7 +592,13 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         raise Rl6RunnerError("rl6_benchmark_invalid_grad_accum_steps",
                              repr(grad_accum_steps))
     fixture_root = Path(tempfile.mkdtemp(prefix="rl6-bench-train-"))
-    fixture = write_fixture_run(fixture_root, rows=max(rows, 64), page_size=64)
+    # The fixture is re-read across timed steps by design (it is a throughput
+    # probe, not an epoch).  Make it at least one full micro-batch, though: a
+    # fixture smaller than ``microbatch`` would repeat rows *inside* a single
+    # timed batch and measure the same decode twice, which is not the
+    # production shape.  The reuse factor is reported for audit.
+    fixture_rows = max(rows, microbatch, 64)
+    fixture = write_fixture_run(fixture_root, rows=fixture_rows, page_size=64)
     if scene_len_override > 0 or action_len_override > 0:
         base_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
         bucket_spec = BucketSpec(
@@ -615,6 +622,8 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     trainer = Rl6LiveTrainer(config, vocabulary=fixture.vocabulary)
     indices = dataset.rank_indices(rank, world_size)
     measured_steps = max(1, steps)
+    consumed_rows = microbatch * grad_accum_steps * (measured_steps + 1)
+    row_reuse_factor = consumed_rows / max(1, fixture_rows)
     history: list[dict[str, Any]] = []
     wall_ms: list[float] = []
     prefetcher = (Rl6BatchPrefetcher(dataset, workers=prefetch_workers, maxsize=4,
@@ -737,6 +746,8 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "bf16_allreduce_active": bool(trainer.bf16_allreduce_active),
         "ddp_requested": bool(ddp_requested),
         "rows": global_counted_rows,
+        "fixture_rows": fixture_rows,
+        "row_reuse_factor": round(row_reuse_factor, 4),
         "rows_per_rank": counted_rows,
         "counted_rows": counted_rows,
         "global_counted_rows": global_counted_rows,
@@ -1104,10 +1115,10 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
     #   successful TD rows/h = successful_optimizer_td_rows / window_seconds * 3600
     #   CommitAck/s          = commit_ack_delivered / window_seconds
     # The two denominators are independent, and the conversion ratio is explicit.
-    successful_td_rows = (int(round(float(measured["successful_optimizer_td_rows"])))
+    successful_td_rows = (round(float(measured["successful_optimizer_td_rows"]))
                           if measured["successful_optimizer_td_rows"] is not None
                           else None)
-    commit_ack_delivered = (int(round(float(measured["commit_ack_delivered"])))
+    commit_ack_delivered = (round(float(measured["commit_ack_delivered"]))
                             if measured["commit_ack_delivered"] is not None
                             else None)
     window_seconds = measured["window_seconds"]

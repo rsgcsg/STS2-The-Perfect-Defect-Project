@@ -1303,6 +1303,17 @@ def rl6_benchmark() -> int:
     bench_grad_accum = int(config.get("grad_accum_steps", 1) or 1)
     bench_compile = bool(config.get("compile_model", False))
     bench_freeze = bool(config.get("freeze_text_encoder", False))
+    # CUDA benchmark timeouts: overlap the column decode with the GPU step and
+    # pin host batches.  An explicit --train-steps / config value still wins;
+    # benchmark_command applies the grad-accum>=8 => 3-step default only when
+    # none is supplied here.
+    bench_prefetch = rl6_int(
+        "FC_RL6_BENCHMARK_PREFETCH_WORKERS",
+        int(config.get("benchmark_prefetch_workers", 0) or 0)) or None
+    bench_pin = config.get("benchmark_pin_memory")
+    bench_train_steps = rl6_int(
+        "FC_RL6_BENCHMARK_TRAIN_STEPS",
+        int(config.get("benchmark_train_steps", 0) or 0)) or None
     argv = rl6_launch.benchmark_command(
         profile if Path(profile).is_file() else None, output, evidence_path,
         device=device, rows=bench_rows,
@@ -1318,7 +1329,11 @@ def rl6_benchmark() -> int:
         scene_len=96 if (device == "cuda" and tight_buckets) else None,
         action_len=16 if (device == "cuda" and tight_buckets) else None,
         operator_floor=(device == "cuda"),
-        ncu_dram_json=ncu, ncu_unavailable_reason=ncu_unavailable)
+        ncu_dram_json=ncu, ncu_unavailable_reason=ncu_unavailable,
+        prefetch_workers=bench_prefetch if device == "cuda" else None,
+        pin_memory=(None if bench_pin is None else bool(bench_pin))
+        if device == "cuda" else None,
+        train_steps=bench_train_steps if device == "cuda" else None)
     if not Path(profile).is_file():
         print(f"RL6 benchmark profile {profile!r} is not a file; using the built-in "
               "profile defaults", file=sys.stderr, flush=True)

@@ -2220,7 +2220,10 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
                       action_len: int | None = None,
                       operator_floor: bool | None = None,
                       ncu_dram_json: str | os.PathLike[str] | None = None,
-                      ncu_unavailable_reason: str | None = None
+                      ncu_unavailable_reason: str | None = None,
+                      prefetch_workers: int | None = None,
+                      pin_memory: bool | None = None,
+                      train_steps: int | None = None
                       ) -> list[str]:
     """The post-window `rl6_benchmark.py` invocation (measured system evidence).
 
@@ -2230,12 +2233,23 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
     gloo-only benchmark may never claim the hardware gate.
     """
     interpreter = python or sys.executable
-    train_steps = "8" if device == "cuda" else "2"
+    # A production 2048x16 step consumes 32,768 rows per micro-batch group; the
+    # old default of 8 timed steps therefore decoded 294,912 rows in a single
+    # synchronous thread and turned the post-window 2-card Compile benchmark
+    # into a 5-minute wall-clock timeout (rc=124).  With a large accumulation
+    # window three timed steps (plus one warm-up) already measure 196,608 rows,
+    # which is more than enough for a stable median step time.  An explicit
+    # caller value always wins.
+    if train_steps is None:
+        train_steps = 3 if (device == "cuda" and int(grad_accum_steps or 0) >= 8) \
+            else (8 if device == "cuda" else 2)
+    if type(train_steps) is not int or train_steps < 1:
+        raise ValueError("benchmark_train_steps_must_be_positive")
     command = [interpreter, str(HERE / "rl6_benchmark.py"),
                "--mode", "all", "--device", device,
                "--output-dir", str(output_dir),
                "--system-evidence", str(evidence_path),
-               "--rows", str(int(rows)), "--train-steps", train_steps]
+               "--rows", str(int(rows)), "--train-steps", str(int(train_steps))]
     if model_arch is None:
         model_arch = "mfast_256"
         if profile is not None:
@@ -2261,6 +2275,15 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
         command += ["--action-len", str(int(action_len))]
     if tight_buckets:
         command.append("--tight-buckets")
+    if device == "cuda":
+        # Overlap the column decode/pack with the GPU step (default 0 workers
+        # decodes the whole 2048-row micro-batch in the timed step) and pin the
+        # host batches for the async H2D copy.
+        workers = 4 if prefetch_workers is None else int(prefetch_workers)
+        if workers > 0:
+            command += ["--prefetch-workers", str(workers)]
+        if pin_memory is None or bool(pin_memory):
+            command.append("--pin-memory")
     use_floor = (device == "cuda") if operator_floor is None else bool(operator_floor)
     if use_floor:
         command.append("--operator-floor")

@@ -134,34 +134,36 @@ index d39b23a..0559c8c 100644
      public static void BeforeEnd(RunManager __instance, out EndScope? __state)
      {
 diff --git a/src/Sts2Headless/NativeCardDetailCache.cs b/src/Sts2Headless/NativeCardDetailCache.cs
-index dce1629..c5713ae 100644
+index dce1629..9d27dea 100644
 --- a/src/Sts2Headless/NativeCardDetailCache.cs
 +++ b/src/Sts2Headless/NativeCardDetailCache.cs
-@@ -78,7 +78,8 @@ public static class NativeCardDetailCache
+@@ -78,7 +78,9 @@ public static class NativeCardDetailCache
      public static long Compares { get; private set; }
      public static string? Divergence { get; private set; }
  
 -    private static bool Active => NativePatchStateCache.Enabled && OwnerThread();
 +    private static bool Active => NativePatchStateCache.Enabled
++        && !Sts2Headless.NativeDirectMode.Shadow
 +        && !Sts2Headless.NativeDirectMode.LegacyOracleActive && OwnerThread();
      public static long RenderFrames { get; private set; }
      public static long ReconcileFrames { get; private set; }
  
 diff --git a/src/Sts2Headless/NativeCardProjectionMemo.cs b/src/Sts2Headless/NativeCardProjectionMemo.cs
-index a68451b..bfee4bb 100644
+index a68451b..db60b3e 100644
 --- a/src/Sts2Headless/NativeCardProjectionMemo.cs
 +++ b/src/Sts2Headless/NativeCardProjectionMemo.cs
-@@ -130,7 +130,8 @@ public static class NativeCardProjectionMemo
+@@ -130,7 +130,9 @@ public static class NativeCardProjectionMemo
      }
  
      private static bool Enabled(Lane lane) =>
 -        NativePatchStateCache.Enabled && (lane == Lane.Deck ? DeckEnabled : HudEnabled);
-+        NativePatchStateCache.Enabled && !Sts2Headless.NativeDirectMode.LegacyOracleActive
++        NativePatchStateCache.Enabled && !Sts2Headless.NativeDirectMode.Shadow
++            && !Sts2Headless.NativeDirectMode.LegacyOracleActive
 +            && (lane == Lane.Deck ? DeckEnabled : HudEnabled);
  
      /// <summary>
      /// Run start or save load (the only places the native and output language are set). Drops every entry.
-@@ -185,7 +186,9 @@ public static class NativeCardProjectionMemo
+@@ -185,7 +187,9 @@ public static class NativeCardProjectionMemo
          {
              HitCount[(int)lane]++;
              json = hit.Json;
@@ -995,10 +997,10 @@ index 0000000..f4d192b
 +#endif
 diff --git a/src/Sts2Headless/NativeDirectMemo.cs b/src/Sts2Headless/NativeDirectMemo.cs
 new file mode 100644
-index 0000000..e9fdea1
+index 0000000..969322a
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectMemo.cs
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,122 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -1027,20 +1029,23 @@ index 0000000..e9fdea1
 +        new(StringComparer.Ordinal);
 +    private static readonly Dictionary<string, Slot<Dictionary<string, object?>>> Huds =
 +        new(StringComparer.Ordinal);
-+    private static readonly Dictionary<string, Slot<object>> RelicSlots =
-+        new(StringComparer.Ordinal);
 +
 +    internal static Dictionary<string, object?> PlayerSummary(Player player,
 +        Func<Dictionary<string, object?>> build) =>
-+        Serve(Players, NativeObjectIdentity.Get(player) + "|" + PlayerStamp(player), build);
++        ShadowSafe(() => Serve(Players,
++            NativeObjectIdentity.Get(player) + "|" + PlayerStamp(player), build), build);
 +
 +    internal static Dictionary<string, object?> Hud(Player player, ICombatState combat,
 +        Func<Dictionary<string, object?>> build) =>
-+        Serve(Huds, NativeObjectIdentity.Get(player) + "|" + NativeObjectIdentity.Get(combat), build);
++        ShadowSafe(() => Serve(Huds,
++            NativeObjectIdentity.Get(player) + "|" + NativeObjectIdentity.Get(combat), build), build);
 +
-+    internal static object Relics(Player player, Func<object> build) =>
-+        NativeDirectMode.LegacyOracleActive ? build()
-+            : ServePublic(RelicSlots, NativeObjectIdentity.Get(player) + "|" + RelicStamp(player), build);
++    /// <summary>
++    /// Shadow parity renders everything live so a memo can never hide a stale
++    /// public text behind the sampled oracle comparison.
++    /// </summary>
++    private static T ShadowSafe<T>(Func<T> cached, Func<T> live) =>
++        NativeDirectMode.Shadow || NativeDirectMode.LegacyOracleActive ? live() : cached();
 +
 +    internal static void Clear()
 +    {
@@ -1067,25 +1072,6 @@ index 0000000..e9fdea1
 +            if (!slots.TryGetValue(key, out var slot))
 +                slots[key] = slot = new Slot<T>();
 +            slot.Generation = generation;
-+            slot.Value = value;
-+            slot.Has = true;
-+        }
-+        return value;
-+    }
-+
-+    private static T ServePublic<T>(Dictionary<string, Slot<T>> slots, string key,
-+        Func<T> build)
-+    {
-+        lock (Gate)
-+        {
-+            if (slots.TryGetValue(key, out var slot) && slot.Has)
-+                return slot.Value;
-+        }
-+        var value = build();
-+        lock (Gate)
-+        {
-+            if (!slots.TryGetValue(key, out var slot))
-+                slots[key] = slot = new Slot<T>();
 +            slot.Value = value;
 +            slot.Has = true;
 +        }
@@ -1136,66 +1122,13 @@ index 0000000..e9fdea1
 +        return stamp;
 +    }
 +
-+    private static ulong DeckStamp(Player player)
-+    {
-+        var stamp = 14695981039346656037UL;
-+        void Add(string? value)
-+        {
-+            foreach (var character in value ?? string.Empty)
-+            {
-+                stamp ^= character;
-+                stamp *= 1099511628211UL;
-+            }
-+            stamp ^= 0x1F;
-+            stamp *= 1099511628211UL;
-+        }
-+        foreach (var power in player.Creature?.Powers ?? Enumerable.Empty<MegaCrit.Sts2.Core.Models.PowerModel>())
-+            if (power.IsVisible) { Add(power.Id.Entry); Add(power.Amount.ToString()); }
-+        foreach (var card in player.Deck?.Cards ?? Enumerable.Empty<MegaCrit.Sts2.Core.Models.CardModel>())
-+        {
-+            Add(NativeObjectIdentity.Get(card));
-+            Add(card.Id.Entry);
-+            Add(card.IsUpgraded.ToString());
-+            Add(card.Enchantment?.Id.Entry);
-+            Add(card.Enchantment?.Amount.ToString());
-+            Add(card.Affliction?.Id.Entry);
-+            Add(card.Affliction?.Amount.ToString());
-+        }
-+        return stamp;
-+    }
-+
-+    private static ulong RelicStamp(Player player)
-+    {
-+        var stamp = DeckStamp(player);
-+        void Add(string? value)
-+        {
-+            foreach (var character in value ?? string.Empty)
-+            {
-+                stamp ^= character;
-+                stamp *= 1099511628211UL;
-+            }
-+            stamp ^= 0x1F;
-+            stamp *= 1099511628211UL;
-+        }
-+        Add(player.Creature?.CurrentHp.ToString());
-+        Add(player.Creature?.MaxHp.ToString());
-+        Add(player.Creature?.Block.ToString());
-+        Add(player.Gold.ToString());
-+        foreach (var relic in player.Relics ?? Enumerable.Empty<MegaCrit.Sts2.Core.Models.RelicModel>())
-+        {
-+            Add(NativeObjectIdentity.Get(relic));
-+            Add(relic.Id.Entry);
-+            Add(relic.ShowCounter ? relic.DisplayAmount.ToString() : "-");
-+        }
-+        return stamp;
-+    }
 +}
 diff --git a/src/Sts2Headless/NativeDirectMode.cs b/src/Sts2Headless/NativeDirectMode.cs
 new file mode 100644
-index 0000000..68d8910
+index 0000000..49aa6e0
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectMode.cs
-@@ -0,0 +1,856 @@
+@@ -0,0 +1,872 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Diagnostics;
@@ -1240,14 +1173,21 @@ index 0000000..68d8910
 +    /// bit-for-bit identical model tensors while cutting capture CPU and wire size.
 +    /// Shadow parity mode always returns false to keep byte-identical wire parity.
 +    /// </summary>
-+    internal static bool SkipKnownText(string ns, string? id)
-+        => Enabled && !Shadow && !LegacyOracleActive
++    private static readonly bool ProductionTextSkip =
++        Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_SKIP_TEXT") != "0";
++
++    internal static bool KnownText(string ns, string? id)
++        => Enabled
 +            && ClosedVocab is { } vocab
 +            && !string.IsNullOrEmpty(id)
 +            && vocab.Id(ns, id) != 0;
 +
++    internal static bool SkipKnownText(string ns, string? id)
++        => ProductionTextSkip && !Shadow && !LegacyOracleActive && KnownText(ns, id);
++
 +    internal static bool SkipUnmodeledText
-+        => Enabled && !Shadow && !LegacyOracleActive && ClosedVocab is not null;
++        => ProductionTextSkip && Enabled && !Shadow && !LegacyOracleActive
++            && ClosedVocab is not null;
 +#else
 +    internal static bool SkipKnownText(string ns, string? id) => false;
 +    internal static bool SkipUnmodeledText => false;
@@ -1356,6 +1296,15 @@ index 0000000..68d8910
 +            return 2;
 +        }
 +        var vocab = LoadVocab();
++#if STS2_DIRECT_HOST
++        // The closed vocabulary is the direct path's own frozen DefVocab.  It
++        // must be published here: SkipKnownText/SkipUnmodeledText read it, and
++        // leaving it null silently disabled every production text skip (the
++        // SHADOW=0 speed path), so the native formatters still ran on every
++        // frame.  Shadow parity never uses this branch (SkipKnownText returns
++        // false while Shadow is true).
++        ClosedVocab = vocab;
++#endif
 +        var start = StartConfiguration.FromEnvironment();
 +        SeedList = ParseSeedList();
 +        var initialSeed = SeedList is { Length: > 0 } ? SeedList[0] : start.Seed;
@@ -3818,10 +3767,10 @@ index 0000000..f405709
 +#endif
 diff --git a/src/Sts2Headless/NativeDirectTypedCapture.cs b/src/Sts2Headless/NativeDirectTypedCapture.cs
 new file mode 100644
-index 0000000..078735a
+index 0000000..d859f65
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectTypedCapture.cs
-@@ -0,0 +1,1127 @@
+@@ -0,0 +1,1072 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -3855,20 +3804,17 @@ index 0000000..078735a
 +        NativeTargetPreview> _typedPreviews = new();
 +    private readonly Dictionary<string, (ulong Key, NativeTypedPile Pile)> _typedPiles =
 +        new(StringComparer.Ordinal);
-+    private readonly Dictionary<(string Ref, bool ShowCounter, int Amount), string>
-+        _typedRelicDesc = new();
-+    private readonly Dictionary<(string Ref, string Id), (string Name, string Desc)>
-+        _typedPotionText = new();
-+    private readonly Dictionary<string, string> _typedEnemyTitle = new(StringComparer.Ordinal);
-+    private readonly Dictionary<string, string> _typedPlayerTitle = new(StringComparer.Ordinal);
-+    private readonly Dictionary<string, string> _typedActTitle = new(StringComparer.Ordinal);
-+    private readonly Dictionary<(string Id, short Passive, short Evoke), string>
-+        _typedOrbDesc = new();
++    // No public English text of a relic, potion, enemy, orb, player, act or boss
++    // is stored across frames.  A rendered description can change with game
++    // state that the identity alone does not capture (relic counters, potion
++    // dynamic values, orb focus, ...); caching it is how a stale frame reached
++    // shadow parity in the seventh round.  These values are cheap dictionary
++    // reads in the closed-vocabulary production path (which skips the text
++    // entirely) and are rendered live otherwise.
 +    private sealed record TypedMapTopoNode(MapPoint Point, string Ref, int Col, int Row,
 +        IReadOnlyList<(int Col, int Row)> Children);
 +    private (int ActIndex, object Map, TypedMapTopoNode[] Nodes)? _typedMapTopoCache;
 +    private (ulong Key, IReadOnlyList<NativeTypedCard> Cards)? _typedDeckCache;
-+    private (int ActIndex, string Boss1, string Boss2, IReadOnlyList<NativeTypedBoss> Bosses)? _typedBossesCache;
 +
 +    private NativeTypedState? TryCaptureNativeTyped()
 +    {
@@ -3961,16 +3907,11 @@ index 0000000..078735a
 +            var visible = enemy.Monster is { IsHealthBarVisible: true }
 +                && enemy.HpDisplay.ShowsNumbers();
 +            var enemyId = enemy.Monster?.Id.Entry ?? "UNKNOWN";
-+            string enemyName;
-+            if (enemy.Monster is null)
-+                enemyName = string.Empty;
-+            else if (NativeDirectMode.SkipKnownText("enemy", enemyId))
-+                enemyName = enemyId;
-+            else if (!_typedEnemyTitle.TryGetValue(enemyId, out enemyName!))
-+            {
-+                enemyName = enemy.Monster.Title.GetFormattedText() ?? string.Empty;
-+                if (_typedEnemyTitle.Count < 1024) _typedEnemyTitle[enemyId] = enemyName;
-+            }
++            var enemyName = enemy.Monster is null
++                ? string.Empty
++                : NativeDirectMode.SkipKnownText("enemy", enemyId)
++                    ? enemyId
++                    : enemy.Monster.Title.GetFormattedText() ?? string.Empty;
 +            var enemyStatuses = TypedStatuses(enemy);
 +            enemies.Add(new NativeTypedEnemy
 +            {
@@ -4005,13 +3946,7 @@ index 0000000..078735a
 +            }
 +            else
 +            {
-+                var okey = (orbId, passive, evoke);
-+                if (!_typedOrbDesc.TryGetValue(okey, out orbDesc!))
-+                {
-+                    orbDesc = NativeSelectorHud.OrbDescription(orb);
-+                    if (_typedOrbDesc.Count >= 1024) _typedOrbDesc.Clear();
-+                    _typedOrbDesc[okey] = orbDesc;
-+                }
++                orbDesc = NativeSelectorHud.OrbDescription(orb);
 +            }
 +            orbs.Add(new NativeTypedOrb(
 +                NativeObjectIdentity.Get(orb),
@@ -4080,25 +4015,13 @@ index 0000000..078735a
 +        };
 +    }
 +
-+    private string TypedActName(string actId)
-+    {
-+        if (!_typedActTitle.TryGetValue(actId, out var title))
-+        {
-+            title = _loc.Act(actId);
-+            if (_typedActTitle.Count < 64) _typedActTitle[actId] = title;
-+        }
-+        return title;
-+    }
++    private string TypedActName(string actId) => _loc.Act(actId);
 +
 +    private NativeTypedPlayer TypedPlayer(Player player)
 +    {
 +        var charId = player.Character?.Id.Entry ?? "UNKNOWN";
 +        var lookupKey = player.Character?.Id.Entry ?? "IRONCLAD";
-+        if (!_typedPlayerTitle.TryGetValue(lookupKey, out var title))
-+        {
-+            title = _loc.Bilingual("characters", lookupKey + ".title");
-+            if (_typedPlayerTitle.Count < 64) _typedPlayerTitle[lookupKey] = title;
-+        }
++        var title = _loc.Bilingual("characters", lookupKey + ".title");
 +        return new()
 +        {
 +            Ref = NativeObjectIdentity.Get(player),
@@ -4114,15 +4037,11 @@ index 0000000..078735a
 +
 +    private IReadOnlyList<NativeTypedBoss> TypedBosses()
 +    {
-+        var actIdx = _runState?.CurrentActIndex ?? -1;
++
 +        var b1 = _runState?.Act?.BossEncounter;
 +        var b2 = _runState?.Act?.SecondBossEncounter;
 +        var id1 = b1?.Id.Entry ?? string.Empty;
 +        var id2 = b2?.Id.Entry ?? string.Empty;
-+        if (_typedBossesCache is { } cached && cached.ActIndex == actIdx
-+            && string.Equals(cached.Boss1, id1, StringComparison.Ordinal)
-+            && string.Equals(cached.Boss2, id2, StringComparison.Ordinal))
-+            return cached.Bosses;
 +        var bosses = new List<NativeTypedBoss>(2);
 +        try
 +        {
@@ -4134,7 +4053,6 @@ index 0000000..078735a
 +                    StripVisibleText(b2!.Title.GetFormattedText()) ?? string.Empty, 1));
 +        }
 +        catch { }
-+        _typedBossesCache = (actIdx, id1, id2, bosses);
 +        return bosses;
 +    }
 +
@@ -4554,21 +4472,9 @@ index 0000000..078735a
 +            var relicId = relic.Id.Entry;
 +            var showCounter = relic.ShowCounter;
 +            var amount = showCounter ? relic.DisplayAmount : 0;
-+            string desc;
-+            if (NativeDirectMode.SkipKnownText("relic", relicId))
-+            {
-+                desc = string.Empty;
-+            }
-+            else
-+            {
-+                var key = (relicRef, showCounter, amount);
-+                if (!_typedRelicDesc.TryGetValue(key, out desc!))
-+                {
-+                    desc = StripVisibleText(relic.DynamicDescription.GetFormattedText()) ?? string.Empty;
-+                    if (_typedRelicDesc.Count >= 4096) _typedRelicDesc.Clear();
-+                    _typedRelicDesc[key] = desc;
-+                }
-+            }
++            var desc = NativeDirectMode.SkipKnownText("relic", relicId)
++                ? string.Empty
++                : StripVisibleText(relic.DynamicDescription.GetFormattedText()) ?? string.Empty;
 +            relics.Add(new NativeTypedRelic(
 +                relicRef,
 +                relicId,
@@ -4604,22 +4510,10 @@ index 0000000..078735a
 +            };
 +            var potionRef = NativeObjectIdentity.Get(potion);
 +            var potionId = potion.Id.Entry;
-+            (string Name, string Desc) ptext;
-+            if (NativeDirectMode.SkipKnownText("potion", potionId))
-+            {
-+                ptext = (potionId, string.Empty);
-+            }
-+            else
-+            {
-+                var pkey = (potionRef, potionId);
-+                if (!_typedPotionText.TryGetValue(pkey, out ptext))
-+                {
-+                    ptext = (potion.Title.GetFormattedText(),
-+                        StripVisibleText(potion.DynamicDescription.GetFormattedText()) ?? string.Empty);
-+                    if (_typedPotionText.Count >= 1024) _typedPotionText.Clear();
-+                    _typedPotionText[pkey] = ptext;
-+                }
-+            }
++            var ptext = NativeDirectMode.SkipKnownText("potion", potionId)
++                ? (Name: potionId, Desc: string.Empty)
++                : (Name: potion.Title.GetFormattedText(),
++                   Desc: StripVisibleText(potion.DynamicDescription.GetFormattedText()) ?? string.Empty);
 +            potions.Add(new NativeTypedPotion
 +            {
 +                Ref = potionRef,
@@ -5994,8 +5888,94 @@ index 0000000..19a3d02
 +    }
 +}
 +#endif
+diff --git a/src/Sts2Headless/NativePublicCardDetails.cs b/src/Sts2Headless/NativePublicCardDetails.cs
+index 08d0257..35a504f 100644
+--- a/src/Sts2Headless/NativePublicCardDetails.cs
++++ b/src/Sts2Headless/NativePublicCardDetails.cs
+@@ -5,6 +5,7 @@ using System.Reflection;
+ using MegaCrit.Sts2.Core.Entities.Cards;
+ using MegaCrit.Sts2.Core.HoverTips;
+ using MegaCrit.Sts2.Core.Models;
++using Sts2Headless;
+ 
+ namespace STS2Platform.NativeFoundation;
+ 
+@@ -115,11 +116,50 @@ public static class NativePublicCardDetails
+                 cacheKey = NativeCardDetailCache.Key(card, displayPile, mode);
+                 var served = NativeCardDetailCache.TryServe(cacheKey);
+                 stage = "title";
+-                visible["name"] = rawTitle = served != null ? served.Title : card.Title;
++                if (served != null)
++                {
++                    visible["name"] = rawTitle = served.Title;
++                }
++                else if (NativeDirectMode.KnownText("card", card.Id.Entry))
++                {
++                    // A known card's text is never model input (the C99 decoder
++                    // replaces it from the frozen vocabulary).  One exact-build
++                    // token (Fuel, v0.111.0) references an undefined SmartFormat
++                    // variable and cannot be formatted at all; fail the token
++                    // open to the same empty text the production path emits
++                    // instead of aborting the whole real episode.
++                    try { visible["name"] = rawTitle = card.Title; }
++                    catch { visible["name"] = rawTitle = card.Id.Entry; }
++                }
++                else
++                {
++                    visible["name"] = rawTitle = card.Title;
++                }
+                 stage = "description";
+-                visible["description"] = rawDescription = served != null ? served.Description
+-                    : mode == CardPreviewMode.Upgrade ? card.GetDescriptionForUpgradePreview()
+-                    : card.GetDescriptionForPile(displayPile, card.CurrentTarget);
++                if (served != null)
++                {
++                    visible["description"] = rawDescription = served.Description;
++                }
++                else if (NativeDirectMode.KnownText("card", card.Id.Entry))
++                {
++                    try
++                    {
++                        visible["description"] = rawDescription =
++                            mode == CardPreviewMode.Upgrade
++                                ? card.GetDescriptionForUpgradePreview()
++                                : card.GetDescriptionForPile(displayPile, card.CurrentTarget);
++                    }
++                    catch
++                    {
++                        visible["description"] = rawDescription = string.Empty;
++                    }
++                }
++                else
++                {
++                    visible["description"] = rawDescription =
++                        mode == CardPreviewMode.Upgrade ? card.GetDescriptionForUpgradePreview()
++                        : card.GetDescriptionForPile(displayPile, card.CurrentTarget);
++                }
+                 if (served != null) cacheKey = null;
+                 stage = "energy_cost";
+                 visible["cost"] = card.EnergyCost.CostsX ? "X" : card.EnergyCost.GetWithModifiers(CostModifiers.All).ToString();
+@@ -175,9 +215,17 @@ public static class NativePublicCardDetails
+                 foreach (var tip in plain)
+                     foreach (string field in new[] { "name", "description" })
+                         if (tip.GetValueOrDefault(field) is string raw) tip[field] = NativeVisibleText.Strip(raw);
++            var knownCard = NativeDirectMode.KnownText("card", card.Id.Entry);
+             foreach (string key in new[] { "name", "description", "cost", "target_type" })
+-                if (visible.GetValueOrDefault(key) is not string value || string.IsNullOrWhiteSpace(value))
++            {
++                // A known card's description is not model input and one exact
++                // build token cannot be formatted at all (see the description
++                // fallback above); empty is the production wire value too.
++                if (key == "description" && knownCard) continue;
++                if (visible.GetValueOrDefault(key) is not string value
++                    || string.IsNullOrWhiteSpace(value))
+                     missing.Add("native_selector_card_" + key);
++            }
+             // The text profile has no qualified inline-icon projection yet. Do not
+             // erase an icon and retain a misleading allegedly complete description.
+             foreach (string? value in visible.Values.OfType<string>())
 diff --git a/src/Sts2Headless/NativeSelectorHud.cs b/src/Sts2Headless/NativeSelectorHud.cs
-index d966847..31aa9b6 100644
+index d966847..a6bea3a 100644
 --- a/src/Sts2Headless/NativeSelectorHud.cs
 +++ b/src/Sts2Headless/NativeSelectorHud.cs
 @@ -22,7 +22,7 @@ internal static class NativeSelectorHud
@@ -6026,7 +6006,7 @@ index d966847..31aa9b6 100644
          if (identity) result["native_ref"] = NativeObjectIdentity.Get(card);
          if (pile == PileType.Hand)
          {
-@@ -58,11 +59,17 @@ internal static class NativeSelectorHud
+@@ -58,11 +59,29 @@ internal static class NativeSelectorHud
          return result;
      }
  
@@ -6034,33 +6014,89 @@ index d966847..31aa9b6 100644
 +    internal static Dictionary<string,object?> ProjectVisibleCard(CardModel card, PileType pile)
      {
 -        var display = NativePublicCardDetails.CaptureWithUpgradePreview(card, pile);
+-        if (!display.Complete)
+-            throw new InvalidOperationException("Current native combat card display is incomplete: " + card.Id.Entry + " " + string.Join(",", display.Missing));
 +        // Draw sorting uses the full public serialization. The other direct
 +        // piles keep their native order, and P1v3 uses only the current card face.
 +        var currentFaceOnly = NativeDirectMode.Enabled && !NativeDirectMode.LegacyOracleActive
 +            && pile != PileType.Draw;
 +        var display = currentFaceOnly ? NativePublicCardDetails.Capture(card, pile)
 +            : NativePublicCardDetails.CaptureWithUpgradePreview(card, pile);
-         if (!display.Complete)
-             throw new InvalidOperationException("Current native combat card display is incomplete: " + card.Id.Entry + " " + string.Join(",", display.Missing));
++        // Hover-card and hover-text facts are presentation-only: P1v3 never
++        // encodes them (AddCard reads the card face and its own stats only).
++        // An exact-build token can reference a card whose description the
++        // headless localization cannot format (Compact's Fuel hover preview),
++        // and failing the whole decision on that display-only gap aborted real
++        // episodes.  The card's own face still fails closed.
++        var gaps = NativeDirectMode.Enabled
++            ? display.Missing.Where(gap => gap is not (
++                "native_selector_hover_card_incomplete"
++                or "native_selector_hover_text"
++                or "unqualified_native_card_hover_preview")).ToArray()
++            : display.Missing;
++        if (gaps.Length > 0)
++            throw new InvalidOperationException("Current native combat card display is incomplete: " + card.Id.Entry + " " + string.Join(",", gaps));
 +        if (currentFaceOnly) return display.Card;
          var result = new Dictionary<string,object?>(display.Card);
          result["public_details"] = display.PublicDetail;
          result["public_details_complete"] = display.Complete;
-@@ -111,6 +118,13 @@ internal static class NativeSelectorHud
+@@ -101,6 +120,15 @@ internal static class NativeSelectorHud
+         var result=new List<Dictionary<string,object?>>();
+         foreach(var power in creature.Powers.Where(power=>power.IsVisible))
+         {
++            // Known status: the decoder re-derives the TextRef from the frozen
++            // vocabulary, so the production path reads only the row columns.
++            if(NativeDirectMode.SkipKnownText("status", power.Id.Entry))
++            {
++                result.Add(new(){["id"]=power.Id.Entry,["name"]=power.Id.Entry,
++                    ["description"]=string.Empty,
++                    ["amount"]=power.DisplayAmount,["type"]=power.Type.ToString()});
++                continue;
++            }
+             var tips=power.HoverTips.OfType<HoverTip>().Where(tip=>tip.Id==power.Id.ToString()).ToArray();
+             if(tips.Length!=1 || string.IsNullOrWhiteSpace(tips[0].Title) || string.IsNullOrWhiteSpace(tips[0].Description))
+                 throw new InvalidOperationException("Current native power hover is incomplete");
+@@ -111,6 +139,31 @@ internal static class NativeSelectorHud
          return result;
      }
      internal static Dictionary<string,object?> Capture(Player player, ICombatState combat)
 +    {
-+        if (NativeDirectMode.Enabled && !NativeDirectMode.LegacyOracleActive)
-+            return NativeDirectMemo.Hud(player, combat, () => CaptureLive(player, combat));
-+        return CaptureLive(player, combat);
++        // A live render can run a card/power hook that queues a native
++        // continuation; when that continuation executes inline during the
++        // capture the piles move under the read.  The consistency check is
++        // right to reject the mixed snapshot, but the read is repeatable:
++        // re-capture from the new settled arrays (bounded) instead of aborting
++        // the whole episode.
++        for (var attempt = 0; ; attempt++)
++        {
++            try
++            {
++                if (NativeDirectMode.Enabled && !NativeDirectMode.LegacyOracleActive)
++                    return NativeDirectMemo.Hud(player, combat, () => CaptureLive(player, combat));
++                return CaptureLive(player, combat);
++            }
++            catch (InvalidOperationException error)
++                when (attempt < 3 && error.Message
++                    == "Current combat context changed during capture")
++            {
++                System.Threading.Thread.Yield();
++            }
++        }
 +    }
 +
 +    private static Dictionary<string,object?> CaptureLive(Player player, ICombatState combat)
      {
          var pcs=player.PlayerCombatState ?? throw new InvalidOperationException("Current player combat context is unavailable");
          if(!ReferenceEquals(player.Creature.CombatState,combat))throw new InvalidOperationException("Current combat owner changed");
-@@ -126,13 +140,15 @@ internal static class NativeSelectorHud
+@@ -120,19 +173,22 @@ internal static class NativeSelectorHud
+         {
+             ["native_ref"]=NativeObjectIdentity.Get(enemy),["id"]=enemy.Monster!.Id.Entry,
+             ["combat_id"]=enemy.CombatId,
+-            ["name"]=enemy.Monster.Title.GetFormattedText(),["hp"]=enemy.Monster.IsHealthBarVisible && enemy.HpDisplay.ShowsNumbers() ? enemy.CurrentHp : null,
++            ["name"]=NativeDirectMode.SkipKnownText("enemy", enemy.Monster!.Id.Entry)
++                ? enemy.Monster.Id.Entry : enemy.Monster.Title.GetFormattedText(),["hp"]=enemy.Monster.IsHealthBarVisible && enemy.HpDisplay.ShowsNumbers() ? enemy.CurrentHp : null,
+             ["max_hp"]=enemy.Monster.IsHealthBarVisible && enemy.HpDisplay.ShowsNumbers() ? enemy.MaxHp : null,
+             ["health_bar_visible"]=enemy.Monster.IsHealthBarVisible,["health_display"]=enemy.HpDisplay.ToString(),["block"]=enemy.Block,
              ["hp_display_mode"]=HealthDisplay(enemy.HpDisplay),
              ["hp_numbers_available"]=enemy.Monster.IsHealthBarVisible && enemy.HpDisplay.ShowsNumbers(),
              ["statuses"]=Statuses(enemy),
@@ -6083,7 +6119,7 @@ index d966847..31aa9b6 100644
          }).ToArray();
          var result=new Dictionary<string,object?>
          {
-@@ -145,7 +161,14 @@ internal static class NativeSelectorHud
+@@ -145,20 +201,35 @@ internal static class NativeSelectorHud
              ["block"]=player.Creature.Block,["energy"]=pcs.Energy,["max_energy"]=pcs.MaxEnergy,["stars"]=player.Character.ShouldAlwaysShowStarCounter || pcs.Stars > 0 ? pcs.Stars : null,
              ["draw_pile_count"]=pcs.DrawPile.Cards.Count,["discard_pile_count"]=pcs.DiscardPile.Cards.Count,
              ["exhaust_pile_count"]=pcs.ExhaustPile.Cards.Count,["statuses"]=Statuses(player.Creature),["enemies"]=enemies,
@@ -6099,6 +6135,31 @@ index d966847..31aa9b6 100644
              ["combat_piles"]=new[] { Pile("draw", PileType.Draw, draw, player, combat),
                  Pile("discard", PileType.Discard, discard, player, combat), Pile("exhaust", PileType.Exhaust, exhaust, player, combat) },
              ["orb_slots"]=pcs.OrbQueue.Capacity,
+             ["orbs"]=pcs.OrbQueue.Orbs.Select((orb,index)=>new Dictionary<string,object?>{["id"]=orb.Id.Entry,
+-                ["native_ref"]=NativeObjectIdentity.Get(orb),["name"]=orb.Title.GetFormattedText(),
++                ["native_ref"]=NativeObjectIdentity.Get(orb),
++                ["name"]=NativeDirectMode.SkipKnownText("orb", orb.Id.Entry)
++                    ? orb.Id.Entry : orb.Title.GetFormattedText(),
+                 ["passive"]=orb.PassiveVal,["evoke"]=orb.EvokeVal,
+-                ["description"]=OrbDescription(orb),["passive_value"]=orb.PassiveVal,["evoke_value"]=orb.EvokeVal,
++                ["description"]=NativeDirectMode.SkipKnownText("orb", orb.Id.Entry)
++                    ? string.Empty : OrbDescription(orb),
++                ["passive_value"]=orb.PassiveVal,["evoke_value"]=orb.EvokeVal,
+                 ["queue_index"]=index,["is_next_to_evoke"]=index==0,
+-                ["keywords"]=orb.HoverTips.Select(tip=>tip is HoverTip text
++                ["keywords"]=NativeDirectMode.SkipKnownText("orb", orb.Id.Entry)
++                    ? Array.Empty<Dictionary<string,object?>>()
++                    : orb.HoverTips.Select(tip=>tip is HoverTip text
+                     ? new Dictionary<string,object?>{["name"]=NativeVisibleText.Strip(text.Title ?? throw new InvalidOperationException("Native orb hover title is missing")),["description"]=NativeVisibleText.Strip(text.Description ?? throw new InvalidOperationException("Native orb hover description is missing"))}
+                     : throw new InvalidOperationException("Unqualified native orb hover")).ToArray()}).ToArray(),
+             ["companions"]=pcs.Pets.Select(pet=>new Dictionary<string,object?>{["native_ref"]=NativeObjectIdentity.Get(pet),
+-                ["id"]=pet.Monster!.Id.Entry,["name"]=pet.Monster.Title.GetFormattedText(),
++                ["id"]=pet.Monster!.Id.Entry,
++                ["name"]=NativeDirectMode.SkipKnownText("enemy", pet.Monster.Id.Entry)
++                    ? pet.Monster.Id.Entry : pet.Monster.Title.GetFormattedText(),
+                 ["hp"]=pet.Monster.IsHealthBarVisible && pet.HpDisplay.ShowsNumbers() ? pet.CurrentHp : null,
+                 ["max_hp"]=pet.Monster.IsHealthBarVisible && pet.HpDisplay.ShowsNumbers() ? pet.MaxHp : null,
+                 ["health_bar_visible"]=pet.Monster.IsHealthBarVisible,["health_display"]=pet.HpDisplay.ToString(),
 diff --git a/src/Sts2Headless/Program.cs b/src/Sts2Headless/Program.cs
 index 4e289df..6ee6c61 100644
 --- a/src/Sts2Headless/Program.cs
@@ -6148,7 +6209,7 @@ index 4e289df..6ee6c61 100644
  
          string? line;
 diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
-index 22c69d3..22e2f28 100644
+index 22c69d3..f5d01e7 100644
 --- a/src/Sts2Headless/RunSimulator.cs
 +++ b/src/Sts2Headless/RunSimulator.cs
 @@ -3,6 +3,7 @@ using System.Reflection;
@@ -6167,7 +6228,7 @@ index 22c69d3..22e2f28 100644
  using MegaCrit.Sts2.Core.Models.Characters;
  using MegaCrit.Sts2.Core.Multiplayer;
  using MegaCrit.Sts2.Core.Multiplayer.Game;
-@@ -45,8 +47,13 @@ internal static class NativeObjectIdentity
+@@ -45,17 +47,59 @@ internal static class NativeObjectIdentity
  {
      private sealed class Token
      {
@@ -6182,20 +6243,93 @@ index 22c69d3..22e2f28 100644
      }
  
      private static long _next;
-@@ -55,9 +62,11 @@ internal static class NativeObjectIdentity
+-    private static readonly ConditionalWeakTable<object, Token> Tokens = new();
++    private static ConditionalWeakTable<object, Token> Tokens = new();
+ 
      public static string Get(object value)
      {
          var token = Tokens.GetValue(value, static _ => new Token(Interlocked.Increment(ref _next)));
 -        return $"native-{token.Value}";
 +        return token.Name;
-     }
- 
++    }
++
 +    public static bool HasIdentity(object value) => Tokens.TryGetValue(value, out _);
 +
++    /// <summary>
++    /// Identity-scope snapshot for the 1-in-64 legacy oracle.  The oracle walks
++    /// objects the direct capture never reads (hover cards, selector
++    /// alternatives); assigning them a ``native-N`` token advances the shared
++    /// counter, so every later frame in a SHADOW=1 run sorts entities by
++    /// different public keys than the same seed in production.  The oracle is a
++    /// read-only witness, so tokens it allocated are rolled back and the next
++    /// direct capture allocates in exactly the SHADOW=0 order.
++    /// </summary>
++    /// <summary>
++    /// A new run episode is a new identity space.  The direct worker plays many
++    /// episodes in one process; without this reset the second episode's
++    /// native-N numbers depend on how many objects the first episode happened
++    /// to touch (including shadow-only renders), which changes the
++    /// public-key order of entities in the wire frame for the same seed.
++    /// ResetRunInProcess/StartRun call this before any capture of the episode.
++    /// </summary>
++    internal static void Reset()
++    {
++        Tokens = new ConditionalWeakTable<object, Token>();
++        Interlocked.Exchange(ref _next, 0);
++    }
++
++    internal static long Snapshot() => Interlocked.Read(ref _next);
++
++    internal static void Rollback(long snapshot)
++    {
++        if (Interlocked.Read(ref _next) == snapshot) return;
++        var created = new List<object>();
++        foreach (var pair in Tokens)
++            if (pair.Value.Value > snapshot) created.Add(pair.Key);
++        foreach (var key in created) Tokens.Remove(key);
++        Interlocked.Exchange(ref _next, snapshot);
+     }
+ 
      public static bool Matches(object value, object? expected)
+@@ -77,7 +121,7 @@ internal class InlineSynchronizationContext : SynchronizationContext
+ 
+     public override void Post(SendOrPostCallback d, object? state)
      {
-         return expected is string identity && identity == Get(value);
-@@ -242,7 +251,7 @@ internal class LocLookup
+-        if (_executing)
++        if (_frozen || _executing)
+         {
+             _queue.Enqueue((d, state));
+             return;
+@@ -107,8 +151,28 @@ internal class InlineSynchronizationContext : SynchronizationContext
+         d(state);
+     }
+ 
++    private bool _frozen;
++
++    /// <summary>
++    /// The host is waiting for the agent's action.  Native continuations posted
++    /// from background timers/audio/network threads must queue instead of
++    /// running, or an event page can finish/regenerate while the action is in
++    /// flight (execute-time revalidation then refuses it) and a shadow
++    /// re-capture can observe a different moment than the direct frame.
++    /// </summary>
++    public void Freeze() => _frozen = true;
++
++    public void Resume() => _frozen = false;
++
+     public void Pump()
+     {
++        // The 1-in-64 legacy oracle is a read-only witness.  Draining queued
++        // native continuations while it re-captures the same decision can
++        // advance the game between the direct capture and its commit (an event
++        // option is regenerated, a hand card leaves the pile), which then
++        // fails execute-time revalidation or the HUD consistency check.  The
++        // oracle must observe the same settled moment as the direct frame.
++        if (NativeDirectMode.LegacyOracleActive) return;
+         // Drain any remaining queued callbacks
+         while (_queue.Count > 0)
+         {
+@@ -242,7 +306,7 @@ internal class LocLookup
  /// through map navigation, combat, events, rest sites, shops, and act transitions.
  /// Drives the engine forward until it hits a "decision point" requiring external input.
  /// </summary>
@@ -6204,10 +6338,11 @@ index 22c69d3..22e2f28 100644
  {
      internal static bool PerformanceDiagnosticsSuppressed { get; set; }
      private static int? _expectedSaveSchemaVersion;
-@@ -310,6 +319,10 @@ public class RunSimulator
+@@ -310,6 +374,11 @@ public class RunSimulator
      {
          try
          {
++            NativeObjectIdentity.Reset();
 +            _lastStartCharacter = character;
 +            _lastStartAscension = ascension;
 +            _lastStartSeed = seed;
@@ -6215,7 +6350,7 @@ index 22c69d3..22e2f28 100644
              _loc.Lang = lang;
              BeginCardCacheEpisode(); // fast_chain card caches: no entry outlives a language or episode change; off = no-op
              _mapPresentationOpen = false;
-@@ -606,77 +619,9 @@ public class RunSimulator
+@@ -606,77 +675,9 @@ public class RunSimulator
      {
          try
          {
@@ -6296,7 +6431,7 @@ index 22c69d3..22e2f28 100644
          }
          catch (Exception ex)
          {
-@@ -684,6 +629,121 @@ public class RunSimulator
+@@ -684,6 +685,121 @@ public class RunSimulator
          }
      }
  
@@ -6418,7 +6553,7 @@ index 22c69d3..22e2f28 100644
      /// <summary>
      /// Expected run save <c>schema_version</c> (lazy: first load_save only, so StartRun never fails on reflection).
      /// Order: <c>STS2_SAVE_SCHEMA_VERSION</c> env → reflect sts2.dll → unknown, defer to SaveManager.
-@@ -1077,7 +1137,7 @@ public class RunSimulator
+@@ -1077,7 +1193,7 @@ public class RunSimulator
                      return Error($"Unknown action: {action}");
              }
          }
@@ -6427,7 +6562,7 @@ index 22c69d3..22e2f28 100644
          {
              return ErrorWithTrace($"Action '{action}' failed", ex);
          }
-@@ -1187,7 +1247,7 @@ public class RunSimulator
+@@ -1187,7 +1303,7 @@ public class RunSimulator
          WaitForNativeCommit();
  
          if (!delivery.Delivered)
@@ -6436,7 +6571,7 @@ index 22c69d3..22e2f28 100644
  
          return DetectDecisionPoint();
      }
-@@ -1354,7 +1414,7 @@ public class RunSimulator
+@@ -1354,7 +1470,7 @@ public class RunSimulator
              if (args == null || !args.TryGetValue("card_ref", out var expectedCard)
                  || !_cardSelector.ResolveReward(expectedCard))
                  return Error("The observed native card reward option is no longer selectable");
@@ -6445,7 +6580,7 @@ index 22c69d3..22e2f28 100644
              _syncCtx.Pump();
              AdvancePendingHostOperation();
              WaitForActionExecutor();
-@@ -1370,7 +1430,7 @@ public class RunSimulator
+@@ -1370,7 +1486,7 @@ public class RunSimulator
              if (args == null || !args.TryGetValue("alternative_ref", out var expectedAlternative)
                  || !_cardSelector.ResolveAlternative(expectedAlternative))
                  return Error("The observed native card reward alternative is no longer selectable");
@@ -6454,7 +6589,7 @@ index 22c69d3..22e2f28 100644
              _syncCtx.Pump();
              AdvancePendingHostOperation();
              WaitForActionExecutor();
-@@ -1439,7 +1499,7 @@ public class RunSimulator
+@@ -1439,7 +1555,7 @@ public class RunSimulator
                  || _pendingBundles != null
                  || operation.IsCompleted)
                  break;
@@ -6463,7 +6598,7 @@ index 22c69d3..22e2f28 100644
          }
          if (_relicChoices?.HasPending == true || _cardSelector.HasPending
              || _cardSelector.HasPendingReward
-@@ -1522,8 +1582,11 @@ public class RunSimulator
+@@ -1522,8 +1638,11 @@ public class RunSimulator
          _syncCtx.Pump();
          WaitForNativeCommit();
          _treasureRelicResolved = true;
@@ -6477,7 +6612,7 @@ index 22c69d3..22e2f28 100644
          OpenMapPresentation();
          return MapSelectState();
      }
-@@ -1638,7 +1701,7 @@ public class RunSimulator
+@@ -1638,7 +1757,7 @@ public class RunSimulator
                  if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward) break;
                  if (_pendingBundles != null) break;
                  if (task.IsCompleted) break;
@@ -6486,7 +6621,7 @@ index 22c69d3..22e2f28 100644
              }
              if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward || _pendingBundles != null)
              {
-@@ -1734,7 +1797,7 @@ public class RunSimulator
+@@ -1734,7 +1853,7 @@ public class RunSimulator
                  _syncCtx.Pump();
                  if (_relicChoices?.HasPending == true || _cardSelector.HasPending) break;
                  if (task.IsCompleted) break;
@@ -6495,7 +6630,7 @@ index 22c69d3..22e2f28 100644
              }
              if (_cardSelector.HasPending)
              {
-@@ -2024,7 +2087,7 @@ public class RunSimulator
+@@ -2024,7 +2143,7 @@ public class RunSimulator
          if ((_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward) && player.PotionSlots.Contains(potion))
              return DetectDecisionPoint();
          if (player.PotionSlots.Contains(potion))
@@ -6504,7 +6639,7 @@ index 22c69d3..22e2f28 100644
  
          return DetectDecisionPoint();
      }
-@@ -2047,10 +2110,17 @@ public class RunSimulator
+@@ -2047,10 +2166,17 @@ public class RunSimulator
              new DiscardPotionGameAction(player, (uint)slot, CombatManager.Instance.IsInProgress));
          WaitForNativeCommit();
          if (player.PotionSlots.Contains(potion))
@@ -6523,7 +6658,7 @@ index 22c69d3..22e2f28 100644
      private Dictionary<string, object?> DoChooseOption(Player player, Dictionary<string, object?>? args)
      {
          if (args == null || !args.ContainsKey("option_index"))
-@@ -2091,7 +2161,7 @@ public class RunSimulator
+@@ -2091,7 +2217,7 @@ public class RunSimulator
                      _syncCtx.Pump();
                      if (_relicChoices?.HasPending == true || _cardSelector.HasPending) break;
                      if (task.IsCompleted) break;
@@ -6532,7 +6667,7 @@ index 22c69d3..22e2f28 100644
                  }
                  if (_cardSelector.HasPending)
                  {
-@@ -2105,7 +2175,7 @@ public class RunSimulator
+@@ -2105,7 +2231,7 @@ public class RunSimulator
                  // before the parent rest options or proceed can become current.
                  return DetectDecisionPoint();
              }
@@ -6541,7 +6676,17 @@ index 22c69d3..22e2f28 100644
              {
                  return Error($"Rest site option delivery is unknown: {ex.Message}");
              }
-@@ -2164,7 +2234,7 @@ public class RunSimulator
+@@ -2130,7 +2256,9 @@ public class RunSimulator
+                         eventRoom, localEvent, options, optionIndex,
+                         expectedRoom, expectedEvent, expectedOption,
+                         NativeObjectIdentity.Matches, option => option.IsLocked))
++                {
+                     return Error("The observed event option is no longer current or is locked");
++                }
+                 if (options != null)
+                 {
+                     if (NativeEventPresentationSupport.MissingCapability(localEvent, options[optionIndex]) is string missingCapability
+@@ -2164,7 +2292,7 @@ public class RunSimulator
                              if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward) break;
                              if (_pendingBundles != null || _spherePresentation?.HasBoard == true) break;
                              if (task.IsCompleted) break;
@@ -6550,7 +6695,7 @@ index 22c69d3..22e2f28 100644
                          }
                          if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward || _pendingBundles != null
                              || _spherePresentation?.HasBoard == true)
-@@ -2174,7 +2244,11 @@ public class RunSimulator
+@@ -2174,7 +2302,11 @@ public class RunSimulator
                          }
                          AdvancePendingHostOperation();
                      }
@@ -6563,7 +6708,7 @@ index 22c69d3..22e2f28 100644
                  }
  
                  // Note: do NOT force-finish on `optCountAfter == optCountBefore`. Events can
-@@ -2212,7 +2286,7 @@ public class RunSimulator
+@@ -2212,7 +2344,7 @@ public class RunSimulator
              return Error("The observed room is no longer current");
          Log("Leaving room");
          try { RunManager.Instance.ProceedFromTerminalRewardsScreen().GetAwaiter().GetResult(); }
@@ -6572,7 +6717,7 @@ index 22c69d3..22e2f28 100644
          _syncCtx.Pump();
          WaitForActionExecutor();
  
-@@ -2309,6 +2383,18 @@ public class RunSimulator
+@@ -2309,6 +2441,18 @@ public class RunSimulator
  
          var player = _runState.Players[0];
  
@@ -6591,7 +6736,7 @@ index 22c69d3..22e2f28 100644
          _trialAbandonPresentation?.WaitForPendingAbandon(() => _syncCtx.Pump());
          if (_trialAbandonPresentation?.Capture() is { } trialConfirmation)
          {
-@@ -2456,29 +2542,40 @@ public class RunSimulator
+@@ -2456,29 +2600,40 @@ public class RunSimulator
  
              if (deckUpgrade != null)
              {
@@ -6644,7 +6789,7 @@ index 22c69d3..22e2f28 100644
                      ["selected_refs"] = deckUpgrade.Selected.Select(NativeObjectIdentity.Get).ToList(),
                      ["min_select"] = deckUpgrade.Preferences.MinSelect,
                      ["max_select"] = deckUpgrade.Preferences.MaxSelect,
-@@ -2496,28 +2593,40 @@ public class RunSimulator
+@@ -2496,28 +2651,40 @@ public class RunSimulator
  
              if (deckGeneric != null)
              {
@@ -6699,7 +6844,7 @@ index 22c69d3..22e2f28 100644
                          ? ShopState(selectorMerchant, player, inputOwner: false, includePlayerSummary: false) : null,
                      ["selector_ref"] = NativeObjectIdentity.Get(deckGeneric.Identity),
                      ["showing_upgrade_previews"] = deckGeneric.ShowingUpgradePreviews,
-@@ -2525,8 +2634,8 @@ public class RunSimulator
+@@ -2525,8 +2692,8 @@ public class RunSimulator
                      ["enchantment"] = summary,
                      ["stage"] = deckGeneric.IsPreview ? "preview" : "selecting",
                      ["prompt"] = prompt,
@@ -6710,7 +6855,7 @@ index 22c69d3..22e2f28 100644
                      ["selected_refs"] = deckGeneric.Selected.Select(NativeObjectIdentity.Get).ToList(),
                      ["min_select"] = deckGeneric.Preferences.MinSelect,
                      ["max_select"] = deckGeneric.Preferences.MaxSelect,
-@@ -2534,9 +2643,7 @@ public class RunSimulator
+@@ -2534,9 +2701,7 @@ public class RunSimulator
                      ["require_manual_confirmation"] = deckGeneric.Preferences.RequireManualConfirmation,
                      ["can_cancel_selection"] = !deckGeneric.IsPreview
                          && deckGeneric.Preferences.Cancelable,
@@ -6721,7 +6866,7 @@ index 22c69d3..22e2f28 100644
                      ["can_cancel_preview"] = deckGeneric.IsPreview,
                      ["can_confirm"] = deckGeneric.IsPreview
                          && deckGeneric.Selected.Count >= deckGeneric.Preferences.MinSelect
-@@ -2557,6 +2664,12 @@ public class RunSimulator
+@@ -2557,6 +2722,12 @@ public class RunSimulator
              };
          }
  
@@ -6734,7 +6879,7 @@ index 22c69d3..22e2f28 100644
          // RewardsSet owns reward generation, hooks, selection effects, history,
          // and completion. The Host only replaces the absent rewards screen.
          if (_rewardsSelector.IsAwaitingAction)
-@@ -2617,7 +2730,7 @@ public class RunSimulator
+@@ -2617,7 +2788,7 @@ public class RunSimulator
              for (int i = 0; i < 20; i++)
              {
                  _syncCtx.Pump();
@@ -6743,7 +6888,7 @@ index 22c69d3..22e2f28 100644
                  if (RunManager.Instance.IsGameOver || player.Creature?.IsDead == true)
                      return GameOverState();
                  if (_cardSelector.HasPending && _cardSelector.PendingOptions != null)
-@@ -2671,6 +2784,31 @@ public class RunSimulator
+@@ -2671,6 +2842,31 @@ public class RunSimulator
          }
      }
  
@@ -6775,7 +6920,7 @@ index 22c69d3..22e2f28 100644
      private Dictionary<string, object?> MapSelectState()
      {
          var map = _runState?.Map;
-@@ -2691,7 +2829,15 @@ public class RunSimulator
+@@ -2691,7 +2887,15 @@ public class RunSimulator
                  return Error("No map available");
          }
          var mapRead = NativeMapReadProjection.Capture(_runState!);
@@ -6792,7 +6937,7 @@ index 22c69d3..22e2f28 100644
          var choices = mapRead.Nodes.Where(node => node.State == "travelable").Select(node => node.Point)
              .Select(point => new Dictionary<string, object?>
              {
-@@ -2715,7 +2861,7 @@ public class RunSimulator
+@@ -2715,7 +2919,7 @@ public class RunSimulator
          {
              ["type"] = "decision",
              ["decision"] = "map_select",
@@ -6801,7 +6946,38 @@ index 22c69d3..22e2f28 100644
              ["choices"] = choices,
              ["player"] = PlayerSummary(_runState!.Players[0]),
              ["act"] = _runState.CurrentActIndex + 1,
-@@ -2758,6 +2904,22 @@ public class RunSimulator
+@@ -2733,16 +2937,23 @@ public class RunSimulator
+             if (!power.IsVisible) continue;
+             try
+             {
+-                var hoverTip = power.HoverTips
+-                    .OfType<HoverTip>()
+-                    .FirstOrDefault(tip => tip.Id == power.Id.ToString());
+-                var description = string.IsNullOrWhiteSpace(hoverTip.Description)
+-                    ? power.DumbHoverTip.Description
+-                    : hoverTip.Description;
++                var known = NativeDirectMode.SkipKnownText("status", power.Id.Entry);
++                var description = string.Empty;
++                var name = power.Id.Entry;
++                if (!known)
++                {
++                    var hoverTip = power.HoverTips
++                        .OfType<HoverTip>()
++                        .FirstOrDefault(tip => tip.Id == power.Id.ToString());
++                    description = string.IsNullOrWhiteSpace(hoverTip.Description)
++                        ? power.DumbHoverTip.Description
++                        : hoverTip.Description;
++                    name = _loc.Power(power.Id.Entry);
++                }
+                 result.Add(new Dictionary<string, object?>
+                 {
+                     ["id"] = power.Id.Entry,
+-                    ["name"] = _loc.Power(power.Id.Entry),
++                    ["name"] = name,
+                     ["description"] = description,
+                     ["amount"] = power.DisplayAmount,
+                     ["type"] = power.Type.ToString(),
+@@ -2758,6 +2969,22 @@ public class RunSimulator
  
      private Dictionary<string, object?> CombatPlayState(Player player)
      {
@@ -6824,7 +7000,42 @@ index 22c69d3..22e2f28 100644
          var pcs = player.PlayerCombatState;
          var combatState = CombatManager.Instance.DebugOnlyGetState();
  
-@@ -3084,11 +3246,14 @@ public class RunSimulator
+@@ -2906,7 +3133,10 @@ public class RunSimulator
+                     ["native_ref"] = NativeObjectIdentity.Get(e),
+                     ["combat_id"] = e.CombatId,
+                     ["id"] = e.Monster?.Id.Entry ?? "UNKNOWN",
+-                    ["name"] = _loc.Monster(e.Monster?.Id.Entry ?? "UNKNOWN"),
++                    ["name"] = NativeDirectMode.SkipKnownText("enemy",
++                        e.Monster?.Id.Entry ?? "UNKNOWN")
++                        ? e.Monster?.Id.Entry ?? "UNKNOWN"
++                        : _loc.Monster(e.Monster?.Id.Entry ?? "UNKNOWN"),
+                     ["hp"] = e.CurrentHp,
+                     ["max_hp"] = e.MaxHp,
+                     ["block"] = e.Block,
+@@ -2968,7 +3198,9 @@ public class RunSimulator
+                 result["orbs"] = orbQueue.Orbs.Select((orb, i) => new Dictionary<string, object?>
+                 {
+                     ["index"] = i,
+-                    ["name"] = _loc.Bilingual("orbs", orb.Id.Entry + ".title"),
++                    ["name"] = NativeDirectMode.SkipKnownText("orb", orb.Id.Entry)
++                        ? orb.Id.Entry
++                        : _loc.Bilingual("orbs", orb.Id.Entry + ".title"),
+                     ["type"] = orb.GetType().Name.Replace("Orb", ""),
+                     ["passive"] = (int)orb.PassiveVal,
+                     ["evoke"] = (int)orb.EvokeVal,
+@@ -2988,7 +3220,10 @@ public class RunSimulator
+             {
+                 result["osty"] = new Dictionary<string, object?>
+                 {
+-                    ["name"] = _loc.Monster(osty.Monster?.Id.Entry ?? "OSTY"),
++                    ["name"] = NativeDirectMode.SkipKnownText("enemy",
++                        osty.Monster?.Id.Entry ?? "OSTY")
++                        ? osty.Monster?.Id.Entry ?? "OSTY"
++                        : _loc.Monster(osty.Monster?.Id.Entry ?? "OSTY"),
+                     ["hp"] = osty.CurrentHp,
+                     ["max_hp"] = osty.MaxHp,
+                     ["block"] = osty.Block,
+@@ -3084,11 +3319,14 @@ public class RunSimulator
                  _rewardsProcessed = true;
              });
  
@@ -6843,7 +7054,7 @@ index 22c69d3..22e2f28 100644
              }
          }
  
-@@ -3102,6 +3267,8 @@ public class RunSimulator
+@@ -3102,6 +3340,8 @@ public class RunSimulator
          // for a dead player. A normal Task return is not a displayed page.
          if (RunManager.Instance.IsGameOver || player.Creature?.IsDead == true)
              return GameOverState();
@@ -6852,7 +7063,7 @@ index 22c69d3..22e2f28 100644
          if (!_rewardsProcessed)
              return Error("The native combat rewards operation did not reach an interactive or completed state");
  
-@@ -3125,7 +3292,7 @@ public class RunSimulator
+@@ -3125,7 +3365,7 @@ public class RunSimulator
          var terminalRoom = rewardsSet.Room as CombatRoom;
          var canProceed = (!rewardsSet.DisallowSkipping || rewardsSet.AllRewardsSuccessfullySelected)
              && Hook.ShouldProceedToNextMapPoint(_runState!);
@@ -6861,7 +7072,7 @@ index 22c69d3..22e2f28 100644
          {
              ["type"] = "decision",
              ["decision"] = "reward_set",
-@@ -3141,6 +3308,12 @@ public class RunSimulator
+@@ -3141,6 +3381,12 @@ public class RunSimulator
              ["is_boss"] = terminalRoom?.RoomType == RoomType.Boss,
              ["player"] = PlayerSummary(player),
          };
@@ -6874,7 +7085,7 @@ index 22c69d3..22e2f28 100644
      }
  
      private static bool PotionSlotsFull(Player player) =>
-@@ -3191,10 +3364,13 @@ public class RunSimulator
+@@ -3191,10 +3437,13 @@ public class RunSimulator
          catch { }
          // P1 aggregation: an offered, already populated CardReward's candidates are lawfully
          // viewable without effect. Read-only (no Populate/Generate/MarkContentAsSeen/open).
@@ -6890,7 +7101,38 @@ index 22c69d3..22e2f28 100644
              ? NativeCardRewardAlternativePreview.Capture(currentCardReward) : null;
          return new Dictionary<string, object?>
          {
-@@ -3605,20 +3781,29 @@ public class RunSimulator
+@@ -3282,8 +3531,29 @@ public class RunSimulator
+ 
+     private Dictionary<string, object?> EventChoiceState(EventRoom eventRoom)
+     {
+-        var localEvent = RunManager.Instance.EventSynchronizer?.GetLocalEvent();
++        var eventSynchronizer = RunManager.Instance.EventSynchronizer;
++        var localEvent = eventSynchronizer?.GetLocalEvent();
+         _syncCtx.Pump();
++        // Native NEventRoom awaits the event's pending option tasks before it
++        // presents the next options.  Without that settle a captured option
++        // list can be replaced (or the event finished) before execute-time
++        // revalidation, which then refuses a legal-looking choice.  Await the
++        // same native task here, bounded, so the presented options are the
++        // settled ones the player sees.
++        if (eventSynchronizer is not null && !NativeDirectMode.LegacyOracleActive)
++        {
++            var pending = eventSynchronizer.AwaitPendingOptionTasks();
++            var settleStarted = Stopwatch.GetTimestamp();
++            while (!pending.IsCompleted
++                && Stopwatch.GetElapsedTime(settleStarted).TotalMilliseconds < 2000)
++            {
++                _syncCtx.Pump();
++                if (!pending.IsCompleted) NativeDirectMode.SettlePause(1);
++            }
++            if (pending.IsFaulted)
++                throw new InvalidOperationException(
++                    "Native event option task failed: " + pending.Exception?.GetBaseException().Message);
++        }
+ 
+         // Reset the choice-tracking flag once we re-export the event state. Earlier this
+         // block force-finished events whose option count was unchanged, but that incorrectly
+@@ -3605,20 +3875,29 @@ public class RunSimulator
  
      private void WaitForRunLocationChange(int previousActIndex, AbstractRoom? previousRoom)
      {
@@ -6922,7 +7164,7 @@ index 22c69d3..22e2f28 100644
          try
          {
              // Ensure sync context is set for this thread
-@@ -3641,7 +3826,7 @@ public class RunSimulator
+@@ -3641,7 +3920,7 @@ public class RunSimulator
                  {
                      _syncCtx.Pump();
                      if (_relicChoices?.HasPending == true || !executor.IsRunning) break;
@@ -6931,7 +7173,7 @@ index 22c69d3..22e2f28 100644
                  }
              }
          }
-@@ -3662,7 +3847,11 @@ public class RunSimulator
+@@ -3662,7 +3941,11 @@ public class RunSimulator
  
      private void WaitForRewardSelectionProgress()
      {
@@ -6944,7 +7186,7 @@ index 22c69d3..22e2f28 100644
          {
              _syncCtx.Pump();
              if (_relicChoices?.HasPending == true || _cardSelector.HasPending
-@@ -3674,7 +3863,7 @@ public class RunSimulator
+@@ -3674,7 +3957,7 @@ public class RunSimulator
              {
                  return;
              }
@@ -6953,7 +7195,7 @@ index 22c69d3..22e2f28 100644
          }
          throw new TimeoutException("The native reward selection did not reach a successor within 5 seconds.");
      }
-@@ -3684,13 +3873,17 @@ public class RunSimulator
+@@ -3684,13 +3967,17 @@ public class RunSimulator
      // before reading the board or its still-suspended parent event.
      private bool WaitForSphereClickProgress()
      {
@@ -6973,7 +7215,7 @@ index 22c69d3..22e2f28 100644
          }
          if (_spherePresentation?.HasPendingClick == true)
              throw new TimeoutException("The native Crystal Sphere click did not settle");
-@@ -3704,7 +3897,11 @@ public class RunSimulator
+@@ -3704,7 +3991,11 @@ public class RunSimulator
          var operation = _pendingHostOperation;
          if (operation == null) return;
  
@@ -6986,7 +7228,7 @@ index 22c69d3..22e2f28 100644
          {
              _syncCtx.Pump();
              if (_relicChoices?.HasPending == true || _cardSelector.HasPending
-@@ -3712,7 +3909,7 @@ public class RunSimulator
+@@ -3712,7 +4003,7 @@ public class RunSimulator
                  || _rewardsSelector.IsAwaitingAction
                  || _pendingBundles != null || _spherePresentation?.HasBoard == true)
                  return;
@@ -6995,7 +7237,7 @@ index 22c69d3..22e2f28 100644
          }
  
          if (!operation.IsCompleted)
-@@ -3737,7 +3934,7 @@ public class RunSimulator
+@@ -3737,7 +4028,7 @@ public class RunSimulator
              if (IsPlayerPhasePlay(_runState!.Players[0])) return;
              WaitForActionExecutor();
              if (IsPlayerPhasePlay(_runState!.Players[0]) || !CombatManager.Instance.IsInProgress) return;
@@ -7004,7 +7246,7 @@ index 22c69d3..22e2f28 100644
          }
      }
  
-@@ -3812,6 +4009,11 @@ public class RunSimulator
+@@ -3812,6 +4103,104 @@ public class RunSimulator
      }
  
      private Dictionary<string, object?> PlayerSummary(Player player)
@@ -7012,47 +7254,170 @@ index 22c69d3..22e2f28 100644
 +        return BuildPlayerSummary(player);
 +    }
 +
++    /// <summary>
++    /// One relic of the player summary.  In the closed-vocabulary production
++    /// path the C99 decoder skips a known relic's TextRef entirely, so the
++    /// engine formatter and its hover tips (which read live combat state) are
++    /// not invoked; the identity, counter and settled-counter facts remain
++    /// exact.  Shadow parity never takes this branch (SkipKnownText is false).
++    /// </summary>
++    private Dictionary<string, object?> SummaryRelic(RelicModel r)
++    {
++        var known = NativeDirectMode.SkipKnownText("relic", r.Id.Entry);
++        var hover = known ? null : VisibleHoverFacts(r.HoverTipsExcludingRelic);
++        return new Dictionary<string, object?>
++        {
++            ["native_ref"] = NativeObjectIdentity.Get(r),
++            ["id"] = r.Id.Entry,
++            ["name"] = known ? r.Id.Entry : StripVisibleText(r.Title.GetFormattedText()),
++            ["description"] = known ? string.Empty
++                : StripVisibleText(r.DynamicDescription.GetFormattedText()),
++            ["counter"] = r.ShowCounter ? r.DisplayAmount : null,
++            ["settled_relic_counter"] = CaptureSettledRelicCounter(r),
++            ["keywords"] = hover?.Keywords,
++            ["card_previews"] = hover?.CardPreviews,
++            ["hover_facts_complete"] = hover?.Complete,
++        };
++    }
++
++    /// <summary>
++    /// One master-deck card of the player summary.  A known card's name and
++    /// description are re-derived by the decoder from the frozen vocabulary, so
++    /// the production path reads only the columns the wire row actually carries;
++    /// no render transaction and no engine text formatter runs.
++    /// </summary>
++    private Dictionary<string, object?> SummaryDeckCard(CardModel c)
++    {
++        if (NativeDirectMode.SkipKnownText("card", c.Id.Entry))
++            return FastKnownDeckCard(c);
++        // A full public face can change even when the deck composition
++        // is unchanged. Keep the qualified memo for compact direct
++        // faces and for the existing opt-in JSON-only projection.
++        var rendered = !NativeDirectMode.Enabled || NativeTypedCardReader.CanReuseFace(c)
++            ? NativeCardProjectionMemo.Project(NativeCardProjectionMemo.Lane.Deck, c,
++                PileType.Deck, () => DeckCard(c), out _)
++            : DeckCard(c);
++        var dcard = new Dictionary<string, object?>(rendered);
++        dcard["native_ref"] = NativeObjectIdentity.Get(c);
++        return dcard;
++    }
++
++    /// <summary>
++    /// Closed-vocabulary master-deck card: every column of the legacy AddCard
++    /// path except the two text columns the decoder ignores for a known def.
++    /// </summary>
++    private Dictionary<string, object?> FastKnownDeckCard(CardModel c)
++    {
++        var stats = new Dictionary<string, object?>();
++        try
++        {
++            foreach (var dv in c.DynamicVars.Values)
++                stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue;
++        }
++        catch { }
++        var keywords = c.Keywords?.Where(k => k != CardKeyword.None)
++            .Select(k => k.ToString()).ToList();
++        var cost = c.EnergyCost.CostsX ? "X"
++            : c.EnergyCost.GetWithModifiers(CostModifiers.All).ToString();
++        var card = new Dictionary<string, object?>
++        {
++            ["native_ref"] = NativeObjectIdentity.Get(c),
++            ["id"] = c.Id.Entry,
++            ["name"] = c.Id.Entry,
++            ["type"] = c.Type.ToString(),
++            ["cost"] = cost,
++            ["star_cost"] = c.HasStarCostX ? "X"
++                : c.CurrentStarCost >= 0 ? c.GetStarCostWithModifiers().ToString() : null,
++            ["description"] = string.Empty,
++            ["rarity"] = c.Rarity.ToString(),
++            ["is_upgraded"] = c.IsUpgraded,
++            ["stats"] = stats.Count > 0 ? stats : null,
++            ["keywords"] = keywords?.Count > 0 ? keywords : null,
++        };
++        if (c.Enchantment != null)
++        {
++            card["enchantment_id"] = c.Enchantment.Id.Entry;
++            card["enchantment_amount"] = c.Enchantment.Amount;
++        }
++        if (c.Affliction != null)
++        {
++            card["affliction"] = c.Affliction.Id.Entry;
++            try { if (c.Affliction.Amount != 0) card["affliction_amount"] = c.Affliction.Amount; } catch { }
++        }
++        return card;
++    }
++
 +    private Dictionary<string, object?> BuildPlayerSummary(Player player)
      {
          return new Dictionary<string, object?>
          {
-@@ -3824,7 +4026,7 @@ public class RunSimulator
+@@ -3824,22 +4213,7 @@ public class RunSimulator
              ["block"] = player.Creature?.Block ?? 0,
              ["gold"] = player.Gold,
              ["max_potion_slots"] = player.MaxPotionCount,
 -            ["relics"] = player.Relics?.Select(r =>
-+            ["relics"] = NativeDirectMemo.Relics(player, () => player.Relics?.Select(r =>
-             {
-                 var hover = VisibleHoverFacts(r.HoverTipsExcludingRelic);
-                 return new Dictionary<string, object?>
-@@ -3839,7 +4041,7 @@ public class RunSimulator
-                     ["card_previews"] = hover.CardPreviews,
-                     ["hover_facts_complete"] = hover.Complete,
-                 };
+-            {
+-                var hover = VisibleHoverFacts(r.HoverTipsExcludingRelic);
+-                return new Dictionary<string, object?>
+-                {
+-                    ["native_ref"] = NativeObjectIdentity.Get(r),
+-                    ["id"] = r.Id.Entry,
+-                    ["name"] = StripVisibleText(r.Title.GetFormattedText()),
+-                    ["description"] = StripVisibleText(r.DynamicDescription.GetFormattedText()),
+-                    ["counter"] = r.ShowCounter ? r.DisplayAmount : null,
+-                    ["settled_relic_counter"] = CaptureSettledRelicCounter(r),
+-                    ["keywords"] = hover.Keywords,
+-                    ["card_previews"] = hover.CardPreviews,
+-                    ["hover_facts_complete"] = hover.Complete,
+-                };
 -            }).ToList(),
-+            }).ToList()),
++            ["relics"] = player.Relics?.Select(SummaryRelic).ToList(),
              ["potions"] = player.PotionSlots.Select((p, slot) =>
              {
                  if (p == null) return null;
-@@ -3886,9 +4088,14 @@ public class RunSimulator
+@@ -3862,17 +4236,19 @@ public class RunSimulator
+                         .Select(NativeObjectIdentity.Get).ToList(),
+                     _ => null
+                 };
+-                var hover = VisibleHoverFacts(p.ExtraHoverTips);
++                var knownPotion = NativeDirectMode.SkipKnownText("potion", p.Id.Entry);
++                var hover = knownPotion ? null : VisibleHoverFacts(p.ExtraHoverTips);
+                 return new Dictionary<string, object?>
+                 {
+                     ["slot"] = slot,
+                     ["native_ref"] = NativeObjectIdentity.Get(p),
+                     ["id"] = p.Id.Entry,
+-                    ["name"] = p.Title.GetFormattedText(),
+-                    ["description"] = StripVisibleText(p.DynamicDescription.GetFormattedText()),
+-                    ["keywords"] = hover.Keywords,
+-                    ["card_previews"] = hover.CardPreviews,
+-                    ["hover_facts_complete"] = hover.Complete,
++                    ["name"] = knownPotion ? p.Id.Entry : p.Title.GetFormattedText(),
++                    ["description"] = knownPotion ? string.Empty
++                        : StripVisibleText(p.DynamicDescription.GetFormattedText()),
++                    ["keywords"] = hover?.Keywords,
++                    ["card_previews"] = hover?.CardPreviews,
++                    ["hover_facts_complete"] = hover?.Complete,
+                     ["vars"] = pvars.Count > 0 ? pvars : null,
+                     ["target_type"] = p.TargetType.ToString(),
+                     ["usage"] = p.Usage.ToString(),
+@@ -3884,14 +4260,7 @@ public class RunSimulator
+                 };
+             }).Where(x => x != null).ToList(),
              ["deck_size"] = player.Deck?.Cards?.Count(c => c != null) ?? 0,
-             ["deck"] = player.Deck?.Cards?.Where(c => c != null).Select(c =>
-             {
+-            ["deck"] = player.Deck?.Cards?.Where(c => c != null).Select(c =>
+-            {
 -                // fast_chain deck memo (STS2_HEADLESS_DECK_MEMO, default off): the same projection,
 -                // keyed by the card's live state; otherwise DeckCard runs live as before.
 -                var dcard = NativeCardProjectionMemo.Project(NativeCardProjectionMemo.Lane.Deck, c, PileType.Deck, () => DeckCard(c), out _);
-+                // A full public face can change even when the deck composition
-+                // is unchanged. Keep the qualified memo for compact direct
-+                // faces and for the existing opt-in JSON-only projection.
-+                var rendered = !NativeDirectMode.Enabled || NativeTypedCardReader.CanReuseFace(c)
-+                    ? NativeCardProjectionMemo.Project(NativeCardProjectionMemo.Lane.Deck, c,
-+                        PileType.Deck, () => DeckCard(c), out _)
-+                    : DeckCard(c);
-+                var dcard = new Dictionary<string, object?>(rendered);
-                 dcard["native_ref"] = NativeObjectIdentity.Get(c);
-                 return dcard;
-             }).ToList(),
-@@ -3908,13 +4115,16 @@ public class RunSimulator
+-                dcard["native_ref"] = NativeObjectIdentity.Get(c);
+-                return dcard;
+-            }).ToList(),
++            ["deck"] = player.Deck?.Cards?.Where(c => c != null).Select(SummaryDeckCard).ToList(),
+         };
+     }
+ 
+@@ -3908,13 +4277,16 @@ public class RunSimulator
          dcard["native_ref"] = null; // the caller's slot, so the key order is unchanged
          dcard["stats"] = dstats.Count > 0 ? dstats : null;
          dcard["keywords"] = dkws?.Count > 0 ? dkws : null;
@@ -7076,7 +7441,7 @@ index 22c69d3..22e2f28 100644
          if (c.Affliction != null)
          {
              dcard["affliction"] = _loc.Bilingual("afflictions", c.Affliction.Id.Entry + ".title");
-@@ -4043,7 +4253,8 @@ public class RunSimulator
+@@ -4043,7 +4415,8 @@ public class RunSimulator
          };
      }
  
@@ -7086,7 +7451,7 @@ index 22c69d3..22e2f28 100644
      {
          if (_runState == null) return new();
          var ctx = new Dictionary<string, object?>
-@@ -4105,7 +4316,10 @@ public class RunSimulator
+@@ -4105,7 +4478,10 @@ public class RunSimulator
          }
          catch { }
          ctx["bosses"] = bosses;
@@ -7098,7 +7463,26 @@ index 22c69d3..22e2f28 100644
  
          return ctx;
      }
-@@ -5379,7 +5593,7 @@ public class RunSimulator
+@@ -4959,6 +5335,18 @@ public class RunSimulator
+                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                 ?? throw new MissingMethodException(typeof(LocManager).FullName, "LoadLocFormatters");
+             loadFormatters.Invoke(instance, null);
++            if (Environment.GetEnvironmentVariable("RL6_LOC_DUMP") == "1")
++            {
++                foreach (var field in typeof(LocManager).GetFields(
++                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
++                    | System.Reflection.BindingFlags.NonPublic))
++                    Console.Error.WriteLine($"[loc-field] {field.FieldType.FullName} {field.Name}");
++                foreach (var method in typeof(LocManager).GetMethods(
++                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static
++                    | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
++                    | System.Reflection.BindingFlags.DeclaredOnly))
++                    Console.Error.WriteLine($"[loc-method] {method.Name}({string.Join(",", method.GetParameters().Select(p => p.ParameterType.Name))})");
++            }
+             SetNativeLocalizationLanguage("en");
+ 
+             var harmony = new Harmony("sts2headless.presentationpatch");
+@@ -5379,7 +5767,7 @@ public class RunSimulator
              _pendingBundleTcs?.TrySetCanceled();
              _pendingBundle = null;
              _syncCtx.Pump();
@@ -7107,7 +7491,7 @@ index 22c69d3..22e2f28 100644
          }
          _cardSelector.CancelAllPending();
          _rewardsSelector.CancelAllPending();
-@@ -5399,7 +5613,7 @@ public class RunSimulator
+@@ -5399,7 +5787,7 @@ public class RunSimulator
          for (int i = 0; i < 5000 && executor.IsRunning; i++)
          {
              _syncCtx.Pump();
@@ -7116,7 +7500,7 @@ index 22c69d3..22e2f28 100644
          }
          if (executor.IsRunning)
              throw new TimeoutException("The previous run ActionExecutor did not stop during cleanup.");
-@@ -5421,9 +5635,643 @@ public class RunSimulator
+@@ -5421,9 +5809,657 @@ public class RunSimulator
          _combatHandlersAttached = false;
      }
  
@@ -7378,6 +7762,10 @@ index 22c69d3..22e2f28 100644
 +        }
 +    }
 +
++    internal void PauseNativeContinuations() => _syncCtx.Freeze();
++
++    internal void ResumeNativeContinuations() => _syncCtx.Resume();
++
 +    internal NativeDirectCapture CaptureNativeDirectDecision()
 +    {
 +        if (NativeDirectMode.Enabled && !NativeDirectMode.LegacyOracleActive
@@ -7449,7 +7837,6 @@ index 22c69d3..22e2f28 100644
 +            _typedCards.Clear();
 +            _typedPreviews.Clear();
 +            _typedPiles.Clear();
-+            _typedOrbDesc.Clear();
 +            _typedMapTopoCache = null;
 +            RebuildDirectBossClears();
 +            return true;
@@ -7475,10 +7862,10 @@ index 22c69d3..22e2f28 100644
 +
 +    internal void ResetRunInProcess()
 +    {
++        NativeObjectIdentity.Reset();
 +        _typedCards.Clear();
 +        _typedPreviews.Clear();
 +        _typedPiles.Clear();
-+        _typedOrbDesc.Clear();
 +        _typedMapTopoCache = null;
 +        _directBossClears.Clear();
 +        _directTurnStartHistory = 0;
@@ -7665,7 +8052,10 @@ index 22c69d3..22e2f28 100644
 +        var pcs = _runState?.Players?.FirstOrDefault()?.PlayerCombatState;
 +        if (combat == null || pcs?.Phase != PlayerTurnPhase.Play && _runState?.CurrentRoom is not CombatRoom)
 +            return Array.Empty<NativeCapturedIntent>();
-+        var direct = NativeDirectMode.Enabled && !NativeDirectMode.LegacyOracleActive;
++        // The intent rows carry rendered text; shadow parity renders them live
++        // so a stale intent label can never be hidden behind the sampled oracle.
++        var direct = NativeDirectMode.Enabled && !NativeDirectMode.LegacyOracleActive
++            && !NativeDirectMode.Shadow;
 +        var cachedStamp = direct ? CapturedIntentStamp(combat, pcs, includeHp: false) : 0;
 +        if (direct && _directIntentCached && cachedStamp == _directIntentStamp)
 +            return _directIntentCache;
@@ -7732,7 +8122,10 @@ index 22c69d3..22e2f28 100644
 +        }
 +        void MixPowers(Creature creature)
 +        {
-+            MixText(NativeObjectIdentity.Get(creature));
++            // Cache key only: the object hash identifies the creature without
++            // allocating a native-N token, so enabling/disabling the intent
++            // cache cannot change the shared identity order.
++            Mix((ulong)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(creature));
 +            // Cache key only: a hidden HP value never enters the key (or the
 +            // rendered intent); visible HP is already a public HUD fact.
 +            var visibleHp = creature.Monster is { IsHealthBarVisible: true }
@@ -7755,8 +8148,13 @@ index 22c69d3..22e2f28 100644
 +        foreach (var enemy in combat.Enemies)
 +        {
 +            MixPowers(enemy);
-+            MixText(enemy.Monster?.NextMove is { } move
-+                ? NativeObjectIdentity.Get(move) : "-");
++            // Cache key only: the MoveState object hash identifies the current
++            // move without allocating a native-N identity token.  Allocating
++            // one here made the shared identity counter depend on whether the
++            // intent cache was enabled, which permuted entity order between a
++            // production run and a shadow-parity run of the same seed.
++            Mix(enemy.Monster?.NextMove is { } move
++                ? (ulong)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(move) : 0UL);
 +        }
 +        return stamp;
 +    }
@@ -7776,10 +8174,10 @@ index 967a609..ff7262c 100644
  </Project>
 diff --git a/src/Sts2Headless/Sts2NativeBridge.cs b/src/Sts2Headless/Sts2NativeBridge.cs
 new file mode 100644
-index 0000000..a3d82c6
+index 0000000..9ecaea5
 --- /dev/null
 +++ b/src/Sts2Headless/Sts2NativeBridge.cs
-@@ -0,0 +1,589 @@
+@@ -0,0 +1,605 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Buffers.Binary;
@@ -7826,7 +8224,12 @@ index 0000000..a3d82c6
 +        _sim = sim ?? throw new ArgumentNullException(nameof(sim));
 +        _vocab = vocab ?? throw new ArgumentNullException(nameof(vocab));
 +        _shadow = shadow;
-+        NativeDirectMode.ClosedVocab = shadow ? null : _vocab;
++        // The frozen vocabulary is also the *known-text* predicate in shadow
++        // mode (a known card's text is not model input).  SkipKnownText keeps
++        // rendering live while Shadow is true; keeping this non-null lets the
++        // exact-build token fallback resolve a card the headless localization
++        // cannot format instead of aborting the episode.
++        NativeDirectMode.ClosedVocab = _vocab;
 +        _parity = new ShadowParityChecker();
 +        _profile = profile;
 +    }
@@ -7869,6 +8272,9 @@ index 0000000..a3d82c6
 +                $"[direct-frame] capture={Stopwatch.GetElapsedTime(captureStarted, projectStarted).TotalMicroseconds:F1}us project={Stopwatch.GetElapsedTime(projectStarted).TotalMicroseconds:F1}us"));
 +        _plans = projection.Plans;
 +        _intents = capture.Intents;
++        // Freeze the game's continuation queue for the whole action round trip.
++        if (projection.Frame.Actions.Length > 0)
++            _sim.PauseNativeContinuations();
 +        LastDecision = capture.Decision;
 +        LastCatalogDigest = projection.CatalogDigest;
 +        LastActionCount = projection.Frame.Actions.Length;
@@ -7889,6 +8295,7 @@ index 0000000..a3d82c6
 +
 +    private void RunShadowParity(NativeDirectCapture direct, NativeDirectProjection projection)
 +    {
++        var identitySnapshot = NativeObjectIdentity.Snapshot();
 +        try
 +        {
 +            NativeDirectMode.LegacyOracleActive = true;
@@ -7947,6 +8354,9 @@ index 0000000..a3d82c6
 +        finally
 +        {
 +            NativeDirectMode.LegacyOracleActive = false;
++            // The oracle is read-only: discard any native-N identity it
++            // allocated so SHADOW=1 keeps the production identity order.
++            NativeObjectIdentity.Rollback(identitySnapshot);
 +        }
 +    }
 +
@@ -8054,6 +8464,9 @@ index 0000000..a3d82c6
 +    public CommitResult CommitAction(LoweredActionBinding binding)
 +    {
 +        ArgumentNullException.ThrowIfNull(binding);
++        // The action is now in hand: release the queue but do not drain it yet,
++        // so the execute-time revalidation still sees the captured moment.
++        _sim.ResumeNativeContinuations();
 +        var combat = string.Equals(LastDecision, "combat_play", StringComparison.Ordinal);
 +        var stepIndex = _stepIndex++;
 +        NativeDirectCommitFacts Facts(bool committed) =>
@@ -8156,6 +8569,7 @@ index 0000000..a3d82c6
 +    public void Reset()
 +    {
 +        _episode++;
++        _sim.ResumeNativeContinuations();
 +        _sim.ResetRunInProcess();
 +        _snapshot++;
 +        _control = NewToken();

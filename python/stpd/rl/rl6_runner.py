@@ -1015,6 +1015,27 @@ def _live_microbatch_groups(local: Sequence[int], offset: int, *,
     ]
 
 
+def _rl6_bucket_hook(state: frozenset[int], bucket):
+    """DDP reducer hook: FP32 wire precision only for the score-head bucket.
+
+    Module level on purpose: ``DistributedDataParallel.register_comm_hook``
+    inspects the signature and rejects any non-empty return annotation other
+    than ``torch.futures.Future[torch.Tensor]`` (a ``-> Any`` annotation made
+    the whole BF16 registration fail closed to FP32 in RL6 round 7).  The
+    annotation-free two-argument form is the exact shape PyTorch accepts; the
+    CPU/gloo regression test registers this function on a real 2-rank group.
+
+    A bucket that contains any score-head parameter is all-reduced in its
+    native FP32; every other bucket keeps DDP's BF16 compression.  No host
+    sync and no graph break is added.
+    """
+    from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
+
+    if any(id(parameter) in state for parameter in bucket.parameters()):
+        return default_hooks.allreduce_hook(None, bucket)
+    return default_hooks.bf16_compress_hook(None, bucket)
+
+
 def _fresh_microbatch_groups(local: Sequence[int], offset: int, *,
                              accumulation: int, common_microbatches: int) -> list[Sequence[int]]:
     """Consume each rank's rows once while matching the other ranks' chunk counts."""
@@ -2255,24 +2276,10 @@ class Rl6LiveTrainer:
         hook_registered = False
         if self.device.type == "cuda" and self.config.bf16_allreduce:
             try:
-                from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
-
                 score_head_ids = frozenset(
                     id(parameter) for name, parameter
                     in self.module.named_parameters()
                     if name.split(".", 1)[0] == "score_head")
-
-                # DDP validates runtime bucket and return annotations.
-                def _rl6_bucket_hook(state: frozenset[int], bucket):
-                    """Keep the strict-FP32 score head at FP32 wire precision.
-
-                    A bucket that contains any score_head parameter is all-reduced
-                    in its native FP32; every other bucket keeps DDP's BF16
-                    compression.  No host sync and no graph break are added.
-                    """
-                    if any(id(parameter) in state for parameter in bucket.parameters()):
-                        return default_hooks.allreduce_hook(None, bucket)
-                    return default_hooks.bf16_compress_hook(None, bucket)
 
                 self.ddp.register_comm_hook(state=score_head_ids,
                                             hook=_rl6_bucket_hook)
