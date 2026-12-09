@@ -441,6 +441,13 @@ class CudaGraphBucketRunner:
         scene, action = batch.scene_len, batch.action_len
         if not self.buckets.graphable(scene, action):
             return None
+        # Compiled inference uses dynamic=False; compiling 15 separate static
+        # Inductor graphs for rows=1..15 stragglers stalls live serving inside
+        # _model_lock.  Run tiny batches below the smallest bucket eagerly via
+        # _raw_model (<1 ms) instead of compiling them.
+        if (self.compile_active and self.batch_buckets
+                and batch.batch_size < self.batch_buckets[0]):
+            return None
         return (scene, action, self._padded_batch_size(batch.batch_size))
 
     @staticmethod
@@ -519,14 +526,24 @@ class CudaGraphBucketRunner:
         if value_config is not None:
             self.eager_fallbacks += 1
             with precision_scope(self.device, self.use_bf16):
-                eager: Rl6ForwardOutput = self._forward(
-                    batch, value_config=value_config, validate=validate)
+                eager: Rl6ForwardOutput = (
+                    self._raw_model(batch, value_config=value_config,
+                                    validate=validate)
+                    if (self.enabled and self.device.type == "cuda")
+                    else self._forward(batch, value_config=value_config,
+                                       validate=validate))
             return eager
         key = self.graph_key(batch)
         if key is None:
             self.eager_fallbacks += 1
             with precision_scope(self.device, self.use_bf16):
-                eager = self._forward(batch, validate=validate)
+                # On CUDA graph-enabled compiled runners, a non-graphable batch
+                # (text_ids, unbucketed shape, or rows < 16) runs on _raw_model
+                # so it never triggers an unbounded Inductor compile storm.
+                eager = (
+                    self._raw_model(batch, validate=validate)
+                    if (self.enabled and self.device.type == "cuda")
+                    else self._forward(batch, validate=validate))
             return eager
         if key not in self.graphs:
             try:

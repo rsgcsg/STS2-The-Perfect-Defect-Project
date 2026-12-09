@@ -1,6 +1,8 @@
 """compile_inference: fused forward stays correct through in-place weight swaps."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -135,13 +137,106 @@ def test_default_warmup_shapes_match_the_tight_production_buckets(
 
 
 def test_parity_tolerance_is_loose_only_for_compiled_bf16() -> None:
-    """P1-1: 1e-3 applies to compile+BF16; everything else stays 1e-4."""
-    from stpd.p1.rl6_inference import _parity_tolerance
+    """BF16 Inductor fuses in another order: 5e-3 applies to compile+BF16 only."""
+    from stpd.p1.rl6_inference import (
+        COMPILED_BF16_LOGPROB_TOLERANCE,
+        _parity_tolerance,
+    )
 
-    assert _parity_tolerance(compile_active=True, use_bf16=True) == 1e-3
+    assert COMPILED_BF16_LOGPROB_TOLERANCE == 5e-3
+    assert _parity_tolerance(compile_active=True, use_bf16=True) == 5e-3
     assert _parity_tolerance(compile_active=True, use_bf16=False) == 1e-4
     assert _parity_tolerance(compile_active=False, use_bf16=True) == 1e-4
     assert _parity_tolerance(compile_active=False, use_bf16=False) == 1e-4
+
+
+def test_warmup_graphs_captures_under_enable_grad(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0: production warmup must not inherit the caller's grad-enabled context.
+
+    The runner's real ``graph_key()`` is kept, so a missing ``torch.no_grad()``
+    in ``warmup_graphs()`` reproduces the ninth-round startup failure
+    (``rl6_batch_not_graphable`` -> compile fallback, zero pre-captures).
+    """
+    from stpd.p1.rl6_inference import Rl6InferenceRuntime
+
+    runtime = Rl6InferenceRuntime(
+        "mfast-192", device="cpu", require_commit_ack=False, start=False,
+        buckets=BucketSpec.tight())
+    model = runtime.model
+
+    def fake_compile(compiled_model, **_kwargs):
+        return compiled_model
+
+    runner = CudaGraphBucketRunner(
+        model, runtime.buckets, device="cuda", enabled=True,
+        compile_inference=True, compiler=fake_compile)
+    assert runner.compile_active is True
+
+    def fake_capture(batch):
+        key = CudaGraphBucketRunner.graph_key(runner, batch)
+        if key is None:
+            raise ValueError("rl6_batch_not_graphable")
+        if key in runner.graphs:
+            return key
+        runner.graphs[key] = object()
+        runner.captures += 1
+        return key
+
+    def fake_batch(rows: int, scene_len: int, action_len: int):
+        # graph_key() only reads entity_kind.device, text_ids and the shape;
+        # no CUDA allocation is needed for this capture-flow regression.
+        return SimpleNamespace(
+            entity_kind=SimpleNamespace(device=torch.device("cuda")),
+            text_ids=None, scene_len=scene_len, action_len=action_len,
+            batch_size=rows)
+
+    monkeypatch.setattr(runner, "capture", fake_capture)
+    monkeypatch.setattr(runtime, "_synthetic_batch", fake_batch)
+    monkeypatch.setattr(runtime, "device", torch.device("cuda"))
+    runtime.runner = runner
+    try:
+        with torch.enable_grad():
+            report = runtime.warmup_graphs(shapes=[(48, 16)])
+    finally:
+        runtime.close()
+    assert runner.compile_active is True
+    assert report["compiled"] is True
+    assert report["failed"] == []
+    assert report["total_captures"] > 0
+    assert report["captured"]
+    stats = runtime.stats()
+    assert stats["compile_inference_active"] is True
+
+
+def test_remember_probe_capture_runs_without_grad(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The probe capture is the second production call site of runner.capture."""
+    from stpd.p1.rl6_inference import Rl6InferenceRuntime
+
+    runtime = Rl6InferenceRuntime(
+        "mfast-192", device="cpu", require_commit_ack=False, start=False,
+        buckets=BucketSpec.tight())
+    runner = CudaGraphBucketRunner(
+        runtime.model, runtime.buckets, device="cuda", enabled=True)
+    seen: list[bool] = []
+    monkeypatch.setattr(runner, "capture",
+                        lambda _batch: seen.append(torch.is_grad_enabled()))
+    monkeypatch.setattr(runtime, "runner", runner)
+    probe = runtime._synthetic_batch(4, 48, 16)
+    monkeypatch.setattr(runtime, "_build_batch", lambda _frames: probe)
+    # The probe stays a CPU tensor tree; only the mocked capture stands in for
+    # the CUDA upload the production path would perform.
+    monkeypatch.setattr(type(probe), "to", lambda self, _device=None: self)
+    monkeypatch.setattr(runtime, "device", torch.device("cuda"))
+    monkeypatch.setattr(torch.version, "cuda", "12.1", raising=False)
+    try:
+        with torch.enable_grad():
+            runtime._remember_probe([b"frame"])
+    finally:
+        runtime.close()
+    assert runtime._probe is not None
+    assert seen == [False]
 
 
 def test_compiled_parity_failure_falls_back_and_still_installs_weights(

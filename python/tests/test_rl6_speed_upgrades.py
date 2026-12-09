@@ -804,7 +804,7 @@ def test_stage3_65k_profile_episode_chunk_and_launch_plumbing(tmp_path: Path):
     assert rl6["episode_chunk_steps"] == 32
     assert rl6["env_cores"] == 416 and rl6["workers_per_core"] == 4
     assert rl6["max_batch_rows"] == 512
-    assert rl6["max_wait_ms"] == pytest.approx(4.0)
+    assert rl6["max_wait_ms"] == pytest.approx(8.0)
     assert rl6["poll_seconds"] == pytest.approx(0.15)
     assert rl6["max_policy_lag"] == 6
     assert rl6["learning_rate"] == pytest.approx(3.0e-4)

@@ -1278,6 +1278,30 @@ def test_compiled_workers_raise_the_default_ready_timeout(tmp_path: Path) -> Non
     assert "export FC_RL6_READY_TIMEOUT_S=420.0" in env
 
 
+def test_compile_inference_reserves_wall_time_for_startup_and_gate3(
+        tmp_path: Path) -> None:
+    """A 12 min compile smoke must not hit Slurm TERM@120 at 900 s again."""
+    profile = run_profile.load_profile(
+        PROFILE, ["smoke_wall_seconds=720", "rl6.compile_inference=true"])
+    plan = rl6_launch.build_rl6_launch_plan(
+        profile, site_dict(tmp_path), tmp_path / "runs" / "run-margin",
+        runtag="margin", smoke=True)
+    assert plan["wall_seconds"] == 720
+    # 720 s + 18 min startup/Gate-3 reserve = 30 min, plus the historical 1 min.
+    assert plan["gpu_minutes"] == 31
+    assert plan["gpu_minutes"] * 60 >= plan["wall_seconds"] + 18 * 60
+    gpu = rl6_launch.commands(plan)["gpu"]
+    assert "--time=00:31:00" in gpu
+
+    plain_profile = run_profile.load_profile(
+        PROFILE, ["smoke_wall_seconds=720"])
+    plain = rl6_launch.build_rl6_launch_plan(
+        plain_profile, site_dict(tmp_path), tmp_path / "runs" / "run-plain",
+        runtag="plain", smoke=True)
+    assert plain["wall_seconds"] == 720
+    assert plain["gpu_minutes"] == (720 + 240) // 60 + 1
+
+
 def test_merge_inference_reports_min_version_weighted_gauge_and_missing(
         tmp_path: Path) -> None:
     """P1-4: a lagging or missing worker is visible, gauges are not summed."""
@@ -1329,6 +1353,9 @@ if role == "rl6-learner":
     Path(os.environ["FC_RUN"], "learner-report.json").write_text(
         '{"failure": null}\n')
     raise SystemExit(0)
+if role == "rl6-benchmark":
+    Path(os.environ["FC_RUN"], "benchmark-ran").write_text("1\n")
+    raise SystemExit(0)
 raise SystemExit(0)
 '''
 
@@ -1338,6 +1365,7 @@ def _run_gpu_rl6_branch(tmp_path: Path, workers: int, *,
                         pin: bool = False,
                         roles_stub: str = _GPU_ROLES_STUB,
                         extra_env: dict[str, str] | None = None,
+                        env_nodes: int = 0,
                         popen: bool = False):
     """Run gpu.sh's RL6 block under `set -u` with stub roles and no GPU.
 
@@ -1355,6 +1383,15 @@ def _run_gpu_rl6_branch(tmp_path: Path, workers: int, *,
         "sleep 2", "sleep 0.02")
     run = tmp_path / "run"
     run.mkdir(parents=True)
+    for index in range(env_nodes):
+        node = run / f"env-n{index}"
+        node.mkdir()
+        resources = node / "rl6-env-resources.json"
+        resources.write_text(json.dumps({"coverage": {"live_pids": 1}}))
+        # Fresh enough to count as an active node at window-start; the test
+        # then holds the post-window update back to exercise the mtime check.
+        seeded = time.time()
+        os.utime(resources, (seeded, seeded))
     harness = tmp_path / "harness"
     harness.mkdir()
     (harness / "roles.py").write_text(roles_stub)
@@ -1371,6 +1408,9 @@ def _run_gpu_rl6_branch(tmp_path: Path, workers: int, *,
     # GNU date.  Keep the block's exact `date -Is` call and translate it here.
     date_stub.write_text(
         '#!/bin/sh\n'
+        'if [ "$1" = "+%s.%N" ]; then\n'
+        '  exec /usr/bin/python3 -c \'import time; print("%.9f" % time.time())\'\n'
+        'fi\n'
         'if [ "$1" = "-Is" ]; then shift; exec /bin/date "+%Y-%m-%dT%H:%M:%S%z" '
         '"$@"; fi\n'
         'exec /bin/date "$@"\n')
@@ -1499,6 +1539,43 @@ def test_gpu_sh_rl6_branch_falls_back_without_mps(tmp_path: Path) -> None:
     assert "unbound variable" not in combined
     assert "mps control did not answer" in out.stdout
     assert "rl6 inference ready" in out.stdout
+
+
+def test_gpu_sh_waits_for_fresh_post_window_env_resources(
+        tmp_path: Path) -> None:
+    """Ninth-round 9/10 NFS race: a stale file must not satisfy Gate 3.
+
+    The seeded env file is older than ``rl6-window-end``; only the file written
+    after the window is fresh enough, and the benchmark must not start before it.
+    """
+    process = _run_gpu_rl6_branch(
+        tmp_path, 1, mps_works=False, popen=True, env_nodes=1,
+        extra_env={"FC_RL6_BENCHMARK": "1", "FC_RL6_ENV_NODES": "1"})
+    run = tmp_path / "run"
+    deadline = time.monotonic() + 20
+    while not (run / "rl6-window-end").exists() and process.poll() is None \
+            and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert (run / "rl6-window-end").is_file(), "gpu.sh never closed the window"
+    # Hold the fresh snapshot back for longer than the old fixed `sleep 2`, so
+    # an existence-only check would start the benchmark before this write.
+    time.sleep(2.5)
+    fresh = run / "env-n0" / "rl6-env-resources.json"
+    fresh.write_text(json.dumps({"coverage": {"live_pids": 1}}))
+    written_at = time.time()
+    try:
+        output, _ = process.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        output, _ = process.communicate()
+        pytest.fail(f"gpu.sh did not finish after the fresh env file:\n"
+                    f"{output[-4000:]}")
+    assert process.returncode == 0, output[-4000:]
+    assert "rl6 post-window env resources: fresh=1 active=1" in output
+    assert "rl6 post-window benchmark start" in output
+    benchmark = run / "benchmark-ran"
+    assert benchmark.is_file(), output[-4000:]
+    assert benchmark.stat().st_mtime >= written_at - 0.05
 
 
 _GPU_TERM_LEARNER_STUB = r'''

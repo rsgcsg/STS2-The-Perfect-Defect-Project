@@ -273,6 +273,26 @@ print(ready)
     [ "$LIVE_NODES" -ge "$ENV_NODES" ] && break
     sleep 1; READY_WAIT=$(( READY_WAIT + 1 ))
   done
+  # Count every env node that is actively sampling at the window start, not
+  # only the fully staffed ones the readiness loop demanded: a node with one
+  # late worker still owns a resource file the Gate 3 coverage must include.
+  ACTIVE_ENV_NODES=$($PY -c "
+import glob, json, os, sys, time
+cutoff = time.time() - 10.0
+active = 0
+for path in glob.glob(sys.argv[1]):
+    try:
+        if os.path.getmtime(path) < cutoff:
+            continue
+        with open(path, encoding='utf-8') as handle:
+            value = json.load(handle)
+        if int((value.get('coverage') or {}).get('live_pids', 0)) > 0:
+            active += 1
+    except (OSError, ValueError, TypeError):
+        pass
+print(active)
+" "$RUN/env-n*/rl6-env-resources.json" 2>/dev/null || echo 0)
+  case "$ACTIVE_ENV_NODES" in ''|*[!0-9]*) ACTIVE_ENV_NODES=0 ;; esac
   date +%s.%N > "$RUN/rl6-window-start"
   if [ -n "$LCPU" ]; then
     env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG taskset -c "$LCPU" $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
@@ -291,9 +311,50 @@ print(ready)
     done ) & IWATCH=$!; BG+=($IWATCH)
   wait $LP; LRC=$?; kill $IWATCH 2>/dev/null
   date +%s.%N > "$RUN/rl6-window-end"
-  # Let every env node's 0.5 s /proc sampler flush at least one post-window
-  # tick before stopping the run and computing measured_system_evidence.
-  sleep 2
+  # Env nodes flush one /proc snapshot about every 0.5 s.  A fixed `sleep 2`
+  # raced NFS on the ninth run and the benchmark sampled only 9/10 node files.
+  # Poll up to 15 s for post-window snapshots: stop when every node that was
+  # live at window-start has a fresh file, or when the fresh count has been
+  # stable for 3 consecutive seconds.  A stale pre-window file never qualifies.
+  WINDOW_END=$(cat "$RUN/rl6-window-end" 2>/dev/null || date +%s.%N)
+  TARGET_ENV_NODES=$($PY -c "
+import glob, os, sys
+cutoff = float(sys.argv[1]) - 15.0
+live_end = 0
+for path in glob.glob(sys.argv[2]):
+    try:
+        with open(path, 'rb'):
+            pass
+        if os.path.getmtime(path) >= cutoff:
+            live_end += 1
+    except OSError:
+        pass
+print(max(int(sys.argv[3]), live_end))
+" "$WINDOW_END" "$RUN/env-n*/rl6-env-resources.json" "${ACTIVE_ENV_NODES:-0}" 2>/dev/null || echo "${ACTIVE_ENV_NODES:-0}")
+  case "$TARGET_ENV_NODES" in ''|*[!0-9]*) TARGET_ENV_NODES=${ACTIVE_ENV_NODES:-0} ;; esac
+  ENV_WAIT=0; ENV_FRESH=0
+  while [ "$ENV_WAIT" -lt 15 ]; do
+    ENV_FRESH=$($PY -c "
+import glob, os, sys
+cutoff = float(sys.argv[1])
+fresh = 0
+for path in glob.glob(sys.argv[2]):
+    try:
+        # Open each file to force NFS close-to-open attribute revalidation.
+        with open(path, 'rb'):
+            pass
+        if os.path.getmtime(path) >= cutoff:
+            fresh += 1
+    except OSError:
+        pass
+print(fresh)
+" "$WINDOW_END" "$RUN/env-n*/rl6-env-resources.json" 2>/dev/null || echo 0)
+    case "$ENV_FRESH" in ''|*[!0-9]*) ENV_FRESH=0 ;; esac
+    [ "${TARGET_ENV_NODES:-0}" -le 0 ] && break
+    [ "$ENV_FRESH" -ge "$TARGET_ENV_NODES" ] && break
+    sleep 1; ENV_WAIT=$(( ENV_WAIT + 1 ))
+  done
+  echo "rl6 post-window env resources: fresh=$ENV_FRESH active=${TARGET_ENV_NODES:-0} start=${ACTIVE_ENV_NODES:-0} waited=${ENV_WAIT}s $(date -Is)"
   kill -TERM $NS 2>/dev/null; wait $NS 2>/dev/null
   echo "rl6 learner exit=$LRC $(date -Is)"
   stop_once "gpu job end"
@@ -310,13 +371,7 @@ print(ready)
   rm -f "$FC_RL6_READY_FILE" "${LISTENINGS[@]}"
   BRC=0
   if [ "${FC_RL6_BENCHMARK:-0}" = 1 ] && [ $LRC = 0 ] && [ $IRC = 0 ]; then
-    # The env nodes write their /proc CPU snapshots every sample; wait (bounded)
-    # for at least one so the first post-window report is measured, not projected.
-    WAITED=0
-    while [ $WAITED -lt 20 ] && ! ls $RUN/env-n*/rl6-env-resources.json >/dev/null 2>&1; do
-      sleep 1; WAITED=$(( WAITED + 1 ))
-    done
-    echo "rl6 post-window benchmark start $(date -Is) env_resource_wait=${WAITED}s"
+    echo "rl6 post-window benchmark start $(date -Is)"
     # The benchmark runs on the learner cards; never inherit the inference
     # card's MPS pipe (which may already be gone by now).
     env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY \

@@ -8,7 +8,9 @@ schema, no JSON round trip):
 1. ``inference`` -- single-card steady throughput (bucketed CUDA-graph replay
    with capture strictly before the timed loop and one sync per loop boundary;
    eager is reported beside it), queue-bounded latency, eager/graph parity
-   (``max|dlogp| <= 1e-4``) and GPU compute + HBM Roofline utilisation.
+   (``max|dlogp| <= 1e-4``; ``5e-3`` only for compiled BF16, with
+   ``greedy_agreement == 1.0`` and compiled-vs-graph replay ``<= 1e-4``) and
+   GPU compute + HBM Roofline utilisation.
    ``--use-compile`` adds a ``torch.compile`` comparison.
 2. ``train`` / ``ddp`` -- MFast fwd+bwd throughput, exact MFU, HBM Roofline and
    the step breakdown (``decode_ms``, ``h2d_ms``, ``fwd_bwd_ms``,
@@ -121,6 +123,11 @@ DEFAULT_REFERENCE_ROWS_PER_HOUR = 100_000_000.0
 DEFAULT_TARGET_ENV_CORE_MS = 5.0
 DEFAULT_ENV_CORES = 304.0
 DEFAULT_MICROBATCH_ROWS = 256
+# The canonical compiled-BF16 ceiling lives in stpd.p1.rl6_inference; keep this
+# copy equal (test_rl6_benchmark pins the pair) so a hot-reload and Gate 1 can
+# never disagree about the same policy version.
+LOGPROB_TOLERANCE = 1e-4
+COMPILED_BF16_LOGPROB_TOLERANCE = 5e-3
 
 
 def _now_iso() -> str:
@@ -300,6 +307,71 @@ class _BucketRunnerModule(nn.Module):
         return self.runner.run(batch, validate=bool(kwargs.get("validate", False)))
 
 
+class _CompiledForwardModule(nn.Module):
+    """Run the runner's compiled forward eagerly, without replaying a graph."""
+
+    def __init__(self, runner: CudaGraphBucketRunner) -> None:
+        super().__init__()
+        self.runner = runner
+
+    def forward(self, batch: Rl6GpuBatch, **kwargs: Any) -> Any:
+        return self.runner._forward(batch,
+                                    validate=bool(kwargs.get("validate", False)))
+
+
+def _inference_parity_tolerance(*, compile_active: bool,
+                                use_bf16: bool) -> float:
+    """Eager-vs-graph tolerance; only the fused BF16 path is loosened."""
+    if compile_active and use_bf16:
+        return COMPILED_BF16_LOGPROB_TOLERANCE
+    return LOGPROB_TOLERANCE
+
+
+def _eager_graph_parity(*, model: nn.Module, runner: CudaGraphBucketRunner,
+                        batch: Rl6GpuBatch, device: torch.device,
+                        use_bf16: bool) -> dict[str, Any]:
+    """Gate 1 parity, including compiled-eager vs compiled-graph replay.
+
+    The graph must reproduce the compiled forward itself at 1e-4; only the
+    eager-BF16 vs graph comparison is allowed the 5e-3 fusion difference.
+    """
+    compile_active = bool(device.type == "cuda" and runner.compile_active)
+    tolerance = _inference_parity_tolerance(
+        compile_active=compile_active, use_bf16=use_bf16)
+    replays_before = runner.replays
+    with precision_scope(device, use_bf16):
+        report = check_zero_lag_logp_parity(
+            model, _BucketRunnerModule(runner), batch, tol=tolerance)
+        compiled_report = None
+        if compile_active:
+            try:
+                compiled_report = check_zero_lag_logp_parity(
+                    _CompiledForwardModule(runner), _BucketRunnerModule(runner),
+                    batch, tol=LOGPROB_TOLERANCE)
+            except ValueError as error:
+                raise ValueError(f"compiled_graph_parity:{error}") from error
+    with torch.no_grad():
+        key = runner.graph_key(batch)
+    replayed_this_batch = (
+        key is not None and key in runner.graphs
+        and runner.replays > replays_before)
+    return {
+        "passed": device.type != "cuda" or replayed_this_batch,
+        "max_abs_logp_delta": float(report["max_abs_logp_delta"]),
+        "greedy_agreement": float(report["greedy_agreement"]),
+        "mode": ("cuda_graph" if replayed_this_batch else "eager_fallback"),
+        "graph_captures": runner.captures,
+        "graph_replays": runner.replays,
+        "graph_key": list(key) if key is not None else None,
+        "tolerance": tolerance,
+        "compiled_graph_max_abs_logp_delta": (
+            None if compiled_report is None
+            else float(compiled_report["max_abs_logp_delta"])),
+        "compiled_graph_tolerance": (
+            LOGPROB_TOLERANCE if compile_active else None),
+    }
+
+
 def _model_bytes(model: Rl6MFast) -> int:
     return int(sum(parameter.numel() * parameter.element_size()
                    for parameter in model.parameters()))
@@ -470,21 +542,19 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     parity: dict[str, Any]
     try:
         parity_runner = runner or CudaGraphBucketRunner(model, buckets=bucket_spec)
-        with precision_scope(device, True):
-            report = check_zero_lag_logp_parity(model, _BucketRunnerModule(parity_runner),
-                                                batches[0])
-        parity = {
-            "passed": device.type != "cuda" or (
-                parity_runner.captures > 0 and parity_runner.replays > 0),
-            "max_abs_logp_delta": float(report["max_abs_logp_delta"]),
-            "greedy_agreement": float(report["greedy_agreement"]),
-            "mode": ("cuda_graph" if parity_runner.captures else "eager_fallback"),
-            "graph_captures": parity_runner.captures,
-            "graph_replays": parity_runner.replays,
-            "tolerance": 1e-4,
-        }
+        parity = _eager_graph_parity(
+            model=model, runner=parity_runner, batch=batches[0], device=device,
+            use_bf16=True)
     except ValueError as error:
-        parity = {"passed": False, "error": str(error), "tolerance": 1e-4}
+        parity = {
+            "passed": False,
+            "error": str(error),
+            "tolerance": _inference_parity_tolerance(
+                compile_active=bool(
+                    runner is not None and runner.compile_active),
+                use_bf16=True),
+            "compiled_graph_max_abs_logp_delta": None,
+        }
     tightest_util = max(compute_util, hbm_util)
     return {
         "gate": "inference",

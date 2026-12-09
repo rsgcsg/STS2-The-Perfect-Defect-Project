@@ -9,11 +9,13 @@ below target, the CPU starves the GPU, or the 100M rows/h floor is missed.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -238,6 +240,86 @@ def test_gate1_cpu_compile_inference_is_reported_as_unavailable():
     assert report["compile_inference_requested"] is True
     assert report["compile_inference_active"] is False
     assert report["compile_inference_error"] == "compile_inference_requires_cuda"
+
+
+class _FakeGraphRunner:
+    """Minimal compile-active runner for the Gate 1 parity wiring."""
+
+    compile_active = True
+    captures = 1
+
+    def __init__(self, *, replay_on_call: bool = True) -> None:
+        self.replays = 1
+        self.graphs: dict[tuple[int, int, int], object] = {(96, 16, 512): object()}
+        self._replay_on_call = replay_on_call
+
+    def graph_key(self, _batch: object) -> tuple[int, int, int]:
+        return (96, 16, 512)
+
+
+def _record_parity(monkeypatch: pytest.MonkeyPatch, *, fail_second: bool = False):
+    benchmark = _benchmark()
+    calls: list[tuple[str, str, float]] = []
+
+    def parity(model_a, model_b, _batch, *, tol):
+        calls.append((type(model_a).__name__, type(model_b).__name__, tol))
+        runner = getattr(model_b, "runner", None)
+        if runner is not None and getattr(runner, "_replay_on_call", False):
+            runner.replays += 1
+        if fail_second and len(calls) == 2:
+            raise ValueError("rl6_zero_lag_logp_parity:2.000e-04:1.0000")
+        return {"max_abs_logp_delta": 1.108e-3 if len(calls) == 1 else 0.0,
+                "greedy_agreement": 1.0}
+
+    monkeypatch.setattr(benchmark, "check_zero_lag_logp_parity", parity)
+    monkeypatch.setattr(benchmark, "precision_scope",
+                        lambda *_args, **_kwargs: contextlib.nullcontext())
+    return benchmark, calls
+
+
+def test_gate1_parity_allows_the_measured_compiled_bf16_fusion_delta(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A100 measured 1.108e-3 eager-vs-compiled; graph replay stays 1e-4."""
+    benchmark, calls = _record_parity(monkeypatch)
+    parity = benchmark._eager_graph_parity(
+        model=object(), runner=_FakeGraphRunner(), batch=object(),
+        device=SimpleNamespace(type="cuda"), use_bf16=True)
+    assert [call[2] for call in calls] == [5e-3, 1e-4]
+    assert calls[1][0] == "_CompiledForwardModule"
+    assert calls[1][1] == "_BucketRunnerModule"
+    assert parity["tolerance"] == 5e-3
+    assert parity["max_abs_logp_delta"] == pytest.approx(1.108e-3)
+    assert parity["greedy_agreement"] == 1.0
+    assert parity["compiled_graph_tolerance"] == 1e-4
+    assert parity["compiled_graph_max_abs_logp_delta"] == 0.0
+    assert parity["passed"] is True
+
+
+def test_gate1_parity_still_refuses_a_compiled_graph_replay_delta(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A compiled-vs-graph replay delta above 1e-4 refuses the gate."""
+    benchmark, calls = _record_parity(monkeypatch, fail_second=True)
+    with pytest.raises(ValueError, match="compiled_graph_parity"):
+        benchmark._eager_graph_parity(
+            model=object(), runner=_FakeGraphRunner(), batch=object(),
+            device=SimpleNamespace(type="cuda"), use_bf16=True)
+    assert [call[2] for call in calls] == [5e-3, 1e-4]
+
+
+def test_gate1_parity_tolerance_matches_the_service_ceiling() -> None:
+    benchmark = _benchmark()
+    from stpd.p1.rl6_inference import (
+        COMPILED_BF16_LOGPROB_TOLERANCE as SERVICE_TOLERANCE,
+    )
+
+    assert benchmark.COMPILED_BF16_LOGPROB_TOLERANCE == SERVICE_TOLERANCE == 5e-3
+    assert benchmark.LOGPROB_TOLERANCE == 1e-4
+    assert benchmark._inference_parity_tolerance(
+        compile_active=True, use_bf16=True) == 5e-3
+    assert benchmark._inference_parity_tolerance(
+        compile_active=True, use_bf16=False) == 1e-4
+    assert benchmark._inference_parity_tolerance(
+        compile_active=False, use_bf16=True) == 1e-4
 
 
 def test_benchmark_cli_ncu_unavailable_reason_reaches_gate3(tmp_path):

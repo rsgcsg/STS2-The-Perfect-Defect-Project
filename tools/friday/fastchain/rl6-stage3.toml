@@ -6,7 +6,7 @@
 #   - 2 inference workers share the serving A100 (base_port+w, inf{w} pages,
 #     one torch.compile fused CUDA-graph path each; ~12 GB / 40 GB)
 #   - 65,536 global batch = 2 ranks x 2,048 microbatch x 16 grad_accum
-#   - 416 env cores x 4 workers/core, max_batch=512 rows, 4 ms collect wait,
+#   - 416 env cores x 4 workers/core, max_batch=512 rows, 8 ms collect wait,
 #     poll_seconds=0.15, max_policy_lag=6
 #   - episode_chunk_steps=32 keeps live pages small enough for a 65k batch
 #   - Node-local /dev/shm shards + /dev/shm hot weights (local_publish); every
@@ -38,7 +38,7 @@ grad_accum_steps = 16
 min_batch_rows = 65536
 episode_chunk_steps = 32
 max_batch_rows = 512
-max_wait_ms = 4.0
+max_wait_ms = 8.0
 workers_per_core = 4
 env_cores = 416
 poll_seconds = 0.15

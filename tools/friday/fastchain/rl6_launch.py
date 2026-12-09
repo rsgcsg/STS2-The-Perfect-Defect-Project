@@ -939,7 +939,15 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "env_partition": site.get("env_partition", ""),
         "env_machine_types": list(knobs.get("env_machine_types") or []),
         "env_node_mem_g": knobs.get("env_node_mem_g", 96),
-        "gpu_minutes": (wall + 240) // 60 + 1,
+        # A compiled startup pays Inductor warm-up before the learner window,
+        # and every job still runs the post-window Gate 3 benchmark.  The
+        # ninth-round 720 s smoke asked for 17 min and Slurm sent TERM@120 at
+        # 900 s while the learner was still finishing.  A compile-enabled plan
+        # reserves 18 min on top of the learner wall (31 min for a 12 min
+        # window); the reserve also covers --signal=B:TERM@120.
+        "gpu_minutes": (
+            wall + (18 * 60 if rl6.get("compile_inference", False) else 240)
+        ) // 60 + 1,
         "env_minutes": (int(knobs.get("env_wait_seconds", 1800)) + wall + 600) // 60,
         "gpu_pending_max_seconds": knobs.get("gpu_pending_max_seconds", 14400),
         "env_wait_seconds": int(knobs.get("env_wait_seconds", 1800)),
