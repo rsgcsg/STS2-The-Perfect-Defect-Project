@@ -1066,6 +1066,17 @@ def test_two_inference_workers_keep_single_worker_names_for_one(tmp_path):
         assert option(command, "--report") == workers[index]["report"]
         assert "--compile-inference" in command
         assert option(command, "--ready-file") == workers[index]["listening_file"]
+    # Initial weights stay on one shared --seed; only the sampling draw is
+    # namespaced per worker so the two services are not statistically identical.
+    base_seed = option(inference["commands"][0], "--seed")
+    assert [option(command, "--seed") for command in inference["commands"]] == [
+        base_seed, base_seed]
+    sampling_seeds = [option(command, "--sampling-seed")
+                      for command in inference["commands"]]
+    assert len(set(sampling_seeds)) == 2
+    assert sampling_seeds == [
+        str(rl6_launch.worker_sampling_seed(int(base_seed), worker, 2))
+        for worker in range(2)]
     env = rl6_launch.job_env(plan)
     assert "export FC_RL6_INFERENCE_WORKERS=2" in env
     assert "FC_RL6_LISTENING_FILES=" in env
@@ -1135,7 +1146,12 @@ def test_inference_stats_and_episode_aggregation(tmp_path):
     assert merged["greedy_commits_acked"] == 2
     assert merged["rows_forwarded"] == 34
     assert merged["wire_bytes"] == 300
-    assert merged["policy_version"] == 5
+    # A lagging worker must not hide behind a newer peer: the merged version is
+    # the minimum and the spread is explicit.
+    assert merged["policy_version"] == 3
+    assert merged["policy_version_min"] == 3
+    assert merged["policy_version_max"] == 5
+    assert merged["workers_reported"] == 2
     assert merged["commit_failures"] == {"NotStarted": 3}
     assert merged["compile_inference_active"] is True
     assert merged["compile_inference_error"] == "warn"
@@ -1163,7 +1179,8 @@ def test_two_inference_processes_share_one_shard_dir(tmp_path):
     completed = subprocess.run(
         [sys.executable, str(FASTCHAIN / "rl6_inference_bench.py"),
          "--processes", "2", "--connections", "8", "--steps", "3",
-         "--batch-rows", "8", "--page-prefix", "wtest",
+         "--batch-rows", "8", "--greedy-fraction", "0",
+         "--page-prefix", "wtest",
          "--shard-dir", str(shard), "--timeout-s", "120"],
         capture_output=True, text=True, env=env, timeout=240)
     assert completed.returncode == 0, completed.stderr[-2000:]
@@ -1172,3 +1189,303 @@ def test_two_inference_processes_share_one_shard_dir(tmp_path):
     assert all(code == 0 for code in report["child_exit_codes"])
     for worker in range(2):
         assert list(shard.glob(f"wtest-w{worker}-*.p1v3page"))
+    # The real learner read: two OS processes each started at connection 1 /
+    # native episode 1; the per-page namespace must keep every trajectory
+    # distinct and every step contiguous.
+    from stpd.rl.rl6_runner import Rl6ShardDataset
+
+    dataset = Rl6ShardDataset.from_directory(shard, require_committed=True)
+    try:
+        assert len(dataset.rows) == 24
+        trajectories = {row.trajectory_id for row in dataset.rows}
+        assert len(trajectories) == 8
+        assert all(name.startswith(("wtest-w0-", "wtest-w1-"))
+                   for name in trajectories)
+        # Both children numbered their first connection 1 / first episode 1, so
+        # the exact pair below only exists because of the worker namespace.
+        assert {"wtest-w0-c00000001-ep0000000000000001",
+                "wtest-w1-c00000001-ep0000000000000001"} <= trajectories
+    finally:
+        dataset.close()
+
+
+def test_rl6_dhr1_parser_accepts_page_prefix_and_serve_passes_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-2: the launcher flag exists and reaches Rl6InferenceRuntime."""
+    from stpd.p1 import inference_service
+
+    args = inference_service.rl6_dhr1_parser().parse_args(
+        ["--socket", str(tmp_path / "dhr1.sock"),
+         "--shard-dir", str(tmp_path / "shards"),
+         "--page-prefix", "inf0", "--sampling-seed", "17"])
+    assert args.page_prefix == "inf0"
+    assert args.sampling_seed == 17
+    default = inference_service.rl6_dhr1_parser().parse_args(
+        ["--socket", str(tmp_path / "dhr1.sock"),
+         "--shard-dir", str(tmp_path / "shards")])
+    assert default.page_prefix == "rl6"
+
+    recorded: dict[str, object] = {}
+
+    class _FakeRuntime:
+        def __init__(self, model: object, **kwargs: object) -> None:
+            recorded["model"] = model
+            recorded.update(kwargs)
+            self.policy_version = int(kwargs.get("policy_version", 0))
+
+        def warmup_graphs(self) -> dict[str, object]:
+            recorded["warmed"] = True
+            return {}
+
+        def close(self) -> dict[str, object]:
+            return {}
+
+    monkeypatch.setattr(
+        "stpd.p1.rl6_inference.Rl6InferenceRuntime", _FakeRuntime)
+
+    def fake_run(coroutine: object) -> dict[str, object]:
+        coroutine.close()  # type: ignore[attr-defined]
+        return {"fake": True}
+
+    monkeypatch.setattr(inference_service.asyncio, "run", fake_run)
+    report = inference_service.serve_rl6_dhr1(args)
+    assert recorded["page_prefix"] == "inf0"
+    assert recorded["sampling_seed"] == 17
+    assert recorded["shard_dir"] == str(tmp_path / "shards")
+    assert recorded["warmed"] is True
+    assert report["runtime"] == {}
+
+
+def test_compiled_workers_raise_the_default_ready_timeout(tmp_path: Path) -> None:
+    """P1-2: cold Inductor compilation needs >=420 s, not the 300 s default."""
+    assert rl6_launch.effective_ready_timeout_s({}) == 300.0
+    assert rl6_launch.effective_ready_timeout_s(
+        {"compile_inference": True}) == 420.0
+    assert rl6_launch.effective_ready_timeout_s(
+        {"compile_inference": True, "ready_timeout_s": 900}) == 900.0
+    plan = rl6_plan(tmp_path, ["rl6.compile_inference=true"])
+    inference = role(plan, rl6_launch.RL6_ROLE_INFERENCE)
+    assert inference["readiness"]["timeout_s"] >= 420.0
+    env = rl6_launch.job_env(plan)
+    assert "export FC_RL6_READY_TIMEOUT_S=420.0" in env
+
+
+def test_merge_inference_reports_min_version_weighted_gauge_and_missing(
+        tmp_path: Path) -> None:
+    """P1-4: a lagging or missing worker is visible, gauges are not summed."""
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "rl6-inference-stats-0.json").write_text(json.dumps({
+        "runtime": {"policy_version": 7, "batches": 10, "rows_forwarded": 80,
+                    "avg_batch_size": 8.0, "queue_depth": 3,
+                    "queue_capacity": 4096, "commits_acked": 80}}))
+    (run / "rl6-inference-stats-1.json").write_text(json.dumps({
+        "runtime": {"policy_version": 5, "batches": 20, "rows_forwarded": 40,
+                    "avg_batch_size": 2.0, "queue_depth": 7,
+                    "queue_capacity": 4096, "commits_acked": 40}}))
+    merged = rl6_launch.merge_inference_reports(
+        rl6_launch.inference_report_paths(run), expected_workers=3)
+    assert merged["policy_version"] == 5
+    assert merged["policy_version_min"] == 5
+    assert merged["policy_version_max"] == 7
+    assert merged["commits_acked"] == 120
+    assert merged["avg_batch_size"] == pytest.approx(4.0)  # 120 rows / 30 batches
+    assert merged["queue_depth"] == 10  # card-total instantaneous depth
+    assert merged["queue_capacity"] == 8192
+    assert merged["workers_reported"] == 2
+    assert merged["expected_workers"] == 3
+    assert merged["missing_worker_reports"] == 1
+    assert merged["warnings"] == ["missing_worker_reports=1"]
+    complete = rl6_launch.merge_inference_reports(
+        rl6_launch.inference_report_paths(run), expected_workers=2)
+    assert complete["missing_worker_reports"] == 0
+    assert "warnings" not in complete
+
+
+_GPU_ROLES_STUB = r'''
+import json, os, signal, sys, time
+from pathlib import Path
+role = sys.argv[1]
+def stop(*_args):
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+if role == "rl6-nic-sampler":
+    while True:
+        time.sleep(1)
+if role == "rl6-inference":
+    Path(os.environ["FC_RL6_LISTENING_FILE"]).write_text("ready\n")
+    Path(os.environ["FC_RL6_SHARD_DIR"], "stub.p1v3page").write_bytes(b"x")
+    while True:
+        time.sleep(1)
+if role == "rl6-learner":
+    Path(os.environ["FC_RUN"], "learner-report.json").write_text(
+        '{"failure": null}\n')
+    raise SystemExit(0)
+raise SystemExit(0)
+'''
+
+
+def _run_gpu_rl6_branch(tmp_path: Path, workers: int, *,
+                        mps_works: bool,
+                        pin: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run gpu.sh's RL6 block under `set -u` with stub roles and no GPU."""
+    text = (FASTCHAIN / "gpu.sh").read_text()
+    block = text[text.index("# --- RL6 opt-in branch"):
+                 text.index("# --- end RL6 branch ---")]
+    # All waits are bounded seconds; shorten them so the test exercises the
+    # exact control flow without spending a minute on stub shutdown.
+    block = block.replace("sleep 5", "sleep 0.02").replace(
+        "sleep 2", "sleep 0.02").replace("sleep 1", "sleep 0.02")
+    run = tmp_path / "run"
+    run.mkdir(parents=True)
+    harness = tmp_path / "harness"
+    harness.mkdir()
+    (harness / "roles.py").write_text(_GPU_ROLES_STUB)
+    shard = tmp_path / "shards"
+    shard.mkdir()
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    mps_log = tmp_path / "mps.log"
+    mps = bin_dir / "nvidia-cuda-mps-control"
+    date_stub = bin_dir / "date"
+    # BSD date on the developer macOS host has no GNU `-Is`; the Friday jobs run
+    # GNU date.  Keep the block's exact `date -Is` call and translate it here.
+    date_stub.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "-Is" ]; then shift; exec /bin/date "+%Y-%m-%dT%H:%M:%S%z" '
+        '"$@"; fi\n'
+        'exec /bin/date "$@"\n')
+    date_stub.chmod(0o755)
+    # The developer sandbox denies `/bin/ps`; the RL6 liveness check only needs
+    # a non-zombie stat for a live child, which `kill -0` answers.
+    ps_stub = bin_dir / "ps"
+    ps_stub.write_text(
+        '#!/bin/sh\n'
+        'pid=""\n'
+        'while [ $# -gt 0 ]; do case "$1" in -p) pid=$2; shift 2;; '
+        '*) shift;; esac; done\n'
+        '[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || exit 1\n'
+        'echo S\n')
+    ps_stub.chmod(0o755)
+    python_path = "/usr/bin/python3"
+    if pin:
+        # The Friday hosts expose >=8 CPUs and `taskset`; macOS has neither, so
+        # emulate them to exercise the real CPU-pinned worker command path too.
+        python_path = str(bin_dir / "python3")
+        Path(python_path).write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "-c" ]; then\n'
+            '  case "$2" in *sched_getaffinity*)\n'
+            '    echo "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"; exit 0;; esac\n'
+            'fi\n'
+            'exec /usr/bin/python3 "$@"\n')
+        Path(python_path).chmod(0o755)
+        (bin_dir / "taskset").write_text(
+            '#!/bin/sh\nshift 2\nexec "$@"\n')
+        (bin_dir / "taskset").chmod(0o755)
+    if mps_works:
+        mps.write_text(
+            "#!/bin/sh\n"
+            f'MPS_LOG="{mps_log}"\n'
+            'if [ -n "$1" ]; then echo "arg:$1" >> "$MPS_LOG"; exit 0; fi\n'
+            'read line; echo "stdin:$line" >> "$MPS_LOG"; exit 0\n')
+    else:
+        mps.write_text("#!/bin/sh\nexit 1\n")
+    mps.chmod(0o755)
+    listening = [tmp_path / f"listening-{worker}" for worker in range(workers)]
+    reports = [tmp_path / f"report-{worker}.json" for worker in range(workers)]
+    logs = [tmp_path / f"inference-{worker}.log" for worker in range(workers)]
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "RUN": str(run),
+        "TMPDIR": str(tmpdir),
+        "FC_RUN": str(run),
+        "FC_RL6": "1",
+        "FC_SERVICE_CARD": "0",
+        "FC_LEARNER_VISIBLE": "1,2",
+        "CUDA_VISIBLE_DEVICES": "0,1,2",
+        "SLURM_JOB_ID": "77",
+        "USER": "tester",
+        "FC_LAUNCHER_STALE_SECONDS": "120",
+        "FC_RL6_SHARD_DIR": str(shard),
+        "FC_RL6_LOCAL_SHARDS": "0",
+        "FC_RL6_LOCAL_PUBLISH": "0",
+        "FC_RL6_INFERENCE_WORKERS": str(workers),
+        "FC_RL6_LISTENING_FILES": " ".join(map(str, listening)),
+        "FC_RL6_INFERENCE_REPORT_FILES": " ".join(map(str, reports)),
+        "FC_RL6_INFERENCE_EPISODE_FILES": " ".join("-" for _ in range(workers)),
+        "FC_RL6_INFERENCE_PAGE_PREFIXES": " ".join(
+            "rl6" if workers == 1 else f"inf{worker}"
+            for worker in range(workers)),
+        "FC_RL6_INFERENCE_LOG_FILES": " ".join(map(str, logs)),
+        "FC_RL6_INFERENCE_ENDPOINTS": " ".join(
+            f"unix://{tmp_path}/dhr1.sock.{worker}"
+            if workers > 1 else f"unix://{tmp_path}/dhr1.sock"
+            for worker in range(workers)),
+        "FC_RL6_READY_FILE": str(run / "ready"),
+        "FC_RL6_READY_TIMEOUT_S": "10",
+        "FC_RL6_BENCHMARK": "0",
+        "FC_RL6_ENV_NODES": "0",
+        "FC_RL6_ENV_WORKERS_PER_NODE": "1",
+        "FC_RL6_SERVICE_CORES": "0",
+        "FC_RL6_MILESTONE_EVERY": "0",
+    }
+    prefix = ("set -u\n"
+              f"stop_once() {{ printf '%s\\n' \"$1\" > \"$RUN/STOP\"; }}\n"
+              f"PY={python_path}\n"
+              f"H={harness}\n")
+    return subprocess.run(
+        ["bash", "-c", prefix + block],
+        env=env, capture_output=True, text=True, timeout=120)
+
+
+@pytest.mark.parametrize("workers,pin", [(1, False), (2, False),
+                                         (1, True), (2, True)])
+def test_gpu_sh_rl6_branch_runs_under_set_u_without_the_removed_ip(
+        tmp_path: Path, workers: int, pin: bool) -> None:
+    """P0-1: W=1 and W=2 traverse the whole RL6 branch with no unbound $IP."""
+    out = _run_gpu_rl6_branch(tmp_path, workers, mps_works=True, pin=pin)
+    combined = out.stdout + out.stderr
+    assert out.returncode == 0, combined[-4000:]
+    assert "unbound variable" not in combined
+    assert f"{workers} worker(s)" in out.stdout
+    assert "rl6 inference ready" in out.stdout
+    assert "end=" in out.stdout
+    if pin:
+        assert "rl6 cpu pinning: service=[" in out.stdout
+        assert "decode_threads=" in out.stdout
+    else:
+        assert "rl6 cpu pinning" not in out.stdout
+    if workers > 1:
+        assert "rl6 mps daemon started" in out.stdout
+        mps_log = (tmp_path / "mps.log").read_text()
+        assert "arg:-d" in mps_log
+        assert "stdin:get_server_list" in mps_log
+        assert "stdin:quit" in mps_log
+    else:
+        assert "mps daemon" not in out.stdout
+
+
+def test_gpu_sh_rl6_branch_falls_back_without_mps(tmp_path: Path) -> None:
+    """P1-6: a dead MPS daemon is a loud fallback, never a failed job."""
+    out = _run_gpu_rl6_branch(tmp_path, 2, mps_works=False)
+    combined = out.stdout + out.stderr
+    assert out.returncode == 0, combined[-4000:]
+    assert "unbound variable" not in combined
+    assert "mps control did not answer" in out.stdout
+    assert "rl6 inference ready" in out.stdout
+
+
+def test_gpu_sh_has_valid_syntax_and_no_removed_ip_scalar() -> None:
+    """P0-1 static half: `bash -n` and no `rl6_alive "$IP"` survives."""
+    script = FASTCHAIN / "gpu.sh"
+    completed = subprocess.run(["bash", "-n", str(script)],
+                               capture_output=True, text=True, timeout=30)
+    assert completed.returncode == 0, completed.stderr
+    text = script.read_text()
+    assert 'rl6_alive "$IP"' not in text
+    assert "rl6_all_inf_alive()" in text
+    assert 'if ! rl6_all_inf_alive || [ -e "$RUN/STOP" ]' in text

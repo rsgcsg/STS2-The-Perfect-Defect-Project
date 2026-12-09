@@ -28,9 +28,11 @@ path and waits for the page, which is what standalone scoring tests use.
 The server adds a connection-local identity to every request, so the default
 sidecar ``episode_id`` labels the connection and control lease
 (``c<conn>-control-<token>``) and ``step_index`` is the per-lease request
-ordinal.  A CommitAck may replace both with the native episode id / step index;
-the connection prefix still keeps each worker's native ``episode_id=1``
-distinct.
+ordinal.  A CommitAck may replace both with the native episode id / step index.
+The connection prefix keeps distinct workers within one service apart; on a
+multi-service run a non-default ``page_prefix`` (``inf0``/``inf1``) additionally
+namespaces every final trajectory id, because each service numbers its own
+connections and every C# worker numbers its native episodes from 1.
 
 Fail-closed rules:
 
@@ -107,6 +109,10 @@ DEFAULT_VOCABULARY_PATH = (
 # Backwards-compatible public name; the canonical value lives in one module.
 ROLLOUT_SCHEMA = RL6_SIDECAR_SCHEMA
 LOGPROB_TOLERANCE = 1e-4
+# torch.compile fuses BF16 operators in a different order than eager BF16; a
+# 2e-4..5e-4 max|dlogp| difference is legitimate.  The action ordering is still
+# exact (greedy_agreement == 1.0), and compiled-vs-graph keeps 1e-4.
+COMPILED_BF16_LOGPROB_TOLERANCE = 1e-3
 DEFAULT_MAX_BATCH_ROWS = 256
 DEFAULT_MAX_WAIT_MS = 2.0
 DEFAULT_REQUEST_TIMEOUT_S = 60.0
@@ -126,6 +132,13 @@ PROBLEM_SAVE_FLAG = 2
 SAVE_START_FLAG = 4
 NEXT_FLAGS_MASK = HAS_SUCCESSOR_FLAG | PROBLEM_SAVE_FLAG | SAVE_START_FLAG
 WIN_OUTCOME_CLASS = 49
+
+
+def _parity_tolerance(*, compile_active: bool, use_bf16: bool) -> float:
+    """Allowed eager-vs-graph logp delta for the current forward path."""
+    if compile_active and use_bf16:
+        return COMPILED_BF16_LOGPROB_TOLERANCE
+    return LOGPROB_TOLERANCE
 
 
 def greedy_connection(connection_id: int, fraction: float) -> bool:
@@ -474,6 +487,7 @@ class Rl6InferenceRuntime:
                  episode_log: str | os.PathLike[str] | None = None,
                  temperature: float = 1.0,
                  seed: int = 0,
+                 sampling_seed: int | None = None,
                  request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
                  max_frame_bytes: int = MAX_FRAME_BYTES,
                  simulated_forward_ms: float | None = None,
@@ -550,6 +564,8 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_policy_version_must_be_non_negative")
         if type(seed) is not int:
             raise ValueError("rl6_seed_must_be_an_integer")
+        if sampling_seed is not None and type(sampling_seed) is not int:
+            raise ValueError("rl6_sampling_seed_must_be_an_integer")
         if not isinstance(page_prefix, str) or not re.fullmatch(
                 r"[A-Za-z0-9][A-Za-z0-9._-]{0,29}", page_prefix):
             raise ValueError("rl6_page_prefix_must_be_1_to_30_safe_characters")
@@ -570,6 +586,10 @@ class Rl6InferenceRuntime:
                                  else Path(episode_log))
         self.temperature = float(temperature)
         self.seed = seed
+        # Model construction stays on ``seed`` (identical initial weights across
+        # workers); only the categorical draw is namespaced per worker so two
+        # services do not replay the exact same uniform sequence.
+        self.sampling_seed = seed if sampling_seed is None else sampling_seed
         self.policy_version = int(policy_version)
         self._use_cuda_graph = bool(use_cuda_graph)
         self.use_bf16 = use_bf16
@@ -688,6 +708,7 @@ class Rl6InferenceRuntime:
             "compile_inference": compile_inference,
             "compile_inference_active": False,
             "compile_inference_error": None,
+            "compile_fallback_reason": None,
             "commits_dropped_shutdown": 0,
             "commits_dropped": 0,
             "commit_failures": {},
@@ -704,6 +725,7 @@ class Rl6InferenceRuntime:
         }
         self._stats["compile_inference_active"] = bool(self.runner.compiled)
         self._stats["compile_inference_error"] = self.runner.compile_error
+        self._stats["compile_fallback_reason"] = self.runner.compile_fallback_reason
         self._episode_log_queue: queue.Queue[dict[str, Any] | None] | None = None
         self._episode_log_thread: threading.Thread | None = None
         self._episode_log_error: BaseException | None = None
@@ -748,9 +770,20 @@ class Rl6InferenceRuntime:
     def _bucket_parity(self, model: Rl6MFast, runner: CudaGraphBucketRunner,
                        probe: Rl6GpuBatch) -> dict[str, Any]:
         batch = probe.to(self.device)
+        key = runner.graph_key(batch)
+        graphable = key is not None
+        replays_before = runner.replays
+        compile_active_before = runner.compile_active
+        compiled_output: Rl6ForwardOutput | None = None
         with torch.no_grad(), precision_scope(self.device, self.use_bf16):
             eager = model(batch, validate=False)
+            if compile_active_before:
+                # The captured graph holds the compiled callable's kernels.  Run
+                # the same compiled forward eagerly so a graph-capture defect is
+                # separated from a legitimate Inductor-vs-eager numeric delta.
+                compiled_output = runner._forward(batch, validate=False)
             bucketed = runner.run(batch, validate=False, clone=True)
+        compile_active = runner.compile_active
         valid = batch.action_valid
         logp_eager = F.log_softmax(eager.scores.float(), dim=-1)
         logp_bucketed = F.log_softmax(bucketed.scores.float(), dim=-1)
@@ -762,25 +795,68 @@ class Rl6InferenceRuntime:
         greedy_eager = eager.scores.masked_fill(~valid, -torch.inf).argmax(-1)
         greedy_bucketed = bucketed.scores.masked_fill(~valid, -torch.inf).argmax(-1)
         agreement = float((greedy_eager == greedy_bucketed).float().mean())
-        if maximum > LOGPROB_TOLERANCE or agreement < 1.0:
+        compiled_delta: float | None = None
+        if compiled_output is not None and compile_active:
+            logp_compiled = F.log_softmax(compiled_output.scores.float(), dim=-1)
+            if not bool(torch.isfinite(logp_compiled[valid]).all()):
+                raise Rl6InferenceError(
+                    "reload_parity", "non-finite compiled probe logp", fatal=True)
+            # The graph must replay the compiled forward itself, so this stays
+            # byte-tight even when the eager-vs-compiled tolerance is loosened.
+            compiled_delta = float(
+                (logp_compiled - logp_bucketed).abs().masked_fill(~valid, 0.0).max())
+            if compiled_delta > LOGPROB_TOLERANCE:
+                raise Rl6InferenceError(
+                    "reload_parity",
+                    f"compiled/graph max|dlogp|={compiled_delta:.3e}", fatal=True)
+        # Inductor fuses BF16 operators in a different order than eager BF16.
+        # 2e-4..5e-4 is a legitimate difference and must not pin the service to
+        # v0; the action ordering is still checked exactly (agreement == 1.0).
+        tolerance = _parity_tolerance(
+            compile_active=compile_active, use_bf16=self.use_bf16)
+        if maximum > tolerance or agreement < 1.0:
             raise Rl6InferenceError(
                 "reload_parity",
-                f"eager/bucketed max|dlogp|={maximum:.3e} agreement={agreement:.4f}",
+                f"eager/bucketed max|dlogp|={maximum:.3e} tolerance={tolerance:.0e} "
+                f"agreement={agreement:.4f}",
                 fatal=True)
-        graphable = (self._use_cuda_graph and self.device.type == "cuda"
-                     and self.buckets.graphable(probe.scene_len, probe.action_len))
-        if graphable and (runner.captures <= 0 or runner.replays <= 0):
+        if graphable and (key not in runner.graphs
+                          or runner.replays <= replays_before):
             # A "passing" parity probe on an eager fallback would silently keep
-            # the benchmark's graph path unverified in live serving.
+            # the benchmark's graph path unverified in live serving.  Checking
+            # this exact key and this call's replay delta refuses another
+            # shape's earlier capture as false evidence.
             raise Rl6InferenceError(
                 "cuda_graph_not_replayed",
+                f"key={key} present={key in runner.graphs} "
+                f"replay_delta={runner.replays - replays_before} "
                 f"captures={runner.captures} replays={runner.replays} "
                 f"capture_failures={runner.capture_failures}",
                 fatal=True)
         return {"max_abs_logp_delta": maximum, "greedy_agreement": agreement,
+                "tolerance": tolerance,
+                "compiled_graph_max_abs_logp_delta": compiled_delta,
+                "compile_active": compile_active,
+                "compile_fallback_reason": runner.compile_fallback_reason,
+                "graph_key": list(key) if key is not None else None,
+                "graph_replay_delta": runner.replays - replays_before,
                 "rows": int(valid.shape[0]), "valid_actions": int(valid.sum()),
                 "graph_captures": runner.captures, "graph_replays": runner.replays,
                 "capture_failures": runner.capture_failures}
+
+    def _force_compile_fallback(self, reason: str) -> str:
+        """Disable compilation, drop compiled graphs and expose the reason.
+
+        The caller holds ``_model_lock`` and is about to retry the parity gate
+        with the raw model, so a compile-only numeric difference can never keep
+        a hot update stuck on the old policy version.
+        """
+        recorded = self.runner.fallback_to_eager_graphs(reason)
+        with self._stats_lock:
+            self._stats["compile_inference_active"] = False
+            self._stats["compile_inference_error"] = self.runner.compile_error
+            self._stats["compile_fallback_reason"] = recorded
+        return recorded
 
     def _validate_state_dict(self, state_dict: Mapping[str, Any]) -> dict[str, Any]:
         """Validate a candidate state dict against the live model, on the host.
@@ -854,6 +930,7 @@ class Rl6InferenceRuntime:
         """
         checked = self._validate_state_dict(state_dict)
         parity: dict[str, Any] | None = None
+        compile_fallback_reason: str | None = None
         # CUDA graph replay, in-place weight copies and capture all share the
         # same context and must be serialized.
         with self._model_lock:
@@ -865,7 +942,20 @@ class Rl6InferenceRuntime:
                 self._copy_state_into_model(checked)
                 probe = self._probe
                 if probe is not None:
-                    parity = self._bucket_parity(self.model, runner, probe)
+                    try:
+                        parity = self._bucket_parity(self.model, runner, probe)
+                    except Rl6InferenceError as error:
+                        if not runner.compile_active:
+                            raise
+                        # A compiled forward can legitimately differ from eager
+                        # BF16, or its capture can be the only broken path.  The
+                        # hot update must not stay pinned on the old version:
+                        # drop compilation + compiled graphs and retry once with
+                        # the raw model and eager captures.
+                        compile_fallback_reason = self._force_compile_fallback(
+                            f"{error.code}:{error.detail}"[:320])
+                        parity = self._bucket_parity(self.model, runner, probe)
+                        parity["compile_fallback_reason"] = compile_fallback_reason
             except BaseException:
                 # Restore the exact pre-reload CPU snapshot; graph bindings were
                 # never replaced, so this is a complete rollback.
@@ -879,8 +969,12 @@ class Rl6InferenceRuntime:
             self._stats["last_reload_parity"] = parity
             self._stats["reload_graph_captures"] += captures_delta
             self._stats["reload_graph_replays"] += replays_delta
+            self._stats["compile_inference_active"] = bool(runner.compiled)
+            self._stats["compile_inference_error"] = runner.compile_error
+            self._stats["compile_fallback_reason"] = runner.compile_fallback_reason
         return {"policy_version": policy_version,
                 "parity": parity,
+                "compile_fallback_reason": compile_fallback_reason,
                 "graph_captures": runner.captures,
                 "graph_replays": runner.replays,
                 "graph_captures_delta": captures_delta,
@@ -934,20 +1028,40 @@ class Rl6InferenceRuntime:
             ascension=ascension)
 
     def warmup_graphs(self, shapes: Any = None) -> dict[str, Any]:
-        """Pre-capture the production tight-bucket graph shapes on CUDA.
+        """Pre-capture every supported production tight-bucket graph shape.
 
-        Called by the serving entry point before the listener opens.  Every
-        later weight reload then replays an existing graph (zero new captures).
-        On CPU this is a no-op that returns ``enabled=False``; it never changes
-        model or runner identity.
+        The default covers the five STS2 production shapes
+        ``(48,16) (64,16) (96,16) (128,16) (128,32)``; only combinations that
+        are graphable under ``self.buckets`` are attempted.  Called by the
+        serving entry point before the listener opens so every later weight
+        reload replays an existing graph (zero new captures).  On CPU this is a
+        no-op returning ``enabled=False``; it never changes runner identity.
+
+        A compile failure during the first capture disables ``compile_inference``
+        once, records ``compile_fallback_reason`` and retries eagerly, so a
+        broken Inductor kernel cannot wedge startup or later hot updates.
         """
-        shapes = ((96, 16), (64, 16), (128, 32)) if shapes is None else tuple(shapes)
+        shapes = (((48, 16), (64, 16), (96, 16), (128, 16), (128, 32))
+                  if shapes is None else tuple(shapes))
+        requested: list[tuple[int, ...]] = []
+        for shape in shapes:
+            try:
+                candidate = tuple(shape)
+            except TypeError:
+                continue
+            requested.append(candidate)
+        supported = [shape for shape in requested
+                     if len(shape) == 2
+                     and all(type(value) is int and value > 0 for value in shape)
+                     and self.buckets.graphable(shape[0], shape[1])]
         report: dict[str, Any] = {
             "enabled": bool(self._use_cuda_graph and self.device.type == "cuda"),
             "compile_inference": bool(self.compile_inference),
             "compiled": bool(self.runner.compiled),
             "compile_error": self.runner.compile_error,
-            "requested": [tuple(shape) for shape in shapes],
+            "compile_fallback_reason": self.runner.compile_fallback_reason,
+            "requested": requested,
+            "skipped": [shape for shape in requested if shape not in supported],
             "captured": [], "replayed": [], "failed": [],
             "cuda_graph_captures": 0, "cuda_graph_replays": 0,
         }
@@ -960,10 +1074,7 @@ class Rl6InferenceRuntime:
             replays_before = runner.replays
             batch_buckets = getattr(runner, "batch_buckets", None) or (16, 32, 64,
                                                                       128, 256, 512)
-            for scene_len, action_len in shapes:
-                if not self.buckets.graphable(scene_len, action_len):
-                    report["failed"].append([scene_len, action_len, "not_graphable"])
-                    continue
+            for scene_len, action_len in supported:
                 for rows in batch_buckets:
                     if rows > self.max_batch_rows:
                         continue
@@ -975,10 +1086,29 @@ class Rl6InferenceRuntime:
                             self._pinned_staging.prepare(batch)
                         runner.capture(batch)
                     except BaseException as error:  # noqa: BLE001 - warmup is best effort
-                        report["failed"].append(
-                            [scene_len, action_len, rows,
-                             f"{type(error).__name__}:{str(error)[:160]}"])
-                        continue
+                        if runner.compile_active and not report.get(
+                                "compile_fallback_reason"):
+                            report["compile_fallback_reason"] = (
+                                self._force_compile_fallback(
+                                    f"warmup_capture:{type(error).__name__}:"
+                                    f"{str(error)[:200]}"))
+                            try:
+                                batch = self._synthetic_batch(
+                                    rows, scene_len, action_len)
+                                if self._pinned_staging is not None:
+                                    self._pinned_staging.prepare(batch)
+                                runner.capture(batch)
+                            except BaseException as retry_error:  # noqa: BLE001
+                                report["failed"].append(
+                                    [scene_len, action_len, rows,
+                                     f"{type(retry_error).__name__}:"
+                                     f"{str(retry_error)[:160]}"])
+                                continue
+                        else:
+                            report["failed"].append(
+                                [scene_len, action_len, rows,
+                                 f"{type(error).__name__}:{str(error)[:160]}"])
+                            continue
                     if runner.captures > before:
                         report["captured"].append(list(key))
                     else:
@@ -988,11 +1118,15 @@ class Rl6InferenceRuntime:
             report["total_captures"] = runner.captures
             report["compiled"] = bool(runner.compiled)
             report["compile_error"] = runner.compile_error
+            report["compile_fallback_reason"] = (
+                report.get("compile_fallback_reason")
+                or runner.compile_fallback_reason)
         self._warmup_report = report
         with self._stats_lock:
             self._stats["warmup_graph_captures"] += report["cuda_graph_captures"]
             self._stats["compile_inference_active"] = bool(runner.compiled)
             self._stats["compile_inference_error"] = runner.compile_error
+            self._stats["compile_fallback_reason"] = runner.compile_fallback_reason
         return report
 
     def reload_weights(self, state_dict: Mapping[str, Any],
@@ -1001,8 +1135,10 @@ class Rl6InferenceRuntime:
 
         The replacement module is built and moved on the side, then an
         eager/bucketed probe (same new weights) must agree within
-        ``max|dlogp| <= 1e-4`` before the swap.  A failed gate leaves the old
-        model serving; nothing is partially bound.
+        ``max|dlogp| <= 1e-4`` (``1e-3`` only for compiled BF16, with exact
+        greedy agreement and ``1e-4`` compiled-vs-graph) before the swap.  A
+        failure of the compiled path first falls back to eager graphs; only a
+        failure there leaves the old model serving with nothing partially bound.
         """
         if type(policy_version) is not int or policy_version <= self.policy_version:
             raise Rl6InferenceError(
@@ -1059,6 +1195,8 @@ class Rl6InferenceRuntime:
                      "max_abs_logp_delta": (None if parity is None
                                             else parity["max_abs_logp_delta"]),
                      "parity": parity,
+                     "compile_fallback_reason": report.get(
+                         "compile_fallback_reason"),
                      "graph_captures": report.get("graph_captures", 0),
                      "checkpoint": os.fspath(checkpoint_path),
                      "use_ema": use_ema}
@@ -1551,6 +1689,22 @@ class Rl6InferenceRuntime:
                     else DirectReceiptStatus(status).name)
             failures[name] = failures.get(name, 0) + 1
 
+    def _scoped_episode_id(self, episode_id: str) -> str:
+        """Namespace a final episode key by the non-default worker page prefix.
+
+        The default ``rl6`` prefix keeps the exact historical id so single-worker
+        tests, shards and episode logs stay byte-identical.  ``inf0``/``inf1``
+        (W>1) make two services that both start at connection 1 / episode 1
+        produce globally unique trajectory ids.  Idempotent so a retried
+        finalization cannot double-prefix.
+        """
+        if self.page_prefix == "rl6":
+            return episode_id
+        prefix = f"{self.page_prefix}-"
+        if episode_id.startswith(prefix):
+            return episode_id
+        return prefix + episode_id
+
     def acknowledge_commit(self, ack: CommitAckPayload | CommitAckView, *,
                            next_snapshot_id: int = 0,
                            control_token: int | None = None,
@@ -1627,6 +1781,12 @@ class Rl6InferenceRuntime:
                 prefix = f"c{effective_connection:08x}-"
                 if not episode_id.startswith(prefix):
                     episode_id = prefix + episode_id
+        # Two inference services each number their connections from 1, and each
+        # C# worker numbers its native episodes from 1, so the connection prefix
+        # alone still collides across services.  A non-default page prefix
+        # (inf0/inf1 on W>1) namespaces every trajectory/episode key, including
+        # the terminal episode_log record and all pending/episode-buffer keys.
+        episode_id = self._scoped_episode_id(episode_id)
         step_index = int(ack.step_index) if ack.episode_id else (
             ack.step_index if ack.step_index else pending.step_index)
         draft = pending.draft
@@ -2251,6 +2411,8 @@ class Rl6InferenceRuntime:
                     runner.eager_fallbacks - graph_before[2])
                 self._stats["compile_inference_active"] = bool(runner.compiled)
                 self._stats["compile_inference_error"] = runner.compile_error
+                self._stats["compile_fallback_reason"] = (
+                    runner.compile_fallback_reason)
         return (retained, batch, packed_host, version, receipt_ids,
                 greedy_rows, forward_ms)
 
@@ -2546,7 +2708,7 @@ class Rl6InferenceRuntime:
 
     def _uniform(self, receipt_id: int, policy_version: int) -> float:
         """The per-request sampling draw, stable only for its own receipt."""
-        material = (f"{self.seed}:{policy_version}:{receipt_id}").encode()
+        material = (f"{self.sampling_seed}:{policy_version}:{receipt_id}").encode()
         digest = hashlib.sha256(material).digest()
         return int.from_bytes(digest[:8], "big") / float(1 << 64)
 
@@ -2636,12 +2798,22 @@ class Rl6InferenceRuntime:
                 fatal: bool = False) -> None:
         self._count_refusal(code)
         if item.responder is not None:
-            if self._protocol_loop is not None and self._protocol_deliver is not None:
+            loop = self._protocol_loop
+            deliver = self._protocol_deliver
+            if loop is not None and deliver is not None:
                 status = (DirectReceiptStatus.EnvCrash if fatal
                           else DirectReceiptStatus.NotStarted)
-                self._protocol_loop.call_soon_threadsafe(
-                    self._protocol_deliver,
-                    [(item.responder, int(status), 0, 0, detail[:4096])])
+                try:
+                    if loop.is_closed():
+                        return
+                    loop.call_soon_threadsafe(
+                        deliver,
+                        [(item.responder, int(status), 0, 0, detail[:4096])])
+                except RuntimeError:
+                    # ``asyncio.run`` closed the loop before the forward/batch
+                    # thread drained its queue; a late refusal must never make
+                    # ``runtime.close()`` throw away the Gate 3 report.
+                    return
             return
         if item.future is not None and not item.future.done():
             item.future.set_exception(Rl6InferenceError(code, detail, fatal=fatal))

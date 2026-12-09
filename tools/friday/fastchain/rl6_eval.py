@@ -280,7 +280,8 @@ def paired_bootstrap(treatment: Mapping[Any, Any] | Iterable[Mapping[str, Any]],
 
 def summarize_rolling(episodes: Sequence[Mapping[str, Any]], *,
                       window_minutes: float = 30.0,
-                      now: float | None = None) -> dict[str, Any]:
+                      now: float | None = None,
+                      partial_lines_skipped: int = 0) -> dict[str, Any]:
     """Sliding-window arm readout over natural new runs only."""
     if isinstance(window_minutes, bool) or not isinstance(window_minutes, (int, float)) \
             or not math.isfinite(float(window_minutes)) or window_minutes <= 0:
@@ -334,6 +335,7 @@ def summarize_rolling(episodes: Sequence[Mapping[str, Any]], *,
         "window_minutes": float(window_minutes),
         "window_start": began,
         "window_end": end,
+        "partial_lines_skipped": int(partial_lines_skipped),
         "arms": arms,
     }
 
@@ -342,29 +344,50 @@ def summarize_rolling(episodes: Sequence[Mapping[str, Any]], *,
 # files / workers
 
 
-def read_episodes(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
+def read_episodes(path: str | os.PathLike[str],
+                  stats: dict[str, int] | None = None) -> list[dict[str, Any]]:
+    """Read one episode JSONL, skipping a trailing half-written line.
+
+    Two inference workers append concurrently while the rolling readout runs,
+    so the final line can be a prefix of a record that is still being written.
+    Only a JSON error on the *last* line is skipped (and counted in
+    ``stats["partial_lines_skipped"]``); corruption anywhere else still raises.
+    """
     records: list[dict[str, Any]] = []
     with Path(path).open("r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, 1):
+        pending = handle.readline()
+        line_number = 0
+        while pending:
+            line_number += 1
+            line = pending
+            pending = handle.readline()
+            is_last = not pending
             line = line.strip()
             if not line:
                 continue
             try:
                 value = json.loads(line)
             except ValueError as error:
-                raise ValueError(f"{path}:{line_number}: invalid JSON: {error}") from None
+                if is_last:
+                    if stats is not None:
+                        stats["partial_lines_skipped"] = (
+                            int(stats.get("partial_lines_skipped", 0)) + 1)
+                    break
+                raise ValueError(
+                    f"{path}:{line_number}: invalid JSON: {error}") from None
             if not isinstance(value, dict):
                 raise TypeError(f"{path}:{line_number}: episode must be an object")
             records.append(value)
     return records
 
 
-def read_episodes_many(paths: Sequence[str | os.PathLike[str]]
+def read_episodes_many(paths: Sequence[str | os.PathLike[str]],
+                       stats: dict[str, int] | None = None
                        ) -> list[dict[str, Any]]:
     """Concatenate episode JSONLs; one file and N files share this reader."""
     records: list[dict[str, Any]] = []
     for path in paths:
-        records.extend(read_episodes(path))
+        records.extend(read_episodes(path, stats))
     return records
 
 
@@ -789,8 +812,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not paths:
             # Keep the historical single-file diagnostics for an empty run.
             paths = [Path(args.run) / "rl6-episodes.jsonl"]
-    report = summarize_rolling(read_episodes_many(paths),
-                               window_minutes=args.window_minutes, now=args.now)
+    read_stats: dict[str, int] = {}
+    report = summarize_rolling(read_episodes_many(paths, read_stats),
+                               window_minutes=args.window_minutes, now=args.now,
+                               partial_lines_skipped=read_stats.get(
+                                   "partial_lines_skipped", 0))
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.output:
         Path(args.output).write_text(text + "\n", encoding="utf-8")

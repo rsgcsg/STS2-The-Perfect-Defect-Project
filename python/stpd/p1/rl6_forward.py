@@ -76,8 +76,9 @@ def enable_torch_compile(model: nn.Module, *, enabled: bool = False,
     them without changing parameter shapes, ``state_dict`` keys or the strict
     FP32 score head.  ``dynamic=False`` keeps static bucket graphs and avoids
     Inductor symbolic-shape ``CantSplit`` crashes; ``cache_size_limit`` is
-    raised to cover all static bucket shapes.  Compilation is attempted only on
-    CUDA and failure falls back to eager (returns ``False``).
+    raised to 256 so all tight 6x3 = 18 shape x row-bucket combinations can
+    compile without a Dynamo recompile-limit fallback.  Compilation is attempted
+    only on CUDA and failure falls back to eager (returns ``False``).
     """
     if not enabled:
         return False
@@ -93,7 +94,7 @@ def enable_torch_compile(model: nn.Module, *, enabled: bool = False,
     dynamo_cfg = getattr(dynamo, "config", None)
     if dynamo_cfg is not None and hasattr(dynamo_cfg, "cache_size_limit"):
         with contextlib.suppress(Exception):
-            dynamo_cfg.cache_size_limit = max(int(dynamo_cfg.cache_size_limit), 64)
+            dynamo_cfg.cache_size_limit = max(int(dynamo_cfg.cache_size_limit), 256)
     try:
         try:
             model.compile(mode=mode, dynamic=dynamic)
@@ -139,7 +140,7 @@ def compile_inference_callable(model: nn.Module, *, enabled: bool = False,
     dynamo_cfg = getattr(dynamo, "config", None)
     if dynamo_cfg is not None and hasattr(dynamo_cfg, "cache_size_limit"):
         with contextlib.suppress(Exception):
-            dynamo_cfg.cache_size_limit = max(int(dynamo_cfg.cache_size_limit), 64)
+            dynamo_cfg.cache_size_limit = max(int(dynamo_cfg.cache_size_limit), 256)
     try:
         return compiler(model, mode=mode, dynamic=dynamic), None
     except (RuntimeError, TypeError, ValueError) as error:
@@ -336,6 +337,10 @@ class CudaGraphBucketRunner:
         self.compile_requested = bool(compile_inference)
         self.compiled = False
         self.compile_error: str | None = None
+        # The first reason compilation was abandoned for the life of this
+        # runner.  The service copies it into its report so a fallback is never
+        # silent.
+        self.compile_fallback_reason: str | None = None
         self._forward_model: Callable[..., Rl6ForwardOutput] = model
         if compile_inference:
             callable_, self.compile_error = compile_inference_callable(
@@ -351,10 +356,41 @@ class CudaGraphBucketRunner:
         self.eager_fallbacks = 0
         self.capture_failures = 0
 
+    @property
+    def compile_active(self) -> bool:
+        """True while the forward still runs through the compiled callable."""
+        return bool(self.compiled)
+
     def _disable_compile(self, error: BaseException) -> None:
+        """Permanently serve the raw model and drop every compiled graph.
+
+        A graph captured through the compiled callable embeds Inductor kernels;
+        keeping it after the fallback would silently keep the numerics the
+        fallback is trying to leave.  Callers hold the runtime's model lock, so
+        clearing the capture cache here cannot race a replay.
+        """
+        if self.compile_fallback_reason is None:
+            self.compile_fallback_reason = f"{type(error).__name__}:{str(error)[:320]}"
         self.compiled = False
-        self.compile_error = f"{type(error).__name__}:{str(error)[:320]}"
+        self.compile_error = self.compile_fallback_reason
         self._forward_model = self._raw_model
+        self.graphs.clear()
+        self._static_batches.clear()
+        self._static_outputs.clear()
+
+    def fallback_to_eager_graphs(self, reason: str | None = None) -> str:
+        """Disable compilation and force the next graph to capture eagerly.
+
+        Used when a compiled graph cannot reproduce the compiled forward or a
+        startup capture fails.  Returns the recorded reason.  Must be called
+        with the owning runtime's model lock held.
+        """
+        if reason is None:
+            reason = "compile_fallback_requested"
+        if self.compile_fallback_reason is None:
+            self.compile_fallback_reason = str(reason)[:320]
+        self._disable_compile(RuntimeError(reason))
+        return self.compile_fallback_reason
 
     def _forward(self, batch: Rl6GpuBatch, *, value_config: Tensor | None = None,
                  validate: bool = False) -> Rl6ForwardOutput:

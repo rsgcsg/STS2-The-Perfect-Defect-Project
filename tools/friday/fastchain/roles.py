@@ -812,6 +812,10 @@ def rl6_inference() -> int:
     if workers > 1:
         argv += ["--page-prefix",
                  os.environ.get("FC_RL6_PAGE_PREFIX", str(artifact["page_prefix"]))]
+        sampling_seed = rl6_launch.worker_sampling_seed(
+            rl6_int("FC_RL6_SEED", 1), worker, workers)
+        if sampling_seed is not None:
+            argv += ["--sampling-seed", str(sampling_seed)]
     if not rl6_int("FC_RL6_USE_CUDA_GRAPH", 1):
         argv.append("--no-cuda-graph")
     if rl6_int("FC_RL6_COMPILE_INFERENCE",

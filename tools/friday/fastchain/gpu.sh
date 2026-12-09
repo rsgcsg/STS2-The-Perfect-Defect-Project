@@ -118,7 +118,13 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   fi
   # A reaped-but-not-yet-waited child is a zombie: `kill -0` still succeeds.
   rl6_alive() { local st; st=$(ps -o stat= -p "$1" 2>/dev/null); [ -n "$st" ] && [[ "$st" != *Z* ]]; }
+  # Every inference worker must stay alive while the learner starts.  A single
+  # helper keeps the array expansion in one place and never dereferences the
+  # long-removed scalar $IP.
+  rl6_all_inf_alive() { local pid; [ "${#IPIDS[@]}" -gt 0 ] || return 1; for pid in "${IPIDS[@]}"; do rl6_alive "$pid" || return 1; done; return 0; }
+  MPS=0
   rl6_cleanup() { rc=$?; echo $rc > "$RUN/gpu-rc"; kill "${BG[@]}" 2>/dev/null;
+    if [ "${MPS:-0}" = 1 ]; then echo quit | nvidia-cuda-mps-control >/dev/null 2>&1 || true; fi
     [ -n "${RL6_LOCAL_SHARD_DIR:-}" ] && rm -rf "$RL6_LOCAL_SHARD_DIR"
     [ -n "${RL6_LOCAL_PUBLISH_DIR:-}" ] && rm -rf "$RL6_LOCAL_PUBLISH_DIR"; }
   trap rl6_cleanup EXIT
@@ -141,6 +147,29 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     && [ ${#EPISODES[@]} -eq "$IW" ] && [ ${#PREFIXES[@]} -eq "$IW" ] \
     && [ ${#ILOGS[@]} -eq "$IW" ] \
     || { echo "rl6 worker artifact lists do not match W=$IW"; stop_once "service failure: rl6 worker lists"; exit 5; }
+  # W>1 shares one card between independent processes.  Start a dedicated MPS
+  # daemon on the inference card only (same pattern as the RL5 branch).  This is
+  # best effort: a site without the command or permission falls back to direct
+  # CUDA contexts with a loud hint instead of failing the job.
+  if [ "$IW" -gt 1 ]; then
+    if command -v nvidia-cuda-mps-control >/dev/null 2>&1; then
+      export CUDA_MPS_PIPE_DIRECTORY="$TMPDIR/rl6-mps-pipe"
+      export CUDA_MPS_LOG_DIRECTORY="$TMPDIR/rl6-mps-log"
+      mkdir -p "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY"
+      CUDA_VISIBLE_DEVICES=$SVCG nvidia-cuda-mps-control -d >/dev/null 2>&1 || true
+      sleep 1
+      if echo get_server_list | nvidia-cuda-mps-control >/dev/null 2>&1; then
+        MPS=1
+        echo "rl6 mps daemon started on card $SVCG for $IW inference workers (pipe=$CUDA_MPS_PIPE_DIRECTORY)"
+      else
+        echo "rl6 mps control did not answer; inference workers fall back to direct CUDA contexts"
+        echo quit | nvidia-cuda-mps-control >/dev/null 2>&1 || true
+        unset CUDA_MPS_PIPE_DIRECTORY CUDA_MPS_LOG_DIRECTORY
+      fi
+    else
+      echo "rl6 mps command missing; inference workers fall back to direct CUDA contexts"
+    fi
+  fi
   IPIDS=()
   if [ -n "$SCPU" ]; then
     IFS=',' read -ra SCPUS <<< "$SCPU"
@@ -193,7 +222,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   # already in place. Let a cold env array produce one before starting DDP.
   T0=$(date +%s)
   while ! compgen -G "$FC_RL6_SHARD_DIR/*.p1v3page" >/dev/null; do
-    if ! rl6_alive "$IP" || [ -e "$RUN/STOP" ] || [ $(( $(date +%s) - T0 )) -ge "$LIMIT" ]; then
+    if ! rl6_all_inf_alive || [ -e "$RUN/STOP" ] || [ $(( $(date +%s) - T0 )) -ge "$LIMIT" ]; then
       stop_once "rl6 learner startup: no committed shard"
       exit 6
     fi
@@ -265,7 +294,10 @@ print(ready)
       sleep 1; WAITED=$(( WAITED + 1 ))
     done
     echo "rl6 post-window benchmark start $(date -Is) env_resource_wait=${WAITED}s"
-    $PY -u $H/roles.py rl6-benchmark "$RUN" || BRC=$?
+    # The benchmark runs on the learner cards; never inherit the inference
+    # card's MPS pipe (which may already be gone by now).
+    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY \
+      $PY -u $H/roles.py rl6-benchmark "$RUN" || BRC=$?
     echo "rl6 post-window benchmark rc=$BRC $(date -Is)"
   fi
   RC=0
@@ -273,6 +305,7 @@ print(ready)
   if [ $RC = 0 ] && [ $IRC != 0 ]; then RC=5; fi
   if [ $RC = 0 ] && [ -s $RUN/learner-report.json ] && ! $PY -c "import json,sys; sys.exit(json.load(open(sys.argv[1])).get('failure') is not None)" $RUN/learner-report.json; then RC=6; fi
   echo "end=$(date -Is) rc=$RC learner_rc=$LRC inference_rc=$IRC benchmark_rc=$BRC"
+  if [ "${MPS:-0}" = 1 ]; then echo quit | nvidia-cuda-mps-control >/dev/null 2>&1 || true; MPS=0; fi
   rm -rf $TMPDIR
   exit $RC
 fi

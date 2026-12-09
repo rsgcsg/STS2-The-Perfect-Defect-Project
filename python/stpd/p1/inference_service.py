@@ -367,6 +367,12 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
                              "that use argmax (default 0 = all control)")
     parser.add_argument("--episode-log", default=None,
                         help="append terminal-episode JSONL here (background writer)")
+    parser.add_argument("--page-prefix", default="rl6",
+                        help="shard page and trajectory namespace (default rl6; "
+                             "W>1 workers use inf0/inf1)")
+    parser.add_argument("--sampling-seed", type=int, default=None,
+                        help="sampling-only RNG namespace; --seed still builds "
+                             "the identical initial model weights")
     parser.add_argument("--eval-only", action="store_true",
                         help="serve greedy weights only: no training shard writes")
     parser.add_argument("--checkpoint", default=None,
@@ -510,6 +516,8 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
             arguments, "greedy_worker_fraction", 0.0)),
         episode_log=episode_log,
         temperature=arguments.temperature, seed=arguments.seed,
+        sampling_seed=getattr(arguments, "sampling_seed", None),
+        page_prefix=str(getattr(arguments, "page_prefix", "rl6")),
         max_frame_bytes=arguments.max_frame_bytes)
     initial_checkpoint: dict[str, Any] | None = None
     if checkpoint_path:

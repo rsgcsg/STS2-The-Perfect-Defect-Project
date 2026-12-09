@@ -862,13 +862,22 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
         offset = 0
         try:
             while len(buf) - offset >= REQUEST_HEADER_BYTES:
-                magic, version, flags, frame_len, snapshot_id, control_token, _reserved = (
+                magic, version, flags, frame_len, snapshot_id, control_token, reserved = (
                     REQUEST_HEADER.unpack_from(buf, offset))
                 if magic != MAGIC:
                     raise Dhr1ProtocolError("dhr1_magic", "not a DHR1 request")
                 if version != VERSION:
                     raise Dhr1ProtocolError(
                         "dhr1_version", f"unsupported DHR1 version {version}")
+                # Byte-for-byte parity with ``decode_request_header``: a
+                # non-zero reserved field or an empty frame is refused here too,
+                # not only on the stream path.
+                if reserved != 0:
+                    raise Dhr1ProtocolError(
+                        "dhr1_reserved", "request reserved field must be zero")
+                if frame_len == 0:
+                    raise Dhr1ProtocolError(
+                        "dhr1_empty_frame", "frame length must be positive")
                 if frame_len > self.server.max_frame_bytes:
                     raise Dhr1ProtocolError(
                         "dhr1_frame_oversized",
@@ -923,7 +932,8 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
                         self.server.stats["handler_errors"] += 1
                         self._send(
                             DirectReceiptStatus.EnvCrash, 0, 0,
-                            f"commit_ack_failed:Dhr1ProtocolError:{str(error)[:512]}")
+                            f"commit_ack_failed:Dhr1ProtocolError:{str(error)[:512]}",
+                            reply_to_decide=False)
                         continue
                     self._commit(ack, int(snapshot_id), int(control_token))
                 else:
@@ -952,13 +962,18 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
             detail = (str(error)[:4096] if hasattr(error, "fatal")
                       else f"commit_ack_failed:{type(error).__name__}:"
                            f"{str(error)[:512]}")
-            self._send(status, 0, ack.receipt_id, detail)
+            self._send(status, 0, ack.receipt_id, detail, reply_to_decide=False)
             return
-        self._send(DirectReceiptStatus.Delivered, 0, ack.receipt_id, "")
+        self._send(DirectReceiptStatus.Delivered, 0, ack.receipt_id, "",
+                   reply_to_decide=False)
 
     def _send(self, status: DirectReceiptStatus | int, action_index: int,
-              receipt_id: int, detail: str) -> None:
-        self._decide_in_flight = False
+              receipt_id: int, detail: str, *, reply_to_decide: bool = True) -> None:
+        if reply_to_decide:
+            # Only a Decide reply releases the one-in-flight-Decide guard; a
+            # CommitAck reply must leave the next Decide blocked until its own
+            # response arrives.
+            self._decide_in_flight = False
         transport = self.transport
         if self._closed or transport is None or transport.is_closing():
             return

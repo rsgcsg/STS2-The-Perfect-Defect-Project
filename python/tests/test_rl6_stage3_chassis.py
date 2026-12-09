@@ -892,3 +892,36 @@ def test_stage3_save_pool_stays_bound_per_worker() -> None:
     profile = tomllib.loads((FASTCHAIN / "rl6-stage3.toml").read_text())
     # 16 x 1,664 workers = 26,624 pooled saves; each is well under 1 MB.
     assert profile["rl6"]["save_pool_max"] == 16
+
+
+def test_read_episodes_skips_only_a_trailing_partial_json_line(
+        tmp_path: Path) -> None:
+    """P2: a concurrently written w0/w1 line must not break the rolling readout."""
+    first = json.dumps({"t": 100.0, "arm": "control", "steps": 10})
+    second = json.dumps({"t": 101.0, "arm": "greedy", "steps": 20})
+    complete = tmp_path / "complete.jsonl"
+    complete.write_text(first + "\n" + second + "\n")
+    stats: dict[str, int] = {}
+    assert rl6_eval.read_episodes(complete, stats) == [
+        json.loads(first), json.loads(second)]
+    assert stats == {}
+
+    partial = tmp_path / "partial.jsonl"
+    partial.write_text(first + "\n" + '{"t": 102.0, "arm": "con')
+    stats = {}
+    assert rl6_eval.read_episodes(partial, stats) == [json.loads(first)]
+    assert stats["partial_lines_skipped"] == 1
+
+    many_stats: dict[str, int] = {}
+    records = rl6_eval.read_episodes_many([complete, partial], many_stats)
+    assert len(records) == 3
+    assert many_stats["partial_lines_skipped"] == 1
+    report = rl6_eval.summarize_rolling(
+        records, now=103.0, partial_lines_skipped=1)
+    assert report["partial_lines_skipped"] == 1
+
+    # Corruption before the last line is still a hard error.
+    broken = tmp_path / "broken.jsonl"
+    broken.write_text(first + "\n{bad\n" + second + "\n")
+    with pytest.raises(ValueError, match="invalid JSON"):
+        rl6_eval.read_episodes(broken, {})

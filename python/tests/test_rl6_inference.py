@@ -7,6 +7,7 @@ attribution, and the new throughput defaults.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -360,3 +361,118 @@ def test_pinned_staging_reuses_allocations_and_copies_every_field(
         assert staging.batches == 10
     finally:
         runtime.close()
+
+
+def test_two_services_on_one_shard_dir_namespace_episode_ids(
+        tmp_path: Path, vocabulary: Vocabulary, frame: bytes) -> None:
+    """P0-3: inf0/inf1 both starting at connection=1/episode=1 never collide.
+
+    This is the real learner read: ``Rl6ShardDataset._derive`` groups every
+    sidecar row by ``trajectory_id`` and raises on a duplicate step or a
+    non-contiguous run.
+    """
+    shard = tmp_path / "shards"
+    episode_logs = [tmp_path / f"episodes-{worker}.jsonl" for worker in range(2)]
+    runtimes = [
+        _runtime(vocabulary, shard_dir=shard, page_prefix=f"inf{worker}",
+                 max_batch_rows=4, max_wait_ms=1.0,
+                 episode_log=episode_logs[worker])
+        for worker in range(2)
+    ]
+    try:
+        for step in range(3):
+            terminal = step == 2
+            for worker, runtime in enumerate(runtimes):
+                decision = runtime.process(
+                    frame, snapshot_id=step + 1, control_token=1,
+                    connection_id=1, step_index=step)
+                outcome = runtime.acknowledge_commit(
+                    CommitAckPayload(
+                        receipt_id=decision.receipt_id,
+                        commit_status=DirectReceiptStatus.Delivered,
+                        terminal=terminal, outcome_class=0, ascension=0,
+                        combat=False, reward=1.0 if terminal else 0.0,
+                        hp_target=1.0, episode_id=1, step_index=step),
+                    connection_id=1, control_token=1)
+                assert outcome["episode_id"].startswith(f"inf{worker}-")
+        for runtime in runtimes:
+            runtime.flush()
+    finally:
+        for runtime in runtimes:
+            runtime.close()
+    for worker, episode_log in enumerate(episode_logs):
+        records = [json.loads(line) for line in episode_log.read_text().splitlines()]
+        assert [record["episode_id"] for record in records] == [
+            f"inf{worker}-c00000001-ep0000000000000001"]
+    dataset = Rl6ShardDataset.from_directory(
+        shard, vocabulary=vocabulary, require_committed=True)
+    try:
+        trajectory_ids = {row.trajectory_id for row in dataset.rows}
+        assert trajectory_ids == {
+            "inf0-c00000001-ep0000000000000001",
+            "inf1-c00000001-ep0000000000000001",
+        }
+        assert len(dataset.rows) == 6
+        for trajectory_id in trajectory_ids:
+            steps = [row.step for row in dataset.rows
+                     if row.trajectory_id == trajectory_id]
+            assert steps == [0, 1, 2]
+    finally:
+        dataset.close()
+
+
+def test_runtime_close_refuses_residual_queue_on_a_closed_loop(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    """P1-5: a drained queue after ``asyncio.run`` must not throw in close()."""
+    loop = asyncio.new_event_loop()
+    loop.close()
+    runtime = _runtime(vocabulary, start=False)
+    delivered: list[object] = []
+    try:
+        runtime._protocol_loop = loop
+        runtime._protocol_deliver = delivered.append
+        runtime.submit(frame, snapshot_id=1, control_token=1,
+                       connection_id=1, responder=object())
+        stats = runtime.close()
+        assert stats["rows_refused"] >= 1
+        assert delivered == []
+    finally:
+        runtime.close()
+
+    class _RacingLoop:
+        def is_closed(self) -> bool:
+            return False
+
+        def call_soon_threadsafe(self, *_args: object) -> None:
+            raise RuntimeError("event loop is closed")
+
+    runtime = _runtime(vocabulary, start=False)
+    try:
+        runtime._protocol_loop = _RacingLoop()
+        runtime._protocol_deliver = delivered.append
+        runtime.submit(frame, snapshot_id=2, control_token=2,
+                       connection_id=1, responder=object())
+        stats = runtime.close()
+        assert stats["rows_refused"] >= 1
+    finally:
+        runtime.close()
+
+
+def test_sampling_seed_decorrelates_draws_without_changing_initial_weights(
+        vocabulary: Vocabulary) -> None:
+    first = _runtime(vocabulary, seed=5, sampling_seed=5000, start=False)
+    second = _runtime(vocabulary, seed=5, sampling_seed=5001, start=False)
+    try:
+        for name, value in first.model.state_dict().items():
+            assert torch.equal(value, second.model.state_dict()[name])
+        assert first._uniform(1, 0) != second._uniform(1, 0)
+        # Omitting the new flag keeps the historical sampling sequence.
+        legacy = _runtime(vocabulary, seed=5, start=False)
+        try:
+            assert legacy.sampling_seed == legacy.seed == 5
+            assert legacy._uniform(1, 0) != first._uniform(1, 0)
+        finally:
+            legacy.close()
+    finally:
+        first.close()
+        second.close()

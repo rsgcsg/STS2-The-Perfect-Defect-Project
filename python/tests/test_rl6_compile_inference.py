@@ -90,3 +90,97 @@ def test_runtime_compile_flag_reports_the_cpu_fallback():
                                 start=False)
     finally:
         runtime.close()
+
+
+def test_compile_cache_size_limit_covers_all_static_bucket_graphs(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-2: 18 tight shapes x row buckets must fit Dynamo's cache."""
+    model = _tiny_model()
+
+    def fake_compile(compiled_model, **_kwargs):
+        return compiled_model
+
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 64)
+    wrapper, reason = compile_inference_callable(
+        model, enabled=True, compiler=fake_compile)
+    assert reason is None and wrapper is model
+    assert torch._dynamo.config.cache_size_limit >= 256
+
+
+def test_default_warmup_shapes_match_the_tight_production_buckets(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-2: the five production shapes are the default, filtered by buckets."""
+    from stpd.p1.rl6_inference import Rl6InferenceRuntime
+
+    runtime = Rl6InferenceRuntime(
+        "mfast-192", device="cpu", require_commit_ack=False, start=False,
+        buckets=BucketSpec.tight())
+    try:
+        report = runtime.warmup_graphs()
+        assert report["enabled"] is False
+        assert [tuple(shape) for shape in report["requested"]] == [
+            (48, 16), (64, 16), (96, 16), (128, 16), (128, 32)]
+        assert report["skipped"] == []
+    finally:
+        runtime.close()
+    runtime = Rl6InferenceRuntime(
+        "mfast-192", device="cpu", require_commit_ack=False, start=False,
+        buckets=BucketSpec.common())
+    try:
+        report = runtime.warmup_graphs()
+        assert [tuple(shape) for shape in report["skipped"]] == [
+            (48, 16), (64, 16), (96, 16), (128, 16)]
+    finally:
+        runtime.close()
+
+
+def test_parity_tolerance_is_loose_only_for_compiled_bf16() -> None:
+    """P1-1: 1e-3 applies to compile+BF16; everything else stays 1e-4."""
+    from stpd.p1.rl6_inference import _parity_tolerance
+
+    assert _parity_tolerance(compile_active=True, use_bf16=True) == 1e-3
+    assert _parity_tolerance(compile_active=True, use_bf16=False) == 1e-4
+    assert _parity_tolerance(compile_active=False, use_bf16=True) == 1e-4
+    assert _parity_tolerance(compile_active=False, use_bf16=False) == 1e-4
+
+
+def test_compiled_parity_failure_falls_back_and_still_installs_weights(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-1: a compile-only parity failure must not pin the service to v0."""
+    from stpd.p1.rl6_inference import Rl6InferenceError, Rl6InferenceRuntime
+
+    model = _tiny_model()
+
+    def fake_compile(compiled_model, **_kwargs):
+        def forward(*args, **kwargs):
+            return compiled_model(*args, **kwargs)
+        return forward
+
+    runtime = Rl6InferenceRuntime(
+        "mfast-192", device="cpu", require_commit_ack=False, start=False)
+    runtime.runner = CudaGraphBucketRunner(
+        model, runtime.buckets, device="cpu", enabled=False,
+        compile_inference=True, compiler=fake_compile)
+    assert runtime.runner.compile_active is True
+    runtime._probe = runtime._synthetic_batch(2, 48, 16)
+    calls: list[int] = []
+
+    def parity(*_args, **_kwargs):
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            raise Rl6InferenceError("reload_parity", "compiled delta 4e-4")
+        return {"retried": True}
+
+    monkeypatch.setattr(runtime, "_bucket_parity", parity)
+    try:
+        report = runtime._install_weights(runtime.model.state_dict(), 1)
+        assert calls == [1, 2]
+        assert report["policy_version"] == 1
+        assert runtime.policy_version == 1
+        assert runtime.runner.compile_active is False
+        assert report["compile_fallback_reason"]
+        stats = runtime.stats()
+        assert stats["compile_inference_active"] is False
+        assert stats["compile_fallback_reason"]
+    finally:
+        runtime.close()

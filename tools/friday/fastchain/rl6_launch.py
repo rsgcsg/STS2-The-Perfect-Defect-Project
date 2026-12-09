@@ -355,6 +355,19 @@ def inference_worker_artifacts(run: Path, workers: int, *,
 
 
 
+def worker_sampling_seed(seed: int, worker: int, workers: int) -> int | None:
+    """Sampling-only RNG namespace for one inference worker.
+
+    ``--seed`` must stay identical across workers so every service builds the
+    same initial weights; this value only decorrelates the categorical uniforms.
+    Returns ``None`` for the single-worker case so its command stays
+    byte-identical to the historical one.
+    """
+    if workers <= 1:
+        return None
+    return int(seed) * 1000 + int(worker)
+
+
 def format_rl6_worker_seed(seed_start: int, worker_slot: int, attempt: int = 1) -> str:
     """Collision-free uppercase alphanumeric base seed for NativeDirectMode.EpisodeSeed.
 
@@ -374,6 +387,19 @@ def _worker_command(*, dotnet: Path, dll: Path, cpu: int, numapin: bool,
         command += ["numactl", f"--cpunodebind={numa}", f"--physcpubind={cpu}"]
     command += ["taskset", "-c", str(cpu), str(dotnet), str(dll)]
     return command
+
+
+def effective_ready_timeout_s(rl6: dict[str, Any]) -> float:
+    """Ready timeout; compiled workers need >=420 s for first Inductor compilation.
+
+    Two inference processes share the card and may both compile at startup; the
+    historical 300 s default would kill a healthy cold start.  A larger explicit
+    setting is kept; a smaller one is raised to the 420 s floor.
+    """
+    timeout = float(rl6.get("ready_timeout_s", 300.0))
+    if bool(rl6.get("compile_inference", False)):
+        timeout = max(timeout, 420.0)
+    return timeout
 
 
 def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
@@ -402,6 +428,10 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
                INFERENCE_FLAGS["report"], str(artifact["report"])]
     if workers > 1:
         command += ["--page-prefix", str(artifact["page_prefix"])]
+        sampling_seed = worker_sampling_seed(
+            int(rl6.get("seed", 1)), worker, workers)
+        if sampling_seed is not None:
+            command += ["--sampling-seed", str(sampling_seed)]
     if not rl6.get("use_cuda_graph", True):
         command.append(INFERENCE_FLAGS["use_cuda_graph"])
     if bool(rl6.get("compile_inference", False)):
@@ -796,14 +826,14 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         readiness = {"kind": "tcp", "endpoint": inference_endpoint,
                      "host": tcp_bind, "port": tcp_port,
                      "dial": env_endpoint,
-                     "timeout_s": float(rl6.get("ready_timeout_s", 300.0)),
+                     "timeout_s": effective_ready_timeout_s(rl6),
                      "ready_file": str(run / "rl6-inference-ready"),
                      "listening_file": str(paths["listening_file"])}
     else:
         readiness = {"kind": "unix_socket", "path": str(paths["socket"]),
                      "endpoint": inference_endpoint,
                      "control": f"{paths['socket']}.control",
-                     "timeout_s": float(rl6.get("ready_timeout_s", 300.0)),
+                     "timeout_s": effective_ready_timeout_s(rl6),
                      "ready_file": str(run / "rl6-inference-ready"),
                      "listening_file": str(paths["listening_file"])}
     if inference_workers > 1:
@@ -1137,7 +1167,7 @@ def job_env(plan: dict[str, Any]) -> str:
                                      or rl6.get("microbatch_rows", 256)),
         "FC_RL6_MAX_WAIT_MS": float(rl6.get("max_wait_ms", 2.0)),
         "FC_RL6_POLL_INTERVAL_S": float(rl6.get("poll_seconds", 2.0)),
-        "FC_RL6_READY_TIMEOUT_S": float(rl6.get("ready_timeout_s", 300.0)),
+        "FC_RL6_READY_TIMEOUT_S": effective_ready_timeout_s(rl6),
         "FC_RL6_WALL": plan["wall_seconds"],
         "FC_RL6_DATASET_ROWS": int(rl6.get("batch_rows", 16384)),
         "FC_RL6_MICROBATCH_ROWS": int(rl6.get("microbatch_rows", 256)),
@@ -2231,26 +2261,44 @@ def inference_report_paths(run: str | os.PathLike[str]) -> list[Path]:
     return [legacy] if legacy.is_file() else []
 
 
-def merge_inference_reports(paths: list[Path]) -> dict[str, Any]:
-    """Sum the per-worker runtime counters into one plan-level view.
+def merge_inference_reports(paths: list[Path], *,
+                            expected_workers: int | None = None) -> dict[str, Any]:
+    """Merge per-worker runtime counters into one plan-level view.
 
-    Point-in-time gauges are not additive but are only operator hints; the
-    CommitAck/row/byte counters are, and those are what the system evidence
-    consumes.  ``policy_version`` is the max across workers and a compile
-    failure is retained verbatim.
+    Additive counters (CommitAck/rows/bytes) are summed.  The point-in-time
+    gauges are not additive: ``avg_batch_size`` is recomputed from
+    ``rows_forwarded``/``batches`` weighted by each worker's batch count, while
+    queue-style gauges are summed to the card total.  ``policy_version`` is the
+    **minimum** across workers so a lagging worker cannot hide behind a newer
+    peer; ``policy_version_min``/``policy_version_max`` make the spread explicit.
+    When ``expected_workers`` is given and fewer reports parse, a
+    ``missing_worker_reports`` warning is attached instead of silently merging.
     """
-    merged: dict[str, Any] = {}
+    runtimes: list[dict[str, Any]] = []
     for path in paths:
         try:
             runtime = json.loads(path.read_text()).get("runtime") or {}
         except (OSError, ValueError):
             continue
-        if not isinstance(runtime, dict):
-            continue
+        if isinstance(runtime, dict):
+            runtimes.append(runtime)
+    merged: dict[str, Any] = {}
+    policy_versions: list[int] = []
+    for runtime in runtimes:
         for key, value in runtime.items():
             if key == "policy_version":
-                merged[key] = max(int(merged.get(key, 0)), int(value))
-            elif key in ("compile_inference_error", "flush_error"):
+                try:
+                    policy_versions.append(int(value))
+                except (TypeError, ValueError):
+                    pass
+            elif key in ("policy_version_min", "policy_version_max"):
+                continue
+            elif key == "avg_batch_size":
+                # Recomputed below from the additive counters; summing ratios
+                # across workers is meaningless.
+                continue
+            elif key in ("compile_inference_error", "compile_fallback_reason",
+                         "flush_error"):
                 if merged.get(key) is None:
                     merged[key] = value
             elif key == "last_reload_parity":
@@ -2268,6 +2316,32 @@ def merge_inference_reports(paths: list[Path]) -> dict[str, Any]:
                 merged[key] = merged.get(key, 0) + value
             else:
                 merged.setdefault(key, value)
+    if policy_versions:
+        merged["policy_version_min"] = min(policy_versions)
+        merged["policy_version_max"] = max(policy_versions)
+        merged["policy_version"] = merged["policy_version_min"]
+    weighted: list[tuple[float, int]] = []
+    for runtime in runtimes:
+        value = runtime.get("avg_batch_size")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        batches = runtime.get("batches")
+        weight = (int(batches) if isinstance(batches, int)
+                  and not isinstance(batches, bool) and batches > 0 else 1)
+        weighted.append((float(value), weight))
+    if weighted:
+        total_weight = sum(weight for _value, weight in weighted)
+        merged["avg_batch_size"] = (
+            sum(value * weight for value, weight in weighted) / total_weight
+            if total_weight > 0 else 0.0)
+    merged["workers_reported"] = len(runtimes)
+    if expected_workers is not None:
+        expected = max(0, int(expected_workers))
+        merged["expected_workers"] = expected
+        missing = max(0, expected - len(runtimes))
+        merged["missing_worker_reports"] = missing
+        if missing:
+            merged["warnings"] = [f"missing_worker_reports={missing}"]
     return merged
 
 
@@ -2301,7 +2375,9 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
                     rows += int(page.row_count)
         except Exception:  # noqa: BLE001, S112 - a half-written page is skipped
             continue
-    inference = merge_inference_reports(inference_report_paths(run))
+    inference = merge_inference_reports(
+        inference_report_paths(run),
+        expected_workers=int(rl6.get("inference_workers", 1)))
     if not inference:
         inference = {}
     learner: dict[str, Any] = {}
@@ -2450,7 +2526,9 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
             "greedy_commits_acked": greedy_commits,
             "successful_optimizer_td_rows": td_rows,
             "td_conversion_ratio": td_conversion_ratio,
-            "rows_forwarded": inference.get("rows_forwarded")},
+            "rows_forwarded": inference.get("rows_forwarded"),
+            "inference_workers_reported": inference.get("workers_reported"),
+            "missing_worker_reports": inference.get("missing_worker_reports")},
     }
     required = ("window_seconds", "successful_optimizer_td_rows",
                 "commit_ack_delivered", "commit_ack_per_s", "env_core_ms",
