@@ -248,10 +248,10 @@ index 6ae28c8..3c5b364 100644
              && value.GetType().GetGenericTypeDefinition() == typeof(PowerVar<>);
 diff --git a/src/Sts2Headless/NativeDirectCapture.cs b/src/Sts2Headless/NativeDirectCapture.cs
 new file mode 100644
-index 0000000..f0a58d0
+index 0000000..85f94c4
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectCapture.cs
-@@ -0,0 +1,743 @@
+@@ -0,0 +1,640 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -608,14 +608,10 @@ index 0000000..f0a58d0
 +    private readonly Dictionary<(string Ref, PileType Pile, ulong Stamp, string Id,
 +        bool Upgraded, string? EnchantId, int EnchantAmount, string? AfflictionId,
 +        int AfflictionAmount, int Cost, bool StarX), NativeTypedCard> _staticFaces = new();
-+    private readonly Dictionary<(string Ref, string Id, bool Upgraded, string? EnchantId,
-+        int EnchantAmount, string? AfflictionId, int AfflictionAmount), bool>
-+        _hoverValidation = new();
 +    internal void Clear()
 +    {
 +        _faces.Clear();
 +        _staticFaces.Clear();
-+        _hoverValidation.Clear();
 +    }
 +
 +    /// <summary>
@@ -636,7 +632,8 @@ index 0000000..f0a58d0
 +        var reusable = CanReuseFace(card);
 +        if (reusable && _staticFaces.TryGetValue(key, out var cached)) return cached;
 +        var face = hudSurface ? Render(card, pile, cardRef) : DeckFace(card, cardRef);
-+        if (hudSurface) face = face with { OrderKey = OrderKey(card, face, includeDynamicVars: true) };
++        if (hudSurface && face.OrderKey.Length == 0)
++            face = face with { OrderKey = OrderKey(card, face, includeDynamicVars: true) };
 +        if (reusable)
 +        {
 +            if (_staticFaces.Count >= MaxFaces) _staticFaces.Clear();
@@ -648,7 +645,9 @@ index 0000000..f0a58d0
 +    internal NativeTypedCard ReadUnboundDrawFace(CardModel card)
 +    {
 +        var face = Render(card, PileType.Draw, string.Empty);
-+        return face with { OrderKey = OrderKey(card, face, includeDynamicVars: true) };
++        return face.OrderKey.Length == 0
++            ? face with { OrderKey = OrderKey(card, face, includeDynamicVars: true) }
++            : face;
 +    }
 +
 +    internal NativeTypedCard Read(CardModel card, PileType pile, ulong stamp,
@@ -666,10 +665,11 @@ index 0000000..f0a58d0
 +        return face;
 +    }
 +
-+    // Enchantment and affliction effects can change the visible face without
-+    // changing their identity or scalar amount (for example, after a trigger).
++    // Rendered public descriptions can depend on live combat context, not just
++    // on the card. Only the closed-vocabulary face can be reused by these caches.
 +    internal static bool CanReuseFace(CardModel card) =>
-+        card.Enchantment is null && card.Affliction is null;
++        card.Enchantment is null && card.Affliction is null
++        && NativeDirectMode.SkipKnownText("card", card.Id.Entry);
 +
 +    internal static ulong CardStateStamp(CardModel card, bool includeTarget = true)
 +    {
@@ -849,119 +849,18 @@ index 0000000..f0a58d0
 +    private static string Strip(string? value) =>
 +        value is null ? string.Empty : NativeVisibleText.Strip(value);
 +
-+    private NativeTypedCard Render(CardModel card, PileType pile, string cardRef)
++    private static NativeTypedCard Render(CardModel card, PileType pile, string cardRef)
 +    {
 +        if (NativeDirectMode.SkipKnownText("card", card.Id.Entry))
 +            return FastKnownFace(card, cardRef, withOrderKey: false);
-+        // A hover card is a recursive rendered surface.  Keep that uncommon shape
-+        // on the fully-qualified legacy renderer and copy only the typed columns.
-+        if (NeedsFullHover(card, cardRef))
-+        {
-+            var full = NativePublicCardDetails.Capture(card, pile);
-+            if (!full.Complete)
-+                throw new InvalidOperationException(
-+                    "Current native combat card display is incomplete: " +
-+                    card.Id.Entry + ": " + string.Join(",", full.Missing));
-+            return FromLegacy(card, full.Card, cardRef);
-+        }
 +
-+        string? title = null, description = null, enchantmentDescription = null;
-+        string? cost = null, enchantmentId = null;
-+        int? enchantmentAmount = null;
-+        string id = "UNKNOWN", type = string.Empty, rarity = string.Empty;
-+        bool upgraded = false;
-+        var targetType = string.Empty;
-+        NativeCardRenderTransaction.Run(card, pile, () =>
-+        {
-+            title = card.Title;
-+            description = card.GetDescriptionForPile(pile, card.CurrentTarget);
-+            cost = card.EnergyCost.CostsX ? "X"
-+                : card.EnergyCost.GetWithModifiers(CostModifiers.All).ToString();
-+            targetType = card.TargetType.ToString();
-+            if (card.Enchantment != null)
-+            {
-+                enchantmentId = card.Enchantment.Id.Entry;
-+                enchantmentDescription = card.Enchantment.DynamicDescription.GetFormattedText();
-+                enchantmentAmount = card.Enchantment.Amount;
-+            }
-+            return true;
-+        }, beforePreview: () =>
-+        {
-+            id = card.Id.Entry;
-+            type = card.Type.ToString();
-+            rarity = card.Rarity.ToString();
-+            upgraded = card.IsUpgraded;
-+        });
-+
-+        title = NativeVisibleText.Strip(title);
-+        description = NativeVisibleText.Strip(description).Replace("\n", " ");
-+        if (string.IsNullOrWhiteSpace(title))
-+            throw new InvalidOperationException("native_selector_card_name");
-+        if (string.IsNullOrWhiteSpace(description))
-+            throw new InvalidOperationException("native_selector_card_description");
-+        if (string.IsNullOrWhiteSpace(cost))
-+            throw new InvalidOperationException("native_selector_card_cost");
-+        if (string.IsNullOrWhiteSpace(targetType))
-+            throw new InvalidOperationException("native_selector_card_target_type");
-+        if (ContainsRichText(title) || ContainsRichText(description)
-+            || ContainsRichText(cost) || ContainsRichText(targetType))
-+            throw new InvalidOperationException("unqualified_native_selector_rich_text");
-+        if (card.Enchantment != null)
-+        {
-+            enchantmentDescription = NativeVisibleText.Strip(enchantmentDescription);
-+            if (string.IsNullOrWhiteSpace(enchantmentDescription)
-+                || ContainsRichText(enchantmentDescription))
-+                throw new InvalidOperationException(
-+                    "native_selector_enchantment_description");
-+        }
-+        var hasCost = int.TryParse(cost, out var costValue);
-+        var face = new NativeTypedCard
-+        {
-+            Ref = cardRef,
-+            Id = id,
-+            Name = title,
-+            Description = description,
-+            CostText = cost,
-+            HasCost = hasCost,
-+            Cost = hasCost ? checked((short)costValue) : (short)0,
-+            IsUpgraded = upgraded,
-+            EnchantId = enchantmentId,
-+            EnchantAmount = enchantmentAmount,
-+            AfflictionId = card.Affliction?.Id.Entry,
-+            AfflictionAmount = card.Affliction?.Amount,
-+            ReplayCount = card.BaseReplayCount,
-+            Type = type,
-+            Rarity = rarity,
-+        };
-+        return face;
-+    }
-+
-+    private bool NeedsFullHover(CardModel card, string cardRef)
-+    {
-+        var key = (cardRef, card.Id.Entry,
-+            card.IsUpgraded, card.Enchantment?.Id.Entry, card.Enchantment?.Amount ?? 0,
-+            card.Affliction?.Id.Entry, card.Affliction?.Amount ?? 0);
-+        if (cardRef.Length != 0 && _hoverValidation.TryGetValue(key, out var cached))
-+            return cached;
-+        var needsFull = false;
-+        foreach (var tip in IHoverTip.RemoveDupes(card.HoverTips))
-+        {
-+            if (tip is not HoverTip text)
-+            {
-+                needsFull = true;
-+                continue;
-+            }
-+            if (string.IsNullOrWhiteSpace(text.Title)
-+                || string.IsNullOrWhiteSpace(text.Description)
-+                || ContainsRichText(text.Title) || ContainsRichText(text.Description))
-+                throw new InvalidOperationException("native_selector_hover_text");
-+        }
-+        if (cardRef.Length != 0)
-+        {
-+            if (_hoverValidation.Count >= MaxFaces) _hoverValidation.Clear();
-+            _hoverValidation[key] = needsFull;
-+        }
-+        return needsFull;
++        // Use the qualified public formatter for the requested text. The
++        // shadow still captures live state independently from the typed path.
++        var projection = NativeSelectorHud.ProjectVisibleCard(card, pile);
++        var face = FromLegacy(card, projection, cardRef);
++        return pile == PileType.Draw
++            ? face with { OrderKey = System.Text.Json.JsonSerializer.Serialize(projection) }
++            : face;
 +    }
 +
 +    private static NativeTypedCard FromLegacy(CardModel source,
@@ -992,8 +891,6 @@ index 0000000..f0a58d0
 +        return face with { OrderKey = OrderKey(source, face, includeDynamicVars: true) };
 +    }
 +
-+    private static bool ContainsRichText(string? value) =>
-+        value is not null && (value.Contains('{') || value.Contains('}'));
 +}
 diff --git a/src/Sts2Headless/NativeDirectControl.cs b/src/Sts2Headless/NativeDirectControl.cs
 new file mode 100644
@@ -6104,7 +6001,7 @@ index 0000000..19a3d02
 +}
 +#endif
 diff --git a/src/Sts2Headless/NativeSelectorHud.cs b/src/Sts2Headless/NativeSelectorHud.cs
-index d966847..9b928a6 100644
+index d966847..31aa9b6 100644
 --- a/src/Sts2Headless/NativeSelectorHud.cs
 +++ b/src/Sts2Headless/NativeSelectorHud.cs
 @@ -22,7 +22,7 @@ internal static class NativeSelectorHud
@@ -6130,14 +6027,17 @@ index d966847..9b928a6 100644
      private static Dictionary<string,object?> Card(CardModel card, PileType pile, bool identity, out string? order)
      {
 -        var result = NativeCardProjectionMemo.Project(NativeCardProjectionMemo.Lane.Hud, card, pile, () => Projection(card, pile), out order);
-+        var cached = NativeCardProjectionMemo.Project(NativeCardProjectionMemo.Lane.Hud, card, pile, () => Projection(card, pile), out order);
++        var cached = NativeCardProjectionMemo.Project(NativeCardProjectionMemo.Lane.Hud, card, pile, () => ProjectVisibleCard(card, pile), out order);
 +        var result = new Dictionary<string, object?>(cached);
          if (identity) result["native_ref"] = NativeObjectIdentity.Get(card);
          if (pile == PileType.Hand)
          {
-@@ -60,9 +61,15 @@ internal static class NativeSelectorHud
+@@ -58,11 +59,17 @@ internal static class NativeSelectorHud
+         return result;
+     }
  
-     private static Dictionary<string,object?> Projection(CardModel card, PileType pile)
+-    private static Dictionary<string,object?> Projection(CardModel card, PileType pile)
++    internal static Dictionary<string,object?> ProjectVisibleCard(CardModel card, PileType pile)
      {
 -        var display = NativePublicCardDetails.CaptureWithUpgradePreview(card, pile);
 +        // Draw sorting uses the full public serialization. The other direct
