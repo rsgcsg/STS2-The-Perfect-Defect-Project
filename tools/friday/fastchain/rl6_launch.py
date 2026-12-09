@@ -739,6 +739,11 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         wall = int(knobs.get("wall_seconds", 3000))
     if chain is not None and chain.get("deadline_at") is not None:
         wall = max(0, min(wall, int(chain["deadline_at"] - time.time())))
+    # A compiled start pays for Inductor warm-up, the post-window benchmark,
+    # and the Slurm TERM grace period. An explicit cap can reduce this reserve
+    # to fit a site allocation budget without changing the learner clock.
+    gpu_minutes = (wall + (18 * 60 if rl6.get("compile_inference") else 240)) // 60 + 1
+    gpu_minutes = min(gpu_minutes, rl6.get("gpu_allocation_cap_minutes", gpu_minutes))
     paths["wall_seconds"] = wall
     paths["steps"] = _steps(rl6, wall)
     teacher_json = _teacher_path(rl6, path_base)
@@ -939,15 +944,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "env_partition": site.get("env_partition", ""),
         "env_machine_types": list(knobs.get("env_machine_types") or []),
         "env_node_mem_g": knobs.get("env_node_mem_g", 96),
-        # A compiled startup pays Inductor warm-up before the learner window,
-        # and every job still runs the post-window Gate 3 benchmark.  The
-        # ninth-round 720 s smoke asked for 17 min and Slurm sent TERM@120 at
-        # 900 s while the learner was still finishing.  A compile-enabled plan
-        # reserves 18 min on top of the learner wall (31 min for a 12 min
-        # window); the reserve also covers --signal=B:TERM@120.
-        "gpu_minutes": (
-            wall + (18 * 60 if rl6.get("compile_inference", False) else 240)
-        ) // 60 + 1,
+        "gpu_minutes": gpu_minutes,
         "env_minutes": (int(knobs.get("env_wait_seconds", 1800)) + wall + 600) // 60,
         "gpu_pending_max_seconds": knobs.get("gpu_pending_max_seconds", 14400),
         "env_wait_seconds": int(knobs.get("env_wait_seconds", 1800)),

@@ -1293,6 +1293,16 @@ def test_compile_inference_reserves_wall_time_for_startup_and_gate3(
     gpu = rl6_launch.commands(plan)["gpu"]
     assert "--time=00:31:00" in gpu
 
+    capped_profile = run_profile.load_profile(
+        PROFILE, ["smoke_wall_seconds=720", "rl6.compile_inference=true",
+                  "rl6.gpu_allocation_cap_minutes=17"])
+    capped = rl6_launch.build_rl6_launch_plan(
+        capped_profile, site_dict(tmp_path), tmp_path / "runs" / "run-capped",
+        runtag="capped", smoke=True)
+    assert capped["wall_seconds"] == 720
+    assert capped["gpu_minutes"] == 17
+    assert "--time=00:17:00" in rl6_launch.commands(capped)["gpu"]
+
     plain_profile = run_profile.load_profile(
         PROFILE, ["smoke_wall_seconds=720"])
     plain = rl6_launch.build_rl6_launch_plan(
