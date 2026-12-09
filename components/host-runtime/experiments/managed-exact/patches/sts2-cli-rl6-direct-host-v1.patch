@@ -248,10 +248,10 @@ index 6ae28c8..3c5b364 100644
              && value.GetType().GetGenericTypeDefinition() == typeof(PowerVar<>);
 diff --git a/src/Sts2Headless/NativeDirectCapture.cs b/src/Sts2Headless/NativeDirectCapture.cs
 new file mode 100644
-index 0000000..096d427
+index 0000000..f0a58d0
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectCapture.cs
-@@ -0,0 +1,733 @@
+@@ -0,0 +1,743 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -645,6 +645,12 @@ index 0000000..096d427
 +        return face;
 +    }
 +
++    internal NativeTypedCard ReadUnboundDrawFace(CardModel card)
++    {
++        var face = Render(card, PileType.Draw, string.Empty);
++        return face with { OrderKey = OrderKey(card, face, includeDynamicVars: true) };
++    }
++
 +    internal NativeTypedCard Read(CardModel card, PileType pile, ulong stamp,
 +        bool hudSurface = true)
 +    {
@@ -849,7 +855,7 @@ index 0000000..096d427
 +            return FastKnownFace(card, cardRef, withOrderKey: false);
 +        // A hover card is a recursive rendered surface.  Keep that uncommon shape
 +        // on the fully-qualified legacy renderer and copy only the typed columns.
-+        if (NeedsFullHover(card))
++        if (NeedsFullHover(card, cardRef))
 +        {
 +            var full = NativePublicCardDetails.Capture(card, pile);
 +            if (!full.Complete)
@@ -930,12 +936,13 @@ index 0000000..096d427
 +        return face;
 +    }
 +
-+    private bool NeedsFullHover(CardModel card)
++    private bool NeedsFullHover(CardModel card, string cardRef)
 +    {
-+        var key = (cardRef: NativeObjectIdentity.Get(card), card.Id.Entry,
++        var key = (cardRef, card.Id.Entry,
 +            card.IsUpgraded, card.Enchantment?.Id.Entry, card.Enchantment?.Amount ?? 0,
 +            card.Affliction?.Id.Entry, card.Affliction?.Amount ?? 0);
-+        if (_hoverValidation.TryGetValue(key, out var cached)) return cached;
++        if (cardRef.Length != 0 && _hoverValidation.TryGetValue(key, out var cached))
++            return cached;
 +        var needsFull = false;
 +        foreach (var tip in IHoverTip.RemoveDupes(card.HoverTips))
 +        {
@@ -949,8 +956,11 @@ index 0000000..096d427
 +                || ContainsRichText(text.Title) || ContainsRichText(text.Description))
 +                throw new InvalidOperationException("native_selector_hover_text");
 +        }
-+        if (_hoverValidation.Count >= MaxFaces) _hoverValidation.Clear();
-+        _hoverValidation[key] = needsFull;
++        if (cardRef.Length != 0)
++        {
++            if (_hoverValidation.Count >= MaxFaces) _hoverValidation.Clear();
++            _hoverValidation[key] = needsFull;
++        }
 +        return needsFull;
 +    }
 +
@@ -3917,10 +3927,10 @@ index 0000000..f405709
 +#endif
 diff --git a/src/Sts2Headless/NativeDirectTypedCapture.cs b/src/Sts2Headless/NativeDirectTypedCapture.cs
 new file mode 100644
-index 0000000..f50743c
+index 0000000..078735a
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectTypedCapture.cs
-@@ -0,0 +1,1129 @@
+@@ -0,0 +1,1127 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -3954,8 +3964,6 @@ index 0000000..f50743c
 +        NativeTargetPreview> _typedPreviews = new();
 +    private readonly Dictionary<string, (ulong Key, NativeTypedPile Pile)> _typedPiles =
 +        new(StringComparer.Ordinal);
-+    private readonly Dictionary<(string Id, int Amount, int Display, string Type), string>
-+        _typedStatusText = new();
 +    private readonly Dictionary<(string Ref, bool ShowCounter, int Amount), string>
 +        _typedRelicDesc = new();
 +    private readonly Dictionary<(string Ref, string Id), (string Name, string Desc)>
@@ -4332,7 +4340,9 @@ index 0000000..f50743c
 +        IReadOnlyList<CardModel> cards, Player player, ICombatState combat,
 +        ulong stamp, bool canonicalDraw)
 +    {
-+        var reusable = cards.All(NativeTypedCardReader.CanReuseFace);
++        // The private draw order cannot cause initial wire identity allocation.
++        var reusable = cards.All(NativeTypedCardReader.CanReuseFace)
++            && (!canonicalDraw || cards.All(NativeObjectIdentity.HasIdentity));
 +        var key = reusable ? PileKey(cards, ordered: !canonicalDraw, stamp) : 0;
 +        if (reusable && _typedPiles.TryGetValue(name, out var cached) && cached.Key == key)
 +            return cached.Pile;
@@ -4349,13 +4359,18 @@ index 0000000..f50743c
 +            var entries = new List<TypedDrawEntry>(cards.Count);
 +            foreach (var card in cards)
 +            {
-+                var face = _typedCards.ReadStatic(card, pile, hudSurface: true, stamp);
++                var face = NativeObjectIdentity.HasIdentity(card)
++                    ? _typedCards.ReadStatic(card, pile, hudSurface: true, stamp)
++                    : _typedCards.ReadUnboundDrawFace(card);
 +                entries.Add(new TypedDrawEntry(card, face, face.OrderKey));
 +            }
 +            var sorted = NativeDrawPileOrder.Order(entries,
 +                entry => entry.Card, entry => entry.Order, player, combat);
 +            var ordered = new List<NativeTypedCard>(sorted.Length);
-+            foreach (var entry in sorted) ordered.Add(entry.Face);
++            foreach (var entry in sorted)
++                ordered.Add(entry.Face.Ref.Length == 0
++                    ? entry.Face with { Ref = NativeObjectIdentity.Get(entry.Card) }
++                    : entry.Face);
 +            result = new NativeTypedPile { Name = name, Role = role, Cards = ordered };
 +        }
 +        if (reusable) _typedPiles[name] = (key, result);
@@ -4402,19 +4417,12 @@ index 0000000..f50743c
 +            }
 +            else
 +            {
-+                var key = (power.Id.Entry, power.Amount, power.DisplayAmount,
-+                    power.Type.ToString());
-+                if (!_typedStatusText.TryGetValue(key, out description!))
-+                {
-+                    var tips = power.HoverTips.OfType<HoverTip>()
-+                        .Where(tip => tip.Id == power.Id.ToString()).ToArray();
-+                    if (tips.Length != 1 || string.IsNullOrWhiteSpace(tips[0].Title)
-+                        || string.IsNullOrWhiteSpace(tips[0].Description))
-+                        throw new InvalidOperationException("Current native power hover is incomplete");
-+                    description = NativeVisibleText.Strip(tips[0].Description);
-+                    if (_typedStatusText.Count >= 4096) _typedStatusText.Clear();
-+                    _typedStatusText[key] = description;
-+                }
++                var tips = power.HoverTips.OfType<HoverTip>()
++                    .Where(tip => tip.Id == power.Id.ToString()).ToArray();
++                if (tips.Length != 1 || string.IsNullOrWhiteSpace(tips[0].Title)
++                    || string.IsNullOrWhiteSpace(tips[0].Description))
++                    throw new InvalidOperationException("Current native power hover is incomplete");
++                description = NativeVisibleText.Strip(tips[0].Description);
 +            }
 +            result.Add(new NativeTypedStatus
 +            {
@@ -6246,7 +6254,7 @@ index 4e289df..6ee6c61 100644
  
          string? line;
 diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
-index 22c69d3..67431e0 100644
+index 22c69d3..a130092 100644
 --- a/src/Sts2Headless/RunSimulator.cs
 +++ b/src/Sts2Headless/RunSimulator.cs
 @@ -3,6 +3,7 @@ using System.Reflection;
@@ -6280,7 +6288,7 @@ index 22c69d3..67431e0 100644
      }
  
      private static long _next;
-@@ -55,7 +62,7 @@ internal static class NativeObjectIdentity
+@@ -55,9 +62,11 @@ internal static class NativeObjectIdentity
      public static string Get(object value)
      {
          var token = Tokens.GetValue(value, static _ => new Token(Interlocked.Increment(ref _next)));
@@ -6288,8 +6296,12 @@ index 22c69d3..67431e0 100644
 +        return token.Name;
      }
  
++    public static bool HasIdentity(object value) => Tokens.TryGetValue(value, out _);
++
      public static bool Matches(object value, object? expected)
-@@ -242,7 +249,7 @@ internal class LocLookup
+     {
+         return expected is string identity && identity == Get(value);
+@@ -242,7 +251,7 @@ internal class LocLookup
  /// through map navigation, combat, events, rest sites, shops, and act transitions.
  /// Drives the engine forward until it hits a "decision point" requiring external input.
  /// </summary>
@@ -6298,7 +6310,7 @@ index 22c69d3..67431e0 100644
  {
      internal static bool PerformanceDiagnosticsSuppressed { get; set; }
      private static int? _expectedSaveSchemaVersion;
-@@ -310,6 +317,10 @@ public class RunSimulator
+@@ -310,6 +319,10 @@ public class RunSimulator
      {
          try
          {
@@ -6309,7 +6321,7 @@ index 22c69d3..67431e0 100644
              _loc.Lang = lang;
              BeginCardCacheEpisode(); // fast_chain card caches: no entry outlives a language or episode change; off = no-op
              _mapPresentationOpen = false;
-@@ -606,77 +617,9 @@ public class RunSimulator
+@@ -606,77 +619,9 @@ public class RunSimulator
      {
          try
          {
@@ -6390,7 +6402,7 @@ index 22c69d3..67431e0 100644
          }
          catch (Exception ex)
          {
-@@ -684,6 +627,121 @@ public class RunSimulator
+@@ -684,6 +629,121 @@ public class RunSimulator
          }
      }
  
@@ -6512,7 +6524,7 @@ index 22c69d3..67431e0 100644
      /// <summary>
      /// Expected run save <c>schema_version</c> (lazy: first load_save only, so StartRun never fails on reflection).
      /// Order: <c>STS2_SAVE_SCHEMA_VERSION</c> env → reflect sts2.dll → unknown, defer to SaveManager.
-@@ -1077,7 +1135,7 @@ public class RunSimulator
+@@ -1077,7 +1137,7 @@ public class RunSimulator
                      return Error($"Unknown action: {action}");
              }
          }
@@ -6521,7 +6533,7 @@ index 22c69d3..67431e0 100644
          {
              return ErrorWithTrace($"Action '{action}' failed", ex);
          }
-@@ -1187,7 +1245,7 @@ public class RunSimulator
+@@ -1187,7 +1247,7 @@ public class RunSimulator
          WaitForNativeCommit();
  
          if (!delivery.Delivered)
@@ -6530,7 +6542,7 @@ index 22c69d3..67431e0 100644
  
          return DetectDecisionPoint();
      }
-@@ -1354,7 +1412,7 @@ public class RunSimulator
+@@ -1354,7 +1414,7 @@ public class RunSimulator
              if (args == null || !args.TryGetValue("card_ref", out var expectedCard)
                  || !_cardSelector.ResolveReward(expectedCard))
                  return Error("The observed native card reward option is no longer selectable");
@@ -6539,7 +6551,7 @@ index 22c69d3..67431e0 100644
              _syncCtx.Pump();
              AdvancePendingHostOperation();
              WaitForActionExecutor();
-@@ -1370,7 +1428,7 @@ public class RunSimulator
+@@ -1370,7 +1430,7 @@ public class RunSimulator
              if (args == null || !args.TryGetValue("alternative_ref", out var expectedAlternative)
                  || !_cardSelector.ResolveAlternative(expectedAlternative))
                  return Error("The observed native card reward alternative is no longer selectable");
@@ -6548,7 +6560,7 @@ index 22c69d3..67431e0 100644
              _syncCtx.Pump();
              AdvancePendingHostOperation();
              WaitForActionExecutor();
-@@ -1439,7 +1497,7 @@ public class RunSimulator
+@@ -1439,7 +1499,7 @@ public class RunSimulator
                  || _pendingBundles != null
                  || operation.IsCompleted)
                  break;
@@ -6557,7 +6569,7 @@ index 22c69d3..67431e0 100644
          }
          if (_relicChoices?.HasPending == true || _cardSelector.HasPending
              || _cardSelector.HasPendingReward
-@@ -1522,8 +1580,11 @@ public class RunSimulator
+@@ -1522,8 +1582,11 @@ public class RunSimulator
          _syncCtx.Pump();
          WaitForNativeCommit();
          _treasureRelicResolved = true;
@@ -6571,7 +6583,7 @@ index 22c69d3..67431e0 100644
          OpenMapPresentation();
          return MapSelectState();
      }
-@@ -1638,7 +1699,7 @@ public class RunSimulator
+@@ -1638,7 +1701,7 @@ public class RunSimulator
                  if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward) break;
                  if (_pendingBundles != null) break;
                  if (task.IsCompleted) break;
@@ -6580,7 +6592,7 @@ index 22c69d3..67431e0 100644
              }
              if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward || _pendingBundles != null)
              {
-@@ -1734,7 +1795,7 @@ public class RunSimulator
+@@ -1734,7 +1797,7 @@ public class RunSimulator
                  _syncCtx.Pump();
                  if (_relicChoices?.HasPending == true || _cardSelector.HasPending) break;
                  if (task.IsCompleted) break;
@@ -6589,7 +6601,7 @@ index 22c69d3..67431e0 100644
              }
              if (_cardSelector.HasPending)
              {
-@@ -2024,7 +2085,7 @@ public class RunSimulator
+@@ -2024,7 +2087,7 @@ public class RunSimulator
          if ((_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward) && player.PotionSlots.Contains(potion))
              return DetectDecisionPoint();
          if (player.PotionSlots.Contains(potion))
@@ -6598,7 +6610,7 @@ index 22c69d3..67431e0 100644
  
          return DetectDecisionPoint();
      }
-@@ -2047,10 +2108,17 @@ public class RunSimulator
+@@ -2047,10 +2110,17 @@ public class RunSimulator
              new DiscardPotionGameAction(player, (uint)slot, CombatManager.Instance.IsInProgress));
          WaitForNativeCommit();
          if (player.PotionSlots.Contains(potion))
@@ -6617,7 +6629,7 @@ index 22c69d3..67431e0 100644
      private Dictionary<string, object?> DoChooseOption(Player player, Dictionary<string, object?>? args)
      {
          if (args == null || !args.ContainsKey("option_index"))
-@@ -2091,7 +2159,7 @@ public class RunSimulator
+@@ -2091,7 +2161,7 @@ public class RunSimulator
                      _syncCtx.Pump();
                      if (_relicChoices?.HasPending == true || _cardSelector.HasPending) break;
                      if (task.IsCompleted) break;
@@ -6626,7 +6638,7 @@ index 22c69d3..67431e0 100644
                  }
                  if (_cardSelector.HasPending)
                  {
-@@ -2105,7 +2173,7 @@ public class RunSimulator
+@@ -2105,7 +2175,7 @@ public class RunSimulator
                  // before the parent rest options or proceed can become current.
                  return DetectDecisionPoint();
              }
@@ -6635,7 +6647,7 @@ index 22c69d3..67431e0 100644
              {
                  return Error($"Rest site option delivery is unknown: {ex.Message}");
              }
-@@ -2164,7 +2232,7 @@ public class RunSimulator
+@@ -2164,7 +2234,7 @@ public class RunSimulator
                              if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward) break;
                              if (_pendingBundles != null || _spherePresentation?.HasBoard == true) break;
                              if (task.IsCompleted) break;
@@ -6644,7 +6656,7 @@ index 22c69d3..67431e0 100644
                          }
                          if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward || _pendingBundles != null
                              || _spherePresentation?.HasBoard == true)
-@@ -2174,7 +2242,11 @@ public class RunSimulator
+@@ -2174,7 +2244,11 @@ public class RunSimulator
                          }
                          AdvancePendingHostOperation();
                      }
@@ -6657,7 +6669,7 @@ index 22c69d3..67431e0 100644
                  }
  
                  // Note: do NOT force-finish on `optCountAfter == optCountBefore`. Events can
-@@ -2212,7 +2284,7 @@ public class RunSimulator
+@@ -2212,7 +2286,7 @@ public class RunSimulator
              return Error("The observed room is no longer current");
          Log("Leaving room");
          try { RunManager.Instance.ProceedFromTerminalRewardsScreen().GetAwaiter().GetResult(); }
@@ -6666,7 +6678,7 @@ index 22c69d3..67431e0 100644
          _syncCtx.Pump();
          WaitForActionExecutor();
  
-@@ -2309,6 +2381,18 @@ public class RunSimulator
+@@ -2309,6 +2383,18 @@ public class RunSimulator
  
          var player = _runState.Players[0];
  
@@ -6685,7 +6697,7 @@ index 22c69d3..67431e0 100644
          _trialAbandonPresentation?.WaitForPendingAbandon(() => _syncCtx.Pump());
          if (_trialAbandonPresentation?.Capture() is { } trialConfirmation)
          {
-@@ -2456,29 +2540,40 @@ public class RunSimulator
+@@ -2456,29 +2542,40 @@ public class RunSimulator
  
              if (deckUpgrade != null)
              {
@@ -6738,7 +6750,7 @@ index 22c69d3..67431e0 100644
                      ["selected_refs"] = deckUpgrade.Selected.Select(NativeObjectIdentity.Get).ToList(),
                      ["min_select"] = deckUpgrade.Preferences.MinSelect,
                      ["max_select"] = deckUpgrade.Preferences.MaxSelect,
-@@ -2496,28 +2591,40 @@ public class RunSimulator
+@@ -2496,28 +2593,40 @@ public class RunSimulator
  
              if (deckGeneric != null)
              {
@@ -6793,7 +6805,7 @@ index 22c69d3..67431e0 100644
                          ? ShopState(selectorMerchant, player, inputOwner: false, includePlayerSummary: false) : null,
                      ["selector_ref"] = NativeObjectIdentity.Get(deckGeneric.Identity),
                      ["showing_upgrade_previews"] = deckGeneric.ShowingUpgradePreviews,
-@@ -2525,8 +2632,8 @@ public class RunSimulator
+@@ -2525,8 +2634,8 @@ public class RunSimulator
                      ["enchantment"] = summary,
                      ["stage"] = deckGeneric.IsPreview ? "preview" : "selecting",
                      ["prompt"] = prompt,
@@ -6804,7 +6816,7 @@ index 22c69d3..67431e0 100644
                      ["selected_refs"] = deckGeneric.Selected.Select(NativeObjectIdentity.Get).ToList(),
                      ["min_select"] = deckGeneric.Preferences.MinSelect,
                      ["max_select"] = deckGeneric.Preferences.MaxSelect,
-@@ -2534,9 +2641,7 @@ public class RunSimulator
+@@ -2534,9 +2643,7 @@ public class RunSimulator
                      ["require_manual_confirmation"] = deckGeneric.Preferences.RequireManualConfirmation,
                      ["can_cancel_selection"] = !deckGeneric.IsPreview
                          && deckGeneric.Preferences.Cancelable,
@@ -6815,7 +6827,7 @@ index 22c69d3..67431e0 100644
                      ["can_cancel_preview"] = deckGeneric.IsPreview,
                      ["can_confirm"] = deckGeneric.IsPreview
                          && deckGeneric.Selected.Count >= deckGeneric.Preferences.MinSelect
-@@ -2557,6 +2662,12 @@ public class RunSimulator
+@@ -2557,6 +2664,12 @@ public class RunSimulator
              };
          }
  
@@ -6828,7 +6840,7 @@ index 22c69d3..67431e0 100644
          // RewardsSet owns reward generation, hooks, selection effects, history,
          // and completion. The Host only replaces the absent rewards screen.
          if (_rewardsSelector.IsAwaitingAction)
-@@ -2617,7 +2728,7 @@ public class RunSimulator
+@@ -2617,7 +2730,7 @@ public class RunSimulator
              for (int i = 0; i < 20; i++)
              {
                  _syncCtx.Pump();
@@ -6837,7 +6849,7 @@ index 22c69d3..67431e0 100644
                  if (RunManager.Instance.IsGameOver || player.Creature?.IsDead == true)
                      return GameOverState();
                  if (_cardSelector.HasPending && _cardSelector.PendingOptions != null)
-@@ -2671,6 +2782,31 @@ public class RunSimulator
+@@ -2671,6 +2784,31 @@ public class RunSimulator
          }
      }
  
@@ -6869,7 +6881,7 @@ index 22c69d3..67431e0 100644
      private Dictionary<string, object?> MapSelectState()
      {
          var map = _runState?.Map;
-@@ -2691,7 +2827,15 @@ public class RunSimulator
+@@ -2691,7 +2829,15 @@ public class RunSimulator
                  return Error("No map available");
          }
          var mapRead = NativeMapReadProjection.Capture(_runState!);
@@ -6886,7 +6898,7 @@ index 22c69d3..67431e0 100644
          var choices = mapRead.Nodes.Where(node => node.State == "travelable").Select(node => node.Point)
              .Select(point => new Dictionary<string, object?>
              {
-@@ -2715,7 +2859,7 @@ public class RunSimulator
+@@ -2715,7 +2861,7 @@ public class RunSimulator
          {
              ["type"] = "decision",
              ["decision"] = "map_select",
@@ -6895,7 +6907,7 @@ index 22c69d3..67431e0 100644
              ["choices"] = choices,
              ["player"] = PlayerSummary(_runState!.Players[0]),
              ["act"] = _runState.CurrentActIndex + 1,
-@@ -2758,6 +2902,22 @@ public class RunSimulator
+@@ -2758,6 +2904,22 @@ public class RunSimulator
  
      private Dictionary<string, object?> CombatPlayState(Player player)
      {
@@ -6918,7 +6930,7 @@ index 22c69d3..67431e0 100644
          var pcs = player.PlayerCombatState;
          var combatState = CombatManager.Instance.DebugOnlyGetState();
  
-@@ -3084,11 +3244,14 @@ public class RunSimulator
+@@ -3084,11 +3246,14 @@ public class RunSimulator
                  _rewardsProcessed = true;
              });
  
@@ -6937,7 +6949,7 @@ index 22c69d3..67431e0 100644
              }
          }
  
-@@ -3102,6 +3265,8 @@ public class RunSimulator
+@@ -3102,6 +3267,8 @@ public class RunSimulator
          // for a dead player. A normal Task return is not a displayed page.
          if (RunManager.Instance.IsGameOver || player.Creature?.IsDead == true)
              return GameOverState();
@@ -6946,7 +6958,7 @@ index 22c69d3..67431e0 100644
          if (!_rewardsProcessed)
              return Error("The native combat rewards operation did not reach an interactive or completed state");
  
-@@ -3125,7 +3290,7 @@ public class RunSimulator
+@@ -3125,7 +3292,7 @@ public class RunSimulator
          var terminalRoom = rewardsSet.Room as CombatRoom;
          var canProceed = (!rewardsSet.DisallowSkipping || rewardsSet.AllRewardsSuccessfullySelected)
              && Hook.ShouldProceedToNextMapPoint(_runState!);
@@ -6955,7 +6967,7 @@ index 22c69d3..67431e0 100644
          {
              ["type"] = "decision",
              ["decision"] = "reward_set",
-@@ -3141,6 +3306,12 @@ public class RunSimulator
+@@ -3141,6 +3308,12 @@ public class RunSimulator
              ["is_boss"] = terminalRoom?.RoomType == RoomType.Boss,
              ["player"] = PlayerSummary(player),
          };
@@ -6968,7 +6980,7 @@ index 22c69d3..67431e0 100644
      }
  
      private static bool PotionSlotsFull(Player player) =>
-@@ -3191,10 +3362,13 @@ public class RunSimulator
+@@ -3191,10 +3364,13 @@ public class RunSimulator
          catch { }
          // P1 aggregation: an offered, already populated CardReward's candidates are lawfully
          // viewable without effect. Read-only (no Populate/Generate/MarkContentAsSeen/open).
@@ -6984,7 +6996,7 @@ index 22c69d3..67431e0 100644
              ? NativeCardRewardAlternativePreview.Capture(currentCardReward) : null;
          return new Dictionary<string, object?>
          {
-@@ -3605,20 +3779,29 @@ public class RunSimulator
+@@ -3605,20 +3781,29 @@ public class RunSimulator
  
      private void WaitForRunLocationChange(int previousActIndex, AbstractRoom? previousRoom)
      {
@@ -7016,7 +7028,7 @@ index 22c69d3..67431e0 100644
          try
          {
              // Ensure sync context is set for this thread
-@@ -3641,7 +3824,7 @@ public class RunSimulator
+@@ -3641,7 +3826,7 @@ public class RunSimulator
                  {
                      _syncCtx.Pump();
                      if (_relicChoices?.HasPending == true || !executor.IsRunning) break;
@@ -7025,7 +7037,7 @@ index 22c69d3..67431e0 100644
                  }
              }
          }
-@@ -3662,7 +3845,11 @@ public class RunSimulator
+@@ -3662,7 +3847,11 @@ public class RunSimulator
  
      private void WaitForRewardSelectionProgress()
      {
@@ -7038,7 +7050,7 @@ index 22c69d3..67431e0 100644
          {
              _syncCtx.Pump();
              if (_relicChoices?.HasPending == true || _cardSelector.HasPending
-@@ -3674,7 +3861,7 @@ public class RunSimulator
+@@ -3674,7 +3863,7 @@ public class RunSimulator
              {
                  return;
              }
@@ -7047,7 +7059,7 @@ index 22c69d3..67431e0 100644
          }
          throw new TimeoutException("The native reward selection did not reach a successor within 5 seconds.");
      }
-@@ -3684,13 +3871,17 @@ public class RunSimulator
+@@ -3684,13 +3873,17 @@ public class RunSimulator
      // before reading the board or its still-suspended parent event.
      private bool WaitForSphereClickProgress()
      {
@@ -7067,7 +7079,7 @@ index 22c69d3..67431e0 100644
          }
          if (_spherePresentation?.HasPendingClick == true)
              throw new TimeoutException("The native Crystal Sphere click did not settle");
-@@ -3704,7 +3895,11 @@ public class RunSimulator
+@@ -3704,7 +3897,11 @@ public class RunSimulator
          var operation = _pendingHostOperation;
          if (operation == null) return;
  
@@ -7080,7 +7092,7 @@ index 22c69d3..67431e0 100644
          {
              _syncCtx.Pump();
              if (_relicChoices?.HasPending == true || _cardSelector.HasPending
-@@ -3712,7 +3907,7 @@ public class RunSimulator
+@@ -3712,7 +3909,7 @@ public class RunSimulator
                  || _rewardsSelector.IsAwaitingAction
                  || _pendingBundles != null || _spherePresentation?.HasBoard == true)
                  return;
@@ -7089,7 +7101,7 @@ index 22c69d3..67431e0 100644
          }
  
          if (!operation.IsCompleted)
-@@ -3737,7 +3932,7 @@ public class RunSimulator
+@@ -3737,7 +3934,7 @@ public class RunSimulator
              if (IsPlayerPhasePlay(_runState!.Players[0])) return;
              WaitForActionExecutor();
              if (IsPlayerPhasePlay(_runState!.Players[0]) || !CombatManager.Instance.IsInProgress) return;
@@ -7098,7 +7110,7 @@ index 22c69d3..67431e0 100644
          }
      }
  
-@@ -3812,6 +4007,11 @@ public class RunSimulator
+@@ -3812,6 +4009,11 @@ public class RunSimulator
      }
  
      private Dictionary<string, object?> PlayerSummary(Player player)
@@ -7110,7 +7122,7 @@ index 22c69d3..67431e0 100644
      {
          return new Dictionary<string, object?>
          {
-@@ -3824,7 +4024,7 @@ public class RunSimulator
+@@ -3824,7 +4026,7 @@ public class RunSimulator
              ["block"] = player.Creature?.Block ?? 0,
              ["gold"] = player.Gold,
              ["max_potion_slots"] = player.MaxPotionCount,
@@ -7119,7 +7131,7 @@ index 22c69d3..67431e0 100644
              {
                  var hover = VisibleHoverFacts(r.HoverTipsExcludingRelic);
                  return new Dictionary<string, object?>
-@@ -3839,7 +4039,7 @@ public class RunSimulator
+@@ -3839,7 +4041,7 @@ public class RunSimulator
                      ["card_previews"] = hover.CardPreviews,
                      ["hover_facts_complete"] = hover.Complete,
                  };
@@ -7128,7 +7140,7 @@ index 22c69d3..67431e0 100644
              ["potions"] = player.PotionSlots.Select((p, slot) =>
              {
                  if (p == null) return null;
-@@ -3884,14 +4084,15 @@ public class RunSimulator
+@@ -3884,14 +4086,15 @@ public class RunSimulator
                  };
              }).Where(x => x != null).ToList(),
              ["deck_size"] = player.Deck?.Cards?.Count(c => c != null) ?? 0,
@@ -7147,7 +7159,7 @@ index 22c69d3..67431e0 100644
          };
      }
  
-@@ -3908,13 +4109,16 @@ public class RunSimulator
+@@ -3908,13 +4111,16 @@ public class RunSimulator
          dcard["native_ref"] = null; // the caller's slot, so the key order is unchanged
          dcard["stats"] = dstats.Count > 0 ? dstats : null;
          dcard["keywords"] = dkws?.Count > 0 ? dkws : null;
@@ -7171,7 +7183,7 @@ index 22c69d3..67431e0 100644
          if (c.Affliction != null)
          {
              dcard["affliction"] = _loc.Bilingual("afflictions", c.Affliction.Id.Entry + ".title");
-@@ -4043,7 +4247,8 @@ public class RunSimulator
+@@ -4043,7 +4249,8 @@ public class RunSimulator
          };
      }
  
@@ -7181,7 +7193,7 @@ index 22c69d3..67431e0 100644
      {
          if (_runState == null) return new();
          var ctx = new Dictionary<string, object?>
-@@ -4105,7 +4310,10 @@ public class RunSimulator
+@@ -4105,7 +4312,10 @@ public class RunSimulator
          }
          catch { }
          ctx["bosses"] = bosses;
@@ -7193,7 +7205,7 @@ index 22c69d3..67431e0 100644
  
          return ctx;
      }
-@@ -5379,7 +5587,7 @@ public class RunSimulator
+@@ -5379,7 +5589,7 @@ public class RunSimulator
              _pendingBundleTcs?.TrySetCanceled();
              _pendingBundle = null;
              _syncCtx.Pump();
@@ -7202,7 +7214,7 @@ index 22c69d3..67431e0 100644
          }
          _cardSelector.CancelAllPending();
          _rewardsSelector.CancelAllPending();
-@@ -5399,7 +5607,7 @@ public class RunSimulator
+@@ -5399,7 +5609,7 @@ public class RunSimulator
          for (int i = 0; i < 5000 && executor.IsRunning; i++)
          {
              _syncCtx.Pump();
@@ -7211,7 +7223,7 @@ index 22c69d3..67431e0 100644
          }
          if (executor.IsRunning)
              throw new TimeoutException("The previous run ActionExecutor did not stop during cleanup.");
-@@ -5421,9 +5629,643 @@ public class RunSimulator
+@@ -5421,9 +5631,643 @@ public class RunSimulator
          _combatHandlersAttached = false;
      }
  
