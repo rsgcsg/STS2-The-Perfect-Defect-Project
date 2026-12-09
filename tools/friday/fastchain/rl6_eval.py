@@ -677,6 +677,10 @@ def _evaluate_variant(args: argparse.Namespace, seeds: Sequence[str], dll: Path,
                     service.wait(timeout=60)
                 except subprocess.TimeoutExpired:
                     service.kill()
+                    try:
+                        service.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        pass
             if exited_before_stop not in (0, None):
                 worker_errors.append(f"inference service rc {exited_before_stop}")
     service_output = _read_tail(service_log)

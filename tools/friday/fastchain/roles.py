@@ -1027,6 +1027,12 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
     if not dotnet.is_file() or not dll.is_file():
         raise SystemExit(f"direct-host worker needs dotnet and Sts2Headless.dll: "
                          f"{dotnet} {dll}")
+    max_steps_per_episode = rl6_int(
+        "FC_RL6_MAX_STEPS_PER_EPISODE",
+        int(config.get("max_steps_per_episode", 4096)))
+    if max_steps_per_episode < 0:
+        raise SystemExit(
+            f"FC_RL6_MAX_STEPS_PER_EPISODE must be >= 0, got {max_steps_per_episode}")
     env = dict(os.environ)
     env.update({
         "STS2_HEADLESS_DIRECT": "1",
@@ -1035,9 +1041,7 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
         "STS2_HEADLESS_DIRECT_VOCAB": os.environ["FC_RL6_VOCAB_PATH"],
         "STS2_HEADLESS_DIRECT_MAX_EPISODES": str(
             rl6_int("FC_RL6_DIRECT_MAX_EPISODES", 0)),
-        "STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE": str(
-            rl6_int("FC_RL6_MAX_STEPS_PER_EPISODE",
-                    int(config.get("max_steps_per_episode", 4096)))),
+        "STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE": str(max_steps_per_episode),
         "STS2_HEADLESS_DIRECT_SEED": str(seed),
         "STS2_HEADLESS_DIRECT_ASCENSION": str(ascension),
         "STS2_HEADLESS_DIRECT_CHARACTER": character,
