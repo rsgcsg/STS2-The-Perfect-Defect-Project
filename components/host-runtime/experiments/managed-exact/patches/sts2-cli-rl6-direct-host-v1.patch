@@ -995,10 +995,10 @@ index 0000000..f4d192b
 +#endif
 diff --git a/src/Sts2Headless/NativeDirectMemo.cs b/src/Sts2Headless/NativeDirectMemo.cs
 new file mode 100644
-index 0000000..c17d8db
+index 0000000..e9fdea1
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectMemo.cs
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,191 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -1027,8 +1027,6 @@ index 0000000..c17d8db
 +        new(StringComparer.Ordinal);
 +    private static readonly Dictionary<string, Slot<Dictionary<string, object?>>> Huds =
 +        new(StringComparer.Ordinal);
-+    private static readonly Dictionary<string, Slot<object>> DeckSlots =
-+        new(StringComparer.Ordinal);
 +    private static readonly Dictionary<string, Slot<object>> RelicSlots =
 +        new(StringComparer.Ordinal);
 +
@@ -1039,10 +1037,6 @@ index 0000000..c17d8db
 +    internal static Dictionary<string, object?> Hud(Player player, ICombatState combat,
 +        Func<Dictionary<string, object?>> build) =>
 +        Serve(Huds, NativeObjectIdentity.Get(player) + "|" + NativeObjectIdentity.Get(combat), build);
-+
-+    internal static object Deck(Player player, Func<object> build) =>
-+        NativeDirectMode.LegacyOracleActive ? build()
-+            : ServePublic(DeckSlots, NativeObjectIdentity.Get(player) + "|" + DeckStamp(player), build);
 +
 +    internal static object Relics(Player player, Func<object> build) =>
 +        NativeDirectMode.LegacyOracleActive ? build()
@@ -6154,7 +6148,7 @@ index 4e289df..6ee6c61 100644
  
          string? line;
 diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
-index 22c69d3..a130092 100644
+index 22c69d3..22e2f28 100644
 --- a/src/Sts2Headless/RunSimulator.cs
 +++ b/src/Sts2Headless/RunSimulator.cs
 @@ -3,6 +3,7 @@ using System.Reflection;
@@ -7040,26 +7034,25 @@ index 22c69d3..a130092 100644
              ["potions"] = player.PotionSlots.Select((p, slot) =>
              {
                  if (p == null) return null;
-@@ -3884,14 +4086,15 @@ public class RunSimulator
-                 };
-             }).Where(x => x != null).ToList(),
+@@ -3886,9 +4088,14 @@ public class RunSimulator
              ["deck_size"] = player.Deck?.Cards?.Count(c => c != null) ?? 0,
--            ["deck"] = player.Deck?.Cards?.Where(c => c != null).Select(c =>
-+            ["deck"] = NativeDirectMemo.Deck(player, () => player.Deck?.Cards?.Where(c => c != null).Select(c =>
+             ["deck"] = player.Deck?.Cards?.Where(c => c != null).Select(c =>
              {
-                 // fast_chain deck memo (STS2_HEADLESS_DECK_MEMO, default off): the same projection,
-                 // keyed by the card's live state; otherwise DeckCard runs live as before.
+-                // fast_chain deck memo (STS2_HEADLESS_DECK_MEMO, default off): the same projection,
+-                // keyed by the card's live state; otherwise DeckCard runs live as before.
 -                var dcard = NativeCardProjectionMemo.Project(NativeCardProjectionMemo.Lane.Deck, c, PileType.Deck, () => DeckCard(c), out _);
-+                var cached = NativeCardProjectionMemo.Project(NativeCardProjectionMemo.Lane.Deck, c, PileType.Deck, () => DeckCard(c), out _);
-+                var dcard = new Dictionary<string, object?>(cached);
++                // A full public face can change even when the deck composition
++                // is unchanged. Keep the qualified memo for compact direct
++                // faces and for the existing opt-in JSON-only projection.
++                var rendered = !NativeDirectMode.Enabled || NativeTypedCardReader.CanReuseFace(c)
++                    ? NativeCardProjectionMemo.Project(NativeCardProjectionMemo.Lane.Deck, c,
++                        PileType.Deck, () => DeckCard(c), out _)
++                    : DeckCard(c);
++                var dcard = new Dictionary<string, object?>(rendered);
                  dcard["native_ref"] = NativeObjectIdentity.Get(c);
                  return dcard;
--            }).ToList(),
-+            }).ToList()),
-         };
-     }
- 
-@@ -3908,13 +4111,16 @@ public class RunSimulator
+             }).ToList(),
+@@ -3908,13 +4115,16 @@ public class RunSimulator
          dcard["native_ref"] = null; // the caller's slot, so the key order is unchanged
          dcard["stats"] = dstats.Count > 0 ? dstats : null;
          dcard["keywords"] = dkws?.Count > 0 ? dkws : null;
@@ -7083,7 +7076,7 @@ index 22c69d3..a130092 100644
          if (c.Affliction != null)
          {
              dcard["affliction"] = _loc.Bilingual("afflictions", c.Affliction.Id.Entry + ".title");
-@@ -4043,7 +4249,8 @@ public class RunSimulator
+@@ -4043,7 +4253,8 @@ public class RunSimulator
          };
      }
  
@@ -7093,7 +7086,7 @@ index 22c69d3..a130092 100644
      {
          if (_runState == null) return new();
          var ctx = new Dictionary<string, object?>
-@@ -4105,7 +4312,10 @@ public class RunSimulator
+@@ -4105,7 +4316,10 @@ public class RunSimulator
          }
          catch { }
          ctx["bosses"] = bosses;
@@ -7105,7 +7098,7 @@ index 22c69d3..a130092 100644
  
          return ctx;
      }
-@@ -5379,7 +5589,7 @@ public class RunSimulator
+@@ -5379,7 +5593,7 @@ public class RunSimulator
              _pendingBundleTcs?.TrySetCanceled();
              _pendingBundle = null;
              _syncCtx.Pump();
@@ -7114,7 +7107,7 @@ index 22c69d3..a130092 100644
          }
          _cardSelector.CancelAllPending();
          _rewardsSelector.CancelAllPending();
-@@ -5399,7 +5609,7 @@ public class RunSimulator
+@@ -5399,7 +5613,7 @@ public class RunSimulator
          for (int i = 0; i < 5000 && executor.IsRunning; i++)
          {
              _syncCtx.Pump();
@@ -7123,7 +7116,7 @@ index 22c69d3..a130092 100644
          }
          if (executor.IsRunning)
              throw new TimeoutException("The previous run ActionExecutor did not stop during cleanup.");
-@@ -5421,9 +5631,643 @@ public class RunSimulator
+@@ -5421,9 +5635,643 @@ public class RunSimulator
          _combatHandlersAttached = false;
      }
  
