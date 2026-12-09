@@ -372,6 +372,56 @@ def validate_batch_host(batch: Rl6GpuBatch, config: Rl6ModelConfig) -> None:
     batch.validate(config)
 
 
+def validate_text_host(batch: Rl6GpuBatch, config: Rl6ModelConfig) -> None:
+    """The cheap tail of host admission used when the C99 decoder owns the
+    dense-field checks.
+
+    The native decoder validates every entity/action/range/mask invariant in
+    one GIL-free pass before returning; repeating the 25 tensor-wide Python
+    passes on every batch only because a dynamic text row exists costs ~0.5 ms
+    per 256 rows.  Text ownership and the scalar progress arrays are not part
+    of the native dense contract, so they are still checked here.
+    """
+    if not isinstance(batch, Rl6GpuBatch):
+        raise TypeError("rl6_validate_text_host_requires_Rl6GpuBatch")
+    if not isinstance(config, Rl6ModelConfig):
+        raise TypeError("rl6_validate_text_host_requires_Rl6ModelConfig")
+    if batch.entity_kind.device.type != "cpu":
+        raise ValueError("rl6_validate_text_host_requires_cpu_tensors")
+    batch_size, scene = batch.entity_kind.shape
+    text_ids, text_valid, text_owner = batch.text_ids, batch.text_valid, batch.text_owner
+    if (text_ids is None) != (text_valid is None) or (
+            text_ids is None) != (text_owner is None):
+        raise ValueError("rl6_batch_text_fields_must_be_all_or_none")
+    if text_ids is not None:
+        assert text_valid is not None and text_owner is not None
+        if text_ids.ndim != 2 or text_ids.shape[0] == 0 or text_ids.shape[1] <= 0:
+            raise ValueError("rl6_batch_text_shape")
+        if text_valid.shape != text_ids.shape:
+            raise ValueError("rl6_batch_text_shape")
+        if text_valid.dtype is not torch.bool:
+            raise ValueError("rl6_batch_text_valid_must_be_bool")
+        if bool((text_ids < 0).any()) or bool(
+                (text_ids >= config.text_vocab_size).any()):
+            raise ValueError("rl6_batch_text_id_out_of_range")
+        if text_owner.shape != (text_ids.shape[0],):
+            raise ValueError("rl6_batch_text_owner_shape")
+        if bool((text_owner < 0).any()) or bool(
+                (text_owner >= batch_size * scene).any()):
+            raise ValueError("rl6_batch_text_owner_out_of_range")
+    for name in ("floor", "bosses_cleared", "ascension"):
+        value = getattr(batch, name)
+        if value is not None and value.shape != (batch_size,):
+            raise ValueError(f"rl6_batch_{name}_shape")
+    if batch.ascension is not None and (bool((batch.ascension < 0).any()) or bool(
+            (batch.ascension > 10).any())):
+        raise ValueError("rl6_batch_ascension")
+    if batch.floor is not None and bool((batch.floor < 0).any()):
+        raise ValueError("rl6_batch_floor")
+    if batch.bosses_cleared is not None and bool((batch.bosses_cleared < 0).any()):
+        raise ValueError("rl6_batch_bosses")
+
+
 class _RmsNorm(nn.Module):
     """RMSNorm without a bias (the pre-norm stream's normalisation)."""
 

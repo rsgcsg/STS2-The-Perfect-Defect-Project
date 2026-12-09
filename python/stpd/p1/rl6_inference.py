@@ -46,6 +46,7 @@ Fail-closed rules:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import math
@@ -89,7 +90,7 @@ from stpd.p1.v3.vocab import Vocabulary
 from stpd.rl.rl6_heads import NUM_PRESENT, outcome_reward_table
 
 from .rl6_forward import BucketSpec, CudaGraphBucketRunner, precision_scope
-from .rl6_model import Rl6GpuBatch, Rl6MFast, Rl6ModelConfig
+from .rl6_model import Rl6ForwardOutput, Rl6GpuBatch, Rl6MFast, Rl6ModelConfig
 from .rl6_sidecar import (
     RL6_SIDECAR_COMMIT_STATUS_FIELD,
     RL6_SIDECAR_COMMITTED_FIELD,
@@ -208,10 +209,11 @@ class _PendingRow:
     terminal: bool
     reward: float
     outcome_class: int | None
-    future: Future[Rl6Decision]
+    future: Future[Rl6Decision] | None
     draft: dict[str, Any] | None = None
     connection_id: int = 0
     lightweight: bool = False
+    responder: Any = None
 
 
 @dataclass
@@ -252,6 +254,122 @@ class _PageJob:
     drafts: tuple[dict[str, Any], ...]
     policy_version: int
     done: Future[_PageEmission] | None = None
+
+
+class _PinnedBatchStaging:
+    """Reusable page-locked host buffers plus equally shaped device buffers.
+
+    The first batch of each ``(scene_len, action_len)`` shape allocates one
+    pinned host block and one device block per dense field; every later batch
+    copies into those blocks.  Growth is serialized by the caller's model lock
+    and happens only when a batch is larger than every previous one, so the
+    steady-state hot path performs zero ``cudaHostAlloc``/``cudaFreeHost`` and
+    zero ``torch.Tensor.pin_memory`` calls.
+    """
+
+    _TEXT_FIELDS = ("text_ids", "text_owner", "text_valid")
+
+    def __init__(self, *, max_rows: int, device: torch.device) -> None:
+        if max_rows <= 0:
+            raise ValueError("rl6_pinned_staging_rows_must_be_positive")
+        self.max_rows = int(max_rows)
+        self.device = torch.device(device)
+        self._slots: dict[tuple[int, int], dict[str, Any]] = {}
+        self.allocations = 0
+        self.batches = 0
+        self.host_bytes = 0
+
+    @staticmethod
+    def _text_shape(batch: Rl6GpuBatch) -> tuple[int, int] | None:
+        if batch.text_ids is None:
+            return None
+        return int(batch.text_ids.shape[0]), int(batch.text_ids.shape[1])
+
+    def _new_slot(self, batch: Rl6GpuBatch,
+                  rows: int) -> dict[str, Any]:
+        slot: dict[str, Any] = {"rows": rows, "host": {}, "device": {},
+                                "text": None}
+        for name, value in batch.__dict__.items():
+            if value is None or name in self._TEXT_FIELDS:
+                continue
+            shape = (rows, *value.shape[1:])
+            host = torch.empty(shape, dtype=value.dtype, pin_memory=True)
+            device = torch.empty(shape, dtype=value.dtype, device=self.device)
+            slot["host"][name] = host
+            slot["device"][name] = device
+            self.host_bytes += host.numel() * host.element_size()
+        self.allocations += 1
+        return slot
+
+    def _text_slot(self, slot: dict[str, Any], batch: Rl6GpuBatch) -> dict[str, Any]:
+        shape = self._text_shape(batch)
+        if shape is None:
+            return {}
+        count, width = shape
+        text = slot["text"]
+        if text is None or text["capacity"] < count or text["width"] < width:
+            capacity = max(count, 0 if text is None else text["capacity"])
+            new_width = max(width, 0 if text is None else text["width"])
+            text = {"capacity": capacity, "width": new_width,
+                    "host": {}, "device": {}}
+            for name, value, trailing in (
+                    ("text_ids", batch.text_ids, (capacity, new_width)),
+                    ("text_owner", batch.text_owner, (capacity,)),
+                    ("text_valid", batch.text_valid, (capacity, new_width))):
+                if value is None:
+                    continue
+                host = torch.empty(trailing, dtype=value.dtype, pin_memory=True)
+                device = torch.empty(trailing, dtype=value.dtype, device=self.device)
+                text["host"][name] = host
+                text["device"][name] = device
+                self.host_bytes += host.numel() * host.element_size()
+            slot["text"] = text
+            self.allocations += 1
+        return text
+
+    def prepare(self, batch: Rl6GpuBatch) -> Rl6GpuBatch:
+        """Copy one CPU batch into staging and return the device view."""
+        rows = batch.batch_size
+        key = (batch.scene_len, batch.action_len)
+        slot = self._slots.get(key)
+        if slot is None or int(slot["rows"]) < rows:
+            slot = self._new_slot(batch, max(self.max_rows, rows))
+            self._slots[key] = slot
+        device_fields: dict[str, Any] = {}
+        for name, value in batch.__dict__.items():
+            if name in self._TEXT_FIELDS:
+                continue
+            host_field = slot["host"].get(name)
+            device_field = slot["device"].get(name)
+            if value is None:
+                if host_field is not None:
+                    raise ValueError(f"rl6_staging_field_disappeared:{name}")
+                device_fields[name] = None
+                continue
+            if host_field is None:
+                raise ValueError(f"rl6_staging_field_missing:{name}")
+            host_field[:rows].copy_(value)
+            device_fields[name] = device_field[:rows]
+            device_field[:rows].copy_(host_field[:rows], non_blocking=True)
+        for name in self._TEXT_FIELDS:
+            value = getattr(batch, name)
+            if value is None:
+                device_fields[name] = None
+                continue
+            text = self._text_slot(slot, batch)
+            rows_n = int(value.shape[0])
+            if value.ndim == 2:
+                width_n = int(value.shape[1])
+                host_view = text["host"][name][:rows_n, :width_n]
+                device_view = text["device"][name][:rows_n, :width_n]
+            else:
+                host_view = text["host"][name][:rows_n]
+                device_view = text["device"][name][:rows_n]
+            host_view.copy_(value)
+            device_view.copy_(host_view, non_blocking=True)
+            device_fields[name] = device_view
+        self.batches += 1
+        return replace(batch, **device_fields)
 
 
 def _model_config(model: Rl6ModelConfig | str | None) -> Rl6ModelConfig:
@@ -356,6 +474,7 @@ class Rl6InferenceRuntime:
                  seed: int = 0,
                  request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
                  max_frame_bytes: int = MAX_FRAME_BYTES,
+                 simulated_forward_ms: float | None = None,
                  start: bool = True) -> None:
         self.config = _model_config(model)
         if not self.config.strict_fp32_scores:
@@ -394,6 +513,13 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_queue_capacity_must_be_positive")
         if type(request_timeout_s) not in (int, float) or request_timeout_s <= 0:
             raise ValueError("rl6_request_timeout_must_be_positive")
+        if simulated_forward_ms is not None:
+            if (isinstance(simulated_forward_ms, bool)
+                    or not isinstance(simulated_forward_ms, (int, float))
+                    or not math.isfinite(simulated_forward_ms)
+                    or simulated_forward_ms < 0):
+                raise ValueError("rl6_simulated_forward_ms_must_be_non_negative")
+            simulated_forward_ms = float(simulated_forward_ms)
         if type(max_frame_bytes) is not int or max_frame_bytes <= 0:
             raise ValueError("rl6_max_frame_bytes_must_be_positive")
         if action_selection not in {"sample", "greedy"}:
@@ -433,6 +559,7 @@ class Rl6InferenceRuntime:
         self.queue_capacity = queue_capacity
         self.request_timeout_s = float(request_timeout_s)
         self.max_frame_bytes = max_frame_bytes
+        self.simulated_forward_ms = simulated_forward_ms
         self.action_selection = action_selection
         self.greedy_worker_fraction = greedy_worker_fraction
         self.episode_log_path = (None if episode_log is None
@@ -489,6 +616,10 @@ class Rl6InferenceRuntime:
         self._run_id = os.urandom(4).hex()
         self._shard_sequence = 0
         self._model_lock = threading.RLock()
+        self._pinned_staging: _PinnedBatchStaging | None = None
+        self._warmup_report: dict[str, Any] | None = None
+        self._protocol_loop: asyncio.AbstractEventLoop | None = None
+        self._protocol_deliver: Any = None
         self._stats_lock = threading.Lock()
         self._receipt_lock = threading.Lock()
         self._step_lock = threading.Lock()
@@ -501,7 +632,8 @@ class Rl6InferenceRuntime:
         self._queue: queue.Queue[_PendingRow] = queue.Queue(maxsize=queue_capacity)
         self._decoded_queue: queue.Queue[tuple[list[_PendingRow], Rl6GpuBatch] | None] = (
             queue.Queue(maxsize=4))
-        self._commit_lock = threading.RLock()
+        self._pending_lock = threading.RLock()
+        self._episode_lock = threading.RLock()
         self._pending_commits: OrderedDict[int, _PendingCommit] = OrderedDict()
         self._pending_bytes = 0
         self._episode_buffers: OrderedDict[str, _EpisodeBuffer] = OrderedDict()
@@ -530,6 +662,11 @@ class Rl6InferenceRuntime:
             "max_queue_depth": 0,
             "reloads": 0,
             "last_reload_parity": None,
+            "reload_graph_captures": 0,
+            "reload_graph_replays": 0,
+            "warmup_graph_captures": 0,
+            "pinned_staging_allocations": 0,
+            "pinned_staging_batches": 0,
             "commits_acked": 0,
             "greedy_commits_acked": 0,
             "trained_commits_acked": 0,
@@ -567,6 +704,11 @@ class Rl6InferenceRuntime:
         self._writer_thread = threading.Thread(
             target=self._writer_loop, daemon=True, name="rl6-shard-writer")
         self._writer_thread.start()
+        self._finalize_queue: queue.Queue[tuple[Any, ...] | None] = queue.Queue(
+            maxsize=4)
+        self._finalize_thread = threading.Thread(
+            target=self._finalize_loop, daemon=True, name="rl6-inference-finalize")
+        self._finalize_thread.start()
         if start:
             self._forward_thread = threading.Thread(
                 target=self._forward_loop, daemon=True, name="rl6-inference-gpu")
@@ -624,31 +766,211 @@ class Rl6InferenceRuntime:
                 "graph_captures": runner.captures, "graph_replays": runner.replays,
                 "capture_failures": runner.capture_failures}
 
+    def _validate_state_dict(self, state_dict: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate a candidate state dict against the live model, on the host.
+
+        The check is intentionally complete *before* the model lock is taken
+        and before a single destination tensor is touched: key set, shape,
+        dtype/layout, and finite values must all pass.  A bad publication can
+        therefore never leave the serving model half-updated.
+        """
+        normalised = _normalise_state_dict(state_dict)
+        current = self.model.state_dict()
+        missing = [name for name in current if name not in normalised]
+        unexpected = [name for name in normalised if name not in current]
+        if missing or unexpected:
+            raise Rl6InferenceError(
+                "reload_state_dict_keys",
+                f"missing={missing[:8]} unexpected={unexpected[:8]}", fatal=True)
+        checked: dict[str, Any] = {}
+        for name, destination in current.items():
+            source = normalised[name]
+            if not isinstance(source, torch.Tensor):
+                raise Rl6InferenceError(
+                    "reload_state_dict_type",
+                    f"{name} is {type(source).__name__}, not a tensor", fatal=True)
+            if tuple(source.shape) != tuple(destination.shape):
+                raise Rl6InferenceError(
+                    "reload_state_dict_shape",
+                    f"{name}: {tuple(source.shape)} != "
+                    f"{tuple(destination.shape)}", fatal=True)
+            if source.layout != torch.strided:
+                raise Rl6InferenceError(
+                    "reload_state_dict_layout",
+                    f"{name} is not a dense strided tensor", fatal=True)
+            if source.dtype.is_floating_point:
+                try:
+                    finite = bool(torch.isfinite(source).all())
+                except (RuntimeError, TypeError) as error:
+                    raise Rl6InferenceError(
+                        "reload_state_dict_value",
+                        f"{name}: {type(error).__name__}", fatal=True) from error
+                if not finite:
+                    raise Rl6InferenceError(
+                        "reload_state_dict_non_finite",
+                        f"{name} contains NaN or Inf", fatal=True)
+            checked[name] = source
+        return checked
+
+    def _snapshot_state_cpu(self) -> dict[str, torch.Tensor]:
+        """A CPU copy of the serving weights for an atomic rollback."""
+        return {name: value.detach().to(device="cpu", copy=True)
+                for name, value in self.model.state_dict().items()}
+
+    def _copy_state_into_model(self, state: Mapping[str, Any], *,
+                               device: torch.device | str | None = None) -> None:
+        """Copy every parameter/buffer in place; object identity is preserved."""
+        target_device = self.device if device is None else torch.device(device)
+        with torch.no_grad():
+            for name, destination in self.model.state_dict().items():
+                destination.copy_(state[name].to(device=target_device,
+                                                 dtype=destination.dtype))
+
     def _install_weights(self, state_dict: Mapping[str, Any],
                          policy_version: int) -> dict[str, Any]:
-        """Swap one already-validated state dict; no version ordering rule."""
-        replacement = Rl6MFast(self.config)
-        replacement.load_state_dict(_normalise_state_dict(state_dict), strict=True)
-        runner = self._new_runner(replacement)
+        """Install one validated state dict **in place**; never rebuild graphs.
+
+        The live ``Rl6MFast`` and its ``CudaGraphBucketRunner`` are retained for
+        the life of the runtime.  A host-side validation gates every byte before
+        the model lock; a CPU snapshot is taken before the in-place copy so a
+        parity failure can restore the previous weights atomically.  No
+        replacement module, runner, CUDA context or captured graph is created.
+        """
+        checked = self._validate_state_dict(state_dict)
         parity: dict[str, Any] | None = None
-        # CUDA graph capture rejects CUDA operations on other threads in the
-        # same context. The publisher's parity probe and the serving forward
-        # must both hold this lock for their device work.
+        # CUDA graph replay, in-place weight copies and capture all share the
+        # same context and must be serialized.
         with self._model_lock:
-            _move_model(replacement, self.device)
-            probe = self._probe
-            if probe is not None:
-                parity = self._bucket_parity(replacement, runner, probe)
-            self.model = replacement
-            self.runner = runner
+            runner = self.runner
+            captures_before = runner.captures
+            replays_before = runner.replays
+            backup = self._snapshot_state_cpu()
+            try:
+                self._copy_state_into_model(checked)
+                probe = self._probe
+                if probe is not None:
+                    parity = self._bucket_parity(self.model, runner, probe)
+            except BaseException:
+                # Restore the exact pre-reload CPU snapshot; graph bindings were
+                # never replaced, so this is a complete rollback.
+                self._copy_state_into_model(backup)
+                raise
             self.policy_version = policy_version
+            captures_delta = runner.captures - captures_before
+            replays_delta = runner.replays - replays_before
         with self._stats_lock:
             self._stats["reloads"] += 1
             self._stats["last_reload_parity"] = parity
+            self._stats["reload_graph_captures"] += captures_delta
+            self._stats["reload_graph_replays"] += replays_delta
         return {"policy_version": policy_version,
                 "parity": parity,
                 "graph_captures": runner.captures,
-                "graph_replays": runner.replays}
+                "graph_replays": runner.replays,
+                "graph_captures_delta": captures_delta,
+                "graph_replays_delta": replays_delta,
+                "in_place": True}
+
+    def _synthetic_batch(self, rows: int, scene_len: int,
+                         action_len: int) -> Rl6GpuBatch:
+        """A minimal valid static batch used only to pre-capture graph shapes."""
+        config = self.config
+        device = self.device
+        long = torch.long
+        entity_kind = torch.zeros((rows, scene_len), dtype=long, device=device)
+        entity_def = torch.zeros((rows, scene_len), dtype=long, device=device)
+        entity_zone = torch.zeros((rows, scene_len), dtype=long, device=device)
+        entity_flags = torch.zeros((rows, scene_len), dtype=long, device=device)
+        entity_nums = torch.zeros((rows, scene_len, config.num_numeric_features),
+                                  dtype=torch.float32, device=device)
+        entity_num_mask = torch.zeros((rows, scene_len, config.num_numeric_features),
+                                      dtype=torch.int8, device=device)
+        scene_valid = torch.ones((rows, scene_len), dtype=torch.bool, device=device)
+        entity_pos = torch.zeros((rows, scene_len), dtype=long, device=device)
+        pos_mask = torch.ones((rows, scene_len), dtype=torch.bool, device=device)
+        global_nums = torch.zeros((rows, config.num_global_features),
+                                  dtype=torch.float32, device=device)
+        global_mask = torch.zeros((rows, config.num_global_features),
+                                  dtype=torch.int8, device=device)
+        action_kind = torch.zeros((rows, action_len), dtype=long, device=device)
+        action_src = torch.full((rows, action_len), -1, dtype=long, device=device)
+        action_dst = torch.full((rows, action_len), -1, dtype=long, device=device)
+        action_nums = torch.zeros((rows, action_len,
+                                   config.num_action_numeric_features),
+                                  dtype=torch.float32, device=device)
+        action_num_mask = torch.zeros((rows, action_len,
+                                       config.num_action_numeric_features),
+                                      dtype=torch.int8, device=device)
+        action_valid = torch.zeros((rows, action_len), dtype=torch.bool, device=device)
+        action_valid[:, 0] = True
+        floor = torch.zeros(rows, dtype=long, device=device)
+        bosses = torch.zeros(rows, dtype=long, device=device)
+        ascension = torch.zeros(rows, dtype=long, device=device)
+        return Rl6GpuBatch(
+            entity_kind=entity_kind, entity_def=entity_def, entity_zone=entity_zone,
+            entity_flags=entity_flags, entity_nums=entity_nums,
+            entity_num_mask=entity_num_mask, scene_valid=scene_valid,
+            entity_pos=entity_pos, pos_mask=pos_mask, global_nums=global_nums,
+            global_mask=global_mask, action_kind=action_kind,
+            action_src_idx=action_src, action_dst_idx=action_dst,
+            action_nums=action_nums, action_num_mask=action_num_mask,
+            action_valid=action_valid, floor=floor, bosses_cleared=bosses,
+            ascension=ascension)
+
+    def warmup_graphs(self, shapes: Any = None) -> dict[str, Any]:
+        """Pre-capture the production tight-bucket graph shapes on CUDA.
+
+        Called by the serving entry point before the listener opens.  Every
+        later weight reload then replays an existing graph (zero new captures).
+        On CPU this is a no-op that returns ``enabled=False``; it never changes
+        model or runner identity.
+        """
+        shapes = ((96, 16), (64, 16), (128, 32)) if shapes is None else tuple(shapes)
+        report: dict[str, Any] = {
+            "enabled": bool(self._use_cuda_graph and self.device.type == "cuda"),
+            "requested": [tuple(shape) for shape in shapes],
+            "captured": [], "replayed": [], "failed": [],
+            "cuda_graph_captures": 0, "cuda_graph_replays": 0,
+        }
+        if not report["enabled"]:
+            self._warmup_report = report
+            return report
+        with self._model_lock:
+            runner = self.runner
+            captures_before = runner.captures
+            replays_before = runner.replays
+            batch_buckets = getattr(runner, "batch_buckets", None) or (16, 32, 64,
+                                                                      128, 256, 512)
+            for scene_len, action_len in shapes:
+                if not self.buckets.graphable(scene_len, action_len):
+                    report["failed"].append([scene_len, action_len, "not_graphable"])
+                    continue
+                for rows in batch_buckets:
+                    if rows > self.max_batch_rows:
+                        continue
+                    key = (scene_len, action_len, rows)
+                    before = runner.captures
+                    try:
+                        batch = self._synthetic_batch(rows, scene_len, action_len)
+                        if self._pinned_staging is not None:
+                            self._pinned_staging.prepare(batch)
+                        runner.capture(batch)
+                    except BaseException as error:  # noqa: BLE001 - warmup is best effort
+                        report["failed"].append(
+                            [scene_len, action_len, rows,
+                             f"{type(error).__name__}:{str(error)[:160]}"])
+                        continue
+                    if runner.captures > before:
+                        report["captured"].append(list(key))
+                    else:
+                        report["replayed"].append(list(key))
+            report["cuda_graph_captures"] = runner.captures - captures_before
+            report["cuda_graph_replays"] = runner.replays - replays_before
+            report["total_captures"] = runner.captures
+        self._warmup_report = report
+        with self._stats_lock:
+            self._stats["warmup_graph_captures"] += report["cuda_graph_captures"]
+        return report
 
     def reload_weights(self, state_dict: Mapping[str, Any],
                        policy_version: int) -> dict[str, Any]:
@@ -872,7 +1194,8 @@ class Rl6InferenceRuntime:
                reward: float = 0.0, outcome_class: int | None = None,
                connection_id: int = 0,
                timeout_s: float | None = None,
-               lightweight: bool = False) -> Future[Rl6Decision]:
+               lightweight: bool = False,
+               responder: Any = None) -> Future[Rl6Decision] | None:
         """Queue one frame and return a future resolved by the batch worker.
 
         In the default :attr:`require_commit_ack` mode the future resolves with
@@ -926,11 +1249,13 @@ class Rl6InferenceRuntime:
         else:
             episode = episode_id
             step = 0 if step_index is None else step_index
-        raw = bytes(frame)
-        future: Future[Rl6Decision] = Future()
+        raw = frame if isinstance(frame, bytes) else bytes(frame)
+        future: Future[Rl6Decision] | None = (
+            None if responder is not None else Future())
         item = _PendingRow(raw, snapshot_id, control_token, episode, step,
                            terminal, float(reward), outcome_class, future,
-                           connection_id=connection_id, lightweight=lightweight)
+                           connection_id=connection_id, lightweight=lightweight,
+                           responder=responder)
         wait_s = self.request_timeout_s if timeout_s is None else float(timeout_s)
         started = time.perf_counter()
         try:
@@ -1056,6 +1381,44 @@ class Rl6InferenceRuntime:
         return Dhr1Receipt(DirectReceiptStatus.Delivered, decision.action_index,
                            decision.receipt_id, "")
 
+    def dhr1_fast_attach(self, loop: asyncio.AbstractEventLoop,
+                         deliver: Any) -> None:
+        """Attach the ``asyncio.Protocol`` server's event loop and batch sink."""
+        self._protocol_loop = loop
+        self._protocol_deliver = deliver
+
+    def dhr1_fast_decide(self, frame: bytes, *, snapshot_id: int,
+                         control_token: int, connection_id: int,
+                         responder: Any) -> None:
+        """Queue one Decide from the zero-coroutine protocol connection."""
+        try:
+            self.submit(frame, snapshot_id=snapshot_id,
+                        control_token=control_token,
+                        connection_id=connection_id, timeout_s=0.0,
+                        lightweight=True, responder=responder)
+        except Rl6InferenceError as error:
+            status = (DirectReceiptStatus.EnvCrash if error.fatal
+                      else DirectReceiptStatus.NotStarted)
+            self._protocol_loop.call_soon_threadsafe(
+                self._protocol_deliver,
+                [(responder, int(status), 0, 0,
+                  self._receipt_detail(error))])
+        except Exception as error:  # noqa: BLE001 - fail closed per request
+            self._protocol_loop.call_soon_threadsafe(
+                self._protocol_deliver,
+                [(responder, int(DirectReceiptStatus.EnvCrash), 0, 0,
+                  f"inference_failed:{type(error).__name__}:"
+                  f"{str(error)[:_ERROR_DETAIL_CHARS]}")])
+
+    def dhr1_fast_commit(self, ack: CommitAckPayload, *,
+                         next_snapshot_id: int, control_token: int,
+                         connection_id: int) -> None:
+        """Finalize one CommitAck inline on the event-loop thread."""
+        self.acknowledge_commit(
+            ack, next_snapshot_id=next_snapshot_id,
+            control_token=control_token, next_flags=ack.next_flags,
+            connection_id=connection_id, _fast=True)
+
     @staticmethod
     def _receipt_detail(error: Rl6InferenceError) -> str:
         detail = f"{error.code}: {error.detail}" if error.detail else error.code
@@ -1074,7 +1437,7 @@ class Rl6InferenceRuntime:
             connection_id=item.connection_id)
         now = time.monotonic()
         size = len(item.frame)
-        with self._commit_lock:
+        with self._pending_lock:
             self._expire_pending_locked(now)
             while self._pending_commits and (
                     len(self._pending_commits) >= self.max_pending_commits
@@ -1102,7 +1465,7 @@ class Rl6InferenceRuntime:
 
     def _take_pending(self, receipt_id: int, *,
                       connection_id: int = 0) -> _PendingCommit | None:
-        with self._commit_lock:
+        with self._pending_lock:
             self._expire_pending_locked(time.monotonic())
             entry = self._pending_commits.get(receipt_id)
             if entry is None:
@@ -1132,7 +1495,8 @@ class Rl6InferenceRuntime:
                            next_snapshot_id: int = 0,
                            control_token: int | None = None,
                            next_flags: int | None = None,
-                           connection_id: int = 0) -> dict[str, Any]:
+                           connection_id: int = 0,
+                           _fast: bool = False) -> dict[str, Any] | None:
         """Finalize one ``receipt_id`` from its native CommitAck.
 
         ``Delivered`` attaches the native outcome, appends the row to its
@@ -1205,38 +1569,39 @@ class Rl6InferenceRuntime:
                     episode_id = prefix + episode_id
         step_index = int(ack.step_index) if ack.episode_id else (
             ack.step_index if ack.step_index else pending.step_index)
-        draft = dict(pending.draft)
+        draft = pending.draft
         if (int(ack.ascension) != int(draft.get("ascension", 0))
                 and draft.get("outcome_probs") is not None):
             probs_t = torch.as_tensor(draft["outcome_probs"], dtype=torch.float64)
             draft["value"] = float(
                 probs_t @ outcome_reward_table(dtype=torch.float64)[int(ack.ascension)])
-        draft.update({
-            "terminal": ack.terminal,
-            "reward": float(ack.reward),
-            "outcome_class": int(ack.outcome_class),
-            "hp_target": float(ack.hp_target),
-            "hp": float(ack.hp_target),
-            "ascension": int(ack.ascension),
-            "combat": bool(ack.combat),
-            "problem": bool(int(ack.next_flags) & PROBLEM_SAVE_FLAG),
-            "save_start": bool(int(ack.next_flags) & SAVE_START_FLAG),
-            "episode_id": episode_id,
-            "trajectory_id": episode_id,
-            "step_index": step_index,
-            "step": step_index,
-            "receipt_id": ack.receipt_id,
-            "next_snapshot_id": int(next_snapshot_id),
-            "next_flags": int(ack.next_flags if next_flags is None else next_flags),
-            RL6_SIDECAR_COMMITTED_FIELD: True,
-            RL6_SIDECAR_COMMIT_STATUS_FIELD: int(DirectReceiptStatus.Delivered),
-            # The row's own distribution is never a successor.  A real
-            # boundary/bootstrap is attached only when a later committed row
-            # anchors this one in _flush_episode_locked/_drain_episode_locked.
-            "boundary_probs": None,
-            "bootstrap_value": None,
-            "connection_id": effective_connection,
-        })
+        # The pending entry was just popped and nothing else references this
+        # draft, so update it in place.  A per-ack ``dict(draft)`` copy plus a
+        # 20-key temporary dict is ~5 us/row at 55k acks/s for no benefit.
+        draft["terminal"] = ack.terminal
+        draft["reward"] = float(ack.reward)
+        draft["outcome_class"] = int(ack.outcome_class)
+        draft["hp_target"] = float(ack.hp_target)
+        draft["hp"] = float(ack.hp_target)
+        draft["ascension"] = int(ack.ascension)
+        draft["combat"] = bool(ack.combat)
+        draft["problem"] = bool(int(ack.next_flags) & PROBLEM_SAVE_FLAG)
+        draft["save_start"] = bool(int(ack.next_flags) & SAVE_START_FLAG)
+        draft["episode_id"] = episode_id
+        draft["trajectory_id"] = episode_id
+        draft["step_index"] = step_index
+        draft["step"] = step_index
+        draft["receipt_id"] = ack.receipt_id
+        draft["next_snapshot_id"] = int(next_snapshot_id)
+        draft["next_flags"] = int(ack.next_flags if next_flags is None else next_flags)
+        draft[RL6_SIDECAR_COMMITTED_FIELD] = True
+        draft[RL6_SIDECAR_COMMIT_STATUS_FIELD] = int(DirectReceiptStatus.Delivered)
+        # The row's own distribution is never a successor.  A real
+        # boundary/bootstrap is attached only when a later committed row
+        # anchors this one in _flush_episode_locked/_drain_episode_locked.
+        draft["boundary_probs"] = None
+        draft["bootstrap_value"] = None
+        draft["connection_id"] = effective_connection
         arm = "greedy" if self._connection_is_greedy(effective_connection) \
             else "control"
         observation_arm = self._is_observation_arm(effective_connection)
@@ -1268,11 +1633,13 @@ class Rl6InferenceRuntime:
                 self._stats["greedy_commits_acked"] += 1
             if terminal_record is not None:
                 self._enqueue_episode(terminal_record)
+            if _fast:
+                return None
             return {"accepted": True, "committed": True,
                     "receipt_id": ack.receipt_id, "episode_id": episode_id,
                     "step_index": step_index, "terminal": ack.terminal,
                     "arm": arm, "trained": False}
-        with self._commit_lock:
+        with self._episode_lock:
             effective_episode = self._resolve_episode_segment_locked(
                 episode_id, step_index)
             current = self._episode_buffers.get(effective_episode)
@@ -1311,6 +1678,8 @@ class Rl6InferenceRuntime:
                 self._stats["rows"] += 1
         if terminal_record is not None:
             self._enqueue_episode(terminal_record)
+        if _fast:
+            return None
         return {"accepted": True, "committed": True,
                 "receipt_id": ack.receipt_id, "episode_id": effective_episode,
                 "step_index": step_index, "terminal": ack.terminal,
@@ -1622,14 +1991,32 @@ class Rl6InferenceRuntime:
                 self._decoded_queue.put(None)
 
     def _forward_loop(self) -> None:
-        """Dedicated GPU forward + reply thread overlapped with CPU decoding."""
+        """Dedicated GPU forward thread; Python finalization runs separately."""
         while True:
             entry = self._decoded_queue.get()
             if entry is None:
+                self._finalize_queue.put(None)
                 return
             retained, batch = entry
             try:
-                self._forward_batch(retained, batch)
+                prepared = self._forward_compute(retained, batch)
+            except BaseException as error:  # noqa: BLE001 - refuse, never wedge a future
+                for item in retained:
+                    self._refuse(item, "batch_failed",
+                                 f"{type(error).__name__}:{str(error)[:512]}", fatal=True)
+                continue
+            if prepared is not None:
+                self._finalize_queue.put(prepared)
+
+    def _finalize_loop(self) -> None:
+        """Draft construction, receipt binding and reply delivery off the GPU lock."""
+        while True:
+            entry = self._finalize_queue.get()
+            if entry is None:
+                return
+            retained = entry[0]
+            try:
+                self._finalize_batch(*entry)
             except BaseException as error:  # noqa: BLE001 - refuse, never wedge a future
                 for item in retained:
                     self._refuse(item, "batch_failed",
@@ -1670,6 +2057,21 @@ class Rl6InferenceRuntime:
         # Parity checks graph mechanics on the same static probe; real rows keep
         # their text tokens on the eager/store path.
         self._probe = replace(probe, text_ids=None, text_valid=None, text_owner=None)
+        if (self._use_cuda_graph and self.device.type == "cuda"
+                and getattr(torch.version, "cuda", None) is not None
+                and self.buckets.graphable(self._probe.scene_len,
+                                           self._probe.action_len)):
+            # Capture the probe shape once, before any weight reload can run its
+            # parity check.  Keep this best effort: a failed capture is counted
+            # and the normal eager fallback still serves correctly.
+            with self._model_lock:
+                before = self.runner.captures
+                with contextlib.suppress(RuntimeError, ValueError, AssertionError):
+                    self.runner.capture(self._probe.to(self.device))
+                delta = self.runner.captures - before
+            if delta:
+                with self._stats_lock:
+                    self._stats["cuda_graph_captures"] += delta
 
     def _decode_batch(self, items: list[_PendingRow]
                       ) -> tuple[list[_PendingRow], Rl6GpuBatch] | None:
@@ -1712,20 +2114,26 @@ class Rl6InferenceRuntime:
             self._forward_batch(*decoded)
 
     def _forward_batch(self, retained: list[_PendingRow], batch: Rl6GpuBatch) -> None:
-        classes = self.config.outcome_classes
+        """Synchronous compute + finalize (used by the single-step test helpers)."""
+        prepared = self._forward_compute(retained, batch)
+        if prepared is not None:
+            self._finalize_batch(*prepared)
+
+    def _forward_compute(self, retained: list[_PendingRow],
+                         batch: Rl6GpuBatch) -> tuple[Any, ...] | None:
+        """Device work only; release the model lock before Python finalization."""
         with self._model_lock:
             runner = self.runner
             version = self.policy_version
             # The CPU decode thread overlaps this forward and graph capture.
-            # Allocating pinned host tensors calls the CUDA runtime, so pin
-            # here, under the same lock that owns forward and reload capture.
+            # Page-locked staging is allocated once per static shape, under the
+            # same lock that owns forward/reload/capture.  The hot path never
+            # calls ``Tensor.pin_memory`` and never calls cudaHostAlloc again.
             if self.device.type == "cuda":
-                pinned = replace(batch, **{
-                    name: None if value is None else value.pin_memory()
-                    for name, value in batch.__dict__.items()
-                })
-                device_batch = pinned.to(self.device)
-                del pinned
+                if self._pinned_staging is None:
+                    self._pinned_staging = _PinnedBatchStaging(
+                        max_rows=self.max_batch_rows, device=self.device)
+                device_batch = self._pinned_staging.prepare(batch)
             else:
                 device_batch = batch.to(self.device)
             # Receipt ids are stable per request and key the sampling draw, so
@@ -1740,7 +2148,21 @@ class Rl6InferenceRuntime:
                     # ``_model_lock`` serializes graph replay and ``_score_and_fetch``
                     # consumes every output tensor immediately before returning, so
                     # skipping the four-tensor clone avoids per-batch GPU copies.
-                    output = runner.run(device_batch, validate=False, clone=False)
+                    if self.simulated_forward_ms is not None:
+                        # Benchmark-only simulation of one GPU forward; the
+                        # decode, batching, drafts, CommitAck and writer paths
+                        # remain the real production code.
+                        if self.simulated_forward_ms:
+                            # The configured latency is for a full 512-row
+                            # production forward; scale it with the actual
+                            # batch so a tiny batch is not charged a full
+                            # 512-row GPU cost.
+                            scaled_ms = (self.simulated_forward_ms
+                                         * min(batch.batch_size, 512) / 512.0)
+                            time.sleep(scaled_ms / 1000.0)
+                        output = self._simulated_output(device_batch)
+                    else:
+                        output = runner.run(device_batch, validate=False, clone=False)
                     packed_host = self._score_and_fetch(
                         device_batch, output, version, receipt_ids, greedy_rows)
             except Rl6InferenceError as error:
@@ -1749,7 +2171,7 @@ class Rl6InferenceRuntime:
                     self._stats["forward_ms"] += forward_ms
                 for item in retained:
                     self._refuse(item, error.code, error.detail)
-                return
+                return None
             except Exception as error:  # noqa: BLE001 - device failure is fatal
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
                 with self._stats_lock:
@@ -1758,13 +2180,21 @@ class Rl6InferenceRuntime:
                     self._refuse(item, "forward_failed",
                                  f"{type(error).__name__}:{str(error)[:_ERROR_DETAIL_CHARS]}",
                                  fatal=True)
-                return
+                return None
             forward_ms = (time.perf_counter() - forward_started) * 1000.0
             with self._stats_lock:
                 self._stats["cuda_graph_captures"] += runner.captures - graph_before[0]
                 self._stats["cuda_graph_replays"] += runner.replays - graph_before[1]
                 self._stats["cuda_graph_eager_fallbacks"] += (
                     runner.eager_fallbacks - graph_before[2])
+        return (retained, batch, packed_host, version, receipt_ids,
+                greedy_rows, forward_ms)
+
+    def _finalize_batch(self, retained: list[_PendingRow], batch: Rl6GpuBatch,
+                        packed_host: Any, version: int, receipt_ids: list[int],
+                        greedy_rows: list[bool], forward_ms: float) -> None:
+        """Build drafts, bind receipts and deliver replies off the GPU lock."""
+        classes = self.config.outcome_classes
         # Vectorized host unpack: avoid per-row Python float list conversions
         # on the 416-worker Decide reply path.
         packed_np = packed_host.numpy()
@@ -1858,20 +2288,44 @@ class Rl6InferenceRuntime:
             self._stats["rows_forwarded"] += len(retained)
             self._stats["greedy_rows_forwarded"] += sum(greedy_rows)
             self._stats["forward_ms"] += forward_ms
+            if self._pinned_staging is not None:
+                self._stats["pinned_staging_allocations"] = (
+                    self._pinned_staging.allocations)
+                self._stats["pinned_staging_batches"] = self._pinned_staging.batches
         if self.require_commit_ack:
             # Decide answers immediately.  The row stays in flight until its
             # native CommitAck arrives; no shard write is on the reply path.
             for index, item in enumerate(retained):
                 item.draft = drafts[index]
                 self._remember_pending(receipt_ids[index], item)
+            # The protocol fast path returns one whole forward batch with a
+            # single cross-thread wakeup instead of one Future per row.
+            deliveries: list[tuple[Any, int, int, int, str]] = []
             for index, item in enumerate(retained):
-                if not item.future.done():
+                if item.responder is not None:
+                    deliveries.append((item.responder,
+                                       int(DirectReceiptStatus.Delivered),
+                                       int(drafts[index]["action_index"]),
+                                       int(receipt_ids[index]), ""))
+                elif item.future is not None and not item.future.done():
                     item.future.set_result(self._decision(item, drafts[index], None))
+            if deliveries and self._protocol_deliver is not None:
+                self._protocol_loop.call_soon_threadsafe(
+                    self._protocol_deliver, deliveries)
             return
         emission = self._emit_page([item.frame for item in retained], drafts, version)
+        deliveries: list[tuple[Any, int, int, int, str]] = []
         for index, item in enumerate(retained):
-            if not item.future.done():
+            if item.responder is not None:
+                deliveries.append((item.responder,
+                                   int(DirectReceiptStatus.Delivered),
+                                   int(drafts[index]["action_index"]),
+                                   int(receipt_ids[index]), ""))
+            elif item.future is not None and not item.future.done():
                 item.future.set_result(self._decision(item, drafts[index], emission))
+        if deliveries and self._protocol_deliver is not None:
+            self._protocol_loop.call_soon_threadsafe(
+                self._protocol_deliver, deliveries)
         with self._stats_lock:
             self._stats["rows"] += len(retained)
 
@@ -1893,6 +2347,18 @@ class Rl6InferenceRuntime:
             page_id=None if emission is None else emission.page_id,
             page_path=None if emission is None else str(emission.page_path),
             sidecar_path=None if emission is None else str(emission.sidecar_path))
+
+    def _simulated_output(self, batch: Rl6GpuBatch) -> Rl6ForwardOutput:
+        """A finite, legal synthetic forward for local throughput benchmarks."""
+        rows = batch.batch_size
+        device = batch.entity_kind.device
+        return Rl6ForwardOutput(
+            scores=torch.zeros((rows, batch.action_len), dtype=torch.float32,
+                               device=device),
+            outcome_logits=torch.zeros((rows, self.config.outcome_classes),
+                                       dtype=torch.float32, device=device),
+            hp=torch.ones((rows,), dtype=torch.float32, device=device),
+            pooled=torch.zeros((rows, 1), dtype=torch.float32, device=device))
 
     def _score_and_fetch(self, batch: Rl6GpuBatch, output: Any,
                          policy_version: int,
@@ -2066,7 +2532,15 @@ class Rl6InferenceRuntime:
     def _refuse(self, item: _PendingRow, code: str, detail: str = "", *,
                 fatal: bool = False) -> None:
         self._count_refusal(code)
-        if not item.future.done():
+        if item.responder is not None:
+            if self._protocol_loop is not None and self._protocol_deliver is not None:
+                status = (DirectReceiptStatus.EnvCrash if fatal
+                          else DirectReceiptStatus.NotStarted)
+                self._protocol_loop.call_soon_threadsafe(
+                    self._protocol_deliver,
+                    [(item.responder, int(status), 0, 0, detail[:4096])])
+            return
+        if item.future is not None and not item.future.done():
             item.future.set_exception(Rl6InferenceError(code, detail, fatal=fatal))
 
     # -- immutable shard emission (background writer) --------------------
@@ -2287,7 +2761,7 @@ class Rl6InferenceRuntime:
         Un-acked Decide rows are deliberately *not* admitted here: only a
         native ``Delivered`` CommitAck ever reaches a training shard.
         """
-        with self._commit_lock:
+        with self._episode_lock:
             for episode_id, buffer in list(self._episode_buffers.items()):
                 self._flush_episode_locked(episode_id, buffer, force=True)
         if self._writer_thread is not None and self._writer_thread.is_alive():
@@ -2333,16 +2807,22 @@ class Rl6InferenceRuntime:
         fwd_thread = self._forward_thread
         if fwd_thread is not None and fwd_thread is not threading.current_thread():
             fwd_thread.join(timeout=60.0)
+        finalize_thread = self._finalize_thread
+        if finalize_thread is not None and finalize_thread.is_alive() \
+                and finalize_thread is not threading.current_thread():
+            self._finalize_queue.put(None)
+            finalize_thread.join(timeout=60.0)
         while True:
             try:
                 item = self._queue.get_nowait()
             except queue.Empty:
                 break
             self._refuse(item, "runtime_stopped", "runtime closed before batching")
-        with self._commit_lock:
+        with self._pending_lock:
             dropped = len(self._pending_commits)
             self._pending_commits.clear()
             self._pending_bytes = 0
+        with self._episode_lock:
             self._episode_segments.clear()
             if dropped:
                 with self._stats_lock:

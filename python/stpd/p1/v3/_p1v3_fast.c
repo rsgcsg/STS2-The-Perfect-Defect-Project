@@ -16,6 +16,9 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
+#endif
 
 #define P1V3_TABLES 30
 #define P1V3_HEADER_BYTES 176
@@ -572,7 +575,62 @@ static void p1v3_sha256_init(P1v3Sha256 *ctx) {
     ctx->used = 0;
 }
 
-static void p1v3_sha256_block(P1v3Sha256 *ctx, const uint8_t *block) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+/* Hardware SHA-256 compression for ARMv8.2 SHA2 cores (Apple M-series and
+ * modern ARM server CPUs).  Operand order validated against the scalar path:
+ * SHA256H produces the new abcd and SHA256H2 consumes the pre-update abcd. */
+static void p1v3_sha256_block_hw(uint32_t state[8], const uint8_t *block) {
+    static const uint32_t k[64] = {
+        0x428A2F98u,0x71374491u,0xB5C0FBCFu,0xE9B5DBA5u,0x3956C25Bu,0x59F111F1u,
+        0x923F82A4u,0xAB1C5ED5u,0xD807AA98u,0x12835B01u,0x243185BEu,0x550C7DC3u,
+        0x72BE5D74u,0x80DEB1FEu,0x9BDC06A7u,0xC19BF174u,0xE49B69C1u,0xEFBE4786u,
+        0x0FC19DC6u,0x240CA1CCu,0x2DE92C6Fu,0x4A7484AAu,0x5CB0A9DCu,0x76F988DAu,
+        0x983E5152u,0xA831C66Du,0xB00327C8u,0xBF597FC7u,0xC6E00BF3u,0xD5A79147u,
+        0x06CA6351u,0x14292967u,0x27B70A85u,0x2E1B2138u,0x4D2C6DFCu,0x53380D13u,
+        0x650A7354u,0x766A0ABBu,0x81C2C92Eu,0x92722C85u,0xA2BFE8A1u,0xA81A664Bu,
+        0xC24B8B70u,0xC76C51A3u,0xD192E819u,0xD6990624u,0xF40E3585u,0x106AA070u,
+        0x19A4C116u,0x1E376C08u,0x2748774Cu,0x34B0BCB5u,0x391C0CB3u,0x4ED8AA4Au,
+        0x5B9CCA4Fu,0x682E6FF3u,0x748F82EEu,0x78A5636Fu,0x84C87814u,0x8CC70208u,
+        0x90BEFFFAu,0xA4506CEBu,0xBEF9A3F7u,0xC67178F2u
+    };
+    uint32x4_t s0 = vld1q_u32(state);
+    uint32x4_t s1 = vld1q_u32(state + 4);
+    uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 0)));
+    uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 16)));
+    uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 32)));
+    uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 48)));
+    uint32x4_t wk, old0;
+#define P1V3_SH_RD(x, off) do { \
+        wk = vaddq_u32((x), vld1q_u32(k + (off))); \
+        old0 = s0; \
+        s0 = vsha256hq_u32(s0, s1, wk); \
+        s1 = vsha256h2q_u32(s1, old0, wk); \
+    } while (0)
+#define P1V3_SH_SCH(x, y, z, w) do { \
+        (x) = vsha256su1q_u32(vsha256su0q_u32((x), (y)), (z), (w)); \
+    } while (0)
+    P1V3_SH_RD(m0, 0);  P1V3_SH_RD(m1, 4);
+    P1V3_SH_RD(m2, 8);  P1V3_SH_RD(m3, 12);
+    P1V3_SH_SCH(m0, m1, m2, m3); P1V3_SH_RD(m0, 16);
+    P1V3_SH_SCH(m1, m2, m3, m0); P1V3_SH_RD(m1, 20);
+    P1V3_SH_SCH(m2, m3, m0, m1); P1V3_SH_RD(m2, 24);
+    P1V3_SH_SCH(m3, m0, m1, m2); P1V3_SH_RD(m3, 28);
+    P1V3_SH_SCH(m0, m1, m2, m3); P1V3_SH_RD(m0, 32);
+    P1V3_SH_SCH(m1, m2, m3, m0); P1V3_SH_RD(m1, 36);
+    P1V3_SH_SCH(m2, m3, m0, m1); P1V3_SH_RD(m2, 40);
+    P1V3_SH_SCH(m3, m0, m1, m2); P1V3_SH_RD(m3, 44);
+    P1V3_SH_SCH(m0, m1, m2, m3); P1V3_SH_RD(m0, 48);
+    P1V3_SH_SCH(m1, m2, m3, m0); P1V3_SH_RD(m1, 52);
+    P1V3_SH_SCH(m2, m3, m0, m1); P1V3_SH_RD(m2, 56);
+    P1V3_SH_SCH(m3, m0, m1, m2); P1V3_SH_RD(m3, 60);
+#undef P1V3_SH_RD
+#undef P1V3_SH_SCH
+    vst1q_u32(state, vaddq_u32(vld1q_u32(state), s0));
+    vst1q_u32(state + 4, vaddq_u32(vld1q_u32(state + 4), s1));
+}
+#endif
+
+static void p1v3_sha256_block_scalar(P1v3Sha256 *ctx, const uint8_t *block) {
     static const uint32_t k[64] = {
         0x428A2F98u,0x71374491u,0xB5C0FBCFu,0xE9B5DBA5u,0x3956C25Bu,0x59F111F1u,
         0x923F82A4u,0xAB1C5ED5u,0xD807AA98u,0x12835B01u,0x243185BEu,0x550C7DC3u,
@@ -614,6 +672,14 @@ static void p1v3_sha256_block(P1v3Sha256 *ctx, const uint8_t *block) {
     }
     ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
     ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+}
+
+static void p1v3_sha256_block(P1v3Sha256 *ctx, const uint8_t *block) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+    p1v3_sha256_block_hw(ctx->state, block);
+#else
+    p1v3_sha256_block_scalar(ctx, block);
+#endif
 }
 
 static void p1v3_sha256_update(P1v3Sha256 *ctx, const uint8_t *data, size_t length) {
@@ -1530,7 +1596,8 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
                              int32_t max_text_tokens, int32_t text_capacity,
                              const int32_t *namespace_sizes, const char *const *field_paths,
                              int32_t field_path_count, P1v3FastBuffers *out,
-                             int32_t *text_count_io) {
+                             int32_t *text_count_io, int32_t *shared_text_count,
+                             int32_t owner_row_base) {
     const uint8_t *payload = p1v3_payload(data);
     int64_t entities = layout->count[0];
     int64_t action_count = layout->count[24];
@@ -2165,7 +2232,16 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
                 if (tokens > max_text_tokens) {
                     status = P1V3_ERR_TEXT_TOO_LONG; goto cleanup;
                 }
-                text_row = *text_count_io;
+                if (shared_text_count != NULL) {
+                    /* Parallel chunks reserve globally unique text slots with a
+                     * lock-free atomic cursor; owners are sorted by the caller
+                     * so the public dense layout stays deterministic. */
+                    text_row = (int64_t)__sync_fetch_and_add(shared_text_count, 1);
+                    (*text_count_io)++;
+                } else {
+                    text_row = (int64_t)(*text_count_io);
+                    *text_count_io = (int32_t)(text_row + 1);
+                }
                 if (text_row >= text_capacity) {
                     status = P1V3_ERR_TEXT_CAPACITY; goto cleanup;
                 }
@@ -2189,9 +2265,9 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
                         (int64_t)'?' + 1;
                 }
                 out->text_counts[text_row] = (int32_t)tokens;
-                out->text_owners[text_row] = (int64_t)row * scene_len + entity;
+                out->text_owners[text_row] = (int64_t)(owner_row_base + row) *
+                                             scene_len + entity;
                 out->has_unknown_text[row] = 1;
-                *text_count_io = text_row + 1;
                 break;
             }
         }
@@ -2535,7 +2611,8 @@ int32_t p1v3_decode_batch_to_dense(
         int32_t action_len, int32_t num_kinds, int32_t num_zones, int32_t num_flag_bits,
         int32_t vocab_size, int32_t num_action_kinds, int32_t max_text_tokens,
         int32_t text_capacity, P1v3FastBuffers *out, int32_t *out_entity_counts,
-        int32_t *out_action_counts, int32_t *out_text_count, int32_t *out_error_row) {
+        int32_t *out_action_counts, int32_t *out_text_count, int32_t *out_error_row,
+        int32_t *shared_text_count, int32_t row_base) {
     int32_t row;
     int32_t text_count = 0;
     if (frames == NULL || lengths == NULL || batch < 0 || out == NULL ||
@@ -2592,7 +2669,7 @@ int32_t p1v3_decode_batch_to_dense(
                              num_kinds, num_zones, num_flag_bits, vocab_size,
                              num_action_kinds, max_text_tokens, text_capacity,
                              namespace_sizes, field_paths, field_path_count, out,
-                             &text_count);
+                             &text_count, shared_text_count, row_base);
         if (code != P1V3_OK) { *out_error_row = row; return code; }
     }
     *out_text_count = text_count;

@@ -511,6 +511,9 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     if checkpoint_path:
         initial_checkpoint = runtime.load_initial_checkpoint(
             checkpoint_path, use_ema=use_ema)
+    # Pre-capture every production tight-bucket graph once, before the listener
+    # opens.  Later hot updates replay these graphs and never recapture.
+    warmup_report = runtime.warmup_graphs()
     poll_stop = threading.Event()
     poll_report: dict[str, Any] = {
         "enabled": publish_dir is not None,
@@ -588,6 +591,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
             "server": server_report, "runtime": runtime_report,
             "publication": poll_report,
             "initial_checkpoint": initial_checkpoint,
+            "warmup": warmup_report,
             **({"samples": samples} if sample_metrics else {})}
 
 

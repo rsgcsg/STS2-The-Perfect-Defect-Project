@@ -142,7 +142,7 @@ def _cache_root() -> Path:
 def _cache_key(source: bytes) -> str:
     hasher = hashlib.sha256()
     hasher.update(source)
-    hasher.update(b"\x00layout-v1\x00")
+    hasher.update(b"\x00layout-v2-sha-hw-textpool\x00")
     hasher.update(sys.platform.encode())
     hasher.update(b"\x00")
     hasher.update(platform.machine().encode())
@@ -167,8 +167,8 @@ def _compile(source: Path, target: Path) -> None:
     errors: list[str] = []
     for compiler in _compiler_candidates():
         temporary = target.parent / f".{target.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
-        command = [*compiler, "-O3", "-std=c99", "-shared", "-fPIC",
-                   "-ffp-contract=off", "-o", str(temporary), str(source)]
+        command = [*compiler, "-O3", "-funroll-loops", "-std=c99", "-shared",
+                   "-fPIC", "-ffp-contract=off", "-o", str(temporary), str(source)]
         try:
             completed = subprocess.run(command, capture_output=True, timeout=180)
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -206,7 +206,8 @@ def _configure(library: ctypes.CDLL) -> None:
         ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
         ctypes.c_int32, ctypes.POINTER(_Buffers), ctypes.POINTER(ctypes.c_int32),
         ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
-        ctypes.POINTER(ctypes.c_int32)]
+        ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32]
     library.p1v3_decode_batch_to_dense.restype = ctypes.c_int32
     library.p1v3_error_code.argtypes = [ctypes.c_int32]
     library.p1v3_error_code.restype = ctypes.c_char_p
@@ -467,6 +468,7 @@ def decode_frames_to_numpy(
         out_entity_counts = np.zeros(batch, dtype=np.int32)
         out_action_counts = np.zeros(batch, dtype=np.int32)
         out_text_count = ctypes.c_int32(0)
+        shared_text_count = ctypes.c_int32(0)
         error_row = ctypes.c_int32(-1)
         ns_ptr = ctypes.cast(namespace_sizes, ctypes.POINTER(ctypes.c_int32))
         fp_ptr = ctypes.cast(field_paths, ctypes.POINTER(ctypes.c_char_p))
@@ -482,7 +484,11 @@ def decode_frames_to_numpy(
         max_tt = int(max_text_tokens)
         cap_i = int(capacity)
 
-        use_parallel = (capacity == 0 and batch >= 32 and _DECODE_WORKERS > 1)
+        # The native decoder releases the GIL for the whole row range, so a
+        # Python thread pool already gives true parallel decode.  Run it for
+        # every batch that has enough rows, including batches with unknown-text
+        # rows; chunks reserve text slots through one shared atomic cursor.
+        use_parallel = batch >= 32 and _DECODE_WORKERS > 1
         if use_parallel:
             chunks = min(_DECODE_WORKERS, max(1, batch // 16))
             bounds: list[tuple[int, int]] = []
@@ -518,9 +524,9 @@ def decode_frames_to_numpy(
                     floor=_pointer(floor[lo:hi]),
                     bosses=_pointer(bosses[lo:hi]),
                     ascension=_pointer(ascension[lo:hi]),
-                    text_ids=ctypes.c_void_p(),
-                    text_counts=ctypes.c_void_p(),
-                    text_owners=ctypes.c_void_p(),
+                    text_ids=_pointer(text_ids),
+                    text_counts=_pointer(text_counts),
+                    text_owners=_pointer(text_owners),
                     has_unknown_text=_pointer(has_unknown_text[lo:hi]),
                     needs_python_fallback=_pointer(needs_fallback[lo:hi]))
                 sub_text = ctypes.c_int32(0)
@@ -533,10 +539,11 @@ def decode_frames_to_numpy(
                     sub_addr, sub_len, hi - lo, schema_u64, expected_vocab,
                     have_vocab, v_crc, v_dig, ns_ptr, fp_ptr, fp_len,
                     scene_len, action_len, n_kinds, n_zones, n_flags, n_vocab,
-                    n_akinds, max_tt, 0, ctypes.byref(sub_buf),
+                    n_akinds, max_tt, cap_i, ctypes.byref(sub_buf),
                     out_entity_counts[lo:hi].ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                     out_action_counts[lo:hi].ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                    ctypes.byref(sub_text), ctypes.byref(sub_err))
+                    ctypes.byref(sub_text), ctypes.byref(sub_err),
+                    ctypes.byref(shared_text_count) if cap_i > 0 else None, lo)
                 return int(rc), lo + int(sub_err.value), int(sub_text.value)
 
             pool = _get_decode_pool()
@@ -556,22 +563,30 @@ def decode_frames_to_numpy(
                 cap_i, ctypes.byref(buffers),
                 out_entity_counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                 out_action_counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                ctypes.byref(out_text_count), ctypes.byref(error_row))
+                ctypes.byref(out_text_count), ctypes.byref(error_row), None, 0)
         if code != 0:
             detail = library.p1v3_error_code(code).decode()
             raise _FastDecodeError(int(error_row.value), int(code), detail)
         if bool(needs_fallback.any()):
             return _ERROR_FALLBACK  # type: ignore[return-value]
-        count = int(out_text_count.value)
+        count = int(shared_text_count.value) if use_parallel else int(
+            out_text_count.value)
         text_valid = None
         if count > 0:
             assert text_ids is not None
             assert text_counts is not None
             assert text_owners is not None
-            width = int(text_counts[:count].max())
-            text_ids = np.ascontiguousarray(text_ids[:count, :width])
-            text_counts = text_counts[:count].copy()
-            text_owners = text_owners[:count].copy()
+            # Parallel chunks reserve text rows in completion order.  Sort them
+            # back to the reference's (row, entity) owner order so the returned
+            # dense arrays stay bit-for-bit deterministic.
+            order = np.argsort(text_owners[:count], kind="stable")
+            ids = text_ids[:count][order]
+            counts = text_counts[:count][order]
+            owners = text_owners[:count][order]
+            width = int(counts.max())
+            text_ids = np.ascontiguousarray(ids[:, :width])
+            text_counts = counts.copy()
+            text_owners = owners.copy()
             text_valid = (np.arange(width, dtype=np.int32)[None, :] <
                           text_counts[:, None])
         elif text_ids is not None:
@@ -614,7 +629,7 @@ def _to_batch(parts: dict[str, Any], *, config: Any, device: str,
               pin_memory: bool, validate_host: bool = False) -> Any:
     import torch
 
-    from stpd.p1.rl6_model import Rl6GpuBatch, validate_batch_host
+    from stpd.p1.rl6_model import Rl6GpuBatch, validate_batch_host, validate_text_host
 
     tensors: dict[str, Any] = {}
     for name in ("entity_kind", "entity_def", "entity_zone", "entity_flags",
@@ -630,8 +645,12 @@ def _to_batch(parts: dict[str, Any], *, config: Any, device: str,
     # valid-action, ascension, floor and boss bound in a single GIL-free pass;
     # run the 25-pass Python host scan only when the caller explicitly asks for
     # validate=True or when dynamic unknown-definition text is present.
-    if validate_host or batch_value.text_ids is not None:
+    if validate_host:
         validate_batch_host(batch_value, config)
+    elif batch_value.text_ids is not None:
+        # The C99 decoder already validated all dense fields; only the dynamic
+        # text/owner and scalar progress contract still needs a host check.
+        validate_text_host(batch_value, config)
     if pin_memory and torch.cuda.is_available():
         for name in tuple(tensors):
             value = tensors[name]

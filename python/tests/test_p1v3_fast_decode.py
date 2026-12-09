@@ -256,6 +256,7 @@ def test_fast_decode_is_at_least_15x_faster_than_python(monkeypatch, capsys):
 @requires_fast
 def test_full_sts2_v01110_vocab_decodes_defect_observation_with_zero_text(monkeypatch):
     from pathlib import Path
+
     from stpd.p1.v3.vocab import Vocabulary
 
     vocab_path = (Path(__file__).resolve().parents[2]
@@ -314,3 +315,23 @@ def test_full_sts2_v01110_vocab_decodes_defect_observation_with_zero_text(monkey
     reference = wire_rows_to_gpu_batch([frame], vocabulary=vocabulary, verify_digests=True)
     monkeypatch.delenv("RL6_DISABLE_FAST_DECODE")
     _assert_batches_equal(reference, fast)
+
+
+@requires_fast
+def test_parallel_unknown_text_decode_is_bit_for_bit_identical(monkeypatch):
+    """128 mixed rows exercise the shared atomic text cursor and owner sort."""
+    vocabulary, frames = _encoded_rows()
+    batch = [frames[index % len(frames)] for index in range(128)]
+    fast = wire_rows_to_gpu_batch(
+        batch, BucketSpec.tight(), "cpu", vocabulary=vocabulary,
+        verify_digests=True)
+    monkeypatch.setenv("RL6_DISABLE_FAST_DECODE", "1")
+    try:
+        reference = wire_rows_to_gpu_batch(
+            batch, BucketSpec.tight(), "cpu", vocabulary=vocabulary,
+            verify_digests=True)
+    finally:
+        monkeypatch.delenv("RL6_DISABLE_FAST_DECODE")
+    _assert_batches_equal(reference, fast)
+    assert fast.text_ids is not None
+    assert int(fast.text_ids.shape[0]) >= 100

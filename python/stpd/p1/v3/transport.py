@@ -743,6 +743,229 @@ def _validate_server_request(request: Dhr1Request) -> None:
         "dhr1_flags", f"unsupported DHR1 message flags {request.header.flags:#06x}")
 
 
+class _Dhr1ProtocolConnection(asyncio.Protocol):
+    """Zero-coroutine DHR1 connection for the inference hot path."""
+
+    def __init__(self, server: _Dhr1ProtocolServer, connection_id: int) -> None:
+        self.server = server
+        self.connection_id = connection_id
+        self.transport: asyncio.Transport | None = None
+        self._buffer = bytearray()
+        self._decide_in_flight = False
+        self._closed = False
+        self._paused = False
+        self._reject = False
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+        if getattr(self, "_reject", False):
+            transport.close()
+            return
+        _tcp_nodelay(transport.get_extra_info("socket"))
+        transport.set_write_buffer_limits(high=1 << 20, low=1 << 16)
+
+    def pause_writing(self) -> None:
+        self._paused = True
+
+    def resume_writing(self) -> None:
+        self._paused = False
+        self._parse()
+
+    def data_received(self, data: bytes) -> None:
+        if self._closed:
+            return
+        self._buffer += data
+        if not self._paused:
+            self._parse()
+
+    def _protocol_error(self, error: BaseException) -> None:
+        if self._closed:
+            return
+        detail = str(error)[:4096]
+        self._send(DirectReceiptStatus.EnvCrash, 0, 0, detail)
+        self._close()
+
+    def _parse(self) -> None:
+        buf = self._buffer
+        offset = 0
+        try:
+            while len(buf) - offset >= REQUEST_HEADER_BYTES:
+                magic, version, flags, frame_len, snapshot_id, control_token, _reserved = (
+                    REQUEST_HEADER.unpack_from(buf, offset))
+                if magic != MAGIC:
+                    raise Dhr1ProtocolError("dhr1_magic", "not a DHR1 request")
+                if version != VERSION:
+                    raise Dhr1ProtocolError(
+                        "dhr1_version", f"unsupported DHR1 version {version}")
+                if frame_len > self.server.max_frame_bytes:
+                    raise Dhr1ProtocolError(
+                        "dhr1_frame_oversized",
+                        f"frame is {frame_len} bytes, limit is "
+                        f"{self.server.max_frame_bytes}")
+                message = flags & DHR1_MSG_FLAGS_MASK
+                if message == DHR1_MSG_DECIDE:
+                    if len(buf) - offset < REQUEST_HEADER_BYTES + frame_len:
+                        break
+                    frame = bytes(buf[offset + REQUEST_HEADER_BYTES:
+                                      offset + REQUEST_HEADER_BYTES + frame_len])
+                    offset += REQUEST_HEADER_BYTES + frame_len
+                    self.server.stats["requests"] += 1
+                    self.server.stats["decisions"] += 1
+                    if self._decide_in_flight:
+                        raise Dhr1ProtocolError(
+                            "dhr1_pipeline", "only one in-flight Decide per connection")
+                    self._decide_in_flight = True
+                    try:
+                        self.server.handler.dhr1_fast_decide(
+                            frame, snapshot_id=int(snapshot_id),
+                            control_token=int(control_token),
+                            connection_id=self.connection_id, responder=self)
+                    except Exception as error:  # noqa: BLE001 - fail closed
+                        if hasattr(error, "fatal"):
+                            self._decide_in_flight = False
+                            status = (DirectReceiptStatus.EnvCrash
+                                      if bool(error.fatal)
+                                      else DirectReceiptStatus.NotStarted)
+                            self._send(status, 0, 0, str(error)[:4096])
+                            continue
+                        self.server.stats["handler_errors"] += 1
+                        self._decide_in_flight = False
+                        self._send(
+                            DirectReceiptStatus.EnvCrash, 0, 0,
+                            f"handler_failed:{type(error).__name__}:"
+                            f"{str(error)[:512]}")
+                elif message == DHR1_MSG_COMMIT_ACK:
+                    if frame_len != COMMIT_ACK_BYTES:
+                        raise Dhr1ProtocolError(
+                            "dhr1_commit_ack_length",
+                            f"CommitAck frame_len {frame_len} != {COMMIT_ACK_BYTES}")
+                    if len(buf) - offset < REQUEST_HEADER_BYTES + frame_len:
+                        break
+                    ack_frame = bytes(buf[
+                        offset + REQUEST_HEADER_BYTES:
+                        offset + REQUEST_HEADER_BYTES + frame_len])
+                    offset += REQUEST_HEADER_BYTES + frame_len
+                    self.server.stats["requests"] += 1
+                    self.server.stats["commit_acks"] += 1
+                    self._commit(ack_frame, int(snapshot_id), int(control_token))
+                else:
+                    raise Dhr1ProtocolError(
+                        "dhr1_flags",
+                        f"unsupported DHR1 message flags {flags:#06x}")
+        except Dhr1ProtocolError as error:
+            self.server.stats["protocol_errors"] += 1
+            self._protocol_error(error)
+            return
+        if offset:
+            del buf[:offset]
+
+    def _commit(self, frame: bytes, next_snapshot_id: int,
+                control_token: int) -> None:
+        ack = None
+        try:
+            ack = CommitAckPayload.unpack(frame)
+            self.server.handler.dhr1_fast_commit(
+                ack, next_snapshot_id=next_snapshot_id,
+                control_token=control_token,
+                connection_id=self.connection_id)
+        except Exception as error:  # noqa: BLE001 - malformed ack is a typed refusal
+            if not hasattr(error, "fatal"):
+                self.server.stats["handler_errors"] += 1
+            status = (DirectReceiptStatus.EnvCrash if bool(
+                getattr(error, "fatal", True)) else DirectReceiptStatus.NotStarted)
+            detail = (str(error)[:4096] if hasattr(error, "fatal")
+                      else f"commit_ack_failed:{type(error).__name__}:"
+                           f"{str(error)[:512]}")
+            self._send(status, 0, 0 if ack is None else ack.receipt_id, detail)
+            return
+        self._send(DirectReceiptStatus.Delivered, 0, ack.receipt_id, "")
+
+    def _send(self, status: DirectReceiptStatus, action_index: int,
+              receipt_id: int, detail: str) -> None:
+        self._decide_in_flight = False
+        transport = self.transport
+        if self._closed or transport is None or transport.is_closing():
+            return
+        try:
+            payload = encode_response(status, action_index, receipt_id, detail)
+        except Dhr1ProtocolError:
+            payload = encode_response(status, 0, 0, "")
+        transport.write(payload)
+
+    def _close(self) -> None:
+        self._closed = True
+        if self.transport is not None:
+            self.transport.close()
+
+    def connection_lost(self, exc: BaseException | None) -> None:
+        self._closed = True
+        self.server._connections.discard(self)
+
+
+class _Dhr1ProtocolServer:
+    """``asyncio.Protocol`` listener used by the RL6 inference service.
+
+    It parses the byte-exact 32-byte request header and writes the 24-byte
+    response directly from ``data_received``.  There is no ``StreamReader``,
+    no per-request coroutine and no executor hop; the runtime hands a whole
+    forward batch of receipts back with one ``call_soon_threadsafe``.
+    """
+
+    def __init__(self, handler: Any, stats: dict[str, int], *,
+                 max_frame_bytes: int, max_connections: int,
+                 backlog: int = 128, reuse_port: bool = False) -> None:
+        self.handler = handler
+        self.stats = stats
+        self.max_frame_bytes = max_frame_bytes
+        self.max_connections = max_connections
+        self.backlog = backlog
+        self.reuse_port = bool(reuse_port)
+        self._connections: set[_Dhr1ProtocolConnection] = set()
+        self._server: asyncio.AbstractServer | None = None
+        self._next_connection_id = 0
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    async def open(self, host: str, port: int, **kwargs: Any) -> asyncio.AbstractServer:
+        self._loop = asyncio.get_running_loop()
+        self.handler.dhr1_fast_attach(self._loop, self._deliver)
+        options: dict[str, Any] = {
+            "backlog": max(int(self.backlog), min(int(self.max_connections), 4096))}
+        if self.reuse_port:
+            options["reuse_port"] = True
+        options.update(kwargs)
+        self._server = await self._loop.create_server(
+            self._factory, host, port, **options)
+        return self._server
+
+    def _factory(self) -> _Dhr1ProtocolConnection:
+        self._next_connection_id += 1
+        connection_id = self._next_connection_id
+        connection = _Dhr1ProtocolConnection(self, connection_id)
+        if len(self._connections) >= self.max_connections:
+            connection._reject = True
+            return connection
+        self._connections.add(connection)
+        self.stats["connections"] += 1
+        self.stats["connection_id_max"] = connection_id
+        return connection
+
+    def _deliver(self, deliveries: list[tuple[Any, int, int, int, str]]) -> None:
+        for responder, status, action_index, receipt_id, detail in deliveries:
+            responder._send(DirectReceiptStatus(status), action_index,
+                            receipt_id, detail)
+
+    async def close(self) -> dict[str, int]:
+        server = self._server
+        if server is not None:
+            server.close()
+            await server.wait_closed()
+        for connection in list(self._connections):
+            connection._close()
+        self._connections.clear()
+        self._server = None
+        return dict(self.stats)
+
+
 class _Dhr1StreamServer:
     """Shared DHR1 connection loop for Unix-domain and TCP listeners.
 
@@ -971,7 +1194,9 @@ class Dhr1TcpServer(_Dhr1StreamServer):
                  max_frame_bytes: int = MAX_FRAME_BYTES,
                  max_detail_bytes: int = MAX_DETAIL_BYTES,
                  max_connections: int = 256, backlog: int = 128,
-                 run_handler_in_thread: bool = True) -> None:
+                 run_handler_in_thread: bool = True,
+                 use_protocol: bool = True,
+                 reuse_port: bool = False) -> None:
         if handler is None and callable(port):
             handler = port  # Dhr1TcpServer("tcp://host:port", handler)
             port = 0
@@ -997,6 +1222,11 @@ class Dhr1TcpServer(_Dhr1StreamServer):
         self.host = host
         self.requested_port = port
         self.bound_port: int | None = None
+        owner = getattr(handler, "__self__", None)
+        self._fast_owner = (owner if hasattr(owner, "dhr1_fast_decide") else None)
+        self._use_protocol = bool(use_protocol and self._fast_owner is not None)
+        self._protocol_impl: _Dhr1ProtocolServer | None = None
+        self.reuse_port = bool(reuse_port)
 
     @property
     def endpoint(self) -> Dhr1Endpoint:
@@ -1006,6 +1236,19 @@ class Dhr1TcpServer(_Dhr1StreamServer):
                             port=int(self.bound_port or self.requested_port))
 
     async def _open(self) -> asyncio.AbstractServer:
+        if self._use_protocol and self._fast_owner is not None:
+            self._protocol_impl = _Dhr1ProtocolServer(
+                self._fast_owner, self.stats,
+                max_frame_bytes=self.max_frame_bytes,
+                max_connections=self.max_connections,
+                backlog=self.listen_backlog,
+                reuse_port=self.reuse_port)
+            server = await self._protocol_impl.open(
+                self.host, self.requested_port)
+            sockets = server.sockets or []
+            if sockets:
+                self.bound_port = int(sockets[0].getsockname()[1])
+            return server
         server = await asyncio.start_server(
             self._client, host=self.host, port=self.requested_port,
             backlog=self.listen_backlog)
@@ -1013,6 +1256,16 @@ class Dhr1TcpServer(_Dhr1StreamServer):
         if sockets:
             self.bound_port = int(sockets[0].getsockname()[1])
         return server
+
+    async def close(self) -> dict[str, int]:
+        if self._protocol_impl is not None:
+            self._closed = True
+            await self._protocol_impl.close()
+            self._protocol_impl = None
+            self._server = None
+            self._started = False
+            return dict(self.stats)
+        return await super().close()
 
     async def __aenter__(self) -> Dhr1TcpServer:
         await self.start()

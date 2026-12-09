@@ -12,13 +12,6 @@ from pathlib import Path
 
 import pytest
 import torch
-from stpd.p1 import rl6_inference
-from stpd.p1.rl6_inference import Rl6InferenceError, Rl6InferenceRuntime
-from stpd.p1.rl6_model import Rl6MFast, Rl6ModelConfig
-from stpd.p1.v3.encode import encode_observation
-from stpd.p1.v3.transport import CommitAckPayload, DirectReceiptStatus
-from stpd.p1.v3.vocab import Vocabulary
-from stpd.rl.rl6_runner import Rl6ShardDataset
 from test_p1_v3_contract import (
     combat_observation,
     event_observation,
@@ -26,6 +19,14 @@ from test_p1_v3_contract import (
     select_observation,
     shop_observation,
 )
+
+from stpd.p1 import rl6_inference
+from stpd.p1.rl6_inference import Rl6InferenceError, Rl6InferenceRuntime
+from stpd.p1.rl6_model import Rl6MFast, Rl6ModelConfig
+from stpd.p1.v3.encode import encode_observation
+from stpd.p1.v3.transport import CommitAckPayload, DirectReceiptStatus
+from stpd.p1.v3.vocab import Vocabulary
+from stpd.rl.rl6_runner import Rl6ShardDataset
 
 ROOT = Path(__file__).resolve().parents[2]
 VOCAB_FILE = ROOT / "components" / "direct-host" / "fixtures" / "p1v3_vocab_v1.json"
@@ -235,5 +236,127 @@ def test_dense_batch_fast_path_preserves_scene_family_combat_flag(
             "rows"][0]["combat"] is True
         assert json.loads(Path(second.sidecar_path).read_text())[
             "rows"][0]["combat"] is False
+    finally:
+        runtime.close()
+
+
+def _state(runtime: Rl6InferenceRuntime) -> dict[str, torch.Tensor]:
+    return {name: value.detach().clone()
+            for name, value in runtime.model.state_dict().items()}
+
+
+def _bump(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    key = next(name for name in state if name.endswith("qkv.weight"))
+    state[key] = state[key] + 0.01
+    return state
+
+
+def test_in_place_reload_keeps_model_runner_and_zero_new_graphs(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    runtime = _runtime(vocabulary, max_batch_rows=8)
+    try:
+        baseline = runtime.process(frame, snapshot_id=1, control_token=1,
+                                   connection_id=1)
+        model_id = id(runtime.model)
+        runner_id = id(runtime.runner)
+        captures = runtime.runner.captures
+        for version in range(1, 6):
+            report = runtime.reload_weights(_bump(_state(runtime)), version)
+            assert report["in_place"] is True
+            assert report["graph_captures_delta"] == 0
+            assert id(runtime.model) == model_id
+            assert id(runtime.runner) == runner_id
+            assert runtime.runner.captures == captures
+            assert runtime.policy_version == version
+        after = runtime.process(frame, snapshot_id=2, control_token=1,
+                                connection_id=1)
+        assert after.behavior_logp != baseline.behavior_logp
+        stats = runtime.stats()
+        assert stats["reloads"] == 5
+        assert stats["reload_graph_captures"] == 0
+    finally:
+        runtime.close()
+
+
+def test_reload_bad_weights_is_fail_closed_and_does_not_mutate(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    runtime = _runtime(vocabulary, max_batch_rows=8)
+    try:
+        runtime.process(frame, snapshot_id=1, control_token=1, connection_id=1)
+        before = _state(runtime)
+        version = runtime.policy_version
+        missing = _state(runtime)
+        missing.pop(next(iter(missing)))
+        with pytest.raises(Rl6InferenceError, match="reload_state_dict_keys"):
+            runtime.reload_weights(missing, version + 1)
+        nan = _state(runtime)
+        key = next(name for name in nan if name.endswith("qkv.weight"))
+        nan[key].view(-1)[0] = float("nan")
+        with pytest.raises(Rl6InferenceError,
+                           match="reload_state_dict_non_finite"):
+            runtime.reload_weights(nan, version + 1)
+        assert runtime.policy_version == version
+        for name, value in before.items():
+            assert torch.equal(runtime.model.state_dict()[name], value)
+    finally:
+        runtime.close()
+
+
+def test_reload_parity_failure_rolls_back_exactly(
+        vocabulary: Vocabulary, frame: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _runtime(vocabulary, max_batch_rows=8)
+    try:
+        runtime.process(frame, snapshot_id=1, control_token=1, connection_id=1)
+        before = _state(runtime)
+        version = runtime.policy_version
+
+        def fail(*_args: object, **_kwargs: object) -> dict[str, object]:
+            raise Rl6InferenceError("reload_parity", "synthetic", fatal=True)
+
+        monkeypatch.setattr(runtime, "_bucket_parity", fail)
+        with pytest.raises(Rl6InferenceError, match="reload_parity"):
+            runtime.reload_weights(_bump(_state(runtime)), version + 1)
+        assert runtime.policy_version == version
+        assert id(runtime.model) is not None
+        for name, value in before.items():
+            assert torch.equal(runtime.model.state_dict()[name], value)
+    finally:
+        runtime.close()
+
+
+def test_pinned_staging_reuses_allocations_and_copies_every_field(
+        vocabulary: Vocabulary, frame: bytes,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from stpd.p1.rl6_inference import _PinnedBatchStaging
+
+    runtime = _runtime(vocabulary, max_batch_rows=8, start=False)
+    try:
+        batch = runtime._build_batch([frame] * 8)
+        original_empty = torch.empty
+
+        def unpinned_empty(*args: object, **kwargs: object) -> torch.Tensor:
+            kwargs.pop("pin_memory", None)
+            return original_empty(*args, **kwargs)
+
+        def forbidden_pin(*_args: object, **_kwargs: object) -> torch.Tensor:
+            raise AssertionError("hot path called Tensor.pin_memory")
+
+        monkeypatch.setattr(torch, "empty", unpinned_empty)
+        monkeypatch.setattr(torch.Tensor, "pin_memory", forbidden_pin)
+        staging = _PinnedBatchStaging(max_rows=8, device=torch.device("cpu"))
+        allocations = None
+        for _ in range(10):
+            prepared = staging.prepare(batch)
+            if allocations is None:
+                allocations = staging.allocations
+            assert staging.allocations == allocations
+            for name in batch.__dict__:
+                source = getattr(batch, name)
+                target = getattr(prepared, name)
+                if source is None:
+                    assert target is None
+                else:
+                    assert torch.equal(target, source), name
+        assert staging.batches == 10
     finally:
         runtime.close()
