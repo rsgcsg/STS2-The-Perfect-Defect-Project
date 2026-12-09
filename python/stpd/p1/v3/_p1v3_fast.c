@@ -19,6 +19,9 @@
 #if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
 #include <arm_neon.h>
 #endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 #define P1V3_TABLES 30
 #define P1V3_HEADER_BYTES 176
@@ -630,6 +633,115 @@ static void p1v3_sha256_block_hw(uint32_t state[8], const uint8_t *block) {
 }
 #endif
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+/* SHA-NI hardware compression for x86_64.  The function carries its own
+ * target attribute, so the translation unit still builds with the project's
+ * plain -O3 flags and runs on CPUs without the extension (the dispatcher
+ * checks __builtin_cpu_supports("sha") first and falls back to scalar). */
+__attribute__((target("sha,sse4.1")))
+static void p1v3_sha256_block_hw_x86(uint32_t state[8], const uint8_t *block) {
+    static const uint32_t k[64] = {
+        0x428A2F98u,0x71374491u,0xB5C0FBCFu,0xE9B5DBA5u,0x3956C25Bu,0x59F111F1u,
+        0x923F82A4u,0xAB1C5ED5u,0xD807AA98u,0x12835B01u,0x243185BEu,0x550C7DC3u,
+        0x72BE5D74u,0x80DEB1FEu,0x9BDC06A7u,0xC19BF174u,0xE49B69C1u,0xEFBE4786u,
+        0x0FC19DC6u,0x240CA1CCu,0x2DE92C6Fu,0x4A7484AAu,0x5CB0A9DCu,0x76F988DAu,
+        0x983E5152u,0xA831C66Du,0xB00327C8u,0xBF597FC7u,0xC6E00BF3u,0xD5A79147u,
+        0x06CA6351u,0x14292967u,0x27B70A85u,0x2E1B2138u,0x4D2C6DFCu,0x53380D13u,
+        0x650A7354u,0x766A0ABBu,0x81C2C92Eu,0x92722C85u,0xA2BFE8A1u,0xA81A664Bu,
+        0xC24B8B70u,0xC76C51A3u,0xD192E819u,0xD6990624u,0xF40E3585u,0x106AA070u,
+        0x19A4C116u,0x1E376C08u,0x2748774Cu,0x34B0BCB5u,0x391C0CB3u,0x4ED8AA4Au,
+        0x5B9CCA4Fu,0x682E6FF3u,0x748F82EEu,0x78A5636Fu,0x84C87814u,0x8CC70208u,
+        0x90BEFFFAu,0xA4506CEBu,0xBEF9A3F7u,0xC67178F2u
+    };
+    const __m128i mask = _mm_set_epi64x(
+        0x0C0D0E0F08090A0BULL, 0x0405060700010203ULL);
+    __m128i state0, state1, msg0, msg1, msg2, msg3, msg, tmp;
+    __m128i abef_save, cdgh_save;
+    unsigned i;
+    tmp = _mm_loadu_si128((const __m128i *)(state));
+    state1 = _mm_loadu_si128((const __m128i *)(state + 4));
+    tmp = _mm_shuffle_epi32(tmp, 0xB1);          /* CDAB */
+    state1 = _mm_shuffle_epi32(state1, 0x1B);    /* EFGH */
+    state0 = _mm_alignr_epi8(tmp, state1, 8);    /* ABEF */
+    state1 = _mm_blend_epi16(state1, tmp, 0xF0); /* CDGH */
+    abef_save = state0;
+    cdgh_save = state1;
+
+    msg0 = _mm_shuffle_epi8(
+        _mm_loadu_si128((const __m128i *)(block + 0)), mask);
+    msg1 = _mm_shuffle_epi8(
+        _mm_loadu_si128((const __m128i *)(block + 16)), mask);
+    msg2 = _mm_shuffle_epi8(
+        _mm_loadu_si128((const __m128i *)(block + 32)), mask);
+    msg3 = _mm_shuffle_epi8(
+        _mm_loadu_si128((const __m128i *)(block + 48)), mask);
+
+    for (i = 0; i < 16; i++) {
+        if (i < 4) {
+            msg = (i == 0) ? msg0 : (i == 1) ? msg1 : (i == 2) ? msg2 : msg3;
+        } else {
+            /* W[i..i+3] = sigma1(W[i-2..]) + W[i-7..] + sigma0(W[i-15..])
+             *              + W[i-16..]; msg1/msg2 implement exactly that. */
+            msg = _mm_sha256msg1_epu32(msg0, msg1);
+            msg = _mm_add_epi32(msg, _mm_alignr_epi8(msg3, msg2, 4));
+            msg = _mm_sha256msg2_epu32(msg, msg3);
+            msg0 = msg1;
+            msg1 = msg2;
+            msg2 = msg3;
+            msg3 = msg;
+        }
+        tmp = _mm_add_epi32(
+            msg, _mm_loadu_si128((const __m128i *)(k + 4 * i)));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, tmp);
+        tmp = _mm_shuffle_epi32(tmp, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, tmp);
+    }
+    state0 = _mm_add_epi32(state0, abef_save);
+    state1 = _mm_add_epi32(state1, cdgh_save);
+    tmp = _mm_shuffle_epi32(state0, 0x1B);       /* FEBA */
+    state1 = _mm_shuffle_epi32(state1, 0xB1);    /* DCHG */
+    state0 = _mm_blend_epi16(tmp, state1, 0xF0); /* DCBA */
+    state1 = _mm_alignr_epi8(state1, tmp, 8);    /* HGFE */
+    _mm_storeu_si128((__m128i *)(state), state0);
+    _mm_storeu_si128((__m128i *)(state + 4), state1);
+}
+
+static void p1v3_sha256_block_scalar(P1v3Sha256 *ctx, const uint8_t *block);
+
+static int p1v3_sha256_x86_available(void) {
+    static int cached = -1;
+    int value = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (value < 0) {
+        int detected;
+        __builtin_cpu_init();
+        if (!__builtin_cpu_supports("sha")
+                || !__builtin_cpu_supports("sse4.1")) {
+            detected = 0;
+        } else {
+            /* One-block self-test against the scalar path before trusting a
+             * hardware compression we cannot exercise at build time.  A
+             * mismatch (a broken/unexpected SHA-NI) permanently disables the
+             * fast path instead of corrupting wire digests. */
+            uint8_t block[64];
+            uint32_t hardware[8] = {
+                0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+                0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u};
+            P1v3Sha256 scalar;
+            memset(block, 0, sizeof(block));
+            block[0] = 0x61; block[1] = 0x62; block[2] = 0x63;
+            block[3] = 0x80; block[63] = 24;
+            p1v3_sha256_block_hw_x86(hardware, block);
+            p1v3_sha256_init(&scalar);
+            p1v3_sha256_block_scalar(&scalar, block);
+            detected = memcmp(hardware, scalar.state, sizeof(hardware)) == 0 ? 1 : 0;
+        }
+        __atomic_store_n(&cached, detected, __ATOMIC_RELEASE);
+        value = detected;
+    }
+    return value;
+}
+#endif
+
 static void p1v3_sha256_block_scalar(P1v3Sha256 *ctx, const uint8_t *block) {
     static const uint32_t k[64] = {
         0x428A2F98u,0x71374491u,0xB5C0FBCFu,0xE9B5DBA5u,0x3956C25Bu,0x59F111F1u,
@@ -677,6 +789,12 @@ static void p1v3_sha256_block_scalar(P1v3Sha256 *ctx, const uint8_t *block) {
 static void p1v3_sha256_block(P1v3Sha256 *ctx, const uint8_t *block) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
     p1v3_sha256_block_hw(ctx->state, block);
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (p1v3_sha256_x86_available()) {
+        p1v3_sha256_block_hw_x86(ctx->state, block);
+    } else {
+        p1v3_sha256_block_scalar(ctx, block);
+    }
 #else
     p1v3_sha256_block_scalar(ctx, block);
 #endif

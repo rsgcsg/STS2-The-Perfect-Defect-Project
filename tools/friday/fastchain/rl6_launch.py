@@ -64,6 +64,7 @@ RL6_DIRECT_MAX_EPISODES = 0
 RL6_DIRECT_MAX_STEPS_PER_EPISODE = 4096
 RL6_WORKER_RESTART_MAX = 12
 RL6_WORKER_RESTART_BACKOFF_S = 1.0
+RL6_MAX_INFERENCE_WORKERS = 8
 # Linux sockaddr_un.sun_path is 108 bytes including the trailing NUL.
 UNIX_PATH_MAX = 107
 # The service/learner parsers' accepted spellings for the one contract.  A test
@@ -76,6 +77,7 @@ INFERENCE_FLAGS = {"vocab_path": "--vocabulary", "shard_dir": "--shard-dir",
                    "socket": "--socket",
                    "device": "--device", "poll_interval_s": "--poll-interval-s",
                    "use_cuda_graph": "--no-cuda-graph",
+                   "compile_inference": "--compile-inference",
                    "sidecar_format": "--sidecar-format",
                    "tight_buckets": "--tight-buckets",
                    "greedy_worker_fraction": "--greedy-worker-fraction",
@@ -282,6 +284,77 @@ def _tcp_uri(host: str, port: int) -> str:
     return f"tcp://{rendered}:{int(port)}"
 
 
+def inference_worker_count(rl6: dict[str, Any]) -> int:
+    """Validated ``rl6.inference_workers`` in 1..8 (default 1)."""
+    value = rl6.get("inference_workers", 1)
+    if type(value) is not int or not 1 <= value <= RL6_MAX_INFERENCE_WORKERS:
+        raise Rl6PlanError(
+            "rl6.inference_workers must be an integer in 1.."
+            f"{RL6_MAX_INFERENCE_WORKERS}, got {value!r}")
+    return value
+
+
+def inference_worker_endpoint(base: str, worker: int, *,
+                              transport: str) -> str:
+    """Deterministic per-worker DHR1 endpoint; worker 0 keeps ``base``."""
+    if type(worker) is not int or worker < 0:
+        raise Rl6PlanError(f"invalid inference worker index {worker!r}")
+    if worker == 0:
+        return base
+    if transport == "unix":
+        return f"{base}.{worker}"
+    if transport == "tcp":
+        host, separator, port_text = base.rpartition(":")
+        if not separator or not host:
+            raise Rl6PlanError(f"cannot derive a TCP worker endpoint from {base!r}")
+        try:
+            port = int(port_text) + worker
+        except ValueError as error:
+            raise Rl6PlanError(
+                f"cannot derive a TCP worker endpoint from {base!r}") from error
+        if not 0 < port < 1 << 16:
+            raise Rl6PlanError(
+                f"rl6.tcp_port + inference_workers-1 overflows: {base!r} + {worker}")
+        return f"{host}:{port}"
+    raise Rl6PlanError(f"unknown RL6 transport {transport!r}")
+
+
+def inference_worker_artifacts(run: Path, workers: int, *,
+                               episode_log: str | os.PathLike[str] | None,
+                               ) -> list[dict[str, Any]]:
+    """Per-worker listening/report/log/episode paths and page prefix.
+
+    ``workers == 1`` returns exactly the historical single-worker names, so a
+    profile without ``inference_workers`` is byte-for-byte unchanged.
+    """
+    if type(workers) is not int or not 1 <= workers <= RL6_MAX_INFERENCE_WORKERS:
+        raise Rl6PlanError(f"invalid inference_workers {workers!r}")
+    artifacts: list[dict[str, Any]] = []
+    for worker in range(workers):
+        if workers == 1:
+            listening = run / "rl6-inference-listening"
+            report = run / "rl6-inference-report.json"
+            log = run / "rl6-inference.log"
+            episode = None
+            if episode_log:
+                path = Path(episode_log)
+                episode = path if path.is_absolute() else run / path
+            prefix = "rl6"
+        else:
+            listening = run / f"rl6-inference-listening-{worker}"
+            report = run / f"rl6-inference-stats-{worker}.json"
+            log = run / f"rl6-inference-{worker}.log"
+            episode = (run / f"rl6-episodes-w{worker}.jsonl"
+                       if episode_log else None)
+            prefix = f"inf{worker}"
+        artifacts.append({
+            "worker": worker, "listening_file": listening, "report": report,
+            "log": log, "episode_log": episode, "page_prefix": prefix,
+        })
+    return artifacts
+
+
+
 def format_rl6_worker_seed(seed_start: int, worker_slot: int, attempt: int = 1) -> str:
     """Collision-free uppercase alphanumeric base seed for NativeDirectMode.EpisodeSeed.
 
@@ -304,10 +377,16 @@ def _worker_command(*, dotnet: Path, dll: Path, cpu: int, numapin: bool,
 
 
 def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
-                       paths: dict[str, Any], run: Path) -> list[str]:
+                       paths: dict[str, Any], run: Path,
+                       worker: int = 0, workers: int = 1) -> list[str]:
+    artifacts = inference_worker_artifacts(
+        run, workers, episode_log=rl6.get("episode_log"))
+    artifact = artifacts[worker]
+    endpoint = inference_worker_endpoint(
+        str(paths["endpoint"]), worker, transport=str(paths["transport"]))
     command = [python, "-m", "stpd.p1.inference_service", "rl6-dhr1",
-               INFERENCE_FLAGS["socket"], str(paths["endpoint"]),
-               INFERENCE_FLAGS["ready_file"], str(paths["listening_file"]),
+               INFERENCE_FLAGS["socket"], endpoint,
+               INFERENCE_FLAGS["ready_file"], str(artifact["listening_file"]),
                INFERENCE_FLAGS["shard_dir"], str(paths["shard_dir"]),
                INFERENCE_FLAGS["publish_dir"], str(paths["publish_dir"]),
                INFERENCE_FLAGS["vocab_path"], str(paths["vocab_path"]),
@@ -320,9 +399,13 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
                INFERENCE_FLAGS["poll_interval_s"], _number(paths["poll_interval_s"]),
                "--seed", str(int(rl6.get("seed", 1))),
                INFERENCE_FLAGS["device"], "cuda:0",
-               INFERENCE_FLAGS["report"], str(run / "rl6-inference-report.json")]
+               INFERENCE_FLAGS["report"], str(artifact["report"])]
+    if workers > 1:
+        command += ["--page-prefix", str(artifact["page_prefix"])]
     if not rl6.get("use_cuda_graph", True):
         command.append(INFERENCE_FLAGS["use_cuda_graph"])
+    if bool(rl6.get("compile_inference", False)):
+        command.append(INFERENCE_FLAGS["compile_inference"])
     sidecar_format = str(rl6.get("sidecar_format") or "").strip().lower()
     if sidecar_format in ("json", "bin"):
         command += [INFERENCE_FLAGS["sidecar_format"], sidecar_format]
@@ -330,11 +413,8 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
         command.append(INFERENCE_FLAGS["tight_buckets"])
     fraction = float(rl6.get("greedy_worker_fraction", 0.0) or 0.0)
     command += [INFERENCE_FLAGS["greedy_worker_fraction"], _number(fraction)]
-    episode_log = str(rl6.get("episode_log") or "").strip()
-    if episode_log:
-        path = Path(episode_log)
-        command += [INFERENCE_FLAGS["episode_log"],
-                    str(path if path.is_absolute() else run / path)]
+    if artifact["episode_log"] is not None:
+        command += [INFERENCE_FLAGS["episode_log"], str(artifact["episode_log"])]
     return command
 
 
@@ -549,6 +629,11 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                 raise Rl6PlanError("rl6.transport=tcp with a wildcard tcp_bind needs "
                                    "rl6.tcp_host (the address env nodes dial)")
             tcp_host = tcp_bind
+    inference_workers = inference_worker_count(rl6)
+    if transport == "tcp" and tcp_port + inference_workers - 1 >= 1 << 16:
+        raise Rl6PlanError(
+            f"rl6.tcp_port={tcp_port} + inference_workers={inference_workers} "
+            "overflows the uint16 port range")
     shadow = bool(rl6.get("shadow_parity", False))
     numa_pinning = bool(rl6.get("numa_pinning", True))
     cores_per_node = int(rl6.get("workers_per_node", 16))
@@ -587,6 +672,8 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "steps": 0,
         "wall_seconds": 0,
         "checkpoint": None,
+        "transport": transport,
+        "inference_workers": inference_workers,
     }
     if transport == "tcp":
         inference_endpoint = _tcp_uri(tcp_bind, tcp_port)
@@ -594,9 +681,24 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
     else:
         inference_endpoint = str(paths["socket"])
         env_endpoint = str(paths["socket"])
+    artifacts = inference_worker_artifacts(
+        run, inference_workers, episode_log=rl6.get("episode_log"))
+    for worker, artifact in enumerate(artifacts):
+        artifact["endpoint"] = inference_worker_endpoint(
+            inference_endpoint, worker, transport=transport)
+        artifact["dial"] = inference_worker_endpoint(
+            env_endpoint, worker, transport=transport)
     paths["endpoint"] = inference_endpoint
     paths["dial_endpoint"] = env_endpoint
-    paths["listening_file"] = run / "rl6-inference-listening"
+    paths["listening_file"] = artifacts[0]["listening_file"]
+    paths["inference_workers"] = inference_workers
+    paths["artifacts"] = artifacts
+    if inference_workers > 1:
+        names = [str(item["listening_file"]) for item in artifacts]
+        if any(any(character.isspace() for character in name) for name in names):
+            raise Rl6PlanError(
+                "inference_workers>1 needs whitespace-free run paths for the "
+                "job-env worker lists")
     if resume_checkpoint:
         paths["checkpoint"] = _resolve(resume_checkpoint, run)
     if smoke:
@@ -630,10 +732,15 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "require_commit_ack": True, "use_bf16": True,
         "strict_fp32_score_head": bool(rl6.get("strict_fp32_score_head", True)),
         "use_cuda_graph": bool(rl6.get("use_cuda_graph", True)),
+        "compile_inference": bool(rl6.get("compile_inference", False)),
+        "inference_workers": inference_workers,
         "shadow_parity": shadow, "transport": transport,
     }
-    inference_command = _inference_command(
-        python=python, rl6=rl6, arch=arch, paths=paths, run=run)
+    inference_commands = [
+        _inference_command(python=python, rl6=rl6, arch=arch, paths=paths,
+                           run=run, worker=worker, workers=inference_workers)
+        for worker in range(inference_workers)]
+    inference_command = inference_commands[0]
     learner_command = _learner_command(
         torchrun=torchrun, rl6=rl6, arch=arch, mode=mode, paths=paths,
         teacher_json=teacher_json, run=run)
@@ -699,12 +806,22 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                      "timeout_s": float(rl6.get("ready_timeout_s", 300.0)),
                      "ready_file": str(run / "rl6-inference-ready"),
                      "listening_file": str(paths["listening_file"])}
+    if inference_workers > 1:
+        readiness["workers"] = [
+            {key: (str(value) if isinstance(value, Path) else value)
+             for key, value in artifact.items()
+             if key in ("worker", "endpoint", "dial", "listening_file",
+                        "report", "log", "episode_log", "page_prefix")}
+            for artifact in artifacts]
     roles: list[dict[str, Any]] = [
         {"role": RL6_ROLE_INFERENCE, "cards": [service_card],
          "visible_cards": str(service_card), "command": inference_command,
+         "commands": inference_commands,
+         "artifacts": readiness.get("workers"),
          "env": {"CUDA_VISIBLE_DEVICES": str(service_card),
                  "RL6_REQUIRE_COMMIT_ACK": "1", "RL6_USE_BF16": "1",
-                 "RL6_USE_CUDA_GRAPH": "1" if shared_contract["use_cuda_graph"] else "0"},
+                 "RL6_USE_CUDA_GRAPH": "1" if shared_contract["use_cuda_graph"] else "0",
+                 "RL6_COMPILE_INFERENCE": "1" if shared_contract["compile_inference"] else "0"},
          "readiness": readiness,
          "cli": dict(INFERENCE_FLAGS),
          "capabilities": {
@@ -756,6 +873,14 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                 if transport == "tcp" else None),
         "teacher": ({"dir": str(rl6.get("teacher_dir") or ""),
                      "json": str(teacher_json)} if teacher_json is not None else None),
+        "inference_workers": inference_workers,
+        "inference": {"workers": inference_workers,
+                      "artifacts": [
+                          {key: (str(value) if isinstance(value, Path) else value)
+                           for key, value in artifact.items()}
+                          for artifact in artifacts],
+                      "compile_inference": bool(
+                          rl6.get("compile_inference", False))},
         "env_nodes": env_nodes, "env_cores_per_node": cores_per_node,
         "env_workers_per_core": workers_per_core,
         "env_workers_per_node": spawned_workers_per_node,
@@ -811,7 +936,14 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
     plan["profile_path"] = str(
         _resolve(rl6.get("profile_path"), path_base)
         or (path_base / "tools" / "friday" / "fastchain" / "rl6-100m.toml"))
-    plan["paths"] = {name: str(value) if value is not None else None for name, value in {
+    def _path_value(name: str, value: Any) -> Any:
+        if name == "inference_workers":
+            return int(value)
+        if isinstance(value, (list, tuple)):
+            return [str(item) for item in value]
+        return str(value) if value is not None else None
+
+    plan["paths"] = {name: _path_value(name, value) for name, value in {
         "socket": paths["socket"], "endpoint": paths["endpoint"],
         "dial_endpoint": paths["dial_endpoint"],
         "listening_file": paths["listening_file"],
@@ -821,6 +953,8 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "learner_summary": run / "learner-summary.json",
         "learner_report": run / "learner-report.json",
         "inference_report": run / "rl6-inference-report.json",
+        "inference_reports": [str(item["report"]) for item in artifacts],
+        "inference_workers": inference_workers,
         "ready_file": run / "rl6-inference-ready",
         "benchmark_dir": run / "rl6-benchmark"}.items()}
     plan["rl6"] = {**rl6, "transport": transport, "tcp_bind": tcp_bind,
@@ -899,6 +1033,14 @@ def job_env(plan: dict[str, Any]) -> str:
     inference = roles[RL6_ROLE_INFERENCE]
     env_role = roles[RL6_ROLE_ENV]
     ready = inference["readiness"]["ready_file"]
+    inference_workers = int(plan.get("inference_workers", 1))
+    inference_artifacts = (plan.get("inference") or {}).get("artifacts") or [
+        {"endpoint": inference["readiness"].get("endpoint", ""),
+         "dial": inference["readiness"].get("dial", ""),
+         "listening_file": inference["readiness"]["listening_file"],
+         "report": str(run / "rl6-inference-report.json"),
+         "log": str(run / "rl6-inference.log"),
+         "episode_log": None, "page_prefix": "rl6"}]
     derived = {
         "FC_HARNESS": f"{run}/harness", "FC_RUNTAG": plan["runtag"],
         "FC_CARDS": RL6_CARDS, "FC_SERVICE_CARD": plan["placement"]["service_card"],
@@ -941,6 +1083,24 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_SOCKET_CONTROL": inference["readiness"].get("control", ""),
         "FC_RL6_LISTENING_FILE": inference["readiness"]["listening_file"],
         "FC_RL6_READY_FILE": ready,
+        "FC_RL6_INFERENCE_WORKERS": inference_workers,
+        "FC_RL6_COMPILE_INFERENCE": int(bool(
+            rl6.get("compile_inference", False))),
+        "FC_RL6_INFERENCE_ENDPOINTS": " ".join(
+            str(item["endpoint"]) for item in inference_artifacts),
+        "FC_RL6_INFERENCE_DIAL_ENDPOINTS": " ".join(
+            str(item["dial"]) for item in inference_artifacts),
+        "FC_RL6_LISTENING_FILES": " ".join(
+            str(item["listening_file"]) for item in inference_artifacts),
+        "FC_RL6_INFERENCE_REPORT_FILES": " ".join(
+            str(item["report"]) for item in inference_artifacts),
+        "FC_RL6_INFERENCE_LOG_FILES": " ".join(
+            str(item["log"]) for item in inference_artifacts),
+        "FC_RL6_INFERENCE_EPISODE_FILES": " ".join(
+            ("-" if item["episode_log"] is None else str(item["episode_log"]))
+            for item in inference_artifacts),
+        "FC_RL6_INFERENCE_PAGE_PREFIXES": " ".join(
+            str(item["page_prefix"]) for item in inference_artifacts),
         "FC_RL6_TRANSPORT": plan["transport"],
         "FC_RL6_TCP_BIND": (plan["tcp"] or {}).get("bind", ""),
         "FC_RL6_TCP_HOST": (plan["tcp"] or {}).get("host", ""),
@@ -1071,6 +1231,26 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
         and contract["publish_dir"] in inference_command, contract["publish_dir"])
     add("inference.model", "--model" in inference_command
         and contract["service_model"] in inference_command, contract["service_model"])
+    worker_count = plan.get("inference_workers", 1)
+    worker_commands = inference.get("commands") or [inference_command]
+    artifacts = (plan.get("inference") or {}).get("artifacts") or []
+    add("inference.workers",
+        type(worker_count) is int and 1 <= worker_count <= RL6_MAX_INFERENCE_WORKERS
+        and len(worker_commands) == worker_count and len(artifacts) == worker_count,
+        f"{worker_count} worker(s), {len(worker_commands)} command(s), "
+        f"{len(artifacts)} artifact set(s)")
+    add("inference.worker-artifacts",
+        len({str(item.get("endpoint")) for item in artifacts}) == len(artifacts)
+        and len({str(item.get("listening_file")) for item in artifacts}) == len(artifacts)
+        and len({str(item.get("report")) for item in artifacts}) == len(artifacts)
+        and len({str(item.get("page_prefix")) for item in artifacts}) == len(artifacts),
+        "unique endpoint/listening/report/page_prefix per worker")
+    if worker_count > 1:
+        compile_worker = all(
+            ("--compile-inference" in command) == contract["compile_inference"]
+            for command in worker_commands)
+        add("inference.compile-flags", compile_worker,
+            f"compile_inference={contract['compile_inference']} on every worker")
     add("learner.vocab", "--vocab-path" in learner_command
         and contract["vocab_path"] in learner_command, contract["vocab_path"])
     add("learner.shards", "--shard-root" in learner_command
@@ -1118,12 +1298,17 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
     add("bf16", contract.get("use_bf16") is True, "BF16 trunk / strict-FP32 head")
     portable = []
     tcp = plan.get("tcp") or {}
-    allowed = frozenset(str(tcp.get(key)) for key in
-                        ("endpoint", "dial", "bind", "host") if tcp.get(key))
+    allowed_values = {str(tcp.get(key)) for key in
+                      ("endpoint", "dial", "bind", "host") if tcp.get(key)}
+    for artifact in (plan.get("inference") or {}).get("artifacts") or []:
+        allowed_values.update(str(artifact.get(key)) for key in
+                              ("endpoint", "dial") if artifact.get(key))
+    allowed = frozenset(allowed_values)
     for role in plan["roles"]:
         portable += _portable_problems(
             _scrub_repo({key: role.get(key) for key in (
-                "role", "command", "worker_commands", "env", "contract", "readiness")}),
+                "role", "command", "commands", "artifacts", "worker_commands",
+                "env", "contract", "readiness")}),
             where=role.get("role", "role"), allowed=allowed)
     unique = sorted({item for item in portable if item})
     add("portability", not unique,
@@ -1158,6 +1343,8 @@ def plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
         "cards": plan["cards"], "card_type": plan["card_type"],
         "placement": plan["placement"], "contract": plan["contract"],
         "transport": plan["transport"], "tcp": plan.get("tcp"),
+        "inference_workers": plan.get("inference_workers", 1),
+        "inference": plan.get("inference"),
         "teacher": plan["teacher"],
         "recipe": plan.get("recipe"), "paths": plan.get("paths"),
         "env_nodes": plan["env_nodes"],
@@ -1866,7 +2053,14 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
     shard = _active_run_path(run, "rl6-active-shard-dir",
                              rl6.get("shard_dir"), "shards")
     ready_file = run / "rl6-inference-ready"
-    listening_file = run / "rl6-inference-listening"
+    health_workers = rl6.get("inference_workers", 1)
+    if type(health_workers) is not int or not 1 <= health_workers <= RL6_MAX_INFERENCE_WORKERS:
+        health_workers = 1
+    listening_files = (
+        [run / "rl6-inference-listening"] if health_workers == 1 else
+        [run / f"rl6-inference-listening-{worker}"
+         for worker in range(health_workers)])
+    listening_file = listening_files[0]
     policy_version = None
     policy_mtime = None
     latest = publish / "latest.json"
@@ -1889,13 +2083,21 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
             worker_rc[str(path.relative_to(run))] = int(path.read_text().strip())
         except (OSError, ValueError):
             worker_rc[str(path.relative_to(run))] = -1
-    inference_rc_path = run / "rl6-inference-rc"
-    inference_rc = None
-    if inference_rc_path.is_file():
+    inference_rc: int | None = None
+    failed_inference: dict[str, int] = {}
+    for worker in range(health_workers):
+        path = (run / "rl6-inference-rc" if health_workers == 1
+                else run / f"rl6-inference-rc-{worker}")
+        if not path.is_file():
+            continue
         try:
-            inference_rc = int(inference_rc_path.read_text().strip())
+            code = int(path.read_text().strip())
         except (OSError, ValueError):
-            inference_rc = -1
+            code = -1
+        if worker == 0:
+            inference_rc = code
+        if code != 0:
+            failed_inference[path.name] = code
     failed_workers = {name: code for name, code in worker_rc.items() if code != 0}
     fatal: list[str] = []
     learner_report = (run / "learner-report.json").is_file()
@@ -1906,8 +2108,11 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
                 fatal.append(f"learner failure: {report['failure']}")
         except (OSError, ValueError):
             pass
-    if inference_rc not in (None, 0):
-        fatal.append(f"rl6 inference exited {inference_rc}")
+    if failed_inference:
+        fatal.append(
+            f"{len(failed_inference)} rl6 inference worker(s) exited nonzero: "
+            + ", ".join(f"{name}={code}" for name, code in sorted(
+                failed_inference.items())))
     if failed_workers:
         fatal.append(f"{len(failed_workers)} direct-host worker(s) exited nonzero")
     # Lag/stall diagnostics.  These are warnings, never fatal: the first PPO
@@ -1947,11 +2152,15 @@ def health(run: str | os.PathLike[str], rl6: dict[str, Any], *,
                   "dropped_tail_rows": dropped_tail,
                   "last_step": (metrics or {}).get("step")},
         "inference": {"ready": ready_file.is_file(), "rc": inference_rc,
+                      "workers": health_workers,
+                      "failed_workers": failed_inference,
                       "transport": transport, "endpoint": endpoint,
                       "socket": (socket.exists() if transport == "unix" else None),
                       "control": (Path(f"{socket}.control").exists()
                                   if transport == "unix" else None),
-                      "listening": listening_file.is_file()},
+                      "listening": listening_file.is_file(),
+                      "listening_workers": [path.is_file()
+                                            for path in listening_files]},
         "policy": {"version": policy_version, "latest_mtime": policy_mtime},
         "shards": {"pages": len(pages), "bytes": shard_bytes},
         "workers": {"reported": len(worker_rc), "failed": failed_workers},
@@ -2012,6 +2221,56 @@ def learner_successful_td_rows(learner: dict[str, Any] | None) -> int | None:
     return _rank_global_td_rows(learner)
 
 
+def inference_report_paths(run: str | os.PathLike[str]) -> list[Path]:
+    """Single-worker report or the W ``rl6-inference-stats-*.json`` files."""
+    root = Path(run)
+    paths = sorted(root.glob("rl6-inference-stats*.json"))
+    if paths:
+        return paths
+    legacy = root / "rl6-inference-report.json"
+    return [legacy] if legacy.is_file() else []
+
+
+def merge_inference_reports(paths: list[Path]) -> dict[str, Any]:
+    """Sum the per-worker runtime counters into one plan-level view.
+
+    Point-in-time gauges are not additive but are only operator hints; the
+    CommitAck/row/byte counters are, and those are what the system evidence
+    consumes.  ``policy_version`` is the max across workers and a compile
+    failure is retained verbatim.
+    """
+    merged: dict[str, Any] = {}
+    for path in paths:
+        try:
+            runtime = json.loads(path.read_text()).get("runtime") or {}
+        except (OSError, ValueError):
+            continue
+        if not isinstance(runtime, dict):
+            continue
+        for key, value in runtime.items():
+            if key == "policy_version":
+                merged[key] = max(int(merged.get(key, 0)), int(value))
+            elif key in ("compile_inference_error", "flush_error"):
+                if merged.get(key) is None:
+                    merged[key] = value
+            elif key == "last_reload_parity":
+                merged.setdefault(key, value)
+            elif isinstance(value, bool):
+                merged[key] = bool(merged.get(key, False)) or value
+            elif isinstance(value, dict):
+                target = merged.setdefault(key, {})
+                for name, count in value.items():
+                    if isinstance(count, bool) or not isinstance(count, (int, float)):
+                        target.setdefault(name, count)
+                    else:
+                        target[name] = target.get(name, 0) + count
+            elif isinstance(value, (int, float)):
+                merged[key] = merged.get(key, 0) + value
+            else:
+                merged.setdefault(key, value)
+    return merged
+
+
 def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *,
                              wall_seconds: float | None = None) -> dict[str, Any]:
     """Measured concurrent facts a completed run actually produced.
@@ -2042,13 +2301,9 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
                     rows += int(page.row_count)
         except Exception:  # noqa: BLE001, S112 - a half-written page is skipped
             continue
-    inference: dict[str, Any] = {}
-    inference_report = run / "rl6-inference-report.json"
-    if inference_report.is_file():
-        try:
-            inference = json.loads(inference_report.read_text()).get("runtime") or {}
-        except (OSError, ValueError):
-            inference = {}
+    inference = merge_inference_reports(inference_report_paths(run))
+    if not inference:
+        inference = {}
     learner: dict[str, Any] = {}
     for name in ("learner-summary.json", "learner-report.json"):
         path = run / name
@@ -2226,6 +2481,7 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
                       microbatch_rows: int | None = None,
                       grad_accum_steps: int | None = None,
                       compile_model: bool = False,
+                      compile_inference: bool = False,
                       freeze_text_encoder: bool = False,
                       scene_len: int | None = None,
                       action_len: int | None = None,
@@ -2278,6 +2534,8 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
         command += ["--grad-accum-steps", str(int(grad_accum_steps))]
     if compile_model:
         command.append("--compile")
+    if compile_inference:
+        command.append("--compile-inference")
     if freeze_text_encoder:
         command.append("--freeze-text-encoder")
     if scene_len is not None and int(scene_len) > 0:

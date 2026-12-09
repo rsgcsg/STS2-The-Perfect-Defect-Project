@@ -81,6 +81,7 @@ from stpd.p1.v3.transport import (
     DHR1_MSG_FLAGS_MASK,
     MAX_FRAME_BYTES,
     CommitAckPayload,
+    CommitAckView,
     Dhr1Receipt,
     Dhr1Request,
     DirectReceiptStatus,
@@ -172,7 +173,7 @@ class Rl6InferenceError(ValueError):
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Rl6Decision:
     """One scored row.
 
@@ -199,7 +200,7 @@ class Rl6Decision:
     sidecar_path: str | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class _PendingRow:
     frame: bytes
     snapshot_id: int
@@ -216,7 +217,7 @@ class _PendingRow:
     responder: Any = None
 
 
-@dataclass
+@dataclass(slots=True)
 class _PendingCommit:
     """One Decide result awaiting its native CommitAck, keyed by receipt id."""
 
@@ -230,7 +231,7 @@ class _PendingCommit:
     connection_id: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class _EpisodeBuffer:
     """Contiguous committed rows of one episode, ready for multi-step chunks."""
 
@@ -241,14 +242,14 @@ class _EpisodeBuffer:
     waiting: dict[int, tuple[bytes, dict[str, Any]]] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _PageEmission:
     page_id: str
     page_path: Path
     sidecar_path: Path
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _PageJob:
     frames: tuple[bytes, ...]
     drafts: tuple[dict[str, Any], ...]
@@ -454,6 +455,7 @@ class Rl6InferenceRuntime:
                  buckets: BucketSpec | None = None,
                  use_cuda_graph: bool = True,
                  use_bf16: bool = True,
+                 compile_inference: bool = False,
                  require_commit_ack: bool = True,
                  commit_ttl_s: float = DEFAULT_COMMIT_TTL_S,
                  max_pending_commits: int = DEFAULT_MAX_PENDING_COMMITS,
@@ -483,6 +485,8 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_require_commit_ack_must_be_boolean")
         if type(use_bf16) is not bool:
             raise ValueError("rl6_use_bf16_must_be_boolean")
+        if type(compile_inference) is not bool:
+            raise ValueError("rl6_compile_inference_must_be_boolean")
         if type(shard_fsync) is not bool:
             raise ValueError("rl6_shard_fsync_must_be_boolean")
         if sidecar_format not in ("json", "bin"):
@@ -569,6 +573,7 @@ class Rl6InferenceRuntime:
         self.policy_version = int(policy_version)
         self._use_cuda_graph = bool(use_cuda_graph)
         self.use_bf16 = use_bf16
+        self.compile_inference = compile_inference
         self.require_commit_ack = require_commit_ack
         self.commit_ttl_s = float(commit_ttl_s)
         self.max_pending_commits = max_pending_commits
@@ -624,6 +629,7 @@ class Rl6InferenceRuntime:
         self._receipt_lock = threading.Lock()
         self._step_lock = threading.Lock()
         self._episode_steps: dict[int, int] = {}
+        self._greedy_cache: dict[int, bool] = {}
         self._closed_lock = threading.Lock()
         self._receipt_sequence = 0
         self._probe: Rl6GpuBatch | None = None
@@ -648,6 +654,10 @@ class Rl6InferenceRuntime:
         self._writer_error: BaseException | None = None
         self._packed_host: torch.Tensor | None = None
         self._reward_table: torch.Tensor | None = None
+        # Host-side [11, 53] float64 copy for the per-CommitAck ascension
+        # correction: the ack path must never construct a torch tensor.
+        self._reward_table_np = np.asarray(
+            outcome_reward_table(dtype=torch.float64), dtype=np.float64)
         self._stats: dict[str, Any] = {
             "requests": 0,
             "rows": 0,
@@ -675,6 +685,9 @@ class Rl6InferenceRuntime:
             "cuda_graph_captures": 0,
             "cuda_graph_replays": 0,
             "cuda_graph_eager_fallbacks": 0,
+            "compile_inference": compile_inference,
+            "compile_inference_active": False,
+            "compile_inference_error": None,
             "commits_dropped_shutdown": 0,
             "commits_dropped": 0,
             "commit_failures": {},
@@ -689,6 +702,8 @@ class Rl6InferenceRuntime:
             "episode_log_errors": 0,
             "episode_log_dropped": 0,
         }
+        self._stats["compile_inference_active"] = bool(self.runner.compiled)
+        self._stats["compile_inference_error"] = self.runner.compile_error
         self._episode_log_queue: queue.Queue[dict[str, Any] | None] | None = None
         self._episode_log_thread: threading.Thread | None = None
         self._episode_log_error: BaseException | None = None
@@ -723,7 +738,8 @@ class Rl6InferenceRuntime:
             model, self.buckets, device=self.device,
             enabled=self._use_cuda_graph and self.device.type == "cuda",
             max_graphs=128,
-            use_bf16=self.use_bf16)
+            use_bf16=self.use_bf16,
+            compile_inference=self.compile_inference)
 
     @property
     def strict_fp32_scores(self) -> bool:
@@ -928,6 +944,9 @@ class Rl6InferenceRuntime:
         shapes = ((96, 16), (64, 16), (128, 32)) if shapes is None else tuple(shapes)
         report: dict[str, Any] = {
             "enabled": bool(self._use_cuda_graph and self.device.type == "cuda"),
+            "compile_inference": bool(self.compile_inference),
+            "compiled": bool(self.runner.compiled),
+            "compile_error": self.runner.compile_error,
             "requested": [tuple(shape) for shape in shapes],
             "captured": [], "replayed": [], "failed": [],
             "cuda_graph_captures": 0, "cuda_graph_replays": 0,
@@ -967,9 +986,13 @@ class Rl6InferenceRuntime:
             report["cuda_graph_captures"] = runner.captures - captures_before
             report["cuda_graph_replays"] = runner.replays - replays_before
             report["total_captures"] = runner.captures
+            report["compiled"] = bool(runner.compiled)
+            report["compile_error"] = runner.compile_error
         self._warmup_report = report
         with self._stats_lock:
             self._stats["warmup_graph_captures"] += report["cuda_graph_captures"]
+            self._stats["compile_inference_active"] = bool(runner.compiled)
+            self._stats["compile_inference_error"] = runner.compile_error
         return report
 
     def reload_weights(self, state_dict: Mapping[str, Any],
@@ -1410,7 +1433,7 @@ class Rl6InferenceRuntime:
                   f"inference_failed:{type(error).__name__}:"
                   f"{str(error)[:_ERROR_DETAIL_CHARS]}")])
 
-    def dhr1_fast_commit(self, ack: CommitAckPayload, *,
+    def dhr1_fast_commit(self, ack: CommitAckPayload | CommitAckView, *,
                          next_snapshot_id: int, control_token: int,
                          connection_id: int) -> None:
         """Finalize one CommitAck inline on the event-loop thread."""
@@ -1425,29 +1448,65 @@ class Rl6InferenceRuntime:
         return detail[:_ERROR_DETAIL_CHARS]
 
     # -- native CommitAck finalization ----------------------------------
-    def _remember_pending(self, receipt_id: int, item: _PendingRow) -> None:
-        """Bind one Decide result to its receipt, bounded by TTL and capacity."""
-        if item.draft is None:  # pragma: no cover - set by _run_batch first
-            raise Rl6InferenceError("internal_draft", "pending row has no draft",
+    def _remember_pending_batch(self, receipt_ids: list[int],
+                                items: list[_PendingRow]) -> None:
+        """Bind one whole forward batch to its receipts under **one** lock.
+
+        The former per-row helper took ``_pending_lock``, read the clock twice
+        and ran the TTL scan 512 times per batch.  The batch arrives from one
+        finalize thread with a contiguous receipt range, so one ``monotonic()``
+        and one expiry pass are both sufficient and preserve the exact TTL /
+        capacity semantics.
+        """
+        if len(receipt_ids) != len(items):
+            raise Rl6InferenceError("internal_receipts", "receipt/row mismatch",
                                     fatal=True)
-        entry = _PendingCommit(
-            frame=item.frame, draft=item.draft, episode_id=item.episode_id,
-            step_index=item.step_index, snapshot_id=item.snapshot_id,
-            control_token=item.control_token, created=time.monotonic(),
-            connection_id=item.connection_id)
         now = time.monotonic()
-        size = len(item.frame)
+        entries: list[tuple[int, _PendingCommit]] = []
+        batch_bytes = 0
+        for receipt_id, item in zip(receipt_ids, items, strict=True):
+            if item.draft is None:  # pragma: no cover - set by _run_batch first
+                raise Rl6InferenceError("internal_draft", "pending row has no draft",
+                                        fatal=True)
+            entries.append((receipt_id, _PendingCommit(
+                frame=item.frame, draft=item.draft, episode_id=item.episode_id,
+                step_index=item.step_index, snapshot_id=item.snapshot_id,
+                control_token=item.control_token, created=now,
+                connection_id=item.connection_id)))
+            batch_bytes += len(item.frame)
         with self._pending_lock:
             self._expire_pending_locked(now)
+            if len(entries) > self.max_pending_commits:
+                # A batch larger than the whole bounded map keeps its newest
+                # receipts; the rest can only become unknown/stale acks.
+                dropped = len(entries) - self.max_pending_commits
+                entries = entries[dropped:]
+                batch_bytes = sum(len(entry.frame) for _receipt, entry in entries)
+                with self._stats_lock:
+                    self._stats["commits_expired"] += dropped
+            # Evict once for the whole batch instead of once per row.
             while self._pending_commits and (
-                    len(self._pending_commits) >= self.max_pending_commits
-                    or self._pending_bytes + size > self.max_pending_bytes):
+                    len(self._pending_commits) + len(entries) > self.max_pending_commits
+                    or self._pending_bytes + batch_bytes > self.max_pending_bytes):
                 _old_receipt, old = self._pending_commits.popitem(last=False)
                 self._pending_bytes -= len(old.frame)
                 with self._stats_lock:
                     self._stats["commits_expired"] += 1
-            self._pending_commits[receipt_id] = entry
-            self._pending_bytes += size
+            for receipt_id, entry in entries:
+                self._pending_commits[receipt_id] = entry
+                self._pending_bytes += len(entry.frame)
+            # An oversized single batch can still exceed the byte budget.  Keep
+            # its newest row (the old per-row loop behaved the same way).
+            while (self._pending_bytes > self.max_pending_bytes
+                   and len(self._pending_commits) > 1):
+                _old_receipt, old = self._pending_commits.popitem(last=False)
+                self._pending_bytes -= len(old.frame)
+                with self._stats_lock:
+                    self._stats["commits_expired"] += 1
+
+    def _remember_pending(self, receipt_id: int, item: _PendingRow) -> None:
+        """Compatibility wrapper; the hot path uses the whole-batch method."""
+        self._remember_pending_batch([receipt_id], [item])
 
     def _expire_pending_locked(self, now: float) -> None:
         cutoff = now - self.commit_ttl_s
@@ -1484,14 +1543,15 @@ class Rl6InferenceRuntime:
             self._pending_bytes -= len(entry.frame)
             return entry
 
-    def _count_commit_failure(self, status: DirectReceiptStatus) -> None:
+    def _count_commit_failure(self, status: DirectReceiptStatus | int) -> None:
         with self._stats_lock:
             self._stats["commits_failed"] += 1
             failures = self._stats["commit_failures"]
-            name = status.name
+            name = (status.name if isinstance(status, DirectReceiptStatus)
+                    else DirectReceiptStatus(status).name)
             failures[name] = failures.get(name, 0) + 1
 
-    def acknowledge_commit(self, ack: CommitAckPayload, *,
+    def acknowledge_commit(self, ack: CommitAckPayload | CommitAckView, *,
                            next_snapshot_id: int = 0,
                            control_token: int | None = None,
                            next_flags: int | None = None,
@@ -1504,8 +1564,8 @@ class Rl6InferenceRuntime:
         background shard writer.  Every other status discards the pending row
         and never admits it.  An unknown/stale receipt is a typed refusal.
         """
-        if not isinstance(ack, CommitAckPayload):
-            raise TypeError("ack must be a CommitAckPayload")
+        if not isinstance(ack, (CommitAckPayload, CommitAckView)):
+            raise TypeError("ack must be a CommitAckPayload or CommitAckView")
         if self._stopping.is_set() or self._closed:
             raise Rl6InferenceError("runtime_stopped", "runtime is closed", fatal=True)
         if type(next_snapshot_id) is not int or not 0 <= next_snapshot_id < 1 << 64:
@@ -1572,9 +1632,9 @@ class Rl6InferenceRuntime:
         draft = pending.draft
         if (int(ack.ascension) != int(draft.get("ascension", 0))
                 and draft.get("outcome_probs") is not None):
-            probs_t = torch.as_tensor(draft["outcome_probs"], dtype=torch.float64)
-            draft["value"] = float(
-                probs_t @ outcome_reward_table(dtype=torch.float64)[int(ack.ascension)])
+            probabilities = np.asarray(draft["outcome_probs"], dtype=np.float64)
+            draft["value"] = float(np.dot(
+                probabilities, self._reward_table_np[int(ack.ascension)]))
         # The pending entry was just popped and nothing else references this
         # draft, so update it in place.  A per-ack ``dict(draft)`` copy plus a
         # 20-key temporary dict is ~5 us/row at 55k acks/s for no benefit.
@@ -1602,9 +1662,11 @@ class Rl6InferenceRuntime:
         draft["boundary_probs"] = None
         draft["bootstrap_value"] = None
         draft["connection_id"] = effective_connection
-        arm = "greedy" if self._connection_is_greedy(effective_connection) \
-            else "control"
-        observation_arm = self._is_observation_arm(effective_connection)
+        greedy = self._connection_is_greedy(effective_connection)
+        arm = "greedy" if greedy else "control"
+        observation_arm = (greedy
+                           and (self.greedy_worker_fraction > 0.0
+                                or self.shard_dir is None))
         draft["arm"] = arm
         terminal_record: dict[str, Any] | None = None
         if ack.terminal:
@@ -2187,6 +2249,8 @@ class Rl6InferenceRuntime:
                 self._stats["cuda_graph_replays"] += runner.replays - graph_before[1]
                 self._stats["cuda_graph_eager_fallbacks"] += (
                     runner.eager_fallbacks - graph_before[2])
+                self._stats["compile_inference_active"] = bool(runner.compiled)
+                self._stats["compile_inference_error"] = runner.compile_error
         return (retained, batch, packed_host, version, receipt_ids,
                 greedy_rows, forward_ms)
 
@@ -2249,6 +2313,33 @@ class Rl6InferenceRuntime:
                 vlogits_payload = [
                     None if not math.isfinite(v) else float(v) for v in row_logits
                 ]
+            if (use_bin_sidecar and item.lightweight
+                    and item.responder is not None):
+                # Compact live-only draft: the binary sidecar writer reads the
+                # canonical names below, and acknowledge_commit fills every
+                # native field.  Avoids inserting ~14 keys per row that a bin
+                # ack would immediately overwrite.
+                drafts.append({
+                    "action": action,
+                    "old_logp": logp,
+                    "arm": "greedy" if greedy_rows[index] else "control",
+                    "step": item.step_index,
+                    "trajectory_id": item.episode_id,
+                    "outcome_probs": probs_payload,
+                    "value": value,
+                    "combat": combat,
+                    "ascension": ascension,
+                    "policy_version": version,
+                    "snapshot_id": item.snapshot_id,
+                    "action_index": action,
+                    "row_index": index,
+                    "catalog_len": catalog_len,
+                    "boundary_probs": None,
+                    RL6_SIDECAR_COMMITTED_FIELD: False,
+                    RL6_SIDECAR_NEXT_SNAPSHOT_FIELD: None,
+                    RL6_SIDECAR_COMMIT_STATUS_FIELD: None,
+                })
+                continue
             drafts.append({
                 # Canonical 4C aliases.
                 "action": action,
@@ -2297,7 +2388,7 @@ class Rl6InferenceRuntime:
             # native CommitAck arrives; no shard write is on the reply path.
             for index, item in enumerate(retained):
                 item.draft = drafts[index]
-                self._remember_pending(receipt_ids[index], item)
+            self._remember_pending_batch(receipt_ids, retained)
             # The protocol fast path returns one whole forward batch with a
             # single cross-thread wakeup instead of one Future per row.
             deliveries: list[tuple[Any, int, int, int, str]] = []
@@ -2460,9 +2551,21 @@ class Rl6InferenceRuntime:
         return int.from_bytes(digest[:8], "big") / float(1 << 64)
 
     def _connection_is_greedy(self, connection_id: int) -> bool:
-        """The per-connection action arm, including explicit all-greedy mode."""
-        return (self.action_selection == "greedy"
-                or greedy_connection(connection_id, self.greedy_worker_fraction))
+        """The per-connection action arm, including explicit all-greedy mode.
+
+        The arm is fixed for a runtime's lifetime, so a small dict cache avoids
+        repeating the Bresenham arithmetic twice per CommitAck (the arm and the
+        observation-arm check) and once per forwarded row.
+        """
+        cached = self._greedy_cache.get(connection_id)
+        if cached is None:
+            cached = (self.action_selection == "greedy"
+                      or greedy_connection(connection_id,
+                                           self.greedy_worker_fraction))
+            if len(self._greedy_cache) > 65536:  # bounded; ids are monotonic
+                self._greedy_cache.clear()
+            self._greedy_cache[connection_id] = cached
+        return cached
 
     def _is_observation_arm(self, connection_id: int) -> bool:
         """True when this greedy row must never enter a training shard.

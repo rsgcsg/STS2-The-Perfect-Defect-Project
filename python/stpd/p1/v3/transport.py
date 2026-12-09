@@ -398,6 +398,78 @@ def _as_status(status: DirectReceiptStatus | int) -> DirectReceiptStatus:
     return value
 
 
+class CommitAckView:
+    """A slotted, non-frozen CommitAck for the protocol hot path.
+
+    ``CommitAckPayload.unpack`` builds a frozen dataclass, runs
+    ``__post_init__`` and converts the status through ``DirectReceiptStatus``
+    for every ack.  This view performs the identical byte-level validation
+    (reserved/flag/status/next-flags/finite) but stores the status as its
+    validated integer value; comparisons against ``DirectReceiptStatus`` remain
+    true because that type is an ``IntEnum``.  The ordinary codec API stays
+    unchanged for every non-hot caller.
+    """
+
+    __slots__ = ("receipt_id", "commit_status", "terminal", "outcome_class",
+                 "ascension", "combat", "reward", "hp_target", "episode_id",
+                 "step_index", "next_flags")
+
+    def __init__(self, *, receipt_id: int, commit_status: int, terminal: bool,
+                 outcome_class: int, ascension: int, combat: bool, reward: float,
+                 hp_target: float, episode_id: int, step_index: int,
+                 next_flags: int = 0) -> None:
+        self.receipt_id = receipt_id
+        self.commit_status = commit_status
+        self.terminal = terminal
+        self.outcome_class = outcome_class
+        self.ascension = ascension
+        self.combat = combat
+        self.reward = reward
+        self.hp_target = hp_target
+        self.episode_id = episode_id
+        self.step_index = step_index
+        self.next_flags = next_flags
+
+    @classmethod
+    def unpack_from(cls, data: bytes | bytearray | memoryview,
+                    offset: int = 0) -> CommitAckView:
+        """Decode at ``offset`` without copying the receive buffer."""
+        if offset < 0 or len(data) - offset < COMMIT_ACK_BYTES:
+            available = max(0, len(data) - offset)
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_length",
+                f"CommitAck needs {COMMIT_ACK_BYTES} bytes, got {available}")
+        (receipt_id, status, terminal, outcome_class, ascension, combat,
+         reserved_u16, reward, hp_target, episode_id, step_index, next_flags,
+         reserved_u32) = COMMIT_ACK_STRUCT.unpack_from(data, offset)
+        if reserved_u16 != 0 or reserved_u32 != 0:
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_reserved",
+                "CommitAck reserved fields must be zero")
+        if status not in (DirectReceiptStatus.Delivered,
+                          DirectReceiptStatus.NotStarted,
+                          DirectReceiptStatus.Unknown,
+                          DirectReceiptStatus.EnvCrash):
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_status", f"unknown commit status {status!r}")
+        if terminal > 1 or combat > 1:
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_flag", "terminal/combat must be 0 or 1")
+        if next_flags & ~COMMIT_ACK_NEXT_FLAGS_MASK:
+            raise Dhr1ProtocolError(
+                "dhr1_commit_ack_next_flags",
+                f"unsupported next_flags bits {next_flags:#x}")
+        for name, value in (("reward", reward), ("hp_target", hp_target)):
+            if not math.isfinite(value):
+                raise Dhr1ProtocolError(
+                    f"dhr1_commit_ack_{name}", f"{name} must be finite")
+        return cls(receipt_id=receipt_id, commit_status=status,
+                   terminal=bool(terminal), outcome_class=outcome_class,
+                   ascension=ascension, combat=bool(combat), reward=reward,
+                   hp_target=hp_target, episode_id=episode_id,
+                   step_index=step_index, next_flags=next_flags)
+
+
 def _check_detail(detail: str, max_detail_bytes: int) -> bytes:
     if not isinstance(detail, str):
         raise TypeError("DHR1 detail must be a string")
@@ -841,13 +913,19 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
                             f"CommitAck frame_len {frame_len} != {COMMIT_ACK_BYTES}")
                     if len(buf) - offset < REQUEST_HEADER_BYTES + frame_len:
                         break
-                    ack_frame = bytes(buf[
-                        offset + REQUEST_HEADER_BYTES:
-                        offset + REQUEST_HEADER_BYTES + frame_len])
+                    ack_offset = offset + REQUEST_HEADER_BYTES
                     offset += REQUEST_HEADER_BYTES + frame_len
                     self.server.stats["requests"] += 1
                     self.server.stats["commit_acks"] += 1
-                    self._commit(ack_frame, int(snapshot_id), int(control_token))
+                    try:
+                        ack = CommitAckView.unpack_from(buf, ack_offset)
+                    except Dhr1ProtocolError as error:
+                        self.server.stats["handler_errors"] += 1
+                        self._send(
+                            DirectReceiptStatus.EnvCrash, 0, 0,
+                            f"commit_ack_failed:Dhr1ProtocolError:{str(error)[:512]}")
+                        continue
+                    self._commit(ack, int(snapshot_id), int(control_token))
                 else:
                     raise Dhr1ProtocolError(
                         "dhr1_flags",
@@ -859,11 +937,9 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
         if offset:
             del buf[:offset]
 
-    def _commit(self, frame: bytes, next_snapshot_id: int,
+    def _commit(self, ack: CommitAckView, next_snapshot_id: int,
                 control_token: int) -> None:
-        ack = None
         try:
-            ack = CommitAckPayload.unpack(frame)
             self.server.handler.dhr1_fast_commit(
                 ack, next_snapshot_id=next_snapshot_id,
                 control_token=control_token,
@@ -876,15 +952,23 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
             detail = (str(error)[:4096] if hasattr(error, "fatal")
                       else f"commit_ack_failed:{type(error).__name__}:"
                            f"{str(error)[:512]}")
-            self._send(status, 0, 0 if ack is None else ack.receipt_id, detail)
+            self._send(status, 0, ack.receipt_id, detail)
             return
         self._send(DirectReceiptStatus.Delivered, 0, ack.receipt_id, "")
 
-    def _send(self, status: DirectReceiptStatus, action_index: int,
+    def _send(self, status: DirectReceiptStatus | int, action_index: int,
               receipt_id: int, detail: str) -> None:
         self._decide_in_flight = False
         transport = self.transport
         if self._closed or transport is None or transport.is_closing():
+            return
+        if (detail == "" and type(action_index) is int and 0 <= action_index < 1 << 16
+                and type(receipt_id) is int and 0 <= receipt_id < 1 << 64
+                and type(status) is int and 1 <= status <= 4):
+            # The entire successful Decide/CommitAck reply path: no enum
+            # construction, no UTF-8 detail encode and no range re-validation.
+            transport.write(RESPONSE_HEADER.pack(
+                MAGIC, VERSION, status, 0, action_index, 0, receipt_id, 0))
             return
         try:
             payload = encode_response(status, action_index, receipt_id, detail)
@@ -951,8 +1035,9 @@ class _Dhr1ProtocolServer:
 
     def _deliver(self, deliveries: list[tuple[Any, int, int, int, str]]) -> None:
         for responder, status, action_index, receipt_id, detail in deliveries:
-            responder._send(DirectReceiptStatus(status), action_index,
-                            receipt_id, detail)
+            # ``status`` is already the wire integer produced by the runtime;
+            # _send's detail-free path packs it without an Enum round-trip.
+            responder._send(status, action_index, receipt_id, detail)
 
     async def close(self) -> dict[str, int]:
         server = self._server

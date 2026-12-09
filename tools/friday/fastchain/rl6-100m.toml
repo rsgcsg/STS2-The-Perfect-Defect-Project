@@ -68,6 +68,8 @@ dataset_steps = [8192, 16384, 32768]
 gradient_accumulation = true
 packed_microbatches = true
 strict_fp32_score_head = true
+compile_inference = false
+inference_workers = 1
 sidecar_format = "bin"
 tight_buckets = true
 warmup_steps = 16
@@ -110,6 +112,8 @@ discrete_lambda_targets = true
 replay_problem_weight = 2.0
 
 # --- Stage-3 chassis defaults (RL6-100m keeps both off) ---------------------
+# One inference worker and eager operator execution are the historical,
+# byte-identical deployment; rl6-stage3.toml opts into two workers + compile.
 save_starts_share = 0.0
 died_later_weight = 0.5
 uses_per_save = 8

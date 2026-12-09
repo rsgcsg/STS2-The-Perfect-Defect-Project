@@ -130,30 +130,65 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   NIC_IF=${FC_RL6_NIC_INTERFACE:-${FC_SITE_NIC_INTERFACE:-}}
   $PY -u $H/roles.py rl6-nic-sampler "$RUN" "$RUN/rl6-nic-samples.jsonl" ${NIC_IF:+"$NIC_IF"} > $RUN/rl6-nic-sampler.log 2>&1 &
   NS=$!; BG+=($NS)
+  IW=${FC_RL6_INFERENCE_WORKERS:-1}
+  [ "$IW" -ge 1 ] 2>/dev/null && [ "$IW" -le 8 ] || { echo "bad FC_RL6_INFERENCE_WORKERS=$IW"; exit 4; }
+  read -ra LISTENINGS <<< "${FC_RL6_LISTENING_FILES:-${FC_RL6_LISTENING_FILE:-$RUN/rl6-inference-listening}}"
+  read -ra REPORTS <<< "${FC_RL6_INFERENCE_REPORT_FILES:-$RUN/rl6-inference-report.json}"
+  read -ra EPISODES <<< "${FC_RL6_INFERENCE_EPISODE_FILES:-${FC_RL6_EPISODE_LOG:--}}"
+  read -ra PREFIXES <<< "${FC_RL6_INFERENCE_PAGE_PREFIXES:-rl6}"
+  read -ra ILOGS <<< "${FC_RL6_INFERENCE_LOG_FILES:-$RUN/rl6-inference.log}"
+  [ ${#LISTENINGS[@]} -eq "$IW" ] && [ ${#REPORTS[@]} -eq "$IW" ] \
+    && [ ${#EPISODES[@]} -eq "$IW" ] && [ ${#PREFIXES[@]} -eq "$IW" ] \
+    && [ ${#ILOGS[@]} -eq "$IW" ] \
+    || { echo "rl6 worker artifact lists do not match W=$IW"; stop_once "service failure: rl6 worker lists"; exit 5; }
+  IPIDS=()
   if [ -n "$SCPU" ]; then
-    CUDA_VISIBLE_DEVICES=$SVCG RL6_FAST_DECODE_THREADS=$INF_DECODE_THREADS taskset -c "$SCPU" $PY -u $H/roles.py rl6-inference "$RUN" > $RUN/rl6-inference.log 2>&1 &
+    IFS=',' read -ra SCPUS <<< "$SCPU"
+    NCP=${#SCPUS[@]}
+    for w in $(seq 0 $((IW - 1))); do
+      A=$(( w * NCP / IW )); B=$(( (w + 1) * NCP / IW ))
+      [ "$B" -le "$A" ] && B=$(( A + 1 ))
+      CHUNK=$(IFS=,; echo "${SCPUS[*]:$A:$((B - A))}")
+      THR=$(( B - A )); [ "$THR" -gt 12 ] && THR=12; [ "$THR" -lt 1 ] && THR=1
+      WENV=(CUDA_VISIBLE_DEVICES=$SVCG FC_RL6_WORKER_INDEX=$w
+            FC_RL6_LISTENING_FILE=${LISTENINGS[$w]}
+            FC_RL6_REPORT_FILE=${REPORTS[$w]}
+            FC_RL6_PAGE_PREFIX=${PREFIXES[$w]}
+            RL6_FAST_DECODE_THREADS=$THR)
+      if [ "${EPISODES[$w]}" = "-" ]; then WENV+=(FC_RL6_EPISODE_LOG=)
+      else WENV+=(FC_RL6_EPISODE_LOG=${EPISODES[$w]}); fi
+      env "${WENV[@]}" taskset -c "$CHUNK" $PY -u $H/roles.py rl6-inference "$RUN" > "${ILOGS[$w]}" 2>&1 &
+      IPIDS+=($!); BG+=($!)
+      echo "rl6 inference worker $w endpoint cpus=[$CHUNK] decode_threads=$THR log=${ILOGS[$w]}"
+    done
   else
-    CUDA_VISIBLE_DEVICES=$SVCG $PY -u $H/roles.py rl6-inference "$RUN" > $RUN/rl6-inference.log 2>&1 &
+    for w in $(seq 0 $((IW - 1))); do
+      WENV=(CUDA_VISIBLE_DEVICES=$SVCG FC_RL6_WORKER_INDEX=$w
+            FC_RL6_LISTENING_FILE=${LISTENINGS[$w]}
+            FC_RL6_REPORT_FILE=${REPORTS[$w]}
+            FC_RL6_PAGE_PREFIX=${PREFIXES[$w]})
+      if [ "${EPISODES[$w]}" = "-" ]; then WENV+=(FC_RL6_EPISODE_LOG=)
+      else WENV+=(FC_RL6_EPISODE_LOG=${EPISODES[$w]}); fi
+      env "${WENV[@]}" $PY -u $H/roles.py rl6-inference "$RUN" > "${ILOGS[$w]}" 2>&1 &
+      IPIDS+=($!); BG+=($!)
+    done
   fi
-  IP=$!; BG+=($IP)
   READY=0; T0=$(date +%s); LIMIT=${FC_RL6_READY_TIMEOUT_S%.*}; [ -n "$LIMIT" ] || LIMIT=300
-  LISTENING=${FC_RL6_LISTENING_FILE:-$RUN/rl6-inference-listening}
   while :; do
-    rl6_alive $IP || break
-    if [ "$FC_RL6_TRANSPORT" = tcp ]; then
-      [ -s "$LISTENING" ] && { READY=1; break; }
-    else
-      [ -S "$FC_RL6_SOCKET" ] && { READY=1; break; }
-    fi
+    DEAD=0; for pid in "${IPIDS[@]}"; do rl6_alive "$pid" || DEAD=1; done
+    [ "$DEAD" = 0 ] || break
+    ALL=1; for f in "${LISTENINGS[@]}"; do [ -s "$f" ] || ALL=0; done
+    [ "$ALL" = 1 ] && { READY=1; break; }
     [ $(( $(date +%s) - T0 )) -ge $LIMIT ] && break
     sleep 1
   done
   if [ $READY != 1 ]; then
-    echo "rl6 inference did not bind $FC_RL6_SOCKET within ${LIMIT}s (see $RUN/rl6-inference.log) $(date -Is)"
+    echo "rl6 inference workers did not bind all ${IW} endpoints within ${LIMIT}s (listening=${LISTENINGS[*]} logs=${ILOGS[*]}) $(date -Is)"
     stop_once "service failure: rl6 inference not ready"; exit 5
   fi
   echo "$(date -Is)" > "$FC_RL6_READY_FILE"
-  echo "rl6 inference ready $(date -Is): $FC_RL6_SOCKET"
+  read -ra IENDPOINTS <<< "${FC_RL6_INFERENCE_ENDPOINTS:-$FC_RL6_SOCKET}"
+  echo "rl6 inference ready $(date -Is): ${IW} worker(s) endpoints=${IENDPOINTS[*]}"
   # A visible page is the writer's commit point: its rollout sidecar is
   # already in place. Let a cold env array produce one before starting DDP.
   T0=$(date +%s)
@@ -195,8 +230,9 @@ print(ready)
   LP=$!; BG+=($LP)
   # An inference death mid-window must end the learner, not let it replay a stale buffer.
   ( while rl6_alive $LP; do
-      if ! rl6_alive $IP; then
-        echo "rl6 inference died during the learning window $(date -Is)"
+      DEAD=0; for pid in "${IPIDS[@]}"; do rl6_alive "$pid" || DEAD=1; done
+      if [ "$DEAD" != 0 ]; then
+        echo "an rl6 inference worker died during the learning window $(date -Is)"
         stop_once "service failure: rl6 inference died"; kill -TERM $LP 2>/dev/null; break
       fi
       sleep 5
@@ -209,14 +245,17 @@ print(ready)
   kill -TERM $NS 2>/dev/null; wait $NS 2>/dev/null
   echo "rl6 learner exit=$LRC $(date -Is)"
   stop_once "gpu job end"
-  kill -TERM $IP 2>/dev/null
-  KILLED=0
-  for i in $(seq 1 60); do rl6_alive $IP || break; sleep 1; done
-  if rl6_alive $IP; then kill -KILL $IP 2>/dev/null; KILLED=1; fi
-  wait $IP 2>/dev/null; IRC=$?
+  kill -TERM "${IPIDS[@]}" 2>/dev/null
+  KILLED=0; IRC=0
+  for pid in "${IPIDS[@]}"; do
+    for i in $(seq 1 60); do rl6_alive "$pid" || break; sleep 1; done
+    if rl6_alive "$pid"; then kill -KILL "$pid" 2>/dev/null; KILLED=1; fi
+    wait "$pid" 2>/dev/null; rc=$?
+    [ "$rc" != 0 ] && IRC=$rc
+  done
   [ $KILLED = 1 ] && IRC=0  # a hung shutdown after a clean window is not a training failure
-  echo "rl6 inference exit=$IRC killed=$KILLED $(date -Is)"
-  rm -f "$FC_RL6_READY_FILE" "$LISTENING"
+  echo "rl6 inference exit=$IRC killed=$KILLED workers=${#IPIDS[@]} $(date -Is)"
+  rm -f "$FC_RL6_READY_FILE" "${LISTENINGS[@]}"
   BRC=0
   if [ "${FC_RL6_BENCHMARK:-0}" = 1 ] && [ $LRC = 0 ] && [ $IRC = 0 ]; then
     # The env nodes write their /proc CPU snapshots every sample; wait (bounded)

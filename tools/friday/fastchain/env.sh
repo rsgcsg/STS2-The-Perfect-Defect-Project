@@ -47,6 +47,8 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   # run-directory socket.  Direct workers run continuous in-process episodes.
   export STS2_HEADLESS_DIRECT_MAX_EPISODES=0
   W=${FC_RL6_ENV_WORKERS_PER_NODE:-1}
+  export FC_RL6_INFERENCE_WORKERS=${FC_RL6_INFERENCE_WORKERS:-1}
+  echo "rl6 inference routing: ${FC_RL6_INFERENCE_WORKERS} worker(s); slot (nodeidx*$W+p) % ${FC_RL6_INFERENCE_WORKERS} -> base endpoint ${FC_RL6_DIAL_SOCKET:-$FC_RL6_SOCKET}"
   PIDS_DIR=$O/rl6-worker-pids.d; mkdir -p "$PIDS_DIR"
   pids=(); idx=()
   for p in $(seq 0 $((W - 1))); do

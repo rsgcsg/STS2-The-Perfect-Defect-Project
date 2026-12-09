@@ -24,6 +24,7 @@ argv: learner|service RUN
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import os
 import shutil
@@ -763,11 +764,36 @@ def rl6_forwarded(argv: list[str], rc_path: Path,
 
 
 def rl6_inference() -> int:
-    """GPU 0: the DHR1 binary inference server (CommitAck live mode)."""
+    """GPU 0: one DHR1 binary inference server (CommitAck live mode).
+
+    ``FC_RL6_INFERENCE_WORKERS`` workers share the card.  Each worker gets a
+    deterministic endpoint (``base_port + w`` or ``{socket}.{w}``), its own
+    listening/report/log/episode file and a unique ``inf{w}`` page prefix; the
+    single-worker case keeps every historical name and command byte-identical.
+    """
+    rl6_launch = importlib.import_module("rl6_launch")
+
+    config = rl6_config()
+    workers = rl6_int("FC_RL6_INFERENCE_WORKERS",
+                      int(config.get("inference_workers", 1)))
+    worker = rl6_int("FC_RL6_WORKER_INDEX", 0)
+    if not 1 <= workers <= rl6_launch.RL6_MAX_INFERENCE_WORKERS:
+        raise SystemExit(f"FC_RL6_INFERENCE_WORKERS out of range: {workers}")
+    if not 0 <= worker < workers:
+        raise SystemExit(f"FC_RL6_WORKER_INDEX out of range: {worker}/{workers}")
+    artifacts = rl6_launch.inference_worker_artifacts(
+        RUN, workers, episode_log=config.get("episode_log"))
+    artifact = artifacts[worker]
+    transport = str(os.environ.get("FC_RL6_TRANSPORT")
+                    or config.get("transport", "unix"))
+    endpoint = rl6_launch.inference_worker_endpoint(
+        os.environ["FC_RL6_SOCKET"], worker, transport=transport)
     listening = (os.environ.get("FC_RL6_LISTENING_FILE")
-                 or str(RUN / "rl6-inference-listening"))
+                 or str(artifact["listening_file"]))
+    report = (os.environ.get("FC_RL6_REPORT_FILE")
+              or str(artifact["report"]))
     argv = [sys.executable, "-m", "stpd.p1.inference_service", "rl6-dhr1",
-            "--socket", os.environ["FC_RL6_SOCKET"],
+            "--socket", endpoint,
             "--ready-file", listening,
             "--shard-dir", os.environ["FC_RL6_SHARD_DIR"],
             "--publish-dir", os.environ["FC_RL6_PUBLISH_DIR"],
@@ -777,15 +803,20 @@ def rl6_inference() -> int:
             "--max-wait-ms", str(rl6_number("FC_RL6_MAX_WAIT_MS", 2.0)),
             "--episode-chunk-steps", str(rl6_int(
                 "FC_RL6_EPISODE_CHUNK_STEPS",
-                int(rl6_config().get("episode_chunk_steps", 64)))),
+                int(config.get("episode_chunk_steps", 64)))),
             "--max-connections", str(rl6_int("FC_RL6_MAX_CONNECTIONS", 256)),
             "--poll-interval-s", str(rl6_number("FC_RL6_POLL_INTERVAL_S", 2.0)),
             "--seed", str(rl6_int("FC_RL6_SEED", 1)),
             "--device", "cuda:0",
-            "--report", str(RUN / "rl6-inference-report.json")]
+            "--report", report]
+    if workers > 1:
+        argv += ["--page-prefix",
+                 os.environ.get("FC_RL6_PAGE_PREFIX", str(artifact["page_prefix"]))]
     if not rl6_int("FC_RL6_USE_CUDA_GRAPH", 1):
         argv.append("--no-cuda-graph")
-    config = rl6_config()
+    if rl6_int("FC_RL6_COMPILE_INFERENCE",
+               int(bool(config.get("compile_inference", False)))):
+        argv.append("--compile-inference")
     sidecar_format = (os.environ.get("FC_RL6_SIDECAR_FORMAT")
                       or str(config.get("sidecar_format") or "")).strip().lower()
     if sidecar_format in ("json", "bin"):
@@ -812,12 +843,15 @@ def rl6_inference() -> int:
         fraction = str(config.get("greedy_worker_fraction", 0.0))
     argv += ["--greedy-worker-fraction", str(float(fraction))]
     episode_log = (os.environ.get("FC_RL6_EPISODE_LOG")
-                   or str(config.get("episode_log") or "")).strip()
+                   or (str(artifact["episode_log"])
+                       if artifact["episode_log"] is not None else ""))
     if episode_log:
         path = Path(episode_log)
         argv += ["--episode-log",
                  str(path if path.is_absolute() else RUN / path)]
-    return rl6_forwarded(argv, RUN / "rl6-inference-rc")
+    rc_name = ("rl6-inference-rc" if workers == 1
+               else f"rl6-inference-rc-{worker}")
+    return rl6_forwarded(argv, RUN / rc_name)
 
 
 def _watch_rl6_publications(publish_dir: Path, stop: threading.Event) -> None:
@@ -879,7 +913,8 @@ def _rl6_rank0_summary(path: Path) -> dict[str, Any] | None:
 
 def rl6_learner() -> int:
     """GPU 1+2: torchrun --nproc_per_node=2 -m stpd.rl.rl6_runner."""
-    from rl6_launch import learner_execution_flags
+    learner_execution_flags = importlib.import_module(
+        "rl6_launch").learner_execution_flags
 
     mode = os.environ.get("FC_RL6_MODE", "ppo")
     config = rl6_config()
@@ -992,10 +1027,20 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
     cpu = cpus[worker % len(cpus)]
     with contextlib.suppress(OSError, AttributeError):
         os.sched_setaffinity(0, {cpu})
-    from rl6_launch import format_rl6_worker_seed
+    rl6_launch = importlib.import_module("rl6_launch")
+    format_rl6_worker_seed = rl6_launch.format_rl6_worker_seed
 
     workers = max(1, rl6_int("FC_RL6_ENV_WORKERS_PER_NODE", 1))
     worker_slot = node_index * workers + worker
+    # Exact 1/W balance, independent of OS SO_REUSEPORT: every env slot maps
+    # deterministically to one inference worker.  W=1 leaves the base endpoint
+    # untouched, so the historical single-worker deployment is identical.
+    inference_workers = max(1, rl6_int(
+        "FC_RL6_INFERENCE_WORKERS", int(config.get("inference_workers", 1))))
+    routed_worker = worker_slot % inference_workers
+    if inference_workers > 1:
+        socket = rl6_launch.inference_worker_endpoint(
+            socket, routed_worker, transport=transport)
     seed_start = rl6_int("FC_RL6_SEED_START", rl6_int("FC_SEED_START", 0))
     attempt = rl6_int("FC_RL6_WORKER_ATTEMPT", 1)
     seed = format_rl6_worker_seed(seed_start, worker_slot, attempt)
@@ -1079,6 +1124,7 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
         command = ["numactl", f"--cpunodebind={numa}", f"--physcpubind={cpu}", *command]
     print(json.dumps({"rl6_worker": worker, "node": node_index, "cpu": cpu,
                       "socket": socket, "seed": seed, "ascension": ascension,
+                      "inference_worker": routed_worker,
                       "command": command}), flush=True)
     os.execvpe(command[0], command, env)
 
@@ -1094,7 +1140,7 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
     are bounded; once the cap is reached the supervisor writes the failure and
     exits nonzero so the env node reports it instead of looping forever.
     """
-    import rl6_launch
+    rl6_launch = importlib.import_module("rl6_launch")
 
     pid_dir = Path(pid_dir)
     pid_dir.mkdir(parents=True, exist_ok=True)
@@ -1180,7 +1226,7 @@ def rl6_env_sampler(node_index: int, pid_source: Path, output: Path) -> int:
     atomically replaced every sample, so the post-window benchmark can read the
     measured worker CPU even before every env node has reaped its last worker.
     """
-    import rl6_launch
+    rl6_launch = importlib.import_module("rl6_launch")
 
     pid_source = Path(pid_source)
     output = Path(output)
@@ -1249,7 +1295,7 @@ def rl6_env_sampler(node_index: int, pid_source: Path, output: Path) -> int:
 
 def rl6_nic_sampler(output: Path, interface: str | None = None) -> int:
     """GPU-node `/sys/class/net/<iface>` sampler for the measured 10GbE rate."""
-    import rl6_launch
+    rl6_launch = importlib.import_module("rl6_launch")
 
     stop = threading.Event()
 
@@ -1312,6 +1358,7 @@ def rl6_benchmark() -> int:
         bench_rows = bench_microbatch
     bench_grad_accum = int(config.get("grad_accum_steps", 1) or 1)
     bench_compile = bool(config.get("compile_model", False))
+    bench_compile_inference = bool(config.get("compile_inference", False))
     bench_freeze = bool(config.get("freeze_text_encoder", False))
     # CUDA benchmark timeouts: overlap the column decode with the GPU step and
     # pin host batches.  An explicit --train-steps / config value still wins;
@@ -1335,6 +1382,7 @@ def rl6_benchmark() -> int:
         microbatch_rows=bench_microbatch if device == "cuda" else None,
         grad_accum_steps=bench_grad_accum if device == "cuda" else None,
         compile_model=bench_compile if device == "cuda" else False,
+        compile_inference=(bench_compile_inference if device == "cuda" else False),
         freeze_text_encoder=bench_freeze if device == "cuda" else False,
         scene_len=96 if (device == "cuda" and tight_buckets) else None,
         action_len=16 if (device == "cuda" and tight_buckets) else None,

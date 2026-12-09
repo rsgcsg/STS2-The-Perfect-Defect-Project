@@ -359,6 +359,25 @@ def read_episodes(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
     return records
 
 
+def read_episodes_many(paths: Sequence[str | os.PathLike[str]]
+                       ) -> list[dict[str, Any]]:
+    """Concatenate episode JSONLs; one file and N files share this reader."""
+    records: list[dict[str, Any]] = []
+    for path in paths:
+        records.extend(read_episodes(path))
+    return records
+
+
+def rolling_episode_paths(run: str | os.PathLike[str]) -> list[Path]:
+    """Every ``rl6-episodes*.jsonl`` under a run directory, sorted.
+
+    One inference worker writes ``rl6-episodes.jsonl``; W workers write
+    ``rl6-episodes-w0.jsonl``... so the rolling readout must merge them without
+    changing the one-file call path.
+    """
+    return sorted(Path(run).glob("rl6-episodes*.jsonl"))
+
+
 def parse_seed_spec(*, seeds_file: str | None, seed_prefix: str | None,
                     num_seeds: int) -> list[str]:
     """Exact ordered seed strings from a file or ``prefix + 1..N``."""
@@ -761,12 +780,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                           ("schema", "checkpoint", "summary",
                            "paired_vs_baseline")}, indent=2, sort_keys=True))
         return 0
-    path = args.episodes
-    if path is None:
+    if args.episodes:
+        paths = [args.episodes]
+    else:
         if not args.run:
             raise SystemExit("rolling needs --run or --episodes")
-        path = str(Path(args.run) / "rl6-episodes.jsonl")
-    report = summarize_rolling(read_episodes(path),
+        paths = rolling_episode_paths(args.run)
+        if not paths:
+            # Keep the historical single-file diagnostics for an empty run.
+            paths = [Path(args.run) / "rl6-episodes.jsonl"]
+    report = summarize_rolling(read_episodes_many(paths),
                                window_minutes=args.window_minutes, now=args.now)
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.output:

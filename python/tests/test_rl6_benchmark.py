@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import torch
+
 from stpd.rl.rl6_runner import mfu_percent_at_shape
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -227,6 +228,16 @@ def test_gate1_cpu_reports_eager_throughput_and_compile_fallback():
     assert report["torch_compile"]["reason"] == "cpu"
     assert report["eager_graph_parity"]["passed"] is True
     assert report["latency_ms_p95"] > 0.0
+
+
+def test_gate1_cpu_compile_inference_is_reported_as_unavailable():
+    benchmark = _benchmark()
+    report = benchmark.run_inference_gate(
+        model_arch="mfast_192", device_name="cpu", rows=4, microbatch=2,
+        queue_depth=2, target_pct=80.0, compile_inference=True)
+    assert report["compile_inference_requested"] is True
+    assert report["compile_inference_active"] is False
+    assert report["compile_inference_error"] == "compile_inference_requires_cuda"
 
 
 def test_benchmark_cli_ncu_unavailable_reason_reaches_gate3(tmp_path):

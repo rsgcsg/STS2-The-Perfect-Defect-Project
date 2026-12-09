@@ -17,7 +17,7 @@ from __future__ import annotations
 import contextlib
 import os
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -102,6 +102,48 @@ def enable_torch_compile(model: nn.Module, *, enabled: bool = False,
     except (RuntimeError, TypeError, ValueError):
         return False
     return True
+
+
+def compile_inference_callable(model: nn.Module, *, enabled: bool = False,
+                               device: torch.device | str | None = None,
+                               mode: str = "default",
+                               dynamic: bool = False,
+                               compiler: Callable[..., Any] | None = None,
+                               rank: int | None = None
+                               ) -> tuple[Callable[..., Any] | None, str | None]:
+    """Compile one eval-only forward callable, never mutating ``model``.
+
+    Returns ``(callable, None)`` on success and ``(None, reason)`` when
+    compilation is disabled or the environment cannot compile.  The returned
+    wrapper (``torch.compile``) is lazy: a backend failure can still surface on
+    the first call, so :class:`CudaGraphBucketRunner` catches it, records the
+    warning in ``compile_error`` and permanently falls back to the raw model.
+
+    ``mode="default"`` is deliberate: ``reduce-overhead`` installs its own CUDA
+    graph pool and conflicts with the explicit :class:`CudaGraphBucketRunner`
+    capture.  ``dynamic=False`` keeps every bucket a static shape.
+    """
+    if not enabled:
+        return None, "not_requested"
+    target = torch.device(device) if device is not None else None
+    if compiler is None:
+        if target is not None and target.type != "cuda":
+            return None, "compile_inference_requires_cuda"
+        if not torch.cuda.is_available():
+            return None, "cuda_unavailable"
+        if not hasattr(torch, "compile"):
+            return None, "torch_compile_unavailable"
+        compiler = torch.compile
+    isolate_compile_cache(rank=rank)
+    dynamo = getattr(torch, "_dynamo", None)
+    dynamo_cfg = getattr(dynamo, "config", None)
+    if dynamo_cfg is not None and hasattr(dynamo_cfg, "cache_size_limit"):
+        with contextlib.suppress(Exception):
+            dynamo_cfg.cache_size_limit = max(int(dynamo_cfg.cache_size_limit), 64)
+    try:
+        return compiler(model, mode=mode, dynamic=dynamic), None
+    except (RuntimeError, TypeError, ValueError) as error:
+        return None, f"{type(error).__name__}:{str(error)[:320]}"
 
 
 @dataclass(frozen=True)
@@ -263,14 +305,23 @@ class CudaGraphBucketRunner:
     def __init__(self, model: Rl6MFast, buckets: BucketSpec | None = None, *,
                  device: torch.device | str | None = None, enabled: bool = True,
                  max_graphs: int = 64, use_bf16: bool = True,
-                 batch_buckets: tuple[int, ...] | None = DEFAULT_BATCH_BUCKETS) -> None:
+                 batch_buckets: tuple[int, ...] | None = DEFAULT_BATCH_BUCKETS,
+                 compile_inference: bool = False,
+                 compiler: Callable[..., Any] | None = None) -> None:
         if not isinstance(model, Rl6MFast):
             raise TypeError("rl6_graph_runner_requires_mfast_model")
         if type(max_graphs) is not int or max_graphs <= 0:
             raise ValueError("rl6_invalid_max_graphs")
         if type(use_bf16) is not bool:
             raise ValueError("rl6_use_bf16_must_be_boolean")
+        if type(compile_inference) is not bool:
+            raise ValueError("rl6_compile_inference_must_be_boolean")
+        # ``model`` is the single raw Rl6MFast: state_dict()/named_parameters()
+        # and every in-place weight copy target it.  ``_forward_model`` may be
+        # the torch.compile wrapper; graph replay and eager fallback both call
+        # it, and the captured graph holds the raw parameter storage directly.
         self.model = model
+        self._raw_model = model
         self.buckets = buckets or BucketSpec.common()
         if not isinstance(self.buckets, BucketSpec):
             raise TypeError("rl6_invalid_bucket_spec")
@@ -282,6 +333,16 @@ class CudaGraphBucketRunner:
         self.use_bf16 = use_bf16
         self.batch_buckets = (tuple(sorted(set(batch_buckets)))
                               if batch_buckets else None)
+        self.compile_requested = bool(compile_inference)
+        self.compiled = False
+        self.compile_error: str | None = None
+        self._forward_model: Callable[..., Rl6ForwardOutput] = model
+        if compile_inference:
+            callable_, self.compile_error = compile_inference_callable(
+                model, enabled=True, device=self.device, compiler=compiler)
+            if callable_ is not None:
+                self._forward_model = callable_
+                self.compiled = True
         self.graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
         self._static_batches: dict[tuple[int, int, int], Rl6GpuBatch] = {}
         self._static_outputs: dict[tuple[int, int, int], Rl6ForwardOutput] = {}
@@ -289,6 +350,37 @@ class CudaGraphBucketRunner:
         self.replays = 0
         self.eager_fallbacks = 0
         self.capture_failures = 0
+
+    def _disable_compile(self, error: BaseException) -> None:
+        self.compiled = False
+        self.compile_error = f"{type(error).__name__}:{str(error)[:320]}"
+        self._forward_model = self._raw_model
+
+    def _forward(self, batch: Rl6GpuBatch, *, value_config: Tensor | None = None,
+                 validate: bool = False) -> Rl6ForwardOutput:
+        """Forward through the compiled callable or the raw model.
+
+        A lazy backend failure disables compilation for the rest of the
+        process; the raw model serves the same weights, so no request fails.
+        """
+        if value_config is not None:
+            if not self.compiled:
+                return self._raw_model(batch, value_config=value_config,
+                                       validate=validate)
+            try:
+                return self._forward_model(batch, value_config=value_config,
+                                           validate=validate)
+            except Exception as error:  # noqa: BLE001 - compile fallback
+                self._disable_compile(error)
+                return self._raw_model(batch, value_config=value_config,
+                                       validate=validate)
+        if not self.compiled:
+            return self._raw_model(batch, validate=validate)
+        try:
+            return self._forward_model(batch, validate=validate)
+        except Exception as error:  # noqa: BLE001 - compile fallback is the contract
+            self._disable_compile(error)
+            return self._raw_model(batch, validate=validate)
 
     def _padded_batch_size(self, rows: int) -> int:
         # Below the smallest bucket BF16 kernels can choose a different
@@ -364,13 +456,21 @@ class CudaGraphBucketRunner:
         warmup_stream = torch.cuda.Stream(device=self.device)
         warmup_stream.wait_stream(torch.cuda.current_stream(self.device))
         # Warmup, capture and live replay all share the same BF16 scope, so the
-        # captured graph is the exact precision path the service runs.
+        # captured graph is the exact precision path the service runs.  The
+        # compiled callable is traced here, outside the capture scope; a lazy
+        # backend failure falls back to the raw model before capture starts.
         with precision_scope(self.device, self.use_bf16):
             with torch.no_grad(), torch.cuda.stream(warmup_stream):
-                self.model(static, validate=False)
+                self._forward(static, validate=False)
             torch.cuda.current_stream(self.device).wait_stream(warmup_stream)
-            with torch.no_grad(), torch.cuda.graph(graph):
-                output = self.model(static, validate=False)
+            try:
+                with torch.no_grad(), torch.cuda.graph(graph):
+                    output = self._forward_model(static, validate=False)
+            except Exception as error:  # noqa: BLE001 - compile fallback is the contract
+                if not self.compiled:
+                    raise
+                self._disable_compile(error)
+                raise
         self.graphs[key] = graph
         self._static_batches[key] = static
         self._static_outputs[key] = output
@@ -383,14 +483,14 @@ class CudaGraphBucketRunner:
         if value_config is not None:
             self.eager_fallbacks += 1
             with precision_scope(self.device, self.use_bf16):
-                eager: Rl6ForwardOutput = self.model(
+                eager: Rl6ForwardOutput = self._forward(
                     batch, value_config=value_config, validate=validate)
             return eager
         key = self.graph_key(batch)
         if key is None:
             self.eager_fallbacks += 1
             with precision_scope(self.device, self.use_bf16):
-                eager = self.model(batch, validate=validate)
+                eager = self._forward(batch, validate=validate)
             return eager
         if key not in self.graphs:
             try:
@@ -399,7 +499,7 @@ class CudaGraphBucketRunner:
                 self.capture_failures += 1
                 self.eager_fallbacks += 1
                 with precision_scope(self.device, self.use_bf16):
-                    eager = self.model(batch, validate=validate)
+                    eager = self._forward(batch, validate=validate)
                 return eager
         rows = batch.batch_size
         self._copy_batch(batch, self._static_batches[key])

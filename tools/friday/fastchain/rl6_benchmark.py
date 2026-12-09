@@ -342,6 +342,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
                        microbatch: int, queue_depth: int, target_pct: float,
                        hbm_evidence: dict[str, Any] | None = None,
                        use_compile: bool = False,
+                       compile_inference: bool = False,
                        tight_buckets: bool = False,
                        scene_len_override: int = 0,
                        action_len_override: int = 0,
@@ -409,7 +410,8 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     graph: dict[str, Any] | None = None
     runner: CudaGraphBucketRunner | None = None
     if device.type == "cuda":
-        runner = CudaGraphBucketRunner(model, buckets=bucket_spec)
+        runner = CudaGraphBucketRunner(model, buckets=bucket_spec,
+                                      compile_inference=compile_inference)
         try:
             with torch.no_grad(), precision:
                 for batch in batches:
@@ -419,8 +421,12 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
                             label="cuda_graph")
             graph["graph_captures"] = runner.captures
             graph["graph_replays"] = runner.replays
+            graph["compile_inference"] = bool(runner.compiled)
+            graph["compile_inference_error"] = runner.compile_error
         except (RuntimeError, ValueError) as error:  # pragma: no cover - CUDA only
-            graph = {"label": "cuda_graph", "error": str(error)}
+            graph = {"label": "cuda_graph", "error": str(error),
+                     "compile_inference": bool(runner.compiled),
+                     "compile_inference_error": runner.compile_error}
     compile_result: dict[str, Any] = {
         "enabled": False, "label": "torch_compile",
         "reason": "not_requested" if not use_compile else "cpu"}
@@ -498,6 +504,13 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
         "eager_rows_per_hour": float(eager["rows_per_hour"]),
         "cuda_graph_rows_per_second": (None if graph is None
                                        else graph.get("rows_per_second")),
+        "compile_inference_requested": bool(compile_inference),
+        "compile_inference_active": bool(
+            graph is not None and graph.get("compile_inference")),
+        "compile_inference_error": (
+            graph.get("compile_inference_error") if graph is not None
+            else ("compile_inference_requires_cuda" if compile_inference
+                  else None)),
         "compile_rows_per_second": (compile_result.get("rows_per_second")
                                     if compile_result.get("enabled") else None),
         "eager": eager,
@@ -1404,6 +1417,8 @@ def _render_markdown(report: dict[str, Any]) -> str:
             (f"| rows/s | {gate1['rows_per_second']:,.1f} "
              f"(`{gate1.get('throughput_backend', 'eager')}`) |"),
             f"| rows/h | {gate1['rows_per_hour']:,.0f} |",
+            (f"| compile in graph path | "
+             f"{bool(gate1.get('compile_inference_active'))} |"),
             (f"| eager / cuda-graph / compile rows/s | "
              f"{gate1.get('eager_rows_per_second', 0.0):,.1f} / "
              f"{(gate1.get('cuda_graph_rows_per_second') or 0.0):,.1f} / "
@@ -1573,7 +1588,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--use-compile", action="store_true",
                         help="also benchmark torch.compile against eager/CUDA graph")
     parser.add_argument("--compile", dest="compile_model", action="store_true",
-                        help="run Gate 2 training through torch.compile (CUDA)")
+                        help="run Gate 2 training through torch.compile (CUDA); in "
+                             "--mode inference it also compiles the CUDA-graph forward")
+    parser.add_argument("--compile-inference", action="store_true",
+                        help="torch.compile the Gate 1 inference forward while keeping "
+                             "the explicit CudaGraphBucketRunner capture/replay")
     parser.add_argument("--freeze-text-encoder", action="store_true",
                         help="closed vocabulary: freeze the text encoder (DDP "
                              "find_unused_parameters=False, static_graph=True)")
@@ -1856,6 +1875,9 @@ def main(argv: list[str] | None = None) -> int:
                 target_pct=target,
                 hbm_evidence=(ncu or {}).get("inference"),
                 use_compile=args.use_compile,
+                compile_inference=bool(
+                    args.compile_inference
+                    or (args.mode in ("inference", "all") and args.compile_model)),
                 tight_buckets=tight_buckets,
                 scene_len_override=int(args.scene_len),
                 action_len_override=int(args.action_len),

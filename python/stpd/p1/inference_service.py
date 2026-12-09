@@ -376,6 +376,9 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-cuda-graph", action="store_true")
+    parser.add_argument("--compile-inference", action="store_true",
+                        help="torch.compile the eval forward (Triton operator fusion) "
+                             "while CudaGraphBucketRunner keeps the explicit CUDA graphs")
     parser.add_argument("--sidecar-format", choices=("json", "bin"), default="json",
                         help="rollout sidecar format emitted alongside *.p1v3page")
     parser.add_argument("--tight-buckets", action="store_true",
@@ -496,6 +499,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         episode_chunk_steps=arguments.episode_chunk_steps,
         queue_capacity=arguments.queue_rows,
         use_cuda_graph=not arguments.no_cuda_graph,
+        compile_inference=bool(getattr(arguments, "compile_inference", False)),
         buckets=(BucketSpec.tight() if getattr(arguments, "tight_buckets", False)
                  else BucketSpec.common()),
         sidecar_format=getattr(arguments, "sidecar_format", "json"),
@@ -546,7 +550,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     sample_keys = ("commits_acked", "commits_dropped", "rows_forwarded", "batches",
                    "decode_ms", "forward_ms", "unanchored_tail_rows_dropped",
                    "pages_flushed", "policy_version", "cuda_graph_replays",
-                   "cuda_graph_eager_fallbacks")
+                   "cuda_graph_eager_fallbacks", "compile_inference_active")
 
     async def run() -> dict[str, int]:
         if endpoint.is_tcp:

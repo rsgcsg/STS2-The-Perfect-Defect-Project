@@ -3,6 +3,8 @@
 # Inherits the frozen RL6 contract and Roofline constants from rl6-100m.toml,
 # and applies the approved 2e8 rows/h sweet-spot + pure-A0 recipe:
 #   - MFast-192 (8.0M params) served/learned on 3xA100 PCIe 40GB
+#   - 2 inference workers share the serving A100 (base_port+w, inf{w} pages,
+#     one torch.compile fused CUDA-graph path each; ~12 GB / 40 GB)
 #   - 65,536 global batch = 2 ranks x 2,048 microbatch x 16 grad_accum
 #   - 416 env cores x 4 workers/core, max_batch=512 rows, 4 ms collect wait,
 #     poll_seconds=0.15, max_policy_lag=6
@@ -45,6 +47,8 @@ ppo_epochs = 1
 fresh_only = true
 no_wrap = true
 compile_model = true
+compile_inference = true
+inference_workers = 2
 freeze_text_encoder = true
 pin_memory = true
 tight_buckets = true

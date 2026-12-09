@@ -1028,3 +1028,147 @@ def test_stage1_probe_action_policy_covers_core_and_extended_routes():
     assert probe.choose_action(
         scene="event", kinds=["event.choose", "event.continue"],
         labels=["choose", "continue"], arm=0, extended=True, state=state) == 1
+
+
+def test_two_inference_workers_keep_single_worker_names_for_one(tmp_path):
+    single = rl6_plan(tmp_path)
+    assert single["inference_workers"] == 1
+    one = role(single, rl6_launch.RL6_ROLE_INFERENCE)
+    assert one["readiness"]["listening_file"].endswith("rl6-inference-listening")
+    assert "--page-prefix" not in one["command"]
+    assert "--compile-inference" not in one["command"]
+    assert one["readiness"].get("workers") is None
+
+    plan = rl6_plan(tmp_path, ["rl6.inference_workers=2",
+                               "rl6.compile_inference=true",
+                               "rl6.episode_log=episodes.jsonl"])
+    assert plan["inference_workers"] == 2
+    assert plan["contract"]["compile_inference"] is True
+    inference = role(plan, rl6_launch.RL6_ROLE_INFERENCE)
+    workers = inference["readiness"]["workers"]
+    assert [item["worker"] for item in workers] == [0, 1]
+    run = Path(plan["run"])
+    assert [item["listening_file"] for item in workers] == [
+        str(run / "rl6-inference-listening-0"),
+        str(run / "rl6-inference-listening-1")]
+    assert [item["report"] for item in workers] == [
+        str(run / "rl6-inference-stats-0.json"),
+        str(run / "rl6-inference-stats-1.json")]
+    assert [item["episode_log"] for item in workers] == [
+        str(run / "rl6-episodes-w0.jsonl"),
+        str(run / "rl6-episodes-w1.jsonl")]
+    assert [item["page_prefix"] for item in workers] == ["inf0", "inf1"]
+    assert [item["endpoint"] for item in workers] == [
+        str(plan["paths"]["socket"]), f"{plan['paths']['socket']}.1"]
+    assert len(inference["commands"]) == 2
+    for index, command in enumerate(inference["commands"]):
+        assert option(command, "--page-prefix") == f"inf{index}"
+        assert option(command, "--report") == workers[index]["report"]
+        assert "--compile-inference" in command
+        assert option(command, "--ready-file") == workers[index]["listening_file"]
+    env = rl6_launch.job_env(plan)
+    assert "export FC_RL6_INFERENCE_WORKERS=2" in env
+    assert "FC_RL6_LISTENING_FILES=" in env
+    assert "rl6-inference-listening-1" in env
+    assert "rl6-episodes-w1.jsonl" in env
+    assert "export FC_RL6_COMPILE_INFERENCE=1" in env
+
+
+def test_worker_routing_is_exactly_balanced_and_deterministic():
+    endpoint = "tcp://relay:7000"
+    assert rl6_launch.inference_worker_endpoint(endpoint, 0, transport="tcp") \
+        == endpoint
+    assert rl6_launch.inference_worker_endpoint(endpoint, 1, transport="tcp") \
+        == "tcp://relay:7001"
+    assert rl6_launch.inference_worker_endpoint("/run/dhr1.sock", 1,
+                                                transport="unix") \
+        == "/run/dhr1.sock.1"
+    nodes, per_node, workers = 7, 8, 3
+    routed = [(node * per_node + slot) % workers
+              for node in range(nodes) for slot in range(per_node)]
+    assert len(routed) == nodes * per_node
+    counts = [routed.count(worker) for worker in range(workers)]
+    assert max(counts) - min(counts) <= 1
+    assert sum(counts) == nodes * per_node
+    with pytest.raises(rl6_launch.Rl6PlanError):
+        rl6_launch.inference_worker_count({"inference_workers": 9})
+    with pytest.raises(rl6_launch.Rl6PlanError):
+        rl6_launch.inference_worker_count({"inference_workers": True})
+
+
+def test_stage3_profile_sets_two_workers_and_compiled_inference(tmp_path):
+    stage3 = FASTCHAIN / "rl6-stage3.toml"
+    profile = run_profile.load_profile(stage3)
+    values = profile["rl6"]["value"]
+    assert values["inference_workers"] == 2
+    assert values["compile_inference"] is True
+    plan = rl6_launch.build_rl6_launch_plan(
+        profile, site_dict(tmp_path), Path(tmp_path / "runs") / "run-stage3")
+    assert all(check["ok"] for check in plan["checks"]
+               if not check.get("warn"))
+    inference = role(plan, rl6_launch.RL6_ROLE_INFERENCE)
+    assert len(inference["commands"]) == 2
+    assert option(inference["commands"][1], "--page-prefix") == "inf1"
+
+
+def test_inference_stats_and_episode_aggregation(tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "rl6-inference-stats-0.json").write_text(json.dumps({
+        "runtime": {"commits_acked": 10, "trained_commits_acked": 9,
+                    "greedy_commits_acked": 1, "rows_forwarded": 12,
+                    "wire_bytes": 100, "policy_version": 3,
+                    "commit_failures": {"NotStarted": 1},
+                    "compile_inference_active": True,
+                    "compile_inference_error": None}}))
+    (run / "rl6-inference-stats-1.json").write_text(json.dumps({
+        "runtime": {"commits_acked": 20, "trained_commits_acked": 19,
+                    "greedy_commits_acked": 1, "rows_forwarded": 22,
+                    "wire_bytes": 200, "policy_version": 5,
+                    "commit_failures": {"NotStarted": 2},
+                    "compile_inference_active": True,
+                    "compile_inference_error": "warn"}}))
+    merged = rl6_launch.merge_inference_reports(
+        rl6_launch.inference_report_paths(run))
+    assert merged["commits_acked"] == 30
+    assert merged["trained_commits_acked"] == 28
+    assert merged["greedy_commits_acked"] == 2
+    assert merged["rows_forwarded"] == 34
+    assert merged["wire_bytes"] == 300
+    assert merged["policy_version"] == 5
+    assert merged["commit_failures"] == {"NotStarted": 3}
+    assert merged["compile_inference_active"] is True
+    assert merged["compile_inference_error"] == "warn"
+
+    (run / "rl6-episodes-w0.jsonl").write_text(json.dumps({
+        "t": 100.0, "arm": "control", "outcome_class": 0,
+        "reward": 1.0, "steps": 10}) + "\n")
+    (run / "rl6-episodes-w1.jsonl").write_text(json.dumps({
+        "t": 101.0, "arm": "greedy", "outcome_class": 49,
+        "reward": 2.0, "steps": 20}) + "\n")
+    env = {**os.environ, "PYTHONPATH": str(REPO / "python")}
+    completed = subprocess.run(
+        [sys.executable, str(FASTCHAIN / "rl6_eval.py"), "rolling",
+         "--run", str(run), "--now", "102"],
+        capture_output=True, text=True, env=env, timeout=120)
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["arms"]["control"]["games"] == 1
+    assert report["arms"]["greedy"]["games"] == 1
+
+
+def test_two_inference_processes_share_one_shard_dir(tmp_path):
+    shard = tmp_path / "shards"
+    env = {**os.environ, "PYTHONPATH": str(REPO / "python")}
+    completed = subprocess.run(
+        [sys.executable, str(FASTCHAIN / "rl6_inference_bench.py"),
+         "--processes", "2", "--connections", "8", "--steps", "3",
+         "--batch-rows", "8", "--page-prefix", "wtest",
+         "--shard-dir", str(shard), "--timeout-s", "120"],
+        capture_output=True, text=True, env=env, timeout=240)
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    report = json.loads(completed.stdout)
+    assert report["rows"] == 24 and report["errors"] == 0
+    assert all(code == 0 for code in report["child_exit_codes"])
+    for worker in range(2):
+        assert list(shard.glob(f"wtest-w{worker}-*.p1v3page"))
