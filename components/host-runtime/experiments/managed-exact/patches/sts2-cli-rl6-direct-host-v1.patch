@@ -248,10 +248,10 @@ index 6ae28c8..3c5b364 100644
              && value.GetType().GetGenericTypeDefinition() == typeof(PowerVar<>);
 diff --git a/src/Sts2Headless/NativeDirectCapture.cs b/src/Sts2Headless/NativeDirectCapture.cs
 new file mode 100644
-index 0000000..40b66e4
+index 0000000..096d427
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectCapture.cs
-@@ -0,0 +1,738 @@
+@@ -0,0 +1,733 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -627,19 +627,14 @@ index 0000000..40b66e4
 +        ulong contextStamp)
 +    {
 +        var cardRef = NativeObjectIdentity.Get(card);
-+        var key = (cardRef, pile, contextStamp, card.Id.Entry, card.IsUpgraded,
++        var stamp = Mix(contextStamp, HandStateStamp(card));
++        var key = (cardRef, pile, stamp, card.Id.Entry, card.IsUpgraded,
 +            card.Enchantment?.Id.Entry, card.Enchantment?.Amount ?? 0,
 +            card.Affliction?.Id.Entry, card.Affliction?.Amount ?? 0,
 +            card.EnergyCost.CostsX ? int.MinValue
 +                : card.EnergyCost.GetWithModifiers(CostModifiers.All), card.HasStarCostX);
 +        var reusable = CanReuseFace(card);
-+        if (reusable && _staticFaces.TryGetValue(key, out var cached))
-+        {
-+            // The rendered text is reusable, but a growing card's BaseValue can
-+            // change while every other cache key stays identical.  Rebuild only
-+            // the order key from the live card; no SmartFormat call is made.
-+            return cached with { OrderKey = OrderKey(card, cached, includeDynamicVars: true) };
-+        }
++        if (reusable && _staticFaces.TryGetValue(key, out var cached)) return cached;
 +        var face = hudSurface ? Render(card, pile, cardRef) : DeckFace(card, cardRef);
 +        if (hudSurface) face = face with { OrderKey = OrderKey(card, face, includeDynamicVars: true) };
 +        if (reusable)
@@ -3922,10 +3917,10 @@ index 0000000..f405709
 +#endif
 diff --git a/src/Sts2Headless/NativeDirectTypedCapture.cs b/src/Sts2Headless/NativeDirectTypedCapture.cs
 new file mode 100644
-index 0000000..fc8eb79
+index 0000000..f50743c
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectTypedCapture.cs
-@@ -0,0 +1,1134 @@
+@@ -0,0 +1,1129 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -4292,7 +4287,7 @@ index 0000000..fc8eb79
 +
 +    private NativeTypedCard TypedDeckCard(CardModel card, ulong stamp)
 +    {
-+        var face = _typedCards.ReadStatic(card, PileType.None, hudSurface: false, 0);
++        var face = _typedCards.ReadStatic(card, PileType.None, hudSurface: false, stamp);
 +        var damageKnown = false;
 +        var blockKnown = false;
 +        var hitsKnown = false;
@@ -4346,7 +4341,7 @@ index 0000000..fc8eb79
 +        {
 +            var ordered = new List<NativeTypedCard>(cards.Count);
 +            foreach (var card in cards)
-+                ordered.Add(_typedCards.ReadStatic(card, pile, hudSurface: true, 0));
++                ordered.Add(_typedCards.ReadStatic(card, pile, hudSurface: true, stamp));
 +            result = new NativeTypedPile { Name = name, Role = role, Cards = ordered };
 +        }
 +        else
@@ -4354,7 +4349,7 @@ index 0000000..fc8eb79
 +            var entries = new List<TypedDrawEntry>(cards.Count);
 +            foreach (var card in cards)
 +            {
-+                var face = _typedCards.ReadStatic(card, pile, hudSurface: true, 0);
++                var face = _typedCards.ReadStatic(card, pile, hudSurface: true, stamp);
 +                entries.Add(new TypedDrawEntry(card, face, face.OrderKey));
 +            }
 +            var sorted = NativeDrawPileOrder.Order(entries,
@@ -4386,15 +4381,9 @@ index 0000000..fc8eb79
 +                item *= 1099511628211UL;
 +            }
 +            foreach (var character in NativeObjectIdentity.Get(card)) Item((ulong)character);
-+            Item(card.IsUpgraded ? 1UL : 0UL);
-+            foreach (var character in card.Enchantment?.Id.Entry ?? string.Empty)
-+                Item((ulong)character);
-+            Item(card.Enchantment?.Amount is { } enchantAmount
-+                ? unchecked((ulong)enchantAmount) : 0UL);
-+            foreach (var character in card.Affliction?.Id.Entry ?? string.Empty)
-+                Item((ulong)character);
-+            Item(card.Affliction?.Amount is { } afflictionAmount
-+                ? unchecked((ulong)afflictionAmount) : 0UL);
++            // Claw and other growing cards can change text without a pile
++            // move. Invalidate the whole-pile cache before returning its faces.
++            Item(NativeTypedCardReader.HandStateStamp(card));
 +            if (ordered) Add(item);
 +            else hash ^= item;
 +        }
@@ -4751,13 +4740,14 @@ index 0000000..fc8eb79
 +    private IReadOnlyList<NativeTypedCard> TypedDeck(Player player, ulong stamp)
 +    {
 +        var cards = player.Deck.Cards;
-+        var key = PileKey(cards, ordered: true, stamp);
-+        if (_typedDeckCache is { } cached && cached.Key == key)
++        var reusable = cards.All(NativeTypedCardReader.CanReuseFace);
++        var key = reusable ? PileKey(cards, ordered: true, stamp) : 0;
++        if (reusable && _typedDeckCache is { } cached && cached.Key == key)
 +            return cached.Cards;
 +        var deck = new List<NativeTypedCard>(cards.Count);
 +        foreach (var card in cards)
 +            deck.Add(TypedDeckCard(card, stamp));
-+        _typedDeckCache = (key, deck);
++        if (reusable) _typedDeckCache = (key, deck);
 +        return deck;
 +    }
 +
