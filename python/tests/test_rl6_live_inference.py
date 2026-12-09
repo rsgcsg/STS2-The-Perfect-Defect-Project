@@ -862,6 +862,28 @@ def test_live_weight_reload_bumps_version_changes_logits_and_checks_parity(
         runtime.close()
 
 
+def test_cuda_service_decodes_batches_without_pinning_on_the_cpu_worker(
+        tmp_path: Path, python_frames: dict[str, bytes],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _runtime(tmp_path, start=False)
+    try:
+        runtime.submit(python_frames["combat"], snapshot_id=1, control_token=2)
+        def forbidden_pin(_tensor: torch.Tensor) -> torch.Tensor:
+            pytest.fail("CPU decoder tried to allocate CUDA pinned memory")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "device", torch.device("cuda"))
+            patch.setattr(torch.cuda, "is_available", lambda: True)
+            patch.setattr(torch.Tensor, "pin_memory", forbidden_pin)
+            decoded = runtime._decode_batch([runtime._queue.get_nowait()])
+
+        assert decoded is not None
+        _, batch = decoded
+        assert batch.entity_kind.device.type == "cpu"
+    finally:
+        runtime.close()
+
+
 def test_forward_runs_validate_false_and_skips_host_sync(
         tmp_path: Path, python_frames: dict[str, bytes]) -> None:
     runtime = _runtime(tmp_path, max_batch_rows=2)

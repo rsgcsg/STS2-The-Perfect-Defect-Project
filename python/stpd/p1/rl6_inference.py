@@ -1650,15 +1650,14 @@ class Rl6InferenceRuntime:
             raise Rl6InferenceError("wire_vocabulary", "vocabulary version token mismatch")
         return row
 
-    def _build_batch(self, rows: list[Any], *, pin_memory: bool = False) -> Rl6GpuBatch:
+    def _build_batch(self, rows: list[Any]) -> Rl6GpuBatch:
         # ``wire_rows_to_gpu_batch`` accepts raw wire frames and decodes them
         # inside the dense bridge.  Passing ``item.frame`` directly therefore
         # avoids constructing a Python ``P1v3Row`` per request on the hot path
         # while retaining the bridge's host admission and digest checks.
         return wire_rows_to_gpu_batch(
             rows, self.buckets, device="cpu", config=self.config,
-            vocabulary=self.vocabulary, verify_digests=True,
-            pin_memory=pin_memory)
+            vocabulary=self.vocabulary, verify_digests=True)
 
     def _remember_probe(self, frames: list[bytes]) -> None:
         if self._probe is not None or not frames:
@@ -1675,11 +1674,10 @@ class Rl6InferenceRuntime:
     def _decode_batch(self, items: list[_PendingRow]
                       ) -> tuple[list[_PendingRow], Rl6GpuBatch] | None:
         started = time.perf_counter()
-        pin = self.device.type == "cuda"
         # Fast path: raw frames straight into the dense bridge.  A mixed batch
         # is retried per row so one corrupt frame cannot refuse its neighbours.
         try:
-            batch = self._build_batch([item.frame for item in items], pin_memory=pin)
+            batch = self._build_batch([item.frame for item in items])
             accepted = list(items)
         except (wire.WireError, BridgeError, ValueError):
             accepted = []
@@ -1696,7 +1694,7 @@ class Rl6InferenceRuntime:
             if not accepted:
                 return None
             try:
-                batch = self._build_batch([item.frame for item in accepted], pin_memory=pin)
+                batch = self._build_batch([item.frame for item in accepted])
             except (wire.WireError, BridgeError, ValueError) as batch_error:
                 for item in accepted:
                     self._refuse(item, "bridge_failed", str(batch_error)[:512],
@@ -1718,7 +1716,18 @@ class Rl6InferenceRuntime:
         with self._model_lock:
             runner = self.runner
             version = self.policy_version
-            device_batch = batch.to(self.device)
+            # The CPU decode thread overlaps this forward and graph capture.
+            # Allocating pinned host tensors calls the CUDA runtime, so pin
+            # here, under the same lock that owns forward and reload capture.
+            if self.device.type == "cuda":
+                pinned = replace(batch, **{
+                    name: None if value is None else value.pin_memory()
+                    for name, value in batch.__dict__.items()
+                })
+                device_batch = pinned.to(self.device)
+                del pinned
+            else:
+                device_batch = batch.to(self.device)
             # Receipt ids are stable per request and key the sampling draw, so
             # two singleton batches never share batch-slot-0's uniform.
             receipt_ids = self._next_receipts(len(retained))
