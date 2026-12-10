@@ -1115,19 +1115,83 @@ def test_worker_routing_is_exactly_balanced_and_deterministic():
         rl6_launch.inference_worker_count({"inference_workers": True})
 
 
-def test_stage3_profile_sets_two_workers_and_compiled_inference(tmp_path):
+def test_stage3_profile_sets_four_workers_and_compiled_inference(tmp_path):
     stage3 = FASTCHAIN / "rl6-stage3.toml"
     profile = run_profile.load_profile(stage3)
     values = profile["rl6"]["value"]
-    assert values["inference_workers"] == 2
+    assert values["inference_workers"] == 4
     assert values["compile_inference"] is True
     plan = rl6_launch.build_rl6_launch_plan(
         profile, site_dict(tmp_path), Path(tmp_path / "runs") / "run-stage3")
     assert all(check["ok"] for check in plan["checks"]
                if not check.get("warn"))
     inference = role(plan, rl6_launch.RL6_ROLE_INFERENCE)
-    assert len(inference["commands"]) == 2
-    assert option(inference["commands"][1], "--page-prefix") == "inf1"
+    assert len(inference["commands"]) == 4
+    assert [option(command, "--page-prefix")
+            for command in inference["commands"]] == [
+        "inf0", "inf1", "inf2", "inf3"]
+    assert plan["inference_workers"] == 4
+
+
+def test_four_inference_workers_plan_artifacts_and_dry_run_cli(tmp_path):
+    """W=4 keeps distinct endpoints/reports/seeds and raises the ready floor."""
+    plan = rl6_plan(tmp_path, [
+        "rl6.inference_workers=4", "rl6.compile_inference=true",
+        "rl6.episode_log=episodes.jsonl"], run_name="run-w4")
+    inference = role(plan, rl6_launch.RL6_ROLE_INFERENCE)
+    workers = inference["readiness"]["workers"]
+    assert [item["worker"] for item in workers] == [0, 1, 2, 3]
+    assert [item["page_prefix"] for item in workers] == [
+        "inf0", "inf1", "inf2", "inf3"]
+    assert [Path(item["report"]).name for item in workers] == [
+        f"rl6-inference-stats-{worker}.json" for worker in range(4)]
+    assert [Path(item["listening_file"]).name for item in workers] == [
+        f"rl6-inference-listening-{worker}" for worker in range(4)]
+    assert [Path(item["episode_log"]).name for item in workers] == [
+        f"rl6-episodes-w{worker}.jsonl" for worker in range(4)]
+    assert len(inference["commands"]) == 4
+    base_seed = option(inference["commands"][0], "--seed")
+    assert [option(command, "--seed")
+            for command in inference["commands"]] == [base_seed] * 4
+    sampling_seeds = [option(command, "--sampling-seed")
+                      for command in inference["commands"]]
+    assert len(set(sampling_seeds)) == 4
+    assert sampling_seeds == [
+        str(rl6_launch.worker_sampling_seed(int(base_seed), worker, 4))
+        for worker in range(4)]
+    assert all("--compile-inference" in command
+               for command in inference["commands"])
+    assert inference["readiness"]["timeout_s"] == 480.0
+    assert all(check["ok"] for check in plan["checks"]
+               if not check.get("warn"))
+    env = rl6_launch.job_env(plan)
+    assert "export FC_RL6_INFERENCE_WORKERS=4" in env
+    assert "export FC_RL6_READY_TIMEOUT_S=480.0" in env
+    assert "rl6-inference-listening-3" in env
+    assert "rl6-episodes-w3.jsonl" in env
+
+    # The real dry-run CLI over the checked-in stage-3 profile sees four
+    # workers, four page prefixes and the 480 s floor.
+    cli_env = os.environ.copy()
+    cli_env["PYTHONPATH"] = os.pathsep.join(
+        [str(REPO / "python"), str(FASTCHAIN),
+         cli_env.get("PYTHONPATH", "")])
+    completed = subprocess.run(
+        [sys.executable, str(FASTCHAIN / "launch.py"),
+         "--profile", str(FASTCHAIN / "rl6-stage3.toml"), "--dry-run",
+         "--site", str(SITE)],
+        capture_output=True, text=True, env=cli_env, cwd=tmp_path, timeout=120)
+    assert completed.returncode == 0, completed.stderr
+    summary = json.loads(completed.stdout)
+    assert summary["ok"] is True
+    assert summary["inference_workers"] == 4
+    cli_inference = next(item for item in summary["roles"]
+                         if item["role"] == rl6_launch.RL6_ROLE_INFERENCE)
+    assert len(cli_inference["commands"]) == 4
+    assert cli_inference["readiness"]["timeout_s"] == 480.0
+    assert [item["page_prefix"]
+            for item in cli_inference["readiness"]["workers"]] == [
+        "inf0", "inf1", "inf2", "inf3"]
 
 
 def test_inference_stats_and_episode_aggregation(tmp_path):
@@ -1138,6 +1202,8 @@ def test_inference_stats_and_episode_aggregation(tmp_path):
                     "greedy_commits_acked": 1, "rows_forwarded": 12,
                     "wire_bytes": 100, "policy_version": 3,
                     "commit_failures": {"NotStarted": 1},
+                    "cuda_graph_eager_fallback_reasons": {
+                        "disabled_or_cpu": 2, "text_ids": 0},
                     "compile_inference_active": True,
                     "compile_inference_error": None}}))
     (run / "rl6-inference-stats-1.json").write_text(json.dumps({
@@ -1145,6 +1211,8 @@ def test_inference_stats_and_episode_aggregation(tmp_path):
                     "greedy_commits_acked": 1, "rows_forwarded": 22,
                     "wire_bytes": 200, "policy_version": 5,
                     "commit_failures": {"NotStarted": 2},
+                    "cuda_graph_eager_fallback_reasons": {
+                        "disabled_or_cpu": 3, "text_ids": 1},
                     "compile_inference_active": True,
                     "compile_inference_error": "warn"}}))
     merged = rl6_launch.merge_inference_reports(
@@ -1161,6 +1229,8 @@ def test_inference_stats_and_episode_aggregation(tmp_path):
     assert merged["policy_version_max"] == 5
     assert merged["workers_reported"] == 2
     assert merged["commit_failures"] == {"NotStarted": 3}
+    assert merged["cuda_graph_eager_fallback_reasons"] == {
+        "disabled_or_cpu": 5, "text_ids": 1}
     assert merged["compile_inference_active"] is True
     assert merged["compile_inference_error"] == "warn"
 
@@ -1270,7 +1340,12 @@ def test_compiled_workers_raise_the_default_ready_timeout(tmp_path: Path) -> Non
     assert rl6_launch.effective_ready_timeout_s(
         {"compile_inference": True}) == 420.0
     assert rl6_launch.effective_ready_timeout_s(
+        {"compile_inference": True, "inference_workers": 4}) == 480.0
+    assert rl6_launch.effective_ready_timeout_s(
         {"compile_inference": True, "ready_timeout_s": 900}) == 900.0
+    assert rl6_launch.effective_ready_timeout_s(
+        {"compile_inference": True, "inference_workers": 4,
+         "ready_timeout_s": 300}) == 480.0
     plan = rl6_plan(tmp_path, ["rl6.compile_inference=true"])
     inference = role(plan, rl6_launch.RL6_ROLE_INFERENCE)
     assert inference["readiness"]["timeout_s"] >= 420.0

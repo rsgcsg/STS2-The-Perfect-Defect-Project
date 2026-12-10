@@ -16,6 +16,14 @@ from pathlib import Path
 
 import pytest
 import torch
+from test_rl6_live_trainer import (
+    _config,
+    _episode_row,
+    _frozen_vocabulary,
+    _write_episode_page,
+    write_fixture_run,
+)
+
 from stpd.p1.v3.batch import wire_rows_to_gpu_batch
 from stpd.rl.rl6_runner import (
     Rl6BatchPrefetcher,
@@ -24,13 +32,6 @@ from stpd.rl.rl6_runner import (
     Rl6ShardDataset,
     Rl6TrainConfig,
     build_parser,
-)
-from test_rl6_live_trainer import (
-    _config,
-    _episode_row,
-    _frozen_vocabulary,
-    _write_episode_page,
-    write_fixture_run,
 )
 
 
@@ -153,6 +154,7 @@ def test_cli_parser_exposes_the_production_flags(tmp_path):
 def _live_ddp_worker(rank: int, shard_root: str, init_file: str,
                      vocabulary_path: str, marker: str, messages) -> None:
     import torch.distributed as dist
+
     from stpd.p1.v3.vocab import Vocabulary
 
     torch.set_num_threads(1)
@@ -270,6 +272,7 @@ def test_two_rank_gloo_run_live_broadcasts_dynamic_shards_and_counts_globally(tm
 def _ddp_accum_worker(rank: int, fixture_root: str, init_file: str,
                       vocabulary_path: str, messages) -> None:
     import torch.distributed as dist
+
     from stpd.p1.v3.vocab import Vocabulary
 
     torch.set_num_threads(1)
@@ -428,3 +431,422 @@ def test_run_live_multi_epoch_no_wrap_and_min_new_rows(tmp_path):
     assert len(lines) == 4
     assert all(line["wrapped_rows"] == 0 for line in lines)
     assert [line["epoch"] for line in lines] == [1, 2, 3, 4]
+
+
+# ---------------------------------------------------------------------------
+# chronological multi-worker ingest, 1-step cap and lazy dataset row view
+
+
+def _write_versioned_page(root: Path, name: str, policy_version: int, *,
+                          vocabulary, trajectories: int = 1,
+                          rows_per_trajectory: int = 4) -> Path:
+    from stpd.p1.v3.batch import write_page
+    from stpd.rl.rl6_runner import (
+        Rl6RolloutSidecar,
+        build_fixture_page,
+        fixture_outcome_distribution,
+    )
+
+    page, _ = build_fixture_page(
+        trajectories * rows_per_trajectory, page_id=f"page-{name}",
+        vocabulary=vocabulary)
+    rows = []
+    outcome = fixture_outcome_distribution()
+    for trajectory in range(trajectories):
+        for step in range(rows_per_trajectory):
+            last = step == rows_per_trajectory - 1
+            rows.append(_episode_row(
+                trajectory=f"{name}-t{trajectory}", step=step,
+                terminal=last, reward=1.0 if last else 0.0,
+                outcome=outcome))
+    sidecar = Rl6RolloutSidecar(
+        page_id=page.page_id, page_sha256=page.page_sha256.hex(),
+        vocab_digest=vocabulary.digest, policy_version=policy_version, rows=rows)
+    sidecar.validate()
+    path = write_page(page, root / f"{name}.p1v3")
+    (root / f"{name}.p1v3.rollout.json").write_bytes(
+        __import__("json").dumps(sidecar.to_json(), sort_keys=True).encode())
+    return path
+
+
+def _four_worker_pages(root: Path, vocabulary) -> dict[str, Path]:
+    import os
+
+    specs = {"inf0-page": 4, "inf1-page": 3, "inf2-page": 2, "inf3-page": 1}
+    paths = {name: _write_versioned_page(root, name, version,
+                                         vocabulary=vocabulary)
+             for name, version in specs.items()}
+    for index, (_name, path) in enumerate(paths.items()):
+        # Reverse the mtime so alphabetical worker order is the WRONG order.
+        stamp = (len(paths) - index) * 1_000_000
+        os.utime(path, ns=(stamp, stamp))
+    return paths
+
+
+def test_interleaved_worker_pages_are_consumed_chronologically(tmp_path):
+    """inf0..inf3 pages must be ordered by (policy_version, mtime, page_id).
+
+    The historical ``sorted(candidates)`` scan inserted every inf0 page before
+    every inf1/2/3 page; this test makes alphabetical order the exact reverse of
+    chronological order so starvation is observable.
+    """
+    from collections.abc import Sequence
+
+    from stpd.rl.rl6_runner import Rl6DatasetRow, Rl6LiveShardSource
+
+    vocabulary = _frozen_vocabulary()
+    root = tmp_path / "interleaved"
+    root.mkdir()
+    _four_worker_pages(root, vocabulary)
+    source = Rl6LiveShardSource(
+        root, vocabulary=vocabulary, require_committed=True)
+    selected = source.select_next_paths()
+    assert [Path(path).name for path in selected] == [
+        "inf3-page.p1v3", "inf2-page.p1v3",
+        "inf1-page.p1v3", "inf0-page.p1v3"]
+    dataset, new_indices = source.refresh()
+    try:
+        assert dataset is not None
+        assert len(new_indices) == 16
+        # Dataset page order equals the chronological selection, proving the
+        # ingest path (not just the selector) applies the same key.
+        assert dataset.page_ids == [
+            "page-inf3-page", "page-inf2-page",
+            "page-inf1-page", "page-inf0-page"]
+        assert isinstance(dataset.rows, Sequence)
+        assert isinstance(dataset.rows[0], Rl6DatasetRow)
+        assert len(dataset.rows) == 16
+        assert [row.step for row in dataset.rows[:4]] == [0, 1, 2, 3]
+        assert [row.terminal for row in dataset.rows[:4]] == [
+            False, False, False, True]
+        assert dataset.rows[-1].trajectory_id == "inf0-page-t0"
+    finally:
+        dataset.close()
+
+    # Backlog trimming also uses chronological order: keep only the freshest
+    # 8 rows after a fresh source has scanned all four pages.
+    backlog = Rl6LiveShardSource(
+        root, vocabulary=vocabulary, require_committed=True)
+    skipped_pages, skipped_rows = backlog.fast_forward_backlog(keep_rows=8)
+    assert (skipped_pages, skipped_rows) == (2, 8)
+    assert [Path(path).name for path in backlog.select_next_paths()] == [
+        "inf1-page.p1v3", "inf0-page.p1v3"]
+
+
+def test_select_next_paths_caps_one_step_under_fresh_only(tmp_path):
+    """A fresh-only refresh must never select more than one optimizer step."""
+    from stpd.rl.rl6_runner import Rl6LiveShardSource
+
+    vocabulary = _frozen_vocabulary()
+    root = tmp_path / "capped"
+    root.mkdir()
+    _four_worker_pages(root, vocabulary)
+    source = Rl6LiveShardSource(
+        root, vocabulary=vocabulary, require_committed=True,
+        min_new_rows=1)
+    source.max_batch_rows = 4  # one page == exactly one 4-row optimizer step
+    selected = source.select_next_paths()
+    assert [Path(path).name for path in selected] == ["inf3-page.p1v3"]
+    dataset, new_indices = source.ingest(selected)
+    try:
+        assert dataset is not None and len(new_indices) == 4
+        assert source.pages_consumed == 1
+        # The next refresh gets the following chronological page, not a second
+        # step's worth of the same snapshot.
+        assert [Path(path).name
+                for path in source.select_next_paths()] == ["inf2-page.p1v3"]
+    finally:
+        dataset.close()
+
+
+def test_broadcast_page_list_ingests_identically_without_local_scan(tmp_path):
+    """Rank 0's select_next_paths output is sufficient for every other rank."""
+    from stpd.rl.rl6_runner import Rl6LiveShardSource
+
+    vocabulary = _frozen_vocabulary()
+    root = tmp_path / "broadcast"
+    root.mkdir()
+    _four_worker_pages(root, vocabulary)
+    rank0 = Rl6LiveShardSource(
+        root, vocabulary=vocabulary, require_committed=True)
+    paths = rank0.select_next_paths()
+    rank0_dataset, rank0_indices = rank0.ingest(paths)
+    # Rank 1 never scans; it receives exactly the broadcast path list.
+    rank1 = Rl6LiveShardSource(
+        root, vocabulary=vocabulary, require_committed=True)
+    rank1_dataset, rank1_indices = rank1.ingest(paths)
+    try:
+        assert rank1.poll_cycles == 1
+        assert rank1.page_paths == []
+        assert rank1_dataset.page_ids == rank0_dataset.page_ids
+        assert rank1_indices == rank0_indices == list(range(16))
+        assert rank1.last_batch_paths == rank0.last_batch_paths == paths
+    finally:
+        rank0_dataset.close()
+        rank1_dataset.close()
+
+
+def test_fresh_only_run_live_sets_a_one_step_max_batch_rows(tmp_path):
+    """The production entrypoint wires the 1x cap, not only a helper unit."""
+    from stpd.rl.rl6_runner import Rl6LiveShardSource
+
+    vocabulary = _frozen_vocabulary()
+    root = tmp_path / "fresh-live"
+    root.mkdir()
+    _write_episode_page(root, "fresh", [
+        _episode_row(trajectory=f"fresh-{index}", step=0, terminal=True,
+                     reward=1.0)
+        for index in range(4)
+    ], vocabulary=vocabulary)
+    config = Rl6LiveConfig(
+        model_arch="mfast_192",
+        train=Rl6TrainConfig(microbatch_rows=2, target_kl=0.0,
+                             learning_rate=1e-3, head_lr=1e-3),
+        device="cpu", seed=19, grad_accum_steps=1, ppo_epochs=1,
+        prefetch_workers=0, async_publish=False)
+    trainer = Rl6LiveTrainer(config, vocabulary=vocabulary)
+    source = Rl6LiveShardSource(
+        root, vocabulary=vocabulary, require_committed=True)
+    assert source.max_batch_rows == 0
+    summary = trainer.run_live(
+        shard_root=root, vocabulary=vocabulary, steps=1,
+        poll_seconds=0.01, seed=19, source=source, fresh_only=True)
+    assert summary["steps"] == 1
+    assert source.max_batch_rows == 2  # rows_per_step * world_size, never 2x
+
+
+def test_dataset_rows_view_is_lazy_and_sequence_compatible(tmp_path):
+    """A binary dataset exposes Rl6DatasetRow on access, not during construction."""
+    import json
+    from collections.abc import Sequence
+
+    import numpy as np
+
+    from stpd.p1.rl6_sidecar import encode_binary_sidecar
+    from stpd.rl.rl6_runner import (
+        Rl6DatasetRow,
+        Rl6RolloutSidecar,
+        Rl6ShardDataset,
+    )
+
+    fixture = write_fixture_run(tmp_path / "json", rows=24, page_size=24,
+                                trajectory_rows=4)
+    payload = json.loads(fixture.sidecars[0].read_text())
+    bin_root = tmp_path / "bin"
+    bin_root.mkdir()
+    bin_page = bin_root / fixture.pages[0].name
+    bin_page.write_bytes(fixture.pages[0].read_bytes())
+    meta = {key: value for key, value in payload.items() if key != "rows"}
+    (bin_root / (bin_page.name + ".rollout.bin")).write_bytes(
+        encode_binary_sidecar(meta, payload["rows"]))
+    materialized: list[int] = []
+    original = Rl6RolloutSidecar.materialize_row
+
+    def tracking(self, index):
+        materialized.append(index)
+        return original(self, index)
+
+    Rl6RolloutSidecar.materialize_row = tracking
+    try:
+        dataset = Rl6ShardDataset([bin_page], vocabulary=fixture.vocabulary)
+    finally:
+        Rl6RolloutSidecar.materialize_row = original
+    try:
+        assert dataset.sidecars[0].columns is not None
+        assert isinstance(dataset.sidecars[0].rows, Sequence)
+        assert materialized == []  # construction never built Rl6RolloutRow
+        assert isinstance(dataset.rows, Sequence)
+        assert len(dataset.rows) == 24
+        first = dataset.rows[0]
+        assert isinstance(first, Rl6DatasetRow)
+        assert first.page_index == 0
+        assert first.step == 0
+        assert first.trajectory_id == "p000-t0"
+        assert np.asarray(first.outcome_soft).shape == (53,)
+        assert [row.step for row in dataset.rows[0:4]] == [0, 1, 2, 3]
+        assert dataset.rows[-1].step == 3
+        assert list(dataset.rows) == [dataset.rows[index] for index in range(24)]
+        # Direct row access on the sidecar also materializes exactly one row.
+        sidecar_row = dataset.sidecars[0].rows[5]
+        assert sidecar_row.step == 1
+        assert dataset.catalog(5) == dataset.catalog(5)
+        assert dataset.row_bucket(5) == dataset.row_bucket(5)
+    finally:
+        dataset.close()
+
+
+def test_page_verify_can_skip_only_the_duplicate_data_crc():
+    """check_crc=False must skip the data CRC but keep the row-frame scan."""
+    from stpd.p1.v3.batch import ColumnarWirePage, PageError
+    from stpd.rl.rl6_runner import build_fixture_page
+
+    fixture, _vocabulary = build_fixture_page(2, page_id="verify-crc-source")
+    page = ColumnarWirePage.build(
+        [fixture.row(index) for index in range(2)], page_id="verify-crc")
+    fixture.close()
+    assert page.row_count == 2
+    object.__setattr__(page, "_data_crc32", int(page._data_crc32) ^ 0xFFFF)
+    with pytest.raises(PageError, match="page_crc"):
+        page.verify()
+    with pytest.raises(PageError, match="page_crc"):
+        page.verify(check_crc=False, full=True)  # full always keeps the CRC
+    page.verify(check_crc=False)  # redundant CRC skipped, frames still valid
+
+    # A malformed frame is still refused with check_crc=False.
+    object.__setattr__(page, "row_offsets", (0, 1, 352))
+    with pytest.raises(PageError, match="page_row_(truncated|length)"):
+        page.verify(check_crc=False)
+
+
+def test_open_page_defers_the_row_frame_scan_when_asked(tmp_path, monkeypatch):
+    """open_page(check_rows=False) moves the one row scan into verify()."""
+    import stpd.p1.v3.batch as batch
+    from stpd.rl.rl6_runner import build_fixture_page
+
+    page, _vocabulary = build_fixture_page(6, page_id="open-check-rows")
+    path = batch.write_page(page, tmp_path / "rows.p1v3")
+    calls: list[int] = []
+    original = batch._check_row_frame
+
+    def tracking(view):
+        calls.append(1)
+        return original(view)
+
+    monkeypatch.setattr(batch, "_check_row_frame", tracking)
+    with batch.open_page(path, check_rows=False) as opened:
+        assert calls == []
+        opened.verify(check_crc=False)
+        assert len(calls) == opened.row_count
+
+
+def test_binary_sidecar_fast_derive_matches_json_across_pages_and_lengths(tmp_path):
+    """The vectorized binary path must equal the scalar JSON path, including
+    trajectories assembled across pages with different lengths and ordering."""
+    import json
+    import math
+
+    from stpd.p1.rl6_sidecar import encode_binary_sidecar
+    from stpd.p1.v3.batch import write_page
+    from stpd.rl.rl6_runner import (
+        Rl6RolloutRow,
+        Rl6RolloutSidecar,
+        build_fixture_page,
+        fixture_outcome_distribution,
+    )
+
+    vocabulary = _frozen_vocabulary()
+    outcome = fixture_outcome_distribution()
+    boundary = fixture_outcome_distribution(bias=2)
+
+    def row(trajectory: str, step: int, *, terminal: bool = False,
+            combat: bool = True, bnd=None, reward: float = 0.0) -> Rl6RolloutRow:
+        return Rl6RolloutRow(
+            trajectory_id=trajectory, step=step, action=step % 4,
+            old_logp=-1.0 - 0.01 * step, reward=reward, value=0.0,
+            terminal=terminal, combat=combat,
+            outcome_class=49 if terminal else 0, hp_target=10.0 + step,
+            outcome_probs=None if terminal else outcome,
+            boundary_probs=bnd,
+            natural_problem=("act1" if step % 2 else None),
+            problem=(step % 3 == 0), weight=1.0, policy_version=1,
+            ascension=10)
+
+    # t0 spans pages a->b (steps 0..3); t1 terminates on page a; t2 is a
+    # one-row non-combat tail on page b.  Grouped output order therefore moves
+    # page b's t0 rows ahead of page a's t1 row, which the fast path must honour.
+    specs = [
+        ("a", 1, [row("t0", 0), row("t0", 1, bnd=boundary),
+                  row("t1", 0, terminal=True, reward=1.0)]),
+        ("b", 2, [row("t0", 2), row("t0", 3, terminal=True, reward=1.5),
+                  row("t2", 0, bnd=boundary, combat=False)]),
+    ]
+    roots = {name: tmp_path / name for name in ("json", "bin")}
+    for root in roots.values():
+        root.mkdir()
+    for name, version, rows in specs:
+        page, vocabulary = build_fixture_page(
+            len(rows), page_id=f"page-{name}", vocabulary=vocabulary)
+        sidecar = Rl6RolloutSidecar(
+            page_id=page.page_id, page_sha256=page.page_sha256.hex(),
+            vocab_digest=vocabulary.digest, policy_version=version, rows=rows)
+        sidecar.validate()
+        payload = sidecar.to_json()
+        write_page(page, roots["json"] / f"{name}.p1v3")
+        (roots["json"] / f"{name}.p1v3.rollout.json").write_text(
+            json.dumps(payload, sort_keys=True))
+        write_page(page, roots["bin"] / f"{name}.p1v3")
+        meta = {key: value for key, value in payload.items() if key != "rows"}
+        (roots["bin"] / f"{name}.p1v3.rollout.bin").write_bytes(
+            encode_binary_sidecar(meta, payload["rows"]))
+    scalar = Rl6ShardDataset.from_directory(
+        roots["json"], vocabulary=vocabulary, require_committed=True)
+    fast = Rl6ShardDataset.from_directory(
+        roots["bin"], vocabulary=vocabulary, require_committed=True)
+    try:
+        assert fast.page_ids == scalar.page_ids
+        assert len(fast) == len(scalar) == 6
+        assert [row.trajectory_id for row in fast.rows] == [
+            "t0", "t0", "t0", "t0", "t1", "t2"]
+        import numpy as np
+
+        assert fast.advantage_stats == scalar.advantage_stats
+        # Lazy row view must accept numpy integer indices just like a list.
+        assert fast.rows[np.int64(0)] == fast.rows[0]
+        assert fast.sidecars[0].rows[np.int64(0)] == fast.sidecars[0].rows[0]
+        for index, (expected, actual) in enumerate(
+                zip(scalar.rows, fast.rows, strict=True)):
+            for field in ("page_index", "page_row", "trajectory_id", "step",
+                          "action", "outcome_class", "terminal", "combat",
+                          "hp_valid", "natural_problem", "problem",
+                          "policy_version"):
+                assert getattr(actual, field) == getattr(expected, field), (
+                    index, field)
+            for field in ("old_logp", "advantage", "outcome_advantage",
+                          "hp_target", "weight"):
+                assert math.isclose(getattr(actual, field),
+                                    getattr(expected, field),
+                                    rel_tol=0.0, abs_tol=1e-6), (index, field)
+            assert all(
+                math.isclose(actual_value, expected_value,
+                             rel_tol=0.0, abs_tol=1e-6)
+                for actual_value, expected_value
+                in zip(actual.outcome_soft, expected.outcome_soft, strict=True)
+            ), index
+    finally:
+        scalar.close()
+        fast.close()
+
+
+def test_select_next_paths_stops_before_overshooting_cap_when_min_met(
+        tmp_path: Path) -> None:
+    """Once min_new_rows is satisfied, never append a page that overshoots max_batch_rows."""
+    import os
+
+    from stpd.rl.rl6_runner import Rl6LiveShardSource
+
+    vocabulary = _frozen_vocabulary()
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    p0 = _write_versioned_page(
+        shard_dir, "inf0-000001", 1, vocabulary=vocabulary,
+        trajectories=1, rows_per_trajectory=3)
+    p1 = _write_versioned_page(
+        shard_dir, "inf1-000001", 1, vocabulary=vocabulary,
+        trajectories=1, rows_per_trajectory=3)
+    os.utime(p0, ns=(1_000_000_000, 1_000_000_000))
+    os.utime(p1, ns=(2_000_000_000, 2_000_000_000))
+    source = Rl6LiveShardSource(
+        shard_dir, vocabulary=vocabulary, require_committed=True, min_new_rows=2)
+    source.max_batch_rows = 4
+    selected = source.select_next_paths()
+    # 3 rows already meets min_new_rows=2; adding p1 (3+3=6 > 4) must wait.
+    assert [Path(p) for p in selected] == [p0]
+    ds, idx = source.ingest(selected, preselected=True)
+    assert ds is not None and len(idx) == 3
+    ds.close()
+    # Second poll gets p1 cleanly.
+    selected2 = source.select_next_paths()
+    assert [Path(p) for p in selected2] == [p1]
+    ds2, idx2 = source.ingest(selected2, preselected=True)
+    assert ds2 is not None and len(idx2) == 3
+    ds2.close()

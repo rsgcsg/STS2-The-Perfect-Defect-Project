@@ -44,6 +44,7 @@ import functools
 import hashlib
 import json
 import math
+import operator
 import os
 import queue
 import re
@@ -53,7 +54,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
@@ -383,17 +385,117 @@ class Rl6RolloutRow:
         return row
 
 
+class _RolloutRowsView(Sequence[Rl6RolloutRow]):
+    """Lazy ``Sequence`` over a binary sidecar's columnar row storage.
+
+    The binary codec already holds every field as a contiguous NumPy column.  A
+    65k-row page therefore never constructs 65k :class:`Rl6RolloutRow` objects
+    (nor their 53-float probability tuples) unless a caller actually indexes
+    ``sidecar.rows``.  ``len()``, iteration, slicing and ``isinstance(...,
+    Sequence)`` keep the historical list contract.
+    """
+
+    __slots__ = ("_sidecar",)
+
+    def __init__(self, sidecar: Rl6RolloutSidecar) -> None:
+        self._sidecar = sidecar
+
+    def __len__(self) -> int:
+        return self._sidecar.row_count
+
+    def __getitem__(self, index: int | slice
+                    ) -> Rl6RolloutRow | list[Rl6RolloutRow]:
+        if isinstance(index, slice):
+            return [self._sidecar.materialize_row(position)
+                    for position in range(*index.indices(len(self)))]
+        try:
+            pos = operator.index(index)
+        except TypeError as error:
+            raise TypeError("rollout row index must be an int or slice") from error
+        if pos < 0:
+            pos += len(self)
+        if not 0 <= pos < len(self):
+            raise IndexError(f"rollout row {pos} outside 0..{len(self) - 1}")
+        return self._sidecar.materialize_row(pos)
+
+    def __iter__(self) -> Iterator[Rl6RolloutRow]:
+        for index in range(len(self)):
+            yield self._sidecar.materialize_row(index)
+
+
 @dataclass
 class Rl6RolloutSidecar:
-    """The parsed ``<page>.rollout.json`` record for one immutable page."""
+    """The parsed ``<page>.rollout.json`` record for one immutable page.
+
+    ``.rollout.bin`` sidecars additionally keep their decoded columns in
+    ``columns`` and expose ``rows`` as a lazy :class:`_RolloutRowsView`; JSON
+    sidecars keep the historical eager ``list[Rl6RolloutRow]``.
+    """
 
     page_id: str
     page_sha256: str
     vocab_digest: str
     policy_version: int
-    rows: list[Rl6RolloutRow]
+    rows: Sequence[Rl6RolloutRow]
     schema_hash_u64: int = schema.SCHEMA_HASH_U64
     encoder_sha_u64: int = schema.ENCODER_SHA_U64
+    # Binary-only fast path (``None`` for JSON sidecars).
+    columns: dict[str, np.ndarray] | None = None
+    trajectories: list[str] | None = None
+    natural_problems: list[str] | None = None
+    boundary_slots: np.ndarray | None = None
+
+    @property
+    def row_count(self) -> int:
+        if self.columns is not None:
+            return int(self.columns["flags"].shape[0])
+        return len(self.rows)
+
+    def materialize_row(self, index: int) -> Rl6RolloutRow:
+        """Build one :class:`Rl6RolloutRow` from the stored representation."""
+        columns = self.columns
+        if columns is None:
+            return self.rows[index]  # type: ignore[index]
+        flags = int(columns["flags"][index])
+        slot = int(self.boundary_slots[index]) if self.boundary_slots is not None else -1
+        boundary = (None if slot < 0
+                    else tuple(float(value)
+                               for value in columns["boundary_probs"][slot]))
+        natural_index = int(columns["natural_problem_idx"][index])
+        natural_problem = (
+            self.natural_problems[natural_index]
+            if ((flags & _FLAG_HAS_NATURAL_PROBLEM)
+                and self.natural_problems is not None
+                and 0 <= natural_index < len(self.natural_problems))
+            else None)
+        snapshot_pair = (
+            (int(columns["snap_current"][index]),
+             int(columns["snap_successor"][index]))
+            if (flags & _FLAG_HAS_SNAPSHOT_PAIR) else None)
+        return Rl6RolloutRow(
+            trajectory_id=self.trajectories[int(columns["traj_idx"][index])],
+            step=int(columns["step"][index]),
+            action=int(columns["action"][index]),
+            old_logp=float(columns["old_logp"][index]),
+            reward=float(columns["reward"][index]),
+            value=float(columns["value"][index]),
+            terminal=bool(flags & _FLAG_TERMINAL),
+            combat=bool(flags & _FLAG_COMBAT),
+            outcome_class=int(columns["outcome_class"][index]),
+            hp_target=float(columns["hp_target"][index]),
+            outcome_probs=(tuple(float(value)
+                                 for value in columns["outcome_probs"][index])
+                           if (flags & _FLAG_HAS_OUTCOME_PROBS) else None),
+            boundary_probs=boundary,
+            natural_problem=natural_problem,
+            problem=bool(flags & _FLAG_PROBLEM),
+            weight=float(columns["weight"][index]),
+            policy_version=int(columns["policy_version"][index]),
+            ascension=int(columns["ascension"][index]),
+            bootstrap_value=(float(columns["bootstrap_value"][index])
+                             if (flags & _FLAG_HAS_BOOTSTRAP_VALUE) else None),
+            bootstrap_snapshot_pair=snapshot_pair,
+        )
 
     @classmethod
     def from_json(cls, value: Any) -> Rl6RolloutSidecar:
@@ -500,16 +602,11 @@ class Rl6RolloutSidecar:
         outcome_class = cols["outcome_class"]
         ascension = cols["ascension"]
         flags = cols["flags"]
-        np_idx = cols["natural_problem_idx"]
         old_logp = cols["old_logp"]
         reward = cols["reward"]
         value = cols["value"]
         hp_target = cols["hp_target"]
         weight = cols["weight"]
-        bootstrap_value = cols["bootstrap_value"]
-        row_pv = cols["policy_version"]
-        snap_cur = cols["snap_current"]
-        snap_succ = cols["snap_successor"]
         outcome_probs = cols["outcome_probs"]
         boundary_probs = cols["boundary_probs"]
 
@@ -540,69 +637,70 @@ class Rl6RolloutSidecar:
                          boundary_probs.sum(axis=1), 1.0, atol=1e-4, rtol=0.0)))):
             raise Rl6RunnerError("rl6_invalid_outcome_probabilities", "boundary_probs")
 
-        traj_idx_list = traj_idx.tolist()
-        step_list = step.tolist()
-        action_list = action.tolist()
-        oc_list = outcome_class.tolist()
-        asc_list = ascension.tolist()
-        flags_list = flags.tolist()
-        np_idx_list = np_idx.tolist()
-        lp_list = old_logp.tolist()
-        rew_list = reward.tolist()
-        val_list = value.tolist()
-        hp_list = hp_target.tolist()
-        wt_list = weight.tolist()
-        bv_list = bootstrap_value.tolist()
-        pv_list = row_pv.tolist()
-        sc_list = snap_cur.tolist()
-        ss_list = snap_succ.tolist()
-        op_rows = outcome_probs.tolist()
-        bp_rows = boundary_probs.tolist()
-
-        rows: list[Rl6RolloutRow] = []
-        bp_cursor = 0
-        for i in range(count):
-            f = flags_list[i]
-            has_bp = bool(f & _FLAG_HAS_BOUNDARY_PROBS)
-            if has_bp:
-                if bp_cursor >= len(bp_rows):
-                    raise Rl6RunnerError("rl6_corrupt_sidecar", "boundary_cursor")
-                b_prob = tuple(bp_rows[bp_cursor])
-                bp_cursor += 1
-            else:
-                b_prob = None
-            npi = np_idx_list[i]
-            nat_prob = (natural_problems[npi]
-                        if (f & _FLAG_HAS_NATURAL_PROBLEM) and 0 <= npi < len(natural_problems)
-                        else None)
-            snap_pair = ((int(sc_list[i]), int(ss_list[i]))
-                         if (f & _FLAG_HAS_SNAPSHOT_PAIR) else None)
-            rows.append(Rl6RolloutRow(
-                trajectory_id=trajectories[traj_idx_list[i]],
-                step=step_list[i],
-                action=action_list[i],
-                old_logp=lp_list[i],
-                reward=rew_list[i],
-                value=val_list[i],
-                terminal=bool(f & _FLAG_TERMINAL),
-                combat=bool(f & _FLAG_COMBAT),
-                outcome_class=oc_list[i],
-                hp_target=hp_list[i],
-                outcome_probs=(tuple(op_rows[i]) if (f & _FLAG_HAS_OUTCOME_PROBS) else None),
-                boundary_probs=b_prob,
-                natural_problem=nat_prob,
-                problem=bool(f & _FLAG_PROBLEM),
-                weight=wt_list[i],
-                policy_version=pv_list[i],
-                ascension=asc_list[i],
-                bootstrap_value=(bv_list[i] if (f & _FLAG_HAS_BOOTSTRAP_VALUE) else None),
-                bootstrap_snapshot_pair=snap_pair,
-            ))
-        sidecar = cls(page_id=page_id, page_sha256=digest.lower(),
-                      vocab_digest=vocab.lower(), policy_version=policy_version,
-                      rows=rows, schema_hash_u64=schema_hash,
-                      encoder_sha_u64=encoder_sha)
-        sidecar.validate()
+        # Validate the binary columns with the exact contract of the old
+        # per-row ``sidecar.validate()`` but without materialising 65k
+        # ``Rl6RolloutRow`` objects (or 3.4M Python probability floats).
+        trajectory_count = len(trajectories)
+        if int(traj_idx.max()) >= trajectory_count:
+            raise Rl6RunnerError("rl6_invalid_sidecar_rows")
+        term_mask = (flags & _FLAG_TERMINAL) != 0
+        has_op = (flags & _FLAG_HAS_OUTCOME_PROBS) != 0
+        has_bp = (flags & _FLAG_HAS_BOUNDARY_PROBS) != 0
+        counts = np.bincount(traj_idx.astype(np.int64), minlength=trajectory_count)
+        order = np.argsort(traj_idx, kind="stable")
+        sorted_traj = traj_idx[order]
+        starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+        positions = np.arange(count, dtype=np.int64) - np.repeat(starts, counts)
+        first_steps = np.zeros(trajectory_count, dtype=np.int64)
+        first_steps[sorted_traj[starts]] = step[order[starts]]
+        expected_steps = first_steps[sorted_traj] + positions
+        mismatch = np.flatnonzero(step[order] != expected_steps)
+        if mismatch.size:
+            bad = int(mismatch[0])
+            trajectory = int(sorted_traj[bad])
+            raise Rl6RunnerError(
+                "rl6_non_contiguous_trajectory",
+                f"{trajectories[trajectory]}:{int(step[order[bad]])}")
+        last_positions = starts + counts - 1
+        last_rows = order[last_positions]
+        terminal_per_trajectory = np.bincount(
+            traj_idx[term_mask].astype(np.int64), minlength=trajectory_count)
+        duplicates = np.flatnonzero(terminal_per_trajectory > 1)
+        if duplicates.size:
+            raise Rl6RunnerError(
+                "rl6_duplicate_terminal_row", trajectories[int(duplicates[0])])
+        for index in np.flatnonzero(term_mask):
+            trajectory = int(traj_idx[index])
+            if int(index) != int(last_rows[trajectory]):
+                raise Rl6RunnerError(
+                    "rl6_terminal_row_must_be_last", trajectories[trajectory])
+            if has_bp[index]:
+                raise Rl6RunnerError(
+                    "rl6_terminal_row_has_a_boundary", trajectories[trajectory])
+        nonlast = np.ones(count, dtype=bool)
+        nonlast[last_rows] = False
+        missing_outcome = np.flatnonzero(nonlast & ~has_op)
+        missing_tail = np.flatnonzero(
+            ~term_mask[last_rows] & ~has_op[last_rows])
+        if missing_outcome.size or missing_tail.size:
+            index = (int(missing_outcome[0]) if missing_outcome.size
+                     else int(last_rows[int(missing_tail[0])]))
+            raise Rl6RunnerError(
+                "rl6_td_row_requires_outcome_probs",
+                f"{trajectories[int(traj_idx[index])]}:{int(step[index])}")
+        boundary_count = int(boundary_probs.shape[0])
+        if int(has_bp.sum()) > boundary_count:
+            raise Rl6RunnerError("rl6_corrupt_sidecar", "boundary_cursor")
+        boundary_slots = np.full(count, -1, dtype=np.int64)
+        boundary_slots[has_bp] = np.arange(int(has_bp.sum()), dtype=np.int64)
+        sidecar = cls(
+            page_id=page_id, page_sha256=digest.lower(),
+            vocab_digest=vocab.lower(), policy_version=policy_version,
+            rows=[], schema_hash_u64=schema_hash, encoder_sha_u64=encoder_sha,
+            columns=cols, trajectories=list(trajectories),
+            natural_problems=list(natural_problems),
+            boundary_slots=boundary_slots)
+        sidecar.rows = _RolloutRowsView(sidecar)
         return sidecar
 
     @classmethod
@@ -1164,6 +1262,168 @@ def _sidecar_for(page_path: Path) -> Path:
     return candidates[2]
 
 
+class _SidecarRowStore:
+    """Column-oriented access to one sidecar's rollout rows.
+
+    Binary sidecars already expose contiguous NumPy columns; converting each
+    scalar column once (instead of 53 floats per row) keeps episode assembly at
+    Python-list speed without materialising :class:`Rl6RolloutRow` objects.
+    JSON sidecars are wrapped in the same read-only interface.
+    """
+
+    __slots__ = (
+        "sidecar", "binary", "count", "trajectory_ids", "steps", "actions",
+        "old_logp", "rewards", "values", "terminal", "combat",
+        "outcome_class", "hp_target", "natural_problem", "problem", "weight",
+        "policy_version", "ascension", "bootstrap_value", "snapshot_pair",
+        "has_outcome", "outcome_probs", "boundary_probs", "boundary_slots",
+    )
+
+    def __init__(self, sidecar: Rl6RolloutSidecar) -> None:
+        self.sidecar = sidecar
+        self.binary = sidecar.columns is not None
+        if self.binary:
+            columns = sidecar.columns
+            assert columns is not None
+            self.count = sidecar.row_count
+            trajectory_index = columns["traj_idx"].tolist()
+            trajectories = sidecar.trajectories or []
+            self.trajectory_ids = [trajectories[int(value)]
+                                   for value in trajectory_index]
+            self.steps = columns["step"].tolist()
+            self.actions = columns["action"].tolist()
+            self.old_logp = columns["old_logp"].tolist()
+            self.rewards = columns["reward"].tolist()
+            self.values = columns["value"].tolist()
+            flags = columns["flags"]
+            self.terminal = ((flags & _FLAG_TERMINAL) != 0).tolist()
+            self.combat = ((flags & _FLAG_COMBAT) != 0).tolist()
+            self.problem = ((flags & _FLAG_PROBLEM) != 0).tolist()
+            self.has_outcome = ((flags & _FLAG_HAS_OUTCOME_PROBS) != 0).tolist()
+            natural_index = columns["natural_problem_idx"].tolist()
+            has_natural = ((flags & _FLAG_HAS_NATURAL_PROBLEM) != 0).tolist()
+            natural_problems = sidecar.natural_problems or []
+            self.natural_problem = [
+                (natural_problems[int(natural_index[index])]
+                 if (has_natural[index]
+                     and 0 <= int(natural_index[index]) < len(natural_problems))
+                 else None)
+                for index in range(self.count)]
+            self.outcome_class = columns["outcome_class"].tolist()
+            self.hp_target = columns["hp_target"].tolist()
+            self.weight = columns["weight"].tolist()
+            self.policy_version = columns["policy_version"].tolist()
+            self.ascension = columns["ascension"].tolist()
+            has_bootstrap = ((flags & _FLAG_HAS_BOOTSTRAP_VALUE) != 0).tolist()
+            bootstrap_values = columns["bootstrap_value"].tolist()
+            self.bootstrap_value = [
+                (bootstrap_values[index] if has_bootstrap[index] else None)
+                for index in range(self.count)]
+            snapshots = columns["snap_current"].tolist()
+            successors = columns["snap_successor"].tolist()
+            has_snapshot = ((flags & _FLAG_HAS_SNAPSHOT_PAIR) != 0).tolist()
+            self.snapshot_pair = [
+                ((int(snapshots[index]), int(successors[index]))
+                 if has_snapshot[index] else None)
+                for index in range(self.count)]
+            self.outcome_probs = columns["outcome_probs"]
+            self.boundary_probs = columns["boundary_probs"]
+            self.boundary_slots = (sidecar.boundary_slots.tolist()
+                                   if sidecar.boundary_slots is not None else [])
+            return
+        rows = sidecar.rows
+        self.count = len(rows)
+        self.trajectory_ids = [row.trajectory_id for row in rows]
+        self.steps = [row.step for row in rows]
+        self.actions = [row.action for row in rows]
+        self.old_logp = [row.old_logp for row in rows]
+        self.rewards = [row.reward for row in rows]
+        self.values = [row.value for row in rows]
+        self.terminal = [row.terminal for row in rows]
+        self.combat = [row.combat for row in rows]
+        self.outcome_class = [row.outcome_class for row in rows]
+        self.hp_target = [row.hp_target for row in rows]
+        self.natural_problem = [row.natural_problem for row in rows]
+        self.problem = [row.problem for row in rows]
+        self.weight = [row.weight for row in rows]
+        self.policy_version = [row.policy_version for row in rows]
+        self.ascension = [row.ascension for row in rows]
+        self.bootstrap_value = [row.bootstrap_value for row in rows]
+        self.snapshot_pair = [row.bootstrap_snapshot_pair for row in rows]
+        self.has_outcome = [row.outcome_probs is not None for row in rows]
+        self.outcome_probs = [row.outcome_probs for row in rows]
+        self.boundary_probs = [row.boundary_probs for row in rows]
+        self.boundary_slots = None
+
+    def outcome_at(self, index: int) -> Any:
+        return self.outcome_probs[index] if self.has_outcome[index] else None
+
+    def boundary_at(self, index: int) -> Any:
+        if self.binary:
+            slot = self.boundary_slots[index]
+            return self.boundary_probs[slot] if slot >= 0 else None
+        return self.boundary_probs[index]
+
+
+class _Rl6DatasetRowView(Sequence[Rl6DatasetRow]):
+    """Read-only ``Sequence[Rl6DatasetRow]`` over the dataset's parallel arrays.
+
+    Materialising one ``Rl6DatasetRow`` (including its 53-float ``outcome_soft``
+    tuple) happens only when a caller indexes or iterates ``dataset.rows``.  The
+    hot ``batch()``/``row_bucket()``/``catalog()`` paths read the arrays
+    directly, so constructing a 65k-row dataset never builds 65k dataclasses.
+    """
+
+    __slots__ = ("_dataset",)
+
+    def __init__(self, dataset: Rl6ShardDataset) -> None:
+        self._dataset = dataset
+
+    def __len__(self) -> int:
+        return int(self._dataset._arr_actions.shape[0])
+
+    def __getitem__(self, index: int | slice
+                    ) -> Rl6DatasetRow | list[Rl6DatasetRow]:
+        if isinstance(index, slice):
+            return [self[position]
+                    for position in range(*index.indices(len(self)))]
+        try:
+            pos = operator.index(index)
+        except TypeError as error:
+            raise TypeError("dataset row index must be an int or slice") from error
+        if pos < 0:
+            pos += len(self)
+        if not 0 <= pos < len(self):
+            raise IndexError(f"dataset row {pos} outside 0..{len(self) - 1}")
+        index = pos
+        dataset = self._dataset
+        return Rl6DatasetRow(
+            page_index=int(dataset._arr_page_index[index]),
+            page_row=int(dataset._arr_page_row[index]),
+            trajectory_id=dataset._row_trajectories[index],
+            step=int(dataset._arr_steps[index]),
+            action=int(dataset._arr_actions[index]),
+            old_logp=float(dataset._arr_old_logp[index]),
+            advantage=float(dataset._arr_advantages[index]),
+            outcome_advantage=float(dataset._arr_outcome_adv[index]),
+            outcome_class=int(dataset._arr_outcome_classes[index]),
+            hp_target=float(dataset._arr_hp_targets[index]),
+            hp_valid=bool(dataset._arr_hp_valid[index]),
+            terminal=bool(dataset._arr_terminal[index]),
+            combat=bool(dataset._arr_combat[index]),
+            outcome_soft=tuple(float(value)
+                               for value in dataset._arr_outcome_soft[index]),
+            natural_problem=dataset._row_natural_problems[index],
+            problem=bool(dataset._arr_problem[index]),
+            weight=float(dataset._arr_weights[index]),
+            policy_version=int(dataset._arr_policy_version[index]),
+        )
+
+    def __iter__(self) -> Iterator[Rl6DatasetRow]:
+        for index in range(len(self)):
+            yield self[index]
+
+
 class Rl6ShardDataset:
     """Immutable ``ColumnarWirePage`` shards + rollout sidecars, decoded on demand.
 
@@ -1209,28 +1469,63 @@ class Rl6ShardDataset:
         self._decoded: dict[tuple[int, int], schema.P1v3Row] = {}
         self._catalog: dict[int, tuple[int, str]] = {}
         self._vocabulary = vocabulary
-        self.rows: list[Rl6DatasetRow] = []
+        self.rows: Sequence[Rl6DatasetRow] = []
         self.page_ids: list[str] = []
         self.page_bytes_per_row: list[float] = []
         self.sidecars: list[Rl6RolloutSidecar] = []
+
+        def load_page(page_path: Path, sidecar_path: Path
+                      ) -> tuple[ColumnarWirePage, Rl6RolloutSidecar]:
+            # The per-row frame scan runs once in ``_admit_page``'s verify call;
+            # ``open_page`` already did the same scan before this change.
+            page = open_page(page_path, check_rows=False)
+            try:
+                cached = (preloaded_sidecars.get(page_path)
+                          if preloaded_sidecars is not None else None)
+                sidecar = (cached if cached is not None
+                           else Rl6RolloutSidecar.from_path(sidecar_path))
+                self._admit_page(page, sidecar, verify=verify_pages)
+            except BaseException:
+                page.close()
+                raise
+            return page, sidecar
+
+        loaded: list[tuple[ColumnarWirePage, Rl6RolloutSidecar]] = []
+        futures: list[Any] = []
         try:
-            for page_path, sidecar_path in zip(paths, sidecars, strict=True):
-                page = open_page(page_path)
-                try:
-                    cached = (preloaded_sidecars.get(page_path)
-                              if preloaded_sidecars is not None else None)
-                    sidecar = (cached if cached is not None
-                               else Rl6RolloutSidecar.from_path(sidecar_path))
-                    self._admit_page(page, sidecar, verify=verify_pages)
-                except BaseException:
-                    page.close()
-                    raise
+            if len(paths) >= 4:
+                # ``zlib.crc32``, ``hashlib.sha256``, mmap and file I/O release
+                # the GIL, so opening/validating pages in parallel removes the
+                # serial ~700 ms/50-page startup stall without changing any
+                # public result or opening order.
+                with ThreadPoolExecutor(
+                        max_workers=min(8, len(paths))) as pool:
+                    futures = [pool.submit(load_page, page_path, sidecar_path)
+                               for page_path, sidecar_path
+                               in zip(paths, sidecars, strict=True)]
+                    for future in futures:
+                        loaded.append(future.result())
+            else:
+                loaded = [load_page(page_path, sidecar_path)
+                          for page_path, sidecar_path
+                          in zip(paths, sidecars, strict=True)]
+            for page, sidecar in loaded:
                 self._pages.append(page)
                 self.page_ids.append(page.page_id)
                 self.sidecars.append(sidecar)
                 self.page_bytes_per_row.append(page.bytes_total / page.row_count)
             self._derive()
         except BaseException:
+            for future in futures:
+                future.cancel()
+            for future in futures:
+                if future.done() and not future.cancelled():
+                    with contextlib.suppress(BaseException):
+                        page, _sidecar = future.result()
+                        page.close()
+            for page, _sidecar in loaded:
+                with contextlib.suppress(BaseException):
+                    page.close()
             self.close()
             raise
 
@@ -1260,7 +1555,10 @@ class Rl6ShardDataset:
         if self._vocabulary is not None and sidecar.vocab_digest != self._vocabulary.digest:
             raise Rl6RunnerError("rl6_sidecar_vocab_digest_mismatch", page.page_id)
         if verify:
-            page.verify(vocabulary=self._vocabulary, full=False)
+            # ``open_page`` verified the data CRC, index CRC and page digest
+            # microseconds earlier; re-running the data CRC over the whole mmap
+            # here was pure duplicate work on the ingest hot path.
+            page.verify(vocabulary=self._vocabulary, full=False, check_crc=False)
 
     @staticmethod
     def _same_distribution(left: Sequence[float] | None,
@@ -1271,127 +1569,276 @@ class Rl6ShardDataset:
                                    torch.tensor(right, dtype=torch.float64),
                                    atol=1e-9, rtol=0.0))
 
-    def _tail_bootstrap_value(self, row: Rl6RolloutRow, ascension: int) -> float:
+    @staticmethod
+    def _bootstrap_from_boundary(bootstrap_value: float | None, boundary: Any,
+                                 ascension: int,
+                                 reward_vec: np.ndarray | None = None) -> float:
         """The confirmed successor value of a truncated (non-terminal) tail."""
-        if row.bootstrap_value is not None:
-            return float(row.bootstrap_value)
-        if row.boundary_probs is None:
-            raise Rl6RunnerError("rl6_nonterminal_trajectory_requires_boundary",
-                                 row.trajectory_id)
-        boundary = torch.tensor(row.boundary_probs, dtype=torch.float64)
-        rewards = class_reward_values(ascension, dtype=torch.float64)
-        return float(boundary @ rewards)
+        if bootstrap_value is not None:
+            return float(bootstrap_value)
+        if boundary is None:
+            raise Rl6RunnerError("rl6_nonterminal_trajectory_requires_boundary")
+        if reward_vec is None:
+            reward_vec = class_reward_values(
+                ascension, dtype=torch.float64).numpy()
+        return float(np.asarray(boundary, dtype=np.float64) @ reward_vec)
+
+    def _tail_bootstrap_value(self, row: Rl6RolloutRow, ascension: int) -> float:
+        """Compatibility wrapper over :meth:`_bootstrap_from_boundary`."""
+        return self._bootstrap_from_boundary(
+            row.bootstrap_value, row.boundary_probs, ascension)
 
     def _derive(self) -> None:
         # Pages are segments, not episodes.  Group every row of every page by
-        # trajectory id first, sort by step, and derive GAE/λ targets on the
-        # assembled episode.  Deriving page-by-page is what lost the terminal
-        # reward of a multi-page episode (the handoff's BLOCKER 1).
-        grouped: dict[str, list[tuple[int, int, Rl6RolloutRow]]] = {}
-        first_seen: dict[str, tuple[int, int]] = {}
-        total_rows = 0
-        for page_index, sidecar in enumerate(self.sidecars):
-            for index, row in enumerate(sidecar.rows):
-                grouped.setdefault(row.trajectory_id, []).append(
-                    (page_index, index, row))
-                first_seen.setdefault(row.trajectory_id, (page_index, index))
-                total_rows += 1
+        # trajectory id first, sort by step, and derive GAE/lambda targets on the
+        # assembled episode.  Binary sidecars stay columnar here: no per-row
+        # Rl6RolloutRow, no [N, 53] Python float materialization, and the output
+        # row metadata is one vectorized gather over the concatenated columns.
+        stores = [_SidecarRowStore(sidecar) for sidecar in self.sidecars]
+        total_rows = sum(store.count for store in stores)
         if total_rows == 0:
             raise Rl6RunnerError("rl6_empty_dataset")
+
+        all_trajectories: list[str] = []
+        all_steps: list[int] = []
+        all_actions: list[int] = []
+        all_old_logp: list[float] = []
+        all_rewards: list[float] = []
+        all_values: list[float] = []
+        all_terminal: list[bool] = []
+        all_combat: list[bool] = []
+        all_outcome_class: list[int] = []
+        all_hp_target: list[float] = []
+        all_natural: list[str | None] = []
+        all_problem: list[bool] = []
+        all_weight: list[float] = []
+        all_policy_version: list[int] = []
+        all_ascension: list[int] = []
+        all_bootstrap_value: list[float | None] = []
+        all_snapshot_pair: list[tuple[int, int] | None] = []
+        all_has_outcome: list[bool] = []
+        for store in stores:
+            all_trajectories.extend(store.trajectory_ids)
+            all_steps.extend(store.steps)
+            all_actions.extend(store.actions)
+            all_old_logp.extend(store.old_logp)
+            all_rewards.extend(store.rewards)
+            all_values.extend(store.values)
+            all_terminal.extend(store.terminal)
+            all_combat.extend(store.combat)
+            all_outcome_class.extend(store.outcome_class)
+            all_hp_target.extend(store.hp_target)
+            all_natural.extend(store.natural_problem)
+            all_problem.extend(store.problem)
+            all_weight.extend(store.weight)
+            all_policy_version.extend(store.policy_version)
+            all_ascension.extend(store.ascension)
+            all_bootstrap_value.extend(store.bootstrap_value)
+            all_snapshot_pair.extend(store.snapshot_pair)
+            all_has_outcome.extend(store.has_outcome)
+        all_page_index = np.concatenate(
+            [np.full(store.count, index, dtype=np.int64)
+             for index, store in enumerate(stores)])
+        all_page_row = np.concatenate(
+            [np.arange(store.count, dtype=np.int64) for store in stores])
+        # A pure-binary dataset keeps the [N, 53] supervision matrices
+        # contiguous; mixed/JSON datasets fall back to per-sidecar rows.
+        binary_columns = all(store.binary for store in stores)
+        if binary_columns:
+            outcome_matrix = np.concatenate(
+                [store.outcome_probs for store in stores], axis=0)
+            boundary_parts = []
+            boundary_slot_parts = []
+            boundary_offset = 0
+            for store in stores:
+                boundary_parts.append(store.boundary_probs)
+                slots = np.asarray(store.boundary_slots, dtype=np.int64)
+                boundary_slot_parts.append(
+                    np.where(slots >= 0, slots + boundary_offset, -1))
+                boundary_offset += int(store.boundary_probs.shape[0])
+            boundary_matrix = (np.concatenate(boundary_parts, axis=0)
+                               if boundary_parts else
+                               np.zeros((0, OUTCOME_CLASSES), dtype=np.float32))
+            all_boundary_slots = np.concatenate(boundary_slot_parts)
+        else:
+            outcome_matrix = None
+            boundary_matrix = None
+            all_boundary_slots = None
+
+        grouped: dict[str, list[int]] = {}
+        for global_index, trajectory in enumerate(all_trajectories):
+            grouped.setdefault(trajectory, []).append(global_index)
+        for entries in grouped.values():
+            entries.sort(key=all_steps.__getitem__)
+        output_ids: list[int] = []
+        for entries in grouped.values():
+            output_ids.extend(entries)
+        gather = np.asarray(output_ids, dtype=np.int64)
+        arr_page_index = all_page_index[gather]
+        arr_page_row = all_page_row[gather]
+        row_trajectories = [all_trajectories[index] for index in output_ids]
+        row_natural_problems = [all_natural[index] for index in output_ids]
+        arr_steps = np.asarray(all_steps, dtype=np.int64)[gather]
+        arr_actions = np.asarray(all_actions, dtype=np.int64)[gather]
+        arr_old_logp = np.asarray(all_old_logp, dtype=np.float32)[gather]
+        arr_weights = np.asarray(all_weight, dtype=np.float64)[gather]
+        arr_policy_version = np.asarray(
+            all_policy_version, dtype=np.int64)[gather]
+        arr_problem = np.asarray(all_problem, dtype=np.bool_)[gather]
 
         # Pre-allocate contiguous NumPy supervision buffers once so deriving a
         # 32k-row chunk runs in tens of milliseconds instead of creating 1.7M
         # per-row Python floats and 32k temporary PyTorch tensors.
-        arr_actions = np.empty(total_rows, dtype=np.int64)
-        arr_old_logp = np.empty(total_rows, dtype=np.float32)
         arr_blended = np.empty(total_rows, dtype=np.float32)
         arr_outcome_adv = np.empty(total_rows, dtype=np.float32)
-        arr_outcome_classes = np.empty(total_rows, dtype=np.int64)
         arr_hp_targets = np.empty(total_rows, dtype=np.float32)
         arr_hp_valid = np.empty(total_rows, dtype=np.bool_)
-        arr_terminal = np.empty(total_rows, dtype=np.bool_)
-        arr_combat = np.empty(total_rows, dtype=np.bool_)
+        arr_terminal = np.asarray(all_terminal, dtype=np.bool_)[gather]
+        arr_combat = np.asarray(all_combat, dtype=np.bool_)[gather]
+        arr_outcome_classes = np.asarray(
+            all_outcome_class, dtype=np.int64)[gather]
         arr_soft = np.empty((total_rows, OUTCOME_CLASSES), dtype=np.float32)
 
-        ordered_entries: list[tuple[int, int, str, Rl6RolloutRow]] = []
+        if binary_columns:
+            self._derive_binary_trajectories(
+                stores, grouped, total_rows,
+                all_steps=all_steps, all_rewards=all_rewards,
+                all_values=all_values, all_terminal=all_terminal,
+                all_combat=all_combat, all_outcome_class=all_outcome_class,
+                all_hp_target=all_hp_target, all_ascension=all_ascension,
+                all_bootstrap_value=all_bootstrap_value,
+                all_snapshot_pair=all_snapshot_pair,
+                all_has_outcome=all_has_outcome,
+                outcome_matrix=outcome_matrix, boundary_matrix=boundary_matrix,
+                all_boundary_slots=all_boundary_slots, gather=gather,
+                arr_blended=arr_blended, arr_outcome_adv=arr_outcome_adv,
+                arr_hp_targets=arr_hp_targets, arr_hp_valid=arr_hp_valid,
+                arr_soft=arr_soft)
+            normalized, self.advantage_stats = normalize_advantages(
+                torch.from_numpy(arr_blended), torch.from_numpy(arr_combat),
+                self.advantage_config)
+            norm_np = normalized.numpy().astype(np.float32, copy=True)
+            self.outcome_advantage = arr_outcome_adv.tolist()
+            self._arr_page_index = arr_page_index
+            self._arr_page_row = arr_page_row
+            self._arr_steps = arr_steps
+            self._arr_weights = arr_weights
+            self._arr_policy_version = arr_policy_version
+            self._arr_problem = arr_problem
+            self._row_trajectories = row_trajectories
+            self._row_natural_problems = row_natural_problems
+            self._arr_actions = arr_actions
+            self._arr_old_logp = arr_old_logp
+            self._arr_advantages = norm_np
+            self._arr_outcome_adv = arr_outcome_adv
+            self._arr_outcome_classes = arr_outcome_classes
+            self._arr_hp_targets = arr_hp_targets
+            self._arr_hp_valid = arr_hp_valid
+            self._arr_terminal = arr_terminal
+            self._arr_combat = arr_combat
+            self._arr_outcome_soft = arr_soft
+            self.rows = _Rl6DatasetRowView(self)
+            return
+
         gae_lambda = float(self.advantage_config.gae_lambda)
         one_minus_lambda = 1.0 - gae_lambda
         kappa = float(self.advantage_config.combat_end_kappa)
         one_minus_kappa = 1.0 - kappa
         reward_tables: dict[int, np.ndarray] = {}
+        reward_tables_f64: dict[int, np.ndarray] = {}
         cursor = 0
 
-        for trajectory in sorted(grouped, key=lambda name: first_seen[name]):
-            entries = sorted(grouped[trajectory], key=lambda entry: entry[2].step)
+        for trajectory, entries in grouped.items():
             count = len(entries)
-            steps = [row.step for _, _, row in entries]
+            steps = [all_steps[index] for index in entries]
             if len(set(steps)) != count:
                 raise Rl6RunnerError("rl6_duplicate_trajectory_step", trajectory)
             if steps != list(range(steps[0], steps[0] + count)):
                 raise Rl6RunnerError(
                     "rl6_non_contiguous_trajectory",
                     f"{trajectory}:{steps[0]}..{steps[-1]}")
-            terminals = [position for position, (_, _, row) in enumerate(entries)
-                         if row.terminal]
+            terminals = [position for position, index in enumerate(entries)
+                         if all_terminal[index]]
             if len(terminals) > 1:
                 raise Rl6RunnerError("rl6_duplicate_terminal_row", trajectory)
             if terminals and terminals[0] != count - 1:
                 raise Rl6RunnerError("rl6_terminal_row_must_be_last", trajectory)
-            last_row = entries[-1][2]
-            if last_row.terminal and last_row.boundary_probs is not None:
+            last_index = entries[-1]
+            last_terminal = bool(all_terminal[last_index])
+            last_page = int(all_page_index[last_index])
+            last_row = int(all_page_row[last_index])
+            last_boundary = stores[last_page].boundary_at(last_row)
+            last_outcome = stores[last_page].outcome_at(last_row)
+            if last_terminal and last_boundary is not None:
                 raise Rl6RunnerError("rl6_terminal_row_has_a_boundary", trajectory)
-            if not last_row.terminal:
-                if last_row.boundary_probs is None:
+            if not last_terminal:
+                if last_boundary is None:
                     raise Rl6RunnerError(
                         "rl6_nonterminal_trajectory_requires_boundary", trajectory)
-                if (self.require_committed and last_row.bootstrap_snapshot_pair is None
-                        and self._same_distribution(last_row.boundary_probs,
-                                                    last_row.outcome_probs)):
-                    if count == 1 and last_row.reward == 0.0:
+                if (self.require_committed
+                        and all_snapshot_pair[last_index] is None
+                        and self._same_distribution(last_boundary, last_outcome)):
+                    if count == 1 and float(all_rewards[last_index]) == 0.0:
                         raise Rl6RunnerError(
                             "rl6_uncommitted_synthetic_row",
-                            f"{trajectory}:{last_row.step} has only a self boundary")
+                            f"{trajectory}:{all_steps[last_index]} has only "
+                            "a self boundary")
                     raise Rl6RunnerError(
                         "rl6_bootstrap_requires_successor",
-                        f"{trajectory}:{last_row.step} boundary equals its own "
-                        "outcome distribution")
-            ascension = last_row.ascension
-            bootstrap_value = (0.0 if last_row.terminal
-                               else self._tail_bootstrap_value(last_row, ascension))
+                        f"{trajectory}:{all_steps[last_index]} boundary "
+                        "equals its own outcome distribution")
+            ascension = int(all_ascension[last_index])
+            bootstrap_rewards = reward_tables_f64.get(ascension)
+            if bootstrap_rewards is None:
+                bootstrap_rewards = class_reward_values(
+                    ascension, dtype=torch.float64).numpy()
+                reward_tables_f64[ascension] = bootstrap_rewards
+            bootstrap_value = (
+                0.0 if last_terminal
+                else self._bootstrap_from_boundary(
+                    all_bootstrap_value[last_index], last_boundary,
+                    ascension, bootstrap_rewards))
 
-            # Pure-Python scalar GAE recursion (identical to compute_gae_advantages
-            # with gamma=1) avoids per-trajectory PyTorch tensor allocations.
+            # Pure-Python scalar GAE recursion (identical to
+            # compute_gae_advantages with gamma=1) avoids per-trajectory PyTorch
+            # tensor allocations.
             next_gae = 0.0
             next_trace = 0.0
-            for index in range(count - 1, -1, -1):
-                row = entries[index][2]
-                is_term = row.terminal
+            for position in range(count - 1, -1, -1):
+                index = entries[position]
+                is_term = bool(all_terminal[index])
                 if is_term:
                     next_value = _TERMINAL_BOOTSTRAP
-                elif index == count - 1:
+                elif position == count - 1:
                     next_value = bootstrap_value
                 else:
-                    next_value = entries[index + 1][2].value
-                delta = float(row.reward) + next_value - float(row.value)
+                    next_value = float(all_values[entries[position + 1]])
+                delta = (float(all_rewards[index]) + next_value
+                         - float(all_values[index]))
                 next_gae = delta + gae_lambda * (0.0 if is_term else next_gae)
-                if row.combat:
+                if all_combat[index]:
                     next_trace = delta + gae_lambda * next_trace
-                    arr_blended[cursor + index] = one_minus_kappa * next_trace + kappa * next_gae
+                    arr_blended[cursor + position] = (
+                        one_minus_kappa * next_trace + kappa * next_gae)
                 else:
                     next_trace = 0.0
-                    arr_blended[cursor + index] = next_gae
+                    arr_blended[cursor + position] = next_gae
 
             raw_probs = np.zeros((count, OUTCOME_CLASSES), dtype=np.float32)
-            for position, (_, _, row) in enumerate(entries):
-                if row.outcome_probs is not None:
-                    raw_probs[position] = row.outcome_probs
-                elif row.terminal:
-                    raw_probs[position, row.outcome_class] = 1.0
+            for position, index in enumerate(entries):
+                if all_has_outcome[index]:
+                    page = int(all_page_index[index])
+                    row = int(all_page_row[index])
+                    raw_probs[position] = stores[page].outcome_at(row)
+                elif all_terminal[index]:
+                    raw_probs[position, int(all_outcome_class[index])] = 1.0
                 else:
-                    raise Rl6RunnerError("rl6_td_row_requires_outcome_probs",
-                                         f"{trajectory}:{row.step}")
-            if (not bool(np.isfinite(raw_probs).all()) or float(raw_probs.min()) < 0.0
-                    or not bool(np.allclose(raw_probs.sum(axis=1), 1.0, atol=1e-5, rtol=0.0))):
+                    raise Rl6RunnerError(
+                        "rl6_td_row_requires_outcome_probs",
+                        f"{trajectory}:{all_steps[index]}")
+            if (not bool(np.isfinite(raw_probs).all())
+                    or float(raw_probs.min()) < 0.0
+                    or float(np.abs(raw_probs.sum(axis=1) - 1.0).max()) > 1e-5):
                 raise ValueError("rl6_invalid_segment_probability_mass")
 
             reward_vec = reward_tables.get(ascension)
@@ -1405,11 +1852,11 @@ class Rl6ShardDataset:
             # episode.  The old <=64-row chunking restarted the recursion from
             # the next chunk's raw distribution, truncating the value head's
             # horizon exactly where an episode crossed 64 steps.
-            if last_row.terminal:
+            if last_terminal:
                 tail = np.zeros(OUTCOME_CLASSES, dtype=np.float32)
-                tail[last_row.outcome_class] = 1.0
+                tail[int(all_outcome_class[last_index])] = 1.0
             else:
-                tail = np.asarray(last_row.boundary_probs, dtype=np.float32)
+                tail = np.asarray(last_boundary, dtype=np.float32)
                 if (tail.shape != (OUTCOME_CLASSES,)
                         or not bool(np.isfinite(tail).all())
                         or float(tail.min()) < 0.0
@@ -1432,72 +1879,302 @@ class Rl6ShardDataset:
             # invalid instead of teaching the head a mid-fight HP reading.
             next_combat_hp: float | None = None
             combat_complete = True
-            for index in range(count - 1, -1, -1):
-                row = entries[index][2]
-                if row.combat:
+            for position in range(count - 1, -1, -1):
+                index = entries[position]
+                if all_combat[index]:
                     if next_combat_hp is None:
-                        next_combat_hp = float(row.hp_target)
+                        next_combat_hp = float(all_hp_target[index])
                         # Segment end: complete when a non-combat row follows
                         # or the trajectory terminates on this row.
-                        combat_complete = bool(row.terminal or index < count - 1)
-                    arr_hp_targets[cursor + index] = next_combat_hp
-                    arr_hp_valid[cursor + index] = combat_complete
+                        combat_complete = bool(
+                            all_terminal[index] or position < count - 1)
+                    arr_hp_targets[cursor + position] = next_combat_hp
+                    arr_hp_valid[cursor + position] = combat_complete
                 else:
                     next_combat_hp = None
                     combat_complete = True
-                    arr_hp_targets[cursor + index] = row.hp_target
-                    arr_hp_valid[cursor + index] = True
-
-            for position, (page_index, page_row, row) in enumerate(entries):
-                pos = cursor + position
-                arr_actions[pos] = row.action
-                arr_old_logp[pos] = row.old_logp
-                arr_outcome_classes[pos] = row.outcome_class
-                arr_terminal[pos] = row.terminal
-                arr_combat[pos] = row.combat
-                ordered_entries.append((page_index, page_row, trajectory, row))
+                    arr_hp_targets[cursor + position] = all_hp_target[index]
+                    arr_hp_valid[cursor + position] = True
             cursor += count
 
         normalized, self.advantage_stats = normalize_advantages(
             torch.from_numpy(arr_blended), torch.from_numpy(arr_combat),
             self.advantage_config)
         norm_np = normalized.numpy().astype(np.float32, copy=True)
-        norm_list = norm_np.tolist()
-        out_adv_list = arr_outcome_adv.tolist()
-        soft_lists = arr_soft.tolist()
-        self.rows = [
-            Rl6DatasetRow(
-                page_index=page_index,
-                page_row=page_row,
-                trajectory_id=trajectory,
-                step=row.step,
-                action=row.action,
-                old_logp=row.old_logp,
-                advantage=norm_list[index],
-                outcome_advantage=out_adv_list[index],
-                outcome_class=row.outcome_class,
-                hp_target=float(arr_hp_targets[index]),
-                hp_valid=bool(arr_hp_valid[index]),
-                terminal=row.terminal,
-                combat=row.combat,
-                outcome_soft=tuple(soft_lists[index]),
-                natural_problem=row.natural_problem,
-                problem=row.problem,
-                weight=row.weight,
-                policy_version=row.policy_version,
-            )
-            for index, (page_index, page_row, trajectory, row) in enumerate(ordered_entries)
-        ]
-        self.outcome_advantage = out_adv_list
+        self.outcome_advantage = arr_outcome_adv.tolist()
+        self._arr_page_index = arr_page_index
+        self._arr_page_row = arr_page_row
+        self._arr_steps = arr_steps
+        self._arr_weights = arr_weights
+        self._arr_policy_version = arr_policy_version
+        self._arr_problem = arr_problem
+        self._row_trajectories = row_trajectories
+        self._row_natural_problems = row_natural_problems
         self._arr_actions = arr_actions
         self._arr_old_logp = arr_old_logp
         self._arr_advantages = norm_np
+        self._arr_outcome_adv = arr_outcome_adv
         self._arr_outcome_classes = arr_outcome_classes
         self._arr_hp_targets = arr_hp_targets
         self._arr_hp_valid = arr_hp_valid
         self._arr_terminal = arr_terminal
         self._arr_combat = arr_combat
         self._arr_outcome_soft = arr_soft
+        self.rows = _Rl6DatasetRowView(self)
+    def _derive_binary_trajectories(
+            self, stores: Sequence[_SidecarRowStore],
+            grouped: dict[str, list[int]], total_rows: int, *,
+            all_steps: list[int], all_rewards: list[float],
+            all_values: list[float], all_terminal: list[bool],
+            all_combat: list[bool], all_outcome_class: list[int],
+            all_hp_target: list[float], all_ascension: list[int],
+            all_bootstrap_value: list[float | None],
+            all_snapshot_pair: list[tuple[int, int] | None],
+            all_has_outcome: list[bool],
+            outcome_matrix: np.ndarray, boundary_matrix: np.ndarray,
+            all_boundary_slots: np.ndarray, gather: np.ndarray,
+            arr_blended: np.ndarray, arr_outcome_adv: np.ndarray,
+            arr_hp_targets: np.ndarray, arr_hp_valid: np.ndarray,
+            arr_soft: np.ndarray) -> None:
+        """Fully vectorised target derivation for an all-binary dataset.
+
+        Every trajectory still receives the exact sequential gamma=1 GAE /
+        discrete-lambda recursion, but trajectories of the same length are
+        stacked and advanced one step at a time across the whole length group.
+        That turns 65k per-row Python iterations into a few NumPy ops while
+        preserving the frozen by-combat + kappa target contract.
+        """
+        segment_names = list(grouped.keys())
+        segment_entries = list(grouped.values())
+        segment_lengths = np.asarray(
+            [len(entries) for entries in segment_entries], dtype=np.int64)
+        segment_count = int(segment_lengths.shape[0])
+        segment_offsets = np.concatenate(
+            ([0], np.cumsum(segment_lengths)[:-1])).astype(np.int64)
+        last_positions = segment_offsets + segment_lengths - 1
+        last_ids = gather[last_positions]
+        steps = np.asarray(all_steps, dtype=np.int64)[gather]
+        expected_steps = (np.repeat(steps[segment_offsets], segment_lengths)
+                          + np.arange(total_rows, dtype=np.int64)
+                          - np.repeat(segment_offsets, segment_lengths))
+        if not np.array_equal(steps, expected_steps):
+            # Preserve the exact historical error code/detail on the rare
+            # malformed trajectory; the hot path above is vectorised.
+            for trajectory, entries in grouped.items():
+                trajectory_steps = [all_steps[index] for index in entries]
+                if len(set(trajectory_steps)) != len(trajectory_steps):
+                    raise Rl6RunnerError(
+                        "rl6_duplicate_trajectory_step", trajectory)
+                if trajectory_steps != list(range(
+                        trajectory_steps[0],
+                        trajectory_steps[0] + len(trajectory_steps))):
+                    raise Rl6RunnerError(
+                        "rl6_non_contiguous_trajectory",
+                        f"{trajectory}:{trajectory_steps[0]}.."
+                        f"{trajectory_steps[-1]}")
+            raise Rl6RunnerError("rl6_non_contiguous_trajectory")
+        terminal = np.asarray(all_terminal, dtype=bool)[gather]
+        combat = np.asarray(all_combat, dtype=bool)[gather]
+        outcome_class = np.asarray(all_outcome_class, dtype=np.int64)[gather]
+        has_outcome = np.asarray(all_has_outcome, dtype=bool)[gather]
+        segment_of_row = np.repeat(
+            np.arange(segment_count, dtype=np.int64), segment_lengths)
+        last_mask = np.zeros(total_rows, dtype=bool)
+        last_mask[last_positions] = True
+        terminal_counts = np.add.reduceat(
+            terminal.astype(np.int64), segment_offsets)
+        if bool((terminal_counts > 1).any()):
+            for index in np.flatnonzero(terminal_counts > 1):
+                raise Rl6RunnerError(
+                    "rl6_duplicate_terminal_row", segment_names[int(index)])
+        misplaced = np.flatnonzero(terminal & ~last_mask)
+        if misplaced.size:
+            raise Rl6RunnerError(
+                "rl6_terminal_row_must_be_last",
+                segment_names[int(segment_of_row[int(misplaced[0])])])
+        boundary_slots = all_boundary_slots[gather]
+        has_boundary = boundary_slots >= 0
+        terminal_with_boundary = np.flatnonzero(terminal & has_boundary)
+        if terminal_with_boundary.size:
+            raise Rl6RunnerError(
+                "rl6_terminal_row_has_a_boundary",
+                segment_names[int(segment_of_row[
+                    int(terminal_with_boundary[0])])])
+        terminal_tail = terminal[last_positions]
+        last_boundary_slots = boundary_slots[last_positions]
+        missing_boundary = np.flatnonzero(
+            ~terminal_tail & (last_boundary_slots < 0))
+        if missing_boundary.size:
+            raise Rl6RunnerError(
+                "rl6_nonterminal_trajectory_requires_boundary",
+                segment_names[int(missing_boundary[0])])
+        if self.require_committed:
+            snapshot_missing = np.asarray(
+                [pair is None for pair in
+                 (all_snapshot_pair[index] for index in last_ids)],
+                dtype=bool)
+            candidates = np.flatnonzero(~terminal_tail & snapshot_missing)
+            if candidates.size:
+                boundary = boundary_matrix[last_boundary_slots[candidates]]
+                outcome = outcome_matrix[last_ids[candidates]]
+                same = (np.abs(boundary.astype(np.float64)
+                               - outcome.astype(np.float64)).max(axis=1)
+                        <= 1e-9)
+                for index in np.flatnonzero(same):
+                    segment = int(candidates[int(index)])
+                    entries = segment_entries[segment]
+                    if (segment_lengths[segment] == 1
+                            and float(all_rewards[entries[0]]) == 0.0):
+                        raise Rl6RunnerError(
+                            "rl6_uncommitted_synthetic_row",
+                            f"{segment_names[segment]}:"
+                            f"{all_steps[entries[0]]} has only a self boundary")
+                    raise Rl6RunnerError(
+                        "rl6_bootstrap_requires_successor",
+                        f"{segment_names[segment]}:"
+                        f"{all_steps[entries[-1]]} boundary equals its own "
+                        "outcome distribution")
+        # Bootstrap successor value of each trajectory tail.
+        segment_ascension = np.asarray(
+            [all_ascension[index] for index in last_ids], dtype=np.int64)
+        reward_lookup_32 = np.stack([
+            class_reward_values(ascension).numpy()
+            for ascension in range(11)])
+        reward_lookup_64 = np.stack([
+            class_reward_values(ascension, dtype=torch.float64).numpy()
+            for ascension in range(11)])
+        explicit_bootstrap = np.asarray(
+            [np.nan if all_bootstrap_value[index] is None
+             else float(all_bootstrap_value[index]) for index in last_ids],
+            dtype=np.float64)
+        boundary_values = np.zeros(segment_count, dtype=np.float64)
+        needs_boundary_value = ~terminal_tail & np.isnan(explicit_bootstrap)
+        if bool(needs_boundary_value.any()):
+            boundary_rows = boundary_matrix[last_boundary_slots[needs_boundary_value]]
+            rewards = reward_lookup_64[segment_ascension[needs_boundary_value]]
+            boundary_values[needs_boundary_value] = np.einsum(
+                "ij,ij->i", boundary_rows.astype(np.float64), rewards)
+        bootstrap = np.where(
+            terminal_tail, 0.0,
+            np.where(np.isnan(explicit_bootstrap),
+                     boundary_values, explicit_bootstrap))
+
+        # Raw [N, 53] outcome distributions: one vectorised copy for the
+        # common "row carries outcome_probs" case, one-hot only for a TD row's
+        # terminal fallback.
+        raw_matrix = np.zeros((total_rows, OUTCOME_CLASSES), dtype=np.float32)
+        if bool(has_outcome.any()):
+            # ``outcome_matrix`` is stored in page/global order; gather it into
+            # the trajectory-grouped output order before the boolean copy.
+            raw_matrix[has_outcome] = outcome_matrix[gather][has_outcome]
+        no_outcome = ~has_outcome
+        if bool((no_outcome & ~terminal).any()):
+            bad = int(np.flatnonzero(no_outcome & ~terminal)[0])
+            raise Rl6RunnerError(
+                "rl6_td_row_requires_outcome_probs",
+                f"{segment_names[int(segment_of_row[bad])]}:{int(steps[bad])}")
+        terminal_fallback = np.flatnonzero(no_outcome & terminal)
+        if terminal_fallback.size:
+            raw_matrix[terminal_fallback,
+                       outcome_class[terminal_fallback]] = 1.0
+        masses = raw_matrix.sum(axis=1)
+        if (not bool(np.isfinite(raw_matrix).all())
+                or float(raw_matrix.min()) < 0.0
+                or float(np.abs(masses - 1.0).max()) > 1e-5):
+            raise ValueError("rl6_invalid_segment_probability_mass")
+
+        gae_lambda = float(self.advantage_config.gae_lambda)
+        one_minus_lambda = 1.0 - gae_lambda
+        kappa = float(self.advantage_config.combat_end_kappa)
+        one_minus_kappa = 1.0 - kappa
+        rewards_np = np.asarray(all_rewards, dtype=np.float64)[gather]
+        values_np = np.asarray(all_values, dtype=np.float64)[gather]
+        hp_np = np.asarray(all_hp_target, dtype=np.float64)[gather]
+        by_length: dict[int, list[int]] = {}
+        for segment, length in enumerate(segment_lengths.tolist()):
+            by_length.setdefault(int(length), []).append(segment)
+        for length, segments in by_length.items():
+            segment_array = np.asarray(segments, dtype=np.int64)
+            # Output rows are already grouped by trajectory in trajectory order;
+            # ``positions`` addresses those local arrays, while ``last_ids``
+            # above addresses the original per-page global arrays.
+            positions = np.stack([
+                np.arange(segment_offsets[segment],
+                          segment_offsets[segment] + length, dtype=np.int64)
+                for segment in segments])
+            group_rewards = rewards_np[positions]
+            group_values = values_np[positions]
+            group_terminal = terminal[positions]
+            group_combat = combat[positions]
+            group_bootstrap = bootstrap[segment_array]
+            blended = np.empty((len(segments), length), dtype=np.float64)
+            next_gae = np.zeros(len(segments), dtype=np.float64)
+            next_trace = np.zeros(len(segments), dtype=np.float64)
+            for position in range(length - 1, -1, -1):
+                if position == length - 1:
+                    next_value = group_bootstrap
+                else:
+                    next_value = group_values[:, position + 1]
+                delta = (group_rewards[:, position] + next_value
+                         - group_values[:, position])
+                terminal_here = group_terminal[:, position]
+                next_gae = delta + gae_lambda * np.where(
+                    terminal_here, 0.0, next_gae)
+                candidate_trace = delta + gae_lambda * next_trace
+                combat_here = group_combat[:, position]
+                blended[:, position] = np.where(
+                    combat_here,
+                    one_minus_kappa * candidate_trace + kappa * next_gae,
+                    next_gae)
+                next_trace = np.where(combat_here, candidate_trace, 0.0)
+            arr_blended[positions] = blended.astype(np.float32)
+
+            group_raw = raw_matrix[positions]
+            group_soft = np.empty((len(segments), length, OUTCOME_CLASSES),
+                                  dtype=np.float32)
+            safe_slots = np.maximum(last_boundary_slots[segment_array], 0)
+            boundary_tail = (
+                boundary_matrix[safe_slots]
+                if boundary_matrix.shape[0]
+                else np.zeros((len(segments), OUTCOME_CLASSES),
+                              dtype=np.float32))
+            tail = np.where(
+                group_terminal[:, length - 1, None],
+                np.eye(OUTCOME_CLASSES, dtype=np.float32)[
+                    outcome_class[positions[:, length - 1]]],
+                boundary_tail)
+            group_soft[:, length - 1] = tail
+            for position in range(length - 2, -1, -1):
+                group_soft[:, position] = (
+                    one_minus_lambda * group_raw[:, position + 1]
+                    + gae_lambda * group_soft[:, position + 1])
+            arr_soft[positions] = group_soft
+
+            group_hp = hp_np[positions]
+            targets = np.empty((len(segments), length), dtype=np.float64)
+            valid = np.empty((len(segments), length), dtype=bool)
+            next_combat_hp = np.full(len(segments), np.nan, dtype=np.float64)
+            combat_complete = np.ones(len(segments), dtype=bool)
+            for position in range(length - 1, -1, -1):
+                combat_here = group_combat[:, position]
+                starting = combat_here & np.isnan(next_combat_hp)
+                next_combat_hp[starting] = group_hp[:, position][starting]
+                combat_complete[starting] = (
+                    group_terminal[:, position][starting] | (position < length - 1))
+                targets[:, position] = np.where(
+                    combat_here, next_combat_hp, group_hp[:, position])
+                valid[:, position] = np.where(
+                    combat_here, combat_complete, True)
+                next_combat_hp[~combat_here] = np.nan
+                combat_complete[~combat_here] = True
+            arr_hp_targets[positions] = targets.astype(np.float32)
+            arr_hp_valid[positions] = valid
+
+        row_ascension = np.repeat(segment_ascension, segment_lengths)
+        reward_rows = reward_lookup_32[row_ascension]
+        arr_outcome_adv[:] = np.einsum(
+            "ij,ij->i", arr_soft - raw_matrix, reward_rows)
+
 
     # -- read side ------------------------------------------------------
     def __len__(self) -> int:
@@ -1520,10 +2197,38 @@ class Rl6ShardDataset:
             raise Rl6RunnerError("rl6_invalid_rank")
         return list(range(rank, len(self.rows), world))
 
+    def indices_for_page_ids(self, page_ids: set[str]) -> list[int]:
+        """Row indices belonging to ``page_ids`` (zero row materialization)."""
+        page_indices = np.asarray(
+            [index for index, page_id in enumerate(self.page_ids)
+             if page_id in page_ids], dtype=np.int64)
+        if page_indices.size == 0:
+            return []
+        return np.flatnonzero(
+            np.isin(self._arr_page_index, page_indices)).tolist()
+
+    def any_natural_problem(self) -> bool:
+        """True when at least one row carries a B2 natural-problem slice."""
+        return any(self._row_natural_problems)
+
+    def any_problem_rows(self, indices: Sequence[int] | None = None) -> bool:
+        """True when any selected row is a marked natural-problem/B2 row."""
+        if indices is None:
+            return bool(self._arr_problem.any()) or self.any_natural_problem()
+        selected = np.asarray(indices, dtype=np.int64)
+        if selected.size == 0:
+            return False
+        if bool(self._arr_problem[selected].any()):
+            return True
+        return any(self._row_natural_problems[int(index)] for index in selected)
+
     def row_bucket(self, index: int) -> tuple[int, int]:
         """O(1) bucket lookup from the row's 176-byte wire header (no full decode)."""
-        row = self.rows[index]
-        raw = self._pages[row.page_index].row(row.page_row)
+        if index < 0:
+            index += len(self)
+        page_index = int(self._arr_page_index[index])
+        page_row = int(self._arr_page_row[index])
+        raw = self._pages[page_index].row(page_row)
         entities = wire.COUNT_STRUCT.unpack_from(raw, wire.COUNT_OFFSET)[0]
         actions = wire.COUNT_STRUCT.unpack_from(raw, wire.COUNT_OFFSET + 48)[0]
         return self.bucket_spec.bucket_for(max(1, int(entities)), max(1, int(actions)))
@@ -1548,8 +2253,11 @@ class Rl6ShardDataset:
         cached = self._catalog.get(index)
         if cached is not None:
             return cached
-        row = self.rows[index]
-        actions = self.decoded_row(row.page_index, row.page_row).actions
+        if index < 0:
+            index += len(self)
+        page_index = int(self._arr_page_index[index])
+        page_row = int(self._arr_page_row[index])
+        actions = self.decoded_row(page_index, page_row).actions
         digest = hashlib.sha256()
         digest.update(b"stpd/rl6-action-catalog-1")
         for name in ("kind_id", "kind_known", "mapped", "label_ref", "kind_ref",
@@ -1576,14 +2284,17 @@ class Rl6ShardDataset:
         idx = np.asarray(indices, dtype=np.int64)
         if idx.size == 0:
             raise Rl6RunnerError("rl6_empty_batch")
-        chosen = [self.rows[int(index)] for index in idx]
+        page_indices = self._arr_page_index[idx]
+        page_rows = self._arr_page_row[idx]
         started = time.perf_counter()
-        frames = [self._pages[row.page_index].row(row.page_row) for row in chosen]
+        frames = [self._pages[int(page_index)].row(int(page_row))
+                  for page_index, page_row in zip(page_indices, page_rows,
+                                                  strict=True)]
         batch = wire_rows_to_gpu_batch(
             frames, self.bucket_spec, config=self.model_config,
             vocabulary=self._vocabulary, verify_digests=False, validate=False)
         decode_ms = (time.perf_counter() - started) * 1000.0
-        if batch.batch_size != len(chosen):
+        if batch.batch_size != idx.size:
             raise Rl6RunnerError("rl6_batch_row_count_mismatch")
         batch_device = torch.device(device)
         if batch_device.type != "cpu":
@@ -1597,7 +2308,7 @@ class Rl6ShardDataset:
             raise Rl6RunnerError("rl6_rollout_action_outside_catalog")
         terminal = torch.from_numpy(self._arr_terminal[idx].copy()).to(batch_device)
         soft = torch.from_numpy(self._arr_outcome_soft[idx].copy()).to(batch_device)
-        rows_count = len(chosen)
+        rows_count = int(idx.size)
         ascension = (batch.ascension if batch.ascension is not None
                      else torch.zeros(rows_count, dtype=torch.long, device=batch_device))
         floor = (batch.floor if batch.floor is not None
@@ -1635,15 +2346,17 @@ class Rl6ShardDataset:
             outcome_soft=soft,
             sample_weights=(
                 torch.tensor(
-                    [problem_replay_weight if (row.problem or row.natural_problem)
-                     else 1.0 for row in chosen],
+                    [problem_replay_weight
+                     if (bool(self._arr_problem[index])
+                         or self._row_natural_problems[int(index)])
+                     else 1.0 for index in idx],
                     dtype=torch.float32, device=batch_device)
-                if not math.isclose(problem_replay_weight, 1.0)
-                and any(row.problem or row.natural_problem for row in chosen)
+                if (not math.isclose(problem_replay_weight, 1.0)
+                    and self.any_problem_rows(idx))
                 else None),
         )
-        page_ids = tuple(self.page_ids[row.page_index] for row in chosen)
-        prepared = Rl6TrainingBatch(batch=batch, targets=targets, rows=len(chosen),
+        page_ids = tuple(self.page_ids[int(index)] for index in page_indices)
+        prepared = Rl6TrainingBatch(batch=batch, targets=targets, rows=rows_count,
                                     decode_ms=decode_ms, page_ids=page_ids)
         if pin_memory:
             prepared = _pin_training_batch(prepared)
@@ -1756,6 +2469,8 @@ class Rl6LiveShardSource:
         self._finalized: dict[str, Path] = {}
         self._page_row_counts: dict[Path, int] = {}
         self._page_policy_versions: dict[Path, int] = {}
+        self._page_mtime_ns: dict[Path, int] = {}
+        self._page_ids: dict[Path, str] = {}
         self._sidecar_cache: dict[Path, Rl6RolloutSidecar] = {}
         self._known_paths: set[Path] = set()
         self._ingested_paths: set[Path] = set()
@@ -1786,7 +2501,7 @@ class Rl6LiveShardSource:
         """Discover newly finalized pages with one ``os.scandir`` pass."""
         if not self.root.is_dir():
             return
-        candidates: list[Path] = []
+        candidates: list[tuple[Path, int]] = []
         with os.scandir(self.root) as entries:
             for entry in entries:
                 name = entry.name
@@ -1795,9 +2510,15 @@ class Rl6LiveShardSource:
                 path = Path(entry.path)
                 if path in self._known_paths:
                     continue
-                if entry.is_file():
-                    candidates.append(path)
-        for path in sorted(candidates):
+                try:
+                    is_file = entry.is_file()
+                    mtime_ns = int(entry.stat().st_mtime_ns)
+                except OSError:
+                    continue
+                if is_file:
+                    candidates.append((path, mtime_ns))
+        for path, mtime_ns in sorted(candidates, key=lambda item: item[0]):
+            self._page_mtime_ns[path] = mtime_ns
             sidecar_path = _sidecar_for(path)
             if not sidecar_path.is_file():
                 continue  # the emitter is still writing this page pair
@@ -1817,11 +2538,102 @@ class Rl6LiveShardSource:
                 self._known_paths.add(path)
                 continue
             self._finalized[page_id] = path
+            self._page_ids[path] = page_id
             self._page_row_counts[path] = row_count
             self._page_policy_versions[path] = policy_version
             if parsed is not None:
                 self._sidecar_cache[path] = parsed
             self._known_paths.add(path)
+
+    def _ensure_page_meta(self, paths: Sequence[Path]) -> None:
+        """Fill policy version/mtime/page id for paths that arrived by broadcast.
+
+        Rank 0 scanned and sorted these paths; a non-zero rank must re-derive the
+        same ``(policy_version, mtime_ns, page_id)`` key to rebuild the identical
+        page order.  Reading a <1 KiB binary header per new page is negligible.
+        """
+        for path in paths:
+            if path not in self._page_mtime_ns:
+                try:
+                    self._page_mtime_ns[path] = int(path.stat().st_mtime_ns)
+                except OSError:
+                    self._page_mtime_ns[path] = 0
+            if path in self._page_policy_versions and path in self._page_ids:
+                continue
+            try:
+                page_id, row_count, policy_version, _parsed = (
+                    Rl6RolloutSidecar.read_header_meta(_sidecar_for(path)))
+            except Rl6RunnerError as error:
+                if error.code in ("rl6_sidecar_unreadable", "rl6_corrupt_sidecar"):
+                    continue
+                raise
+            self._page_ids[path] = page_id
+            self._page_row_counts.setdefault(path, row_count)
+            self._page_policy_versions[path] = policy_version
+
+    def _page_sort_key(self, path: Path) -> tuple[int, int, str]:
+        """Chronological order: policy version, then file mtime, then page id."""
+        return (self._page_policy_versions.get(path, 0),
+                self._page_mtime_ns.get(path, 0),
+                self._page_ids.get(path, path.name))
+
+    def _select_unconsumed_paths(
+            self, page_paths: Sequence[str | os.PathLike[str]]) -> list[Path]:
+        """Filter, chronologically sort and cap the next ingest chunk.
+
+        A single ``sorted(candidates)`` insert order put every ``inf0-*`` page
+        before every ``inf1-*`` page, starving later workers until their pages
+        aged past ``max_policy_lag``.  Ordering by the page's real policy
+        version and mtime (with page id as the deterministic tie-break) keeps
+        all workers progressing.  The function is pure with respect to dataset
+        construction, so rank 0 can broadcast exactly this list before either
+        rank opens a page.
+        """
+        unconsumed: list[Path] = []
+        seen: set[Path] = set()
+        for raw in page_paths:
+            path = Path(raw)
+            if path in self._consumed_paths or path in seen:
+                continue
+            seen.add(path)
+            unconsumed.append(path)
+        if not unconsumed:
+            return []
+        self._ensure_page_meta(unconsumed)
+        unconsumed.sort(key=self._page_sort_key)
+        if (self.min_new_rows > 1
+                and all(path in self._page_row_counts for path in unconsumed)
+                and sum(self._page_row_counts[path]
+                        for path in unconsumed) < self.min_new_rows):
+            return []
+        # When a backlog accumulates (e.g. during startup), cap each ingest
+        # chunk so rank 0 does not stall for dozens of seconds parsing 100+
+        # pages in one go.  Always keep all pages together if max_batch_rows<=0.
+        if (self.max_batch_rows > 0
+                and all(path in self._page_row_counts for path in unconsumed)):
+            selected: list[Path] = []
+            total = 0
+            limit = max(self.max_batch_rows, self.min_new_rows)
+            for path in unconsumed:
+                rows_in_page = self._page_row_counts[path]
+                if selected:
+                    if total >= limit:
+                        break
+                    # Once min_new_rows is met, stop BEFORE a page that would
+                    # push this refresh past the step cap (avoids unnecessary
+                    # dropped tail rows or a second stale step on one snapshot).
+                    if total >= self.min_new_rows and total + rows_in_page > limit:
+                        break
+                selected.append(path)
+                total += rows_in_page
+            unconsumed = selected
+        return unconsumed
+
+    def select_next_paths(self) -> list[str]:
+        """Scan and return the exact ordered page chunk the learner will ingest."""
+        self._scan()
+        return [str(path) for path in self._select_unconsumed_paths(
+            list(self._finalized.values()))]
 
     def drop_stale_pages(self, min_policy_version: int) -> tuple[int, int]:
         """Skip unconsumed pages whose policy_version is strictly older than threshold."""
@@ -1853,6 +2665,10 @@ class Rl6LiveShardSource:
         self._scan()
         unconsumed = [(pid, p) for pid, p in self._finalized.items()
                       if p not in self._consumed_paths]
+        self._ensure_page_meta([path for _, path in unconsumed])
+        # Oldest-first chronological order, never the alphabetical worker-name
+        # insert order that starved inf1/inf2/inf3 pages.
+        unconsumed.sort(key=lambda item: self._page_sort_key(item[1]))
         total = sum(self._page_row_counts.get(p, 0) for _, p in unconsumed)
         if total <= keep_rows:
             return 0, 0
@@ -1895,11 +2711,14 @@ class Rl6LiveShardSource:
                     candidate.unlink(missing_ok=True)
             self._page_row_counts.pop(path, None)
             self._page_policy_versions.pop(path, None)
+            self._page_mtime_ns.pop(path, None)
+            self._page_ids.pop(path, None)
             removed += 1
         self.pages_cleaned += removed
         return removed
 
-    def _ingest_paths(self, page_paths: Sequence[str | os.PathLike[str]]
+    def _ingest_paths(self, page_paths: Sequence[str | os.PathLike[str]], *,
+                      preselected: bool = False
                       ) -> tuple[Rl6ShardDataset | None, list[int]]:
         """Incrementally ingest only unconsumed pages in ``O(new_pages)`` time.
 
@@ -1910,30 +2729,20 @@ class Rl6LiveShardSource:
         successor page, it stays unconsumed until the successor arrives and
         both are assembled together.
         """
-        unconsumed = [Path(path) for path in page_paths
-                      if Path(path) not in self._consumed_paths]
+        if preselected:
+            unconsumed = []
+            seen: set[Path] = set()
+            for raw in page_paths:
+                path = Path(raw)
+                if path in self._consumed_paths or path in seen:
+                    continue
+                seen.add(path)
+                unconsumed.append(path)
+        else:
+            unconsumed = self._select_unconsumed_paths(page_paths)
         if not unconsumed:
             self._last_batch_paths = []
             return self.dataset, []
-        if (self.min_new_rows > 1
-                and all(path in self._page_row_counts for path in unconsumed)
-                and sum(self._page_row_counts[path] for path in unconsumed) < self.min_new_rows):
-            self._last_batch_paths = []
-            return self.dataset, []
-        # When a backlog accumulates (e.g. during startup), cap each ingest
-        # chunk so rank 0 does not stall for dozens of seconds parsing 100+
-        # pages in one go.  Always keep all pages together if max_batch_rows<=0.
-        if (self.max_batch_rows > 0
-                and all(path in self._page_row_counts for path in unconsumed)):
-            selected: list[Path] = []
-            total = 0
-            limit = max(self.max_batch_rows, self.min_new_rows)
-            for path in unconsumed:
-                if selected and total >= limit:
-                    break
-                selected.append(path)
-                total += self._page_row_counts[path]
-            unconsumed = selected
         preloaded = {path: self._sidecar_cache[path] for path in unconsumed
                      if path in self._sidecar_cache}
         try:
@@ -1955,9 +2764,7 @@ class Rl6LiveShardSource:
             raise
         new_ids = [page_id for page_id in dataset.page_ids
                    if page_id not in self.consumed_page_ids]
-        new_set = set(new_ids)
-        new_indices = [index for index, row in enumerate(dataset.rows)
-                       if dataset.page_ids[row.page_index] in new_set]
+        new_indices = dataset.indices_for_page_ids(set(new_ids))
         if len(new_indices) < self.min_new_rows:
             dataset.close()
             self._last_batch_paths = []
@@ -1980,14 +2787,17 @@ class Rl6LiveShardSource:
     def refresh(self) -> tuple[Rl6ShardDataset | None, list[int]]:
         """One scan; returns ``(dataset, new_row_indices)`` (``[]`` = nothing new)."""
         self.poll_cycles += 1
-        self._scan()
-        return self._ingest_paths(list(self._finalized.values()))
+        # Single rank uses the exact rank-0 selector and the same ingest call a
+        # non-zero DDP rank runs, so the two paths can never pick different
+        # pages or a different cap.
+        return self._ingest_paths(self.select_next_paths(), preselected=True)
 
-    def ingest(self, page_paths: Sequence[str | os.PathLike[str]]
+    def ingest(self, page_paths: Sequence[str | os.PathLike[str]], *,
+               preselected: bool = False
                ) -> tuple[Rl6ShardDataset | None, list[int]]:
         """Ingest rank 0's broadcast page list on a non-zero rank (no local scan)."""
         self.poll_cycles += 1
-        return self._ingest_paths(page_paths)
+        return self._ingest_paths(page_paths, preselected=preselected)
 
 
 # ---------------------------------------------------------------------------
@@ -3039,8 +3849,16 @@ class Rl6LiveTrainer:
         distributed = bool(self._distributed and _distributed_initialized()
                            and self.world_size > 1)
         if source.max_batch_rows <= 0:
-            source.max_batch_rows = max(rows_per_step * self.world_size * 2,
-                                        int(source.min_new_rows) * 2)
+            per_refresh = rows_per_step * self.world_size
+            if fresh_only:
+                # One refresh == exactly one optimizer step.  The old 2x cap
+                # forced two back-to-back steps on the same snapshot, so the
+                # second step always trained on +1-stale policy rows.
+                source.max_batch_rows = max(per_refresh,
+                                            int(source.min_new_rows))
+            else:
+                source.max_batch_rows = max(per_refresh * 2,
+                                            int(source.min_new_rows) * 2)
         if self.compiled and self.device.type == "cuda":
             self.warmup_compile()
         max_lag = int(self.config.max_policy_lag)
@@ -3080,25 +3898,25 @@ class Rl6LiveTrainer:
                 new_indices: list[int] = []
                 if distributed:
                     payload: dict[str, Any] = {
-                        "stop": bool(timed_out), "page_paths": None,
-                        "new_rows": None, "error": None}
+                        "stop": bool(timed_out), "page_paths": [], "error": None}
                     if self.rank == 0:
                         try:
+                            page_paths: list[str] = []
                             if not timed_out:
                                 if max_lag > 0 and self.policy_version > max_lag:
                                     source.drop_stale_pages(self.policy_version - max_lag)
-                                dataset, new_indices = source.refresh()
-                            payload = {
-                                "stop": bool(timed_out),
-                                "page_paths": source.last_batch_paths,
-                                "new_rows": len(new_indices),
-                                "error": None,
-                            }
+                                # Scan + chronological sort + cap run BEFORE any
+                                # dataset construction, so the page list (not a
+                                # partially built dataset) is what the ranks
+                                # share.  Both ranks then ingest in parallel.
+                                page_paths = source.select_next_paths()
+                            payload = {"stop": bool(timed_out),
+                                       "page_paths": page_paths, "error": None}
                         except BaseException as error:  # noqa: BLE001
                             # Never leave the peers waiting on a broadcast that
                             # this rank will not reach: report, then fail all.
                             payload = {"stop": True, "page_paths": [],
-                                       "new_rows": None, "error": repr(error)}
+                                       "error": repr(error)}
                     box: list[dict[str, Any]] = [payload]
                     torch.distributed.broadcast_object_list(box, src=0)
                     payload = box[0]
@@ -3108,23 +3926,31 @@ class Rl6LiveTrainer:
                     if payload["stop"]:
                         break
                     ingest_error: str | None = None
-                    if self.rank != 0:
-                        try:
-                            dataset, new_indices = source.ingest(
-                                payload["page_paths"] or [])
-                        except BaseException as error:  # noqa: BLE001
-                            ingest_error = repr(error)
-                            new_indices = []
-                    mismatch = torch.tensor(
-                        [1 if (ingest_error is not None
-                               or len(new_indices) != payload["new_rows"]) else 0],
+                    try:
+                        dataset, new_indices = source.ingest(
+                            payload["page_paths"] or [], preselected=True)
+                    except BaseException as error:  # noqa: BLE001
+                        ingest_error = repr(error)
+                        new_indices = []
+                    # ONE MAX all_reduce over [error, count, -count] proves every
+                    # rank (for any world_size >= 2) succeeded and produced the
+                    # exact same new-row count on the broadcast path order.
+                    local_count = int(len(new_indices))
+                    view = torch.tensor(
+                        [1 if ingest_error is not None else 0,
+                         local_count, -local_count],
                         dtype=torch.int64, device=self.device)
                     torch.distributed.all_reduce(
-                        mismatch, op=torch.distributed.ReduceOp.MAX)
-                    if int(mismatch.item()):
+                        view, op=torch.distributed.ReduceOp.MAX)
+                    any_error = int(view[0].item())
+                    max_count = int(view[1].item())
+                    min_count = -int(view[2].item())
+                    if any_error or max_count != min_count:
                         raise Rl6RunnerError(
                             "rl6_live_shard_view_mismatch",
-                            ingest_error or f"rank 0 saw {payload['new_rows']} new rows")
+                            ingest_error or (
+                                f"rank new_rows range [{min_count}, {max_count}] "
+                                f"across {self.world_size} ranks; local={local_count}"))
                     if self.rank == 0:
                         # Every rank has already swapped to the new dataset and
                         # closed the previous round's mmaps before this all_reduce.
@@ -3153,8 +3979,7 @@ class Rl6LiveTrainer:
                 # weight instead (zero duplicate rows, zero extra device work).
                 problem_rows = (
                     not math.isclose(self.config.problem_replay_weight, 1.0)
-                    and any(dataset.rows[idx].problem or dataset.rows[idx].natural_problem
-                            for idx in new_indices)
+                    and dataset.any_problem_rows(new_indices)
                 )
                 has_problem_rows = problem_rows and not fresh_only
                 loss_problem_weight = (self.config.problem_replay_weight

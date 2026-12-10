@@ -355,6 +355,16 @@ class CudaGraphBucketRunner:
         self.replays = 0
         self.eager_fallbacks = 0
         self.capture_failures = 0
+        # Exactly one reason is counted for every eager fallback in ``run`` so
+        # an 18%-style tiny-batch fallback rate can never be silent again.
+        self.eager_fallback_reasons: dict[str, int] = {
+            "value_config": 0,
+            "disabled_or_cpu": 0,
+            "grad_or_training": 0,
+            "text_ids": 0,
+            "ungraphable_shape": 0,
+            "capture_failed": 0,
+        }
 
     @property
     def compile_active(self) -> bool:
@@ -418,11 +428,44 @@ class CudaGraphBucketRunner:
             self._disable_compile(error)
             return self._raw_model(batch, validate=validate)
 
+    def _eager_fallback_reason(self, batch: Rl6GpuBatch, *,
+                               value_config: bool = False) -> str | None:
+        """The single reason this batch cannot use a captured graph, or None.
+
+        ``graph_key`` and :meth:`run` both derive their decision from this
+        helper, so the fallback predicate and the six-name counter dict can
+        never drift.  ``value_config`` is a per-call argument (the same batch is
+        graphable without it) and therefore is checked first.
+        """
+        if value_config:
+            return "value_config"
+        if not self.enabled or self.device.type != "cuda":
+            return "disabled_or_cpu"
+        if batch.entity_kind.device.type != "cuda":
+            return "disabled_or_cpu"
+        if self.model.training or torch.is_grad_enabled():
+            return "grad_or_training"
+        if batch.text_ids is not None:
+            return "text_ids"
+        if not self.buckets.graphable(batch.scene_len, batch.action_len):
+            return "ungraphable_shape"
+        return None
+
+    def _note_eager_fallback(self, reason: str) -> None:
+        # One call keeps the legacy total and the reason breakdown in lockstep.
+        self.eager_fallbacks += 1
+        self.eager_fallback_reasons[reason] += 1
+
     def _padded_batch_size(self, rows: int) -> int:
-        # Below the smallest bucket BF16 kernels can choose a different
-        # accumulation path after padding, which breaks score parity.
-        if not self.batch_buckets or rows < self.batch_buckets[0]:
+        if not self.batch_buckets:
             return rows
+        if rows < self.batch_buckets[0]:
+            # A compiled runner pads a 1..15-row straggler up to the already
+            # warmed first bucket and replays its graph.  Without compile_active
+            # the exact row count is retained: BF16 kernels below the smallest
+            # bucket can choose a different accumulation path after padding,
+            # which would break score parity with the eager probe.
+            return self.batch_buckets[0] if self.compile_active else rows
         for bucket in self.batch_buckets:
             if rows <= bucket:
                 return bucket
@@ -430,25 +473,10 @@ class CudaGraphBucketRunner:
 
     def graph_key(self, batch: Rl6GpuBatch) -> tuple[int, int, int] | None:
         """The capture key, or None when this batch must fall back to eager."""
-        if not self.enabled or self.device.type != "cuda":
+        if self._eager_fallback_reason(batch) is not None:
             return None
-        if batch.entity_kind.device.type != "cuda":
-            return None
-        if self.model.training or torch.is_grad_enabled():
-            return None
-        if batch.text_ids is not None:
-            return None
-        scene, action = batch.scene_len, batch.action_len
-        if not self.buckets.graphable(scene, action):
-            return None
-        # Compiled inference uses dynamic=False; compiling 15 separate static
-        # Inductor graphs for rows=1..15 stragglers stalls live serving inside
-        # _model_lock.  Run tiny batches below the smallest bucket eagerly via
-        # _raw_model (<1 ms) instead of compiling them.
-        if (self.compile_active and self.batch_buckets
-                and batch.batch_size < self.batch_buckets[0]):
-            return None
-        return (scene, action, self._padded_batch_size(batch.batch_size))
+        return (batch.scene_len, batch.action_len,
+                self._padded_batch_size(batch.batch_size))
 
     @staticmethod
     def _allocate_static_batch(source: Rl6GpuBatch, padded_rows: int) -> Rl6GpuBatch:
@@ -524,7 +552,9 @@ class CudaGraphBucketRunner:
             validate: bool = False, clone: bool = True) -> Rl6ForwardOutput:
         """Replay a captured graph, or run the model eagerly when not graphable."""
         if value_config is not None:
-            self.eager_fallbacks += 1
+            value_reason = self._eager_fallback_reason(batch, value_config=True)
+            assert value_reason is not None
+            self._note_eager_fallback(value_reason)
             with precision_scope(self.device, self.use_bf16):
                 eager: Rl6ForwardOutput = (
                     self._raw_model(batch, value_config=value_config,
@@ -533,24 +563,26 @@ class CudaGraphBucketRunner:
                     else self._forward(batch, value_config=value_config,
                                        validate=validate))
             return eager
-        key = self.graph_key(batch)
-        if key is None:
-            self.eager_fallbacks += 1
+        reason = self._eager_fallback_reason(batch)
+        if reason is not None:
+            self._note_eager_fallback(reason)
             with precision_scope(self.device, self.use_bf16):
-                # On CUDA graph-enabled compiled runners, a non-graphable batch
-                # (text_ids, unbucketed shape, or rows < 16) runs on _raw_model
-                # so it never triggers an unbounded Inductor compile storm.
+                # A non-graphable batch (text_ids, unbucketed shape, training or
+                # a disabled runner) stays on the raw/eager path so it never
+                # triggers an unbounded Inductor compile storm.
                 eager = (
                     self._raw_model(batch, validate=validate)
                     if (self.enabled and self.device.type == "cuda")
                     else self._forward(batch, validate=validate))
             return eager
+        key = (batch.scene_len, batch.action_len,
+               self._padded_batch_size(batch.batch_size))
         if key not in self.graphs:
             try:
                 self.capture(batch)
             except (RuntimeError, ValueError):
                 self.capture_failures += 1
-                self.eager_fallbacks += 1
+                self._note_eager_fallback("capture_failed")
                 with precision_scope(self.device, self.use_bf16):
                     eager = self._forward(batch, validate=validate)
                 return eager

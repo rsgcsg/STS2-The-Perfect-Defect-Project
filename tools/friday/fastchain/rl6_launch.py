@@ -390,15 +390,18 @@ def _worker_command(*, dotnet: Path, dll: Path, cpu: int, numapin: bool,
 
 
 def effective_ready_timeout_s(rl6: dict[str, Any]) -> float:
-    """Ready timeout; compiled workers need >=420 s for first Inductor compilation.
+    """Ready timeout; compiled workers need >=420 s (>=480 s for W>=4).
 
-    Two inference processes share the card and may both compile at startup; the
-    historical 300 s default would kill a healthy cold start.  A larger explicit
-    setting is kept; a smaller one is raised to the 420 s floor.
+    Up to four inference processes share the card and may all compile at
+    startup; the historical 300 s default would kill a healthy cold start.  A
+    larger explicit setting is kept; a smaller one is raised to the 420 s floor,
+    or 480 s when four workers each compile a fused CUDA-graph path.
     """
     timeout = float(rl6.get("ready_timeout_s", 300.0))
     if bool(rl6.get("compile_inference", False)):
-        timeout = max(timeout, 420.0)
+        workers = rl6.get("inference_workers", 1)
+        floor = 480.0 if (type(workers) is int and workers >= 4) else 420.0
+        timeout = max(timeout, floor)
     return timeout
 
 

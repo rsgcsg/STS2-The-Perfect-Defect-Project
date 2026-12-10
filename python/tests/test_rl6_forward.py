@@ -8,17 +8,21 @@ the same code path; the CPU test uses small batches for speed).
 from __future__ import annotations
 
 import copy
+import os
+from types import SimpleNamespace
 
 import torch
+from test_rl6_model_and_heads import tiny_batch, tiny_config
+
 from stpd.p1.rl6_forward import (
     BucketSpec,
     CudaGraphBucketRunner,
     enable_torch_compile,
+    isolate_compile_cache,
     pack_token_budget_microbatches,
     precision_scope,
 )
 from stpd.p1.rl6_model import Rl6MFast
-from test_rl6_model_and_heads import tiny_batch, tiny_config
 
 
 def test_enable_torch_compile_is_a_graceful_cpu_noop():
@@ -82,9 +86,6 @@ def test_graph_runner_reports_dynamic_text_batches_as_eager():
 
 
 def test_isolate_compile_cache_assigns_distinct_rank_directories(tmp_path, monkeypatch):
-    import os
-    from stpd.p1.rl6_forward import isolate_compile_cache
-
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     ind0, tri0 = isolate_compile_cache(rank=0)
     ind1, tri1 = isolate_compile_cache(rank=1)
@@ -93,3 +94,94 @@ def test_isolate_compile_cache_assigns_distinct_rank_directories(tmp_path, monke
     assert tri0.is_dir() and tri1.is_dir()
     assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(ind1)
     assert os.environ["TRITON_CACHE_DIR"] == str(tri1)
+
+
+def test_compiled_runner_pads_tiny_batches_to_first_warmed_bucket():
+    model = Rl6MFast(tiny_config()).eval()
+    runner = CudaGraphBucketRunner(model, BucketSpec.tight(), device="cpu",
+                                   enabled=False)
+    # compile_active is the production switch for padding; no CUDA is needed to
+    # exercise the padding predicate itself.
+    runner.compiled = True
+    assert [runner._padded_batch_size(rows) for rows in range(1, 16)] == [16] * 15
+    assert runner._padded_batch_size(16) == 16
+    assert runner._padded_batch_size(17) == 32
+    runner.compiled = False
+    # Without compilation the old exact-row behaviour below the first bucket is
+    # preserved (BF16 accumulation parity).
+    assert [runner._padded_batch_size(rows) for rows in range(1, 16)] == list(
+        range(1, 16))
+    assert runner._padded_batch_size(17) == 32
+    assert runner._padded_batch_size(10_000) == 10_000
+
+
+def _fake_cuda_batch(rows: int, *, text_ids: object | None = None):
+    return SimpleNamespace(
+        entity_kind=SimpleNamespace(device=torch.device("cuda")),
+        text_ids=text_ids, scene_len=64, action_len=16, batch_size=rows)
+
+
+def test_compiled_graph_key_pads_tiny_rows_to_warmed_bucket():
+    model = Rl6MFast(tiny_config()).eval()
+    runner = CudaGraphBucketRunner(model, BucketSpec.tight(), device="cpu",
+                                   enabled=False)
+    runner.device = torch.device("cuda")
+    runner.enabled = True
+    runner.compiled = True
+    with torch.no_grad():
+        for rows in range(1, 16):
+            assert runner.graph_key(_fake_cuda_batch(rows)) == (64, 16, 16)
+        assert runner.graph_key(_fake_cuda_batch(16)) == (64, 16, 16)
+        assert runner.graph_key(_fake_cuda_batch(17)) == (64, 16, 32)
+    runner.compiled = False
+    with torch.no_grad():
+        assert runner.graph_key(_fake_cuda_batch(3)) == (64, 16, 3)
+
+
+def test_eager_fallback_reason_helper_names_every_condition():
+    model = Rl6MFast(tiny_config()).eval()
+    runner = CudaGraphBucketRunner(model, BucketSpec.tight(), device="cpu",
+                                   enabled=False)
+    batch = tiny_batch(model.config)
+    assert runner._eager_fallback_reason(batch) == "disabled_or_cpu"
+    assert runner._eager_fallback_reason(batch, value_config=True) == "value_config"
+
+    runner.device = torch.device("cuda")
+    runner.enabled = True
+    fake = _fake_cuda_batch(4)
+    with torch.no_grad():
+        assert runner._eager_fallback_reason(fake) is None
+        fake.text_ids = torch.ones(4, 2, dtype=torch.long)
+        assert runner._eager_fallback_reason(fake) == "text_ids"
+        fake.text_ids = None
+        fake.scene_len = 10_000
+        assert runner._eager_fallback_reason(fake) == "ungraphable_shape"
+        fake.scene_len = 64
+    with torch.enable_grad():
+        assert runner._eager_fallback_reason(fake) == "grad_or_training"
+
+
+def test_run_counts_one_reason_per_fallback(monkeypatch):
+    model = Rl6MFast(tiny_config()).eval()
+    batch = tiny_batch(model.config)
+    runner = CudaGraphBucketRunner(model, device="cpu", enabled=False)
+    with torch.no_grad():
+        runner.run(batch)
+    assert runner.eager_fallbacks == 1
+    assert runner.eager_fallback_reasons["disabled_or_cpu"] == 1
+    with torch.no_grad():
+        runner.run(batch, value_config=torch.zeros(batch.batch_size, 4))
+    assert runner.eager_fallbacks == 2
+    assert runner.eager_fallback_reasons["value_config"] == 1
+
+    # A capture failure is the sixth reason and must also increment exactly once.
+    monkeypatch.setattr(runner, "_eager_fallback_reason", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runner, "capture",
+                        lambda _batch: (_ for _ in ()).throw(
+                            RuntimeError("synthetic capture failure")))
+    with torch.no_grad():
+        runner.run(batch)
+    assert runner.capture_failures == 1
+    assert runner.eager_fallbacks == 3
+    assert runner.eager_fallback_reasons["capture_failed"] == 1
+    assert sum(runner.eager_fallback_reasons.values()) == runner.eager_fallbacks

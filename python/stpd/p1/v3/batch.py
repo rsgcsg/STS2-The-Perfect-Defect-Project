@@ -460,12 +460,19 @@ class ColumnarWirePage:
             validate=validate, pin_memory=pin_memory)
 
     # -- verification ---------------------------------------------------
-    def verify(self, *, vocabulary: Any | None = None, full: bool = False) -> None:
-        """Re-check CRCs (always) and digests/semantics (`full`)."""
+    def verify(self, *, vocabulary: Any | None = None, full: bool = False,
+               check_crc: bool = True) -> None:
+        """Re-check CRCs (unless ``check_crc``) and digests/semantics (`full`).
+
+        ``open_page`` already validated the data CRC, index CRC and page digest
+        while opening the mmap.  A hot ingest path may therefore pass
+        ``check_crc=False`` to keep only the row-frame scan; ``full=True``
+        always keeps the complete checks unchanged.
+        """
         if self._closed:
             raise PageError("page_closed", "page is closed")
         data = self._data
-        if zlib.crc32(data) & 0xFFFFFFFF != self._data_crc32:
+        if (full or check_crc) and zlib.crc32(data) & 0xFFFFFFFF != self._data_crc32:
             raise PageError("page_crc", "page data CRC mismatch")
         for index in range(self.row_count):
             view = self.row(index)
@@ -593,8 +600,15 @@ def write_page(page: ColumnarWirePage, path: str | os.PathLike[str], *,
 
 
 def open_page(path: str | os.PathLike[str], *, vocabulary: Any | None = None,
-              full: bool = False) -> ColumnarWirePage:
-    """Open a page read-only via ``mmap`` with CRC/header/index validation."""
+              full: bool = False,
+              check_rows: bool = True) -> ColumnarWirePage:
+    """Open a page read-only via ``mmap`` with CRC/header/index validation.
+
+    ``check_rows=False`` keeps every header/CRC/index check but defers the
+    per-row frame scan to an explicit :meth:`ColumnarWirePage.verify` call.  The
+    RL6 learner uses it to scan each row frame exactly once (``open_page`` used
+    to scan them and ``verify`` scanned them again on the same ingest path).
+    """
     source = Path(path)
     size = source.stat().st_size
     if size < PAGE_HEADER_BYTES:
@@ -630,10 +644,11 @@ def open_page(path: str | os.PathLike[str], *, vocabulary: Any | None = None,
             raise PageError("page_index", "row offsets do not span the data")
         if np.any(np.diff(offsets.astype(np.int64)) <= 0):
             raise PageError("page_index", "row offsets are not increasing")
-        for index in range(row_count):
-            start = int(offsets[index])
-            end = int(offsets[index + 1])
-            _check_row_frame(data[start:end])
+        if check_rows:
+            for index in range(row_count):
+                start = int(offsets[index])
+                end = int(offsets[index + 1])
+                _check_row_frame(data[start:end])
         try:
             identifier = page_id.decode("utf-8")
         except UnicodeDecodeError as error:

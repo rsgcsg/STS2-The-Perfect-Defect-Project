@@ -476,3 +476,118 @@ def test_sampling_seed_decorrelates_draws_without_changing_initial_weights(
     finally:
         first.close()
         second.close()
+
+
+def _pending_row(frame: bytes, *, responder: object | None = None,
+                 future: object | None = None) -> rl6_inference._PendingRow:
+    return rl6_inference._PendingRow(
+        frame=frame, snapshot_id=1, control_token=1, episode_id="episode",
+        step_index=0, terminal=False, reward=0.0, outcome_class=None,
+        future=future, responder=responder)
+
+
+def test_stats_expose_cuda_graph_eager_fallback_reasons(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    from concurrent.futures import Future
+
+    runtime = _runtime(vocabulary, require_commit_ack=False, start=False)
+    try:
+        expected = {
+            "value_config", "disabled_or_cpu", "grad_or_training",
+            "text_ids", "ungraphable_shape", "capture_failed",
+        }
+        initial = runtime.stats()["cuda_graph_eager_fallback_reasons"]
+        assert set(initial) == expected
+        assert all(value == 0 for value in initial.values())
+
+        future: Future[object] = Future()
+        runtime._run_batch([_pending_row(frame, future=future)])
+        assert future.result().action_index >= 0
+        stats = runtime.stats()
+        reasons = stats["cuda_graph_eager_fallback_reasons"]
+        assert set(reasons) == expected
+        assert reasons["disabled_or_cpu"] == 1
+        assert sum(reasons.values()) == runtime.runner.eager_fallbacks == 1
+        # The report owns a copy; mutating it cannot corrupt the live counters.
+        reasons["disabled_or_cpu"] = 99
+        assert runtime.runner.eager_fallback_reasons["disabled_or_cpu"] == 1
+    finally:
+        runtime.close()
+
+
+def test_finalize_batch_delivery_is_safe_when_the_loop_closes(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    """A shutdown race must not turn a finished batch into batch_failed rows."""
+    closed = asyncio.new_event_loop()
+    closed.close()
+    runtime = _runtime(vocabulary, start=False)
+    delivered: list[object] = []
+    try:
+        runtime._protocol_loop = closed
+        runtime._protocol_deliver = delivered.extend
+        prepared = runtime._forward_compute(
+            [_pending_row(frame, responder=object())], runtime._build_batch([frame]))
+        assert prepared is not None
+        runtime._finalize_batch(*prepared)  # old code raised RuntimeError here
+        assert delivered == []
+        assert "batch_failed" not in runtime.stats()["refused"]
+
+        class _RacingLoop:
+            def is_closed(self) -> bool:
+                return False
+
+            def call_soon_threadsafe(self, *_args: object) -> None:
+                raise RuntimeError("event loop is closed")
+
+        runtime._protocol_loop = _RacingLoop()
+        prepared = runtime._forward_compute(
+            [_pending_row(frame, responder=object())], runtime._build_batch([frame]))
+        assert prepared is not None
+        runtime._finalize_batch(*prepared)
+        assert "batch_failed" not in runtime.stats()["refused"]
+
+        class _OpenLoop:
+            def __init__(self) -> None:
+                self.calls: list[tuple[object, object]] = []
+
+            def is_closed(self) -> bool:
+                return False
+
+            def call_soon_threadsafe(self, callback: object, payload: object) -> None:
+                self.calls.append((callback, payload))
+                callback(payload)  # type: ignore[operator]
+
+        open_loop = _OpenLoop()
+        runtime._protocol_loop = open_loop
+        prepared = runtime._forward_compute(
+            [_pending_row(frame, responder=object())], runtime._build_batch([frame]))
+        assert prepared is not None
+        runtime._finalize_batch(*prepared)
+        assert len(open_loop.calls) == 1
+        assert len(delivered) == 1
+        assert "batch_failed" not in runtime.stats()["refused"]
+        assert runtime.stats()["refused"] == {}
+    finally:
+        runtime.close()
+
+
+def test_forward_compute_defers_cpu_scoring_to_finalize(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    runtime = _runtime(vocabulary, start=False)
+    calls: list[int] = []
+    original = runtime._score_batch_cpu
+
+    def spy(*args: object, **kwargs: object) -> torch.Tensor:
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    runtime._score_batch_cpu = spy  # type: ignore[method-assign]
+    try:
+        prepared = runtime._forward_compute(
+            [_pending_row(frame, responder=object())], runtime._build_batch([frame]))
+        assert prepared is not None
+        assert calls == []  # scoring never runs while the model lock is held
+        runtime._finalize_batch(*prepared)
+        assert calls == [1]
+    finally:
+        runtime.close()

@@ -3,11 +3,13 @@
 # Inherits the frozen RL6 contract and Roofline constants from rl6-100m.toml,
 # and applies the approved 2e8 rows/h sweet-spot + pure-A0 recipe:
 #   - MFast-192 (8.0M params) served/learned on 3xA100 PCIe 40GB
-#   - 2 inference workers share the serving A100 (base_port+w, inf{w} pages,
-#     one torch.compile fused CUDA-graph path each; ~12 GB / 40 GB)
+#   - 4 inference workers share the serving A100 (base_port+w, inf{w} pages,
+#     one torch.compile fused CUDA-graph path each; ~22-24 GB / 40 GB, while
+#     single-process W=2 measured only 12.0 GB and 42% GPU util)
 #   - 65,536 global batch = 2 ranks x 2,048 microbatch x 16 grad_accum
 #   - 416 env cores x 4 workers/core, max_batch=512 rows, 8 ms collect wait,
 #     poll_seconds=0.15, max_policy_lag=6
+#   - 4 inference workers auto-pinned across service cores (up to 16 in gpu.sh)
 #   - episode_chunk_steps=32 keeps live pages small enough for a 65k batch
 #   - Node-local /dev/shm shards + /dev/shm hot weights (local_publish); every
 #     500-step full milestone still lands in the persistent publish dir
@@ -48,7 +50,7 @@ fresh_only = true
 no_wrap = true
 compile_model = true
 compile_inference = true
-inference_workers = 2
+inference_workers = 4
 freeze_text_encoder = true
 pin_memory = true
 tight_buckets = true

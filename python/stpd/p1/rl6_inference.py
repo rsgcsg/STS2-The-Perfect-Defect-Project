@@ -171,6 +171,15 @@ _PACKED_VALUE_OFFSET = 1
 _PACKED_ACTION_OFFSET = 2
 _PACKED_LOGP_OFFSET = 3
 _PACKED_SCALARS = 4
+# SplitMix64 constants for the deterministic per-receipt sampling draw.  The
+# arithmetic is explicitly uint64-wrapping (see ``_uniforms_np``).
+_U64_MASK = (1 << 64) - 1
+_SPLITMIX_GOLDEN = np.uint64(0x9E3779B97F4A7C15)
+_SPLITMIX_RECEIPT = np.uint64(0xD1B54A32D192ED03)
+_SPLITMIX_MIX1 = np.uint64(0xBF58476D1CE4E5B9)
+_SPLITMIX_MIX2 = np.uint64(0x94D049BB133111EB)
+_SPLITMIX_FINAL_SHIFT = np.uint64(11)
+_SPLITMIX_UNIT = 1.0 / float(1 << 53)
 
 
 def _packed_width(outcome_classes: int) -> int:
@@ -673,8 +682,7 @@ class Rl6InferenceRuntime:
         self._writer_queue: queue.Queue[_PageJob | str | None] = queue.Queue(
             maxsize=writer_queue_pages)
         self._writer_error: BaseException | None = None
-        self._packed_host: torch.Tensor | None = None
-        self._reward_table: torch.Tensor | None = None
+        self._raw_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         # Host-side [11, 53] float64 copy for the per-CommitAck ascension
         # correction: the ack path must never construct a torch tensor.
         self._reward_table_np = np.asarray(
@@ -2367,7 +2375,7 @@ class Rl6InferenceRuntime:
 
     def _forward_compute(self, retained: list[_PendingRow],
                          batch: Rl6GpuBatch) -> tuple[Any, ...] | None:
-        """Device work only; release the model lock before Python finalization."""
+        """Forward + one raw fetch; release the model lock before CPU scoring."""
         with self._model_lock:
             runner = self.runner
             version = self.policy_version
@@ -2391,9 +2399,9 @@ class Rl6InferenceRuntime:
             forward_started = time.perf_counter()
             try:
                 with torch.no_grad(), precision_scope(self.device, self.use_bf16):
-                    # ``_model_lock`` serializes graph replay and ``_score_and_fetch``
-                    # consumes every output tensor immediately before returning, so
-                    # skipping the four-tensor clone avoids per-batch GPU copies.
+                    # ``_model_lock`` serializes graph replay and the one packed
+                    # raw fetch; sampling, log-softmax and outcome scoring run
+                    # later in ``_finalize_batch`` on the CPU finalize thread.
                     if self.simulated_forward_ms is not None:
                         # Benchmark-only simulation of one GPU forward; the
                         # decode, batching, drafts, CommitAck and writer paths
@@ -2409,8 +2417,7 @@ class Rl6InferenceRuntime:
                         output = self._simulated_output(device_batch)
                     else:
                         output = runner.run(device_batch, validate=False, clone=False)
-                    packed_host = self._score_and_fetch(
-                        device_batch, output, version, receipt_ids, greedy_rows)
+                    raw_host = self._fetch_raw(batch, output)
             except Rl6InferenceError as error:
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
                 with self._stats_lock:
@@ -2437,14 +2444,22 @@ class Rl6InferenceRuntime:
                 self._stats["compile_inference_error"] = runner.compile_error
                 self._stats["compile_fallback_reason"] = (
                     runner.compile_fallback_reason)
-        return (retained, batch, packed_host, version, receipt_ids,
+        return (retained, batch, raw_host, version, receipt_ids,
                 greedy_rows, forward_ms)
 
     def _finalize_batch(self, retained: list[_PendingRow], batch: Rl6GpuBatch,
-                        packed_host: Any, version: int, receipt_ids: list[int],
-                        greedy_rows: list[bool], forward_ms: float) -> None:
+                        raw_host: torch.Tensor, version: int,
+                        receipt_ids: list[int], greedy_rows: list[bool],
+                        forward_ms: float) -> None:
         """Build drafts, bind receipts and deliver replies off the GPU lock."""
         classes = self.config.outcome_classes
+        action_len = batch.action_len
+        raw_np = raw_host.numpy()
+        packed_host = self._score_batch_cpu(
+            raw_np[:, :action_len],
+            raw_np[:, action_len:action_len + classes],
+            raw_np[:, action_len + classes],
+            batch, version, receipt_ids, greedy_rows)
         # Vectorized host unpack: avoid per-row Python float list conversions
         # on the 416-worker Decide reply path.
         packed_np = packed_host.numpy()
@@ -2586,9 +2601,8 @@ class Rl6InferenceRuntime:
                                        int(receipt_ids[index]), ""))
                 elif item.future is not None and not item.future.done():
                     item.future.set_result(self._decision(item, drafts[index], None))
-            if deliveries and self._protocol_deliver is not None:
-                self._protocol_loop.call_soon_threadsafe(
-                    self._protocol_deliver, deliveries)
+            if deliveries:
+                self._deliver_batch(deliveries)
             return
         emission = self._emit_page([item.frame for item in retained], drafts, version)
         deliveries: list[tuple[Any, int, int, int, str]] = []
@@ -2600,9 +2614,8 @@ class Rl6InferenceRuntime:
                                    int(receipt_ids[index]), ""))
             elif item.future is not None and not item.future.done():
                 item.future.set_result(self._decision(item, drafts[index], emission))
-        if deliveries and self._protocol_deliver is not None:
-            self._protocol_loop.call_soon_threadsafe(
-                self._protocol_deliver, deliveries)
+        if deliveries:
+            self._deliver_batch(deliveries)
         with self._stats_lock:
             self._stats["rows"] += len(retained)
 
@@ -2637,104 +2650,197 @@ class Rl6InferenceRuntime:
             hp=torch.ones((rows,), dtype=torch.float32, device=device),
             pooled=torch.zeros((rows, 1), dtype=torch.float32, device=device))
 
+    def _fetch_raw(self, batch: Rl6GpuBatch, output: Any) -> torch.Tensor:
+        """One pinned D2H copy of ``scores | outcome logits | hp``.
+
+        The returned CPU tensor is ``[rows, action_len + classes + 1]`` float32
+        and is a private clone: the pinned buffer is reused by the next forward
+        while :meth:`_finalize_batch` scores this one off the model lock.  The
+        three device slices are packed into a pre-allocated device staging
+        buffer first, so the pinned transfer is a single contiguous D2H copy.
+        """
+        rows = batch.batch_size
+        classes = self.config.outcome_classes
+        action_len = int(output.scores.shape[-1])
+        width = action_len + classes + 1
+        if self.device.type != "cuda":
+            packed = torch.empty((rows, width), dtype=torch.float32)
+            packed[:, :action_len] = output.scores.float()
+            packed[:, action_len:action_len + classes] = output.outcome_logits.float()
+            packed[:, action_len + classes] = output.hp.float()
+            return packed
+        # Width-keyed pinned staging avoids repeated cudaHostAlloc/cudaFreeHost
+        # whenever live batches alternate between action_len=16 and 32/64.
+        cached = self._raw_buffers.get(width)
+        if cached is None or cached[0].shape[0] < rows:
+            capacity = max(self.max_batch_rows, rows)
+            raw_host = torch.empty((capacity, width), dtype=torch.float32,
+                                   pin_memory=True)
+            raw_device = torch.empty((capacity, width), dtype=torch.float32,
+                                     device=self.device)
+            self._raw_buffers[width] = (raw_host, raw_device)
+        else:
+            raw_host, raw_device = cached
+        device = raw_device[:rows]
+        device[:, :action_len].copy_(output.scores)
+        device[:, action_len:action_len + classes].copy_(output.outcome_logits)
+        device[:, action_len + classes].copy_(output.hp)
+        host = raw_host[:rows]
+        host.copy_(device, non_blocking=True)
+        # One sync for the one packed D2H copy; nothing else is read from device.
+        torch.cuda.current_stream(self.device).synchronize()
+        return host.clone()
+
+    def _score_batch_cpu(self, scores: Any, outcome_logits: Any, hp: Any,
+                         batch: Rl6GpuBatch, policy_version: int,
+                         receipt_ids: list[int],
+                         greedy_rows: list[bool] | None = None) -> torch.Tensor:
+        """Score, sample and pack one raw host batch with vectorised NumPy.
+
+        This runs on the finalize thread, after ``_model_lock`` has been
+        released.  The arithmetic reproduces the old device-side torch path:
+        log-softmax normalises over **all** actions (the model already stores
+        ``-inf`` for illegal ones), then the validity mask only selects the
+        greedy argmax and repairs an impossible categorical draw to the last
+        legal action.  Outcome probabilities are a numerically stable softmax
+        with a uniform fallback for a row whose classes are all unreachable.
+
+        Returns the canonical ``[rows, 2*classes+4]`` float32 CPU pack used by
+        :meth:`_finalize_batch` (see ``_PACKED_*``).
+        """
+        classes = self.config.outcome_classes
+        scores_np = np.asarray(scores, dtype=np.float32)
+        rows, action_count = scores_np.shape
+        if len(receipt_ids) != rows:
+            raise ValueError("rl6_receipt_row_mismatch")
+        logits = scores_np / np.float32(self.temperature)
+        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+            row_max = np.max(logits, axis=-1, keepdims=True)
+            shifted = logits - row_max
+            logp = shifted - np.log(np.sum(np.exp(shifted), axis=-1, keepdims=True))
+            valid = np.asarray(batch.action_valid.numpy(), dtype=bool)
+            greedy = [bool(value) for value in
+                      ([] if greedy_rows is None else greedy_rows)]
+            if len(greedy) != rows:
+                greedy = [self.action_selection == "greedy"] * rows
+            greedy_mask = np.asarray(greedy, dtype=bool)
+            masked_logits = np.where(valid, logits, -np.inf)
+            if bool(greedy_mask.all()):
+                actions_np = masked_logits.argmax(-1)
+            else:
+                if self.action_selection == "greedy":
+                    sampled = masked_logits.argmax(-1)
+                else:
+                    # The uniforms are the exact old float32 draws; SplitMix64
+                    # replaces only their source (see ``_uniforms_np``).
+                    uniforms = self._uniforms_np(receipt_ids, policy_version).astype(
+                        np.float32)
+                    cumulative = np.cumsum(np.exp(logp), axis=-1)
+                    sampled = (cumulative < uniforms[:, None]).sum(-1).astype(
+                        np.int64)
+                    np.minimum(sampled, action_count - 1, out=sampled)
+                    last_legal = (action_count - 1) - valid[:, ::-1].argmax(-1)
+                    legal_choice = valid[np.arange(rows), sampled]
+                    sampled = np.where(legal_choice, sampled, last_legal)
+                if bool(greedy_mask.any()):
+                    greedy_actions = masked_logits.argmax(-1)
+                    actions_np = np.where(greedy_mask, greedy_actions, sampled)
+                else:
+                    actions_np = sampled
+            selected_logp = logp[np.arange(rows), actions_np]
+            outcome_np = np.asarray(outcome_logits, dtype=np.float32)
+            outcome_max = np.max(outcome_np, axis=-1, keepdims=True)
+            exp_class = np.exp(outcome_np - outcome_max)
+            exp_class[~np.isfinite(exp_class)] = 0.0
+            total = exp_class.sum(axis=-1, keepdims=True)
+            zero_rows = total <= 0.0
+            if bool(zero_rows.any()):
+                # Every class was -inf: an explicit legal-first-class contract
+                # does not exist for an impossible forward, so use the uniform
+                # 1/classes fallback instead of torch's NaN.
+                exp_class = np.where(zero_rows, np.float32(1.0), exp_class)
+                total = np.where(zero_rows, np.float32(classes), total)
+            probs = exp_class / total
+            ascension = (np.asarray(batch.ascension.numpy(), dtype=np.int64)
+                         if batch.ascension is not None
+                         else np.zeros(rows, dtype=np.int64))
+            values = np.einsum("bi,bi->b", probs.astype(np.float64),
+                               self._reward_table_np[ascension])
+        hp_np = np.asarray(hp, dtype=np.float32)
+        if (not bool(np.isfinite(selected_logp).all())
+                or not bool(np.isfinite(values).all())
+                or not bool(np.isfinite(hp_np).all())
+                or not bool(np.isfinite(probs).all())):
+            raise Rl6InferenceError(
+                "non_finite_output",
+                "model produced non-finite logp/value/hp/probs on legal outputs")
+        packed = np.empty((rows, _packed_width(classes)), dtype=np.float32)
+        packed[:, :classes] = outcome_np
+        packed[:, classes:2 * classes] = probs
+        packed[:, 2 * classes + _PACKED_HP_OFFSET] = hp_np
+        packed[:, 2 * classes + _PACKED_VALUE_OFFSET] = values.astype(np.float32)
+        packed[:, 2 * classes + _PACKED_ACTION_OFFSET] = actions_np.astype(np.float32)
+        packed[:, 2 * classes + _PACKED_LOGP_OFFSET] = selected_logp
+        return torch.from_numpy(packed)
+
     def _score_and_fetch(self, batch: Rl6GpuBatch, output: Any,
                          policy_version: int,
                          receipt_ids: list[int],
                          greedy_rows: list[bool] | None = None) -> torch.Tensor:
-        """Score, sample and pack the whole batch, then one async D2H copy.
+        """Compatibility helper: fetch the raw host pack, then score it on CPU.
 
-        Categorical sampling/argmax, selected logp, outcome probabilities and
-        the expected value all run on the model device.  The returned host
-        tensor is ``[rows, 2*classes+4]`` (see ``_PACKED_*``).
-
-        ``greedy_rows`` selects the arm per row *inside* this same forward: the
-        argmax and the seeded categorical draw are both computed from the one
-        score tensor, then blended with ``torch.where``.  No CUDA graph switch
-        and no additional device-to-host synchronization are introduced.
+        Production calls :meth:`_fetch_raw` under ``_model_lock`` and
+        :meth:`_score_batch_cpu`` later on the finalize thread; this one-shot
+        form preserves the old callable for diagnostics and tests.
         """
         classes = self.config.outcome_classes
-        scores = output.scores.float()
-        logits = scores / self.temperature
-        logp = F.log_softmax(logits, dim=-1)
-        # ``validate_batch_host`` already refused a row without a legal action
-        # before this batch moved to the device, so no host sync is needed here.
-        valid = batch.action_valid
-        greedy = [bool(value) for value in (greedy_rows or [])]
-        if len(greedy) != batch.batch_size:
-            greedy = [self.action_selection == "greedy"] * batch.batch_size
-        if all(greedy):
-            actions = logits.masked_fill(~valid, -torch.inf).argmax(-1)
-        else:
-            if self.action_selection == "greedy":
-                sampled = logits.masked_fill(~valid, -torch.inf).argmax(-1)
-            else:
-                uniforms = torch.tensor(
-                    [self._uniform(receipt_id, policy_version)
-                     for receipt_id in receipt_ids],
-                    dtype=torch.float32, device=logits.device)
-                cumulative = logp.exp().cumsum(-1)
-                sampled = (cumulative < uniforms[:, None]).sum(-1).clamp(
-                    max=logits.shape[-1] - 1)
-                last_legal = ((logits.shape[-1] - 1)
-                              - valid.flip(1).to(torch.int8).argmax(1))
-                legal_choice = valid.gather(1, sampled[:, None]).squeeze(1)
-                sampled = torch.where(legal_choice, sampled, last_legal)
-            if any(greedy):
-                greedy_mask = torch.tensor(greedy, dtype=torch.bool,
-                                           device=logits.device)
-                greedy_actions = logits.masked_fill(
-                    ~valid, -torch.inf).argmax(-1)
-                actions = torch.where(greedy_mask, greedy_actions, sampled)
-            else:
-                actions = sampled
-        selected_logp = logp.gather(1, actions[:, None]).squeeze(1)
-        outcome_logits = output.outcome_logits.float()
-        # The forward masks unreachable classes with ``-inf``; softmax therefore
-        # yields exact zeros and the expected value stays finite.
-        probabilities = F.softmax(outcome_logits, dim=-1)
-        ascension = (batch.ascension if batch.ascension is not None
-                     else torch.zeros(batch.batch_size, dtype=torch.long,
-                                      device=self.device))
-        if self._reward_table is None or self._reward_table.device != self.device:
-            # Imported lazily so the p1 serving path does not pull the research
-            # package at module import; the table is the one frozen RL6 owner.
-            from stpd.rl.rl6_heads import outcome_reward_table
+        action_len = int(output.scores.shape[-1])
+        raw = self._fetch_raw(batch, output)
+        return self._score_batch_cpu(
+            raw[:, :action_len],
+            raw[:, action_len:action_len + classes],
+            raw[:, action_len + classes],
+            batch, policy_version, receipt_ids, greedy_rows)
 
-            self._reward_table = outcome_reward_table(
-                device=self.device, dtype=torch.float32)
-        reward_table = self._reward_table
-        values = (probabilities * reward_table[ascension.long()]).sum(-1)
-        hp = output.hp.float()
-        packed = torch.empty((batch.batch_size, _packed_width(classes)),
-                             dtype=torch.float32, device=self.device)
-        packed[:, :classes] = outcome_logits
-        packed[:, classes:2 * classes] = probabilities
-        packed[:, 2 * classes + _PACKED_HP_OFFSET] = hp
-        packed[:, 2 * classes + _PACKED_VALUE_OFFSET] = values
-        packed[:, 2 * classes + _PACKED_ACTION_OFFSET] = actions.float()
-        packed[:, 2 * classes + _PACKED_LOGP_OFFSET] = selected_logp
-        return self._fetch_packed(packed)
+    def _uniforms_np(self, receipt_ids: list[int],
+                     policy_version: int) -> np.ndarray:
+        """The per-receipt sampling draw as uint64-wrapping SplitMix64.
 
-    def _fetch_packed(self, packed: torch.Tensor) -> torch.Tensor:
-        """Exactly one (asynchronous) device-to-host transfer for the batch."""
-        if self.device.type != "cuda":
-            return packed
-        rows, width = packed.shape
-        if (self._packed_host is None or self._packed_host.shape[0] < rows
-                or self._packed_host.shape[1] != width):
-            self._packed_host = torch.empty((max(self.max_batch_rows, rows), width),
-                                            dtype=torch.float32, pin_memory=True)
-        host = self._packed_host[:rows]
-        host.copy_(packed, non_blocking=True)
-        # One sync for the one packed copy; nothing else is read from device.
-        torch.cuda.current_stream(self.device).synchronize()
-        return host.clone()
+        Formula, with every addition/multiplication modulo ``2**64``::
+
+            state = uint64(sampling_seed)
+                    + uint64(policy_version) * 0x9E3779B97F4A7C15
+                    + uint64(receipt_id)     * 0xD1B54A32D192ED03
+            z = state + 0x9E3779B97F4A7C15
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+            z = z ^ (z >> 31)
+            draw = (z >> 11) * (1 / 2**53)       # exactly [0, 1)
+
+        The vectorised form is the single source of truth: :meth:`_uniform`
+        simply materialises one element, so scalar and batch draws are
+        bit-for-bit identical and neither uses hashlib.
+        """
+        try:
+            receipts = np.asarray(receipt_ids, dtype=np.uint64)
+        except OverflowError:
+            receipts = np.asarray(
+                [int(rid) & _U64_MASK for rid in receipt_ids], dtype=np.uint64)
+        seed = int(self.sampling_seed) & _U64_MASK
+        version = int(policy_version) & _U64_MASK
+        # Scalar seed/version mixing uses Python integers with an explicit mask:
+        # numpy scalar multiply warns on the intended uint64 wraparound.
+        base = (seed + version * int(_SPLITMIX_GOLDEN)) & _U64_MASK
+        state = np.uint64(base) + receipts * _SPLITMIX_RECEIPT
+        z = state + _SPLITMIX_GOLDEN
+        z = (z ^ (z >> np.uint64(30))) * _SPLITMIX_MIX1
+        z = (z ^ (z >> np.uint64(27))) * _SPLITMIX_MIX2
+        z = z ^ (z >> np.uint64(31))
+        return (z >> _SPLITMIX_FINAL_SHIFT).astype(np.float64) * _SPLITMIX_UNIT
 
     def _uniform(self, receipt_id: int, policy_version: int) -> float:
         """The per-request sampling draw, stable only for its own receipt."""
-        material = (f"{self.sampling_seed}:{policy_version}:{receipt_id}").encode()
-        digest = hashlib.sha256(material).digest()
-        return int.from_bytes(digest[:8], "big") / float(1 << 64)
+        return float(self._uniforms_np([receipt_id], policy_version)[0])
 
     def _connection_is_greedy(self, connection_id: int) -> bool:
         """The per-connection action arm, including explicit all-greedy mode.
@@ -2817,6 +2923,28 @@ class Rl6InferenceRuntime:
             self._stats["rows_refused"] += 1
             refused = self._stats["refused"]
             refused[code] = refused.get(code, 0) + 1
+
+    def _deliver_batch(self, deliveries: list[tuple[Any, int, int, int, str]]) -> None:
+        """Best-effort cross-thread reply delivery that is safe during shutdown.
+
+        ``_finalize_batch`` runs on its own thread while the protocol loop can
+        close concurrently.  A missing or closed loop is a deliberate no-op (any
+        Futures were already resolved by the caller); a ``RuntimeError`` from a
+        racing close is swallowed so ``_finalize_loop`` never converts a
+        successful batch into spurious per-row ``batch_failed`` refusals.
+        """
+        if not deliveries:
+            return
+        loop = self._protocol_loop
+        deliver = self._protocol_deliver
+        if loop is None or deliver is None:
+            return
+        try:
+            if loop.is_closed():
+                return
+            loop.call_soon_threadsafe(deliver, deliveries)
+        except RuntimeError:
+            return
 
     def _refuse(self, item: _PendingRow, code: str, detail: str = "", *,
                 fatal: bool = False) -> None:
@@ -3085,6 +3213,8 @@ class Rl6InferenceRuntime:
             snapshot["policy_version"] = self.policy_version
             snapshot["device"] = str(self.device)
             snapshot["model"] = self.config.name
+            snapshot["cuda_graph_eager_fallback_reasons"] = dict(
+                self.runner.eager_fallback_reasons)
             snapshot["pages_flushed"] = int(snapshot["pages_flushed"])
             snapshot["require_commit_ack"] = self.require_commit_ack
             snapshot["use_bf16"] = self.use_bf16
