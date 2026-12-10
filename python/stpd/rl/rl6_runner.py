@@ -2501,6 +2501,9 @@ class Rl6LiveShardSource:
         self.consumed_page_ids: set[str] = set()
         self.poll_cycles = 0
         self._finalized: dict[str, Path] = {}
+        # Keep the identity history for duplicate detection, but do not walk it
+        # on every live poll. The pending index contains only unread pages.
+        self._pending_paths: dict[Path, str] = {}
         self._page_row_counts: dict[Path, int] = {}
         self._page_policy_versions: dict[Path, int] = {}
         self._page_mtime_ns: dict[Path, int] = {}
@@ -2513,7 +2516,6 @@ class Rl6LiveShardSource:
         self._cached_sidecars: dict[Path, Rl6RolloutSidecar] = {}
         self._cached_rows = 0
         self._known_paths: set[Path] = set()
-        self._ingested_paths: set[Path] = set()
         self._consumed_paths: set[Path] = set()
         self._active_batch_paths: list[Path] = []
         self._retire_queue: list[Path] = []
@@ -2582,6 +2584,8 @@ class Rl6LiveShardSource:
                 self._known_paths.add(path)
                 continue
             self._finalized[page_id] = path
+            if path not in self._consumed_paths:
+                self._pending_paths[path] = page_id
             self._page_ids[path] = page_id
             self._page_row_counts[path] = row_count
             self._page_policy_versions[path] = policy_version
@@ -2677,7 +2681,7 @@ class Rl6LiveShardSource:
         """Scan and return the exact ordered page chunk the learner will ingest."""
         self._scan()
         return [str(path) for path in self._select_unconsumed_paths(
-            list(self._finalized.values()))]
+            list(self._pending_paths))]
 
     def drop_stale_pages(self, min_policy_version: int) -> tuple[int, int]:
         """Skip unconsumed pages whose policy_version is strictly older than threshold."""
@@ -2686,11 +2690,10 @@ class Rl6LiveShardSource:
         self._scan()
         skipped_pages = 0
         skipped_rows = 0
-        for page_id, path in list(self._finalized.items()):
-            if path in self._consumed_paths:
-                continue
+        for path, page_id in list(self._pending_paths.items()):
             version = self._page_policy_versions.get(path, 0)
             if version < min_policy_version:
+                self._pending_paths.pop(path)
                 self._consumed_paths.add(path)
                 self.consumed_page_ids.add(page_id)
                 self._sidecar_cache.pop(path, None)
@@ -2708,25 +2711,25 @@ class Rl6LiveShardSource:
         if keep_rows <= 0:
             return 0, 0
         self._scan()
-        unconsumed = [(pid, p) for pid, p in self._finalized.items()
-                      if p not in self._consumed_paths]
-        self._ensure_page_meta([path for _, path in unconsumed])
+        unconsumed = list(self._pending_paths.items())
+        self._ensure_page_meta([path for path, _ in unconsumed])
         # Oldest-first chronological order, never the alphabetical worker-name
         # insert order that starved inf1/inf2/inf3 pages.
-        unconsumed.sort(key=lambda item: self._page_sort_key(item[1]))
-        total = sum(self._page_row_counts.get(p, 0) for _, p in unconsumed)
+        unconsumed.sort(key=lambda item: self._page_sort_key(item[0]))
+        total = sum(self._page_row_counts.get(path, 0) for path, _ in unconsumed)
         if total <= keep_rows:
             return 0, 0
         kept_rows = 0
         keep_from = len(unconsumed)
         for index in range(len(unconsumed) - 1, -1, -1):
-            kept_rows += self._page_row_counts.get(unconsumed[index][1], 0)
+            kept_rows += self._page_row_counts.get(unconsumed[index][0], 0)
             keep_from = index
             if kept_rows >= keep_rows:
                 break
         skipped_pages = 0
         skipped_rows = 0
-        for page_id, path in unconsumed[:keep_from]:
+        for path, page_id in unconsumed[:keep_from]:
+            self._pending_paths.pop(path)
             self._consumed_paths.add(path)
             self.consumed_page_ids.add(page_id)
             self._sidecar_cache.pop(path, None)
@@ -2792,9 +2795,8 @@ class Rl6LiveShardSource:
             return 0, self._cached_rows
         if page_paths is None:
             self._scan()
-            candidates = [path for path in self._finalized.values()
-                          if path not in self._consumed_paths
-                          and path not in self._cached_pages]
+            candidates = [path for path in self._pending_paths
+                          if path not in self._cached_pages]
         else:
             candidates = []
             seen: set[Path] = set()
@@ -2853,8 +2855,7 @@ class Rl6LiveShardSource:
         if max_rows <= 0:
             return []
         self._scan()
-        candidates = [path for path in self._finalized.values()
-                      if path not in self._consumed_paths]
+        candidates = list(self._pending_paths)
         self._ensure_page_meta(candidates)
         candidates.sort(key=self._page_sort_key)
         selected: list[str] = []
@@ -2935,8 +2936,8 @@ class Rl6LiveShardSource:
         previous = self.dataset
         self.dataset = dataset
         self._consumed_paths.update(unconsumed)
-        self._ingested_paths.update(unconsumed)
         for path in unconsumed:
+            self._pending_paths.pop(path, None)
             self._sidecar_cache.pop(path, None)
         if self.cleanup_consumed and self._active_batch_paths:
             self._retire_queue.extend(self._active_batch_paths)
@@ -3800,12 +3801,14 @@ class Rl6LiveTrainer:
         rare_rows_before = router.rare_rows if router is not None else 0
         compiled_batches_before = (router.compiled_batches
                                    if router is not None else 0)
+        # Include the existing synchronization in the transfer phase. With
+        # timing sync enabled this is wall time, not isolated CUDA memcpy time.
         h2d_began = time.perf_counter()
         moved = [item.to(self.device) for item in prepared]
+        self._sync()
         h2d_ms = (time.perf_counter() - h2d_began) * 1000.0
         rows = sum(item.rows for item in moved)
         decode_ms = sum(item.decode_ms for item in moved)
-        self._sync()
         update_began = time.perf_counter()
         # A100 BF16 trunk stream (the model's strict-FP32 score head and outcome
         # readout disable autocast internally).  CPU stays FP32: autocast there
@@ -3866,8 +3869,8 @@ class Rl6LiveTrainer:
         self._last_allreduce_ms = 0.0
         h2d_began = time.perf_counter()
         moved = teacher_batch.to(self.device)
-        h2d_ms = (time.perf_counter() - h2d_began) * 1000.0
         self._sync()
+        h2d_ms = (time.perf_counter() - h2d_began) * 1000.0
         update_began = time.perf_counter()
         context = (torch.autocast(device_type="cuda", dtype=torch.bfloat16)
                    if self.device.type == "cuda" else contextlib.nullcontext())
@@ -4524,10 +4527,15 @@ class Rl6LiveTrainer:
                         source.warm_page_cache(
                             cache_paths if distributed else None,
                             max_rows=source.max_batch_rows)
-                    time.sleep(max(0.0, min(
-                        poll_seconds,
-                        (wall_seconds - elapsed) if wall_seconds is not None
-                        else poll_seconds)))
+                    # Polling and idle cache work both consume the interval.
+                    # A slow idle iteration should recheck immediately, and
+                    # the wall limit must include the time just spent warming.
+                    poll_deadline = phase_started + poll_seconds
+                    if wall_seconds is not None:
+                        poll_deadline = min(poll_deadline, began + wall_seconds)
+                    delay = poll_deadline - time.monotonic()
+                    if delay > 0:
+                        time.sleep(delay)
                     continue
                 idle_polls = 0
                 # Scan + broadcast + page open/verify + GAE derive, before any

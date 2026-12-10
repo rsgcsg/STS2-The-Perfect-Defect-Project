@@ -121,6 +121,37 @@ def test_fast_decode_is_bit_for_bit_identical_to_python(monkeypatch,
 
 
 @requires_fast
+def test_untracked_slice_never_reads_frames_after_pool_submit_fails(monkeypatch):
+    vocabulary, frames = _encoded_rows()
+    queued = []
+
+    class FailingPool:
+        def submit(self, task, *args):
+            queued.append((task, args))
+            raise RuntimeError("worker start failed")
+
+    def forbidden_native_call(*_args):
+        pytest.fail("untracked slice reached native decode after buffer release")
+
+    library = _fast_bridge._ensure_loaded()
+    assert library is not None
+    monkeypatch.setattr(library, "p1v3_decode_batch_to_dense", forbidden_native_call)
+    monkeypatch.setattr(_fast_bridge, "_DECODE_WORKERS", 2)
+    monkeypatch.setattr(_fast_bridge, "_get_decode_pool", FailingPool)
+
+    with pytest.raises(RuntimeError, match="worker start failed"):
+        _fast_bridge.decode_frames_to_numpy(
+            frames * 8, bucket_spec=BucketSpec.tight(),
+            config=Rl6ModelConfig(), vocabulary=vocabulary)
+
+    # A real ThreadPoolExecutor can enqueue the slice before trying to start a
+    # worker. Emulate a surviving worker picking up that untracked slice later.
+    assert len(queued) == 1
+    task, args = queued[0]
+    task(*args)
+
+
+@requires_fast
 def test_fast_decode_covers_boss_clearance_and_extension_paths():
     vocabulary, frames = _encoded_rows()
     page = ColumnarWirePage.build(frames)

@@ -245,6 +245,7 @@ class _PendingRow:
     connection_id: int = 0
     lightweight: bool = False
     responder: Any = None
+    enqueued_at: float = 0.0
 
 
 @dataclass(slots=True)
@@ -293,10 +294,9 @@ class _PinnedBatchStaging:
     The first batch of each ``(scene_len, action_len)`` shape allocates one
     pinned host block and one device block *per dtype* for the dense fields;
     every later batch copies into those blocks.  Grouping by dtype coalesces the
-    per-field H2D launches into one transfer per dtype instead of one per field,
-    which removes most of the fixed 4.1 ms/batch staging cost seen in R12 while
-    preserving every byte and every field view.  Growth is serialized by the
-    caller's model lock and happens only when a batch is larger than every
+    per-field H2D launches into one transfer per dtype while preserving every
+    byte and field view. Growth is serialized by the caller's model lock and
+    happens only when a batch is larger than every
     previous one, so the steady-state hot path performs zero
     ``cudaHostAlloc``/``cudaFreeHost`` and zero ``torch.Tensor.pin_memory``
     calls.
@@ -763,6 +763,8 @@ class Rl6InferenceRuntime:
             "aggregation_extra_wait_ms": 0.0,
             "batch_aggregation": self.batch_aggregation,
             "decode_ms": 0.0,
+            "decide_queue_rows": 0,
+            "decide_queue_ms": 0.0,
             "decode_backlog_ms": 0.0,
             "forward_ms": 0.0,
             "model_lock_wait_ms": 0.0,
@@ -1533,6 +1535,7 @@ class Rl6InferenceRuntime:
                            responder=responder)
         wait_s = self.request_timeout_s if timeout_s is None else float(timeout_s)
         started = time.perf_counter()
+        item.enqueued_at = started
         try:
             self._queue.put(item, timeout=max(0.0, wait_s))
         except queue.Full as error:
@@ -2596,8 +2599,14 @@ class Rl6InferenceRuntime:
                     self._refuse(item, "bridge_failed", str(batch_error)[:512],
                                  fatal=True)
                 return None
+        # Measure residence for rows accepted by the decoder. Hard rejects
+        # are counted separately and never enter this denominator.
+        queued_at = [item.enqueued_at for item in accepted if item.enqueued_at > 0]
+        queue_residence_ms = sum(started - entered for entered in queued_at) * 1000.0
         with self._stats_lock:
             self._stats["decode_ms"] += (time.perf_counter() - started) * 1000.0
+            self._stats["decide_queue_rows"] += len(queued_at)
+            self._stats["decide_queue_ms"] += queue_residence_ms
         self._remember_probe([item.frame for item in accepted])
         return accepted, batch
 

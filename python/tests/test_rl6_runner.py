@@ -753,6 +753,11 @@ def test_broadcast_page_list_ingests_identically_without_local_scan(tmp_path):
         assert rank1_dataset.page_ids == rank0_dataset.page_ids
         assert rank1_indices == rank0_indices == list(range(16))
         assert rank1.last_batch_paths == rank0.last_batch_paths == paths
+        # A peer that already consumed a broadcast page can later scan during
+        # stale-cache handling. Those paths must stay out of the pending index.
+        assert rank1.select_next_paths() == []
+        assert rank1.cache_candidates(16) == []
+        assert rank1.drop_stale_pages(99) == (0, 0)
     finally:
         rank0_dataset.close()
         rank1_dataset.close()

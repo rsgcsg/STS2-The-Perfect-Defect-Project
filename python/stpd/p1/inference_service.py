@@ -570,6 +570,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
                    "aggregation_extended_batches", "aggregation_extra_wait_ms",
                    "batch_aggregation",
                    "decode_ms", "decode_backlog_ms", "forward_ms",
+                   "decide_queue_rows", "decide_queue_ms",
                    "model_lock_wait_ms", "staging_ms", "finalize_ms",
                    "finalize_backlog_ms", "score_ms",
                    "unanchored_tail_rows_dropped", "pages_flushed",

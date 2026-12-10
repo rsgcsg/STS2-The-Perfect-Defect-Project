@@ -113,6 +113,11 @@ class _PyBuffer(ctypes.Structure):
     ]
 
 
+_PyBytes_AsString = ctypes.pythonapi.PyBytes_AsString
+_PyBytes_AsString.argtypes = [ctypes.py_object]
+_PyBytes_AsString.restype = ctypes.c_void_p
+
+
 _PyObject_GetBuffer = ctypes.pythonapi.PyObject_GetBuffer
 _PyObject_GetBuffer.argtypes = [ctypes.py_object, ctypes.POINTER(_PyBuffer),
                                 ctypes.c_int]
@@ -281,8 +286,16 @@ def _frame_buffers(frames: Sequence[Any]) -> Any:
     addresses = (ctypes.c_void_p * len(frames))()
     lengths = (ctypes.c_size_t * len(frames))()
     held: list[_PyBuffer] = []
+    immutable_frames: list[bytes] = []
     try:
         for index, frame in enumerate(frames):
+            if type(frame) is bytes:
+                # Keep the bytes alive until the native decode jobs finish.
+                # Only mutable buffers and views need a Py_buffer export.
+                immutable_frames.append(frame)
+                addresses[index] = _PyBytes_AsString(frame)
+                lengths[index] = len(frame)
+                continue
             if not isinstance(frame, (bytes, bytearray, memoryview)):
                 raise TypeError(
                     f"fast decoder needs bytes-like frames, got {type(frame).__name__}")
@@ -411,10 +424,9 @@ def decode_frames_to_numpy(
         # reference path sizes text by its actual maximum row width instead.
         if capacity > 0 and capacity * int(max_text_tokens) > 64_000_000:
             return None
-        scene_len = max(bucket_spec.scene_bucket(max(1, int(count)))
-                        for count in entity_counts)
-        action_len = max(bucket_spec.action_bucket(int(count))
-                         for count in action_counts)
+        # BucketSpec is monotone, including the exact-length overflow case.
+        scene_len = bucket_spec.scene_bucket(max(1, int(entity_counts.max())))
+        action_len = bucket_spec.action_bucket(int(action_counts.max()))
         entity_kind = np.zeros((batch, scene_len), dtype=np.int64)
         entity_def = np.zeros((batch, scene_len), dtype=np.int64)
         entity_zone = np.zeros((batch, scene_len), dtype=np.int64)
@@ -502,7 +514,15 @@ def decode_frames_to_numpy(
             ptr_size = ctypes.sizeof(ctypes.c_void_p)
             sz_size = ctypes.sizeof(ctypes.c_size_t)
 
+            submission_ready = threading.Event()
+            submitted_all = False
+
             def _decode_slice(lo: int, hi: int) -> tuple[int, int, int]:
+                submission_ready.wait()
+                # ThreadPoolExecutor may enqueue a job before raising while
+                # starting a worker. Such a job has no Future to drain.
+                if not submitted_all:
+                    return 0, -1, 0
                 sub_buf = _Buffers(
                     entity_kind=_pointer(entity_kind[lo:hi]),
                     entity_def=_pointer(entity_def[lo:hi]),
@@ -547,13 +567,27 @@ def decode_frames_to_numpy(
                 return int(rc), lo + int(sub_err.value), int(sub_text.value)
 
             pool = _get_decode_pool()
-            futs = [pool.submit(_decode_slice, lo, hi) for lo, hi in bounds]
+            futs = []
             code = 0
-            for fut in futs:
-                rc, erow, _ = fut.result()
-                if rc != 0 and code == 0:
-                    code = rc
-                    error_row.value = erow
+            try:
+                try:
+                    for lo, hi in bounds:
+                        futs.append(pool.submit(_decode_slice, lo, hi))
+                    submitted_all = True
+                finally:
+                    submission_ready.set()
+                for fut in futs:
+                    rc, erow, _ = fut.result()
+                    if rc != 0 and code == 0:
+                        code = rc
+                        error_row.value = erow
+            except BaseException:
+                # Leave the buffer context only after every submitted native
+                # call has stopped reading the borrowed frame pointers.
+                for fut in futs:
+                    with contextlib.suppress(BaseException):
+                        fut.result()
+                raise
         else:
             code = library.p1v3_decode_batch_to_dense(
                 addresses, lengths, batch, schema_u64,
