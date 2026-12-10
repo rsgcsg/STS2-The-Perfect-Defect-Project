@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -360,7 +361,99 @@ def test_pinned_staging_reuses_allocations_and_copies_every_field(
                 else:
                     assert torch.equal(target, source), name
         assert staging.batches == 10
+        # Dense fields are coalesced by dtype: at most one H2D launch per dtype
+        # (plus one per text field) instead of one launch per field.
+        dtypes = {value.dtype for name, value in batch.__dict__.items()
+                  if value is not None and name not in staging._TEXT_FIELDS}
+        text_fields = sum(1 for name in staging._TEXT_FIELDS
+                          if getattr(batch, name) is not None)
+        assert staging.transfers <= 10 * (len(dtypes) + text_fields)
+        # A smaller later batch must use its own prefix, not the capacity shape.
+        small = runtime._build_batch([frame] * 3)
+        prepared = staging.prepare(small)
+        for name, source in small.__dict__.items():
+            target = getattr(prepared, name)
+            if source is None:
+                assert target is None
+            else:
+                assert torch.equal(target, source), name
     finally:
+        runtime.close()
+
+
+def test_default_batch_aggregation_is_r11_inline(
+        vocabulary: Vocabulary) -> None:
+    runtime = _runtime(vocabulary, max_batch_rows=4, max_wait_ms=1.0)
+    try:
+        assert runtime.batch_aggregation == "inline"
+        assert runtime._collect_thread is None
+        assert runtime._thread is not None
+        assert runtime.stats()["batch_aggregation"] == "inline"
+    finally:
+        runtime.close()
+
+
+def test_backlog_collector_keeps_the_whole_batch_while_gpu_is_busy(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    runtime = _runtime(vocabulary, start=False, require_commit_ack=False,
+                       max_batch_rows=32, max_wait_ms=5.0,
+                       batch_aggregation="backlog",
+                       aggregation_target_rows=32,
+                       aggregation_max_wait_ms=200.0)
+    thread: threading.Thread | None = None
+    try:
+        runtime._gpu_ready.clear()  # downstream is busy, not merely empty
+        for snapshot in range(12):
+            runtime.submit(frame, snapshot_id=snapshot, control_token=1)
+        thread = threading.Thread(target=runtime._collect_loop, daemon=True)
+        thread.start()
+        time.sleep(0.02)  # well past the 5 ms soft deadline
+        assert runtime._collect_queue.empty()
+        runtime._gpu_ready.set()  # GPU-ready is the release edge
+        items = runtime._collect_queue.get(timeout=2.0)
+        assert items is not None
+        assert [item.snapshot_id for item in items] == list(range(12))
+        runtime._stopping.set()
+        assert runtime._collect_queue.get(timeout=2.0) is None
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+        stats = runtime.stats()
+        assert stats["aggregation_extended_batches"] == 1
+        assert stats["collect_batches"] == 1
+    finally:
+        runtime._stopping.set()
+        if thread is not None:
+            thread.join(timeout=2.0)
+        runtime.close()
+
+
+def test_backlog_collector_drains_without_a_fragment_on_stop(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    runtime = _runtime(vocabulary, start=False, require_commit_ack=False,
+                       max_batch_rows=32, max_wait_ms=5.0,
+                       batch_aggregation="backlog",
+                       aggregation_target_rows=32,
+                       aggregation_max_wait_ms=200.0)
+    thread: threading.Thread | None = None
+    try:
+        runtime._gpu_ready.clear()
+        for snapshot in range(9):
+            runtime.submit(frame, snapshot_id=snapshot, control_token=1)
+        thread = threading.Thread(target=runtime._collect_loop, daemon=True)
+        thread.start()
+        time.sleep(0.01)
+        runtime._stopping.set()
+        items = runtime._collect_queue.get(timeout=2.0)
+        assert items is not None
+        assert [item.snapshot_id for item in items] == list(range(9))
+        assert runtime._collect_queue.get(timeout=2.0) is None
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+        assert runtime._queue.empty()
+    finally:
+        runtime._stopping.set()
+        if thread is not None:
+            thread.join(timeout=2.0)
         runtime.close()
 
 

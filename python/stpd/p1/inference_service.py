@@ -355,6 +355,13 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
                              "the learner's first published v1 is applied")
     parser.add_argument("--max-batch-rows", type=int, default=256)
     parser.add_argument("--max-wait-ms", type=float, default=2.0)
+    parser.add_argument(
+        "--batch-aggregation", choices=("inline", "overlap", "backlog"),
+        default="inline",
+        help="inline=R11 proven collect+decode; overlap=R12 split collector; "
+             "backlog=bounded GPU-ready/target-row aggregation")
+    parser.add_argument("--aggregation-target-rows", type=int, default=128)
+    parser.add_argument("--aggregation-max-wait-ms", type=float, default=24.0)
     parser.add_argument("--episode-chunk-steps", type=int, default=64,
                         help="rows per non-terminal episode page flush (default 64)")
     parser.add_argument("--queue-rows", type=int, default=None)
@@ -502,6 +509,9 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         policy_version=arguments.policy_version,
         max_batch_rows=arguments.max_batch_rows,
         max_wait_ms=arguments.max_wait_ms,
+        batch_aggregation=arguments.batch_aggregation,
+        aggregation_target_rows=arguments.aggregation_target_rows,
+        aggregation_max_wait_ms=arguments.aggregation_max_wait_ms,
         episode_chunk_steps=arguments.episode_chunk_steps,
         queue_capacity=arguments.queue_rows,
         use_cuda_graph=not arguments.no_cuda_graph,
@@ -557,6 +567,8 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     samples: list[dict[str, Any]] = []
     sample_keys = ("commits_acked", "commits_dropped", "rows_forwarded", "batches",
                    "collect_batches", "collect_ms", "collect_backlog_ms",
+                   "aggregation_extended_batches", "aggregation_extra_wait_ms",
+                   "batch_aggregation",
                    "decode_ms", "decode_backlog_ms", "forward_ms",
                    "model_lock_wait_ms", "staging_ms", "finalize_ms",
                    "finalize_backlog_ms", "score_ms",

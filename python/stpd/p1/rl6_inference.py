@@ -116,6 +116,13 @@ LOGPROB_TOLERANCE = 1e-4
 COMPILED_BF16_LOGPROB_TOLERANCE = 5e-3
 DEFAULT_MAX_BATCH_ROWS = 256
 DEFAULT_MAX_WAIT_MS = 2.0
+# R11's proven collect+decode pipeline is the safe default.  ``overlap`` is
+# R12's split collector; ``backlog`` is the bounded GPU-ready/target-row
+# aggregation candidate.  Only the latter two start a collector thread.
+DEFAULT_BATCH_AGGREGATION = "inline"
+BATCH_AGGREGATION_MODES = ("inline", "overlap", "backlog")
+DEFAULT_AGGREGATION_TARGET_ROWS = 128
+DEFAULT_AGGREGATION_MAX_WAIT_MS = 24.0
 DEFAULT_REQUEST_TIMEOUT_S = 60.0
 DEFAULT_COMMIT_TTL_S = 120.0
 DEFAULT_MAX_PENDING_COMMITS = 65536
@@ -284,11 +291,15 @@ class _PinnedBatchStaging:
     """Reusable page-locked host buffers plus equally shaped device buffers.
 
     The first batch of each ``(scene_len, action_len)`` shape allocates one
-    pinned host block and one device block per dense field; every later batch
-    copies into those blocks.  Growth is serialized by the caller's model lock
-    and happens only when a batch is larger than every previous one, so the
-    steady-state hot path performs zero ``cudaHostAlloc``/``cudaFreeHost`` and
-    zero ``torch.Tensor.pin_memory`` calls.
+    pinned host block and one device block *per dtype* for the dense fields;
+    every later batch copies into those blocks.  Grouping by dtype coalesces the
+    per-field H2D launches into one transfer per dtype instead of one per field,
+    which removes most of the fixed 4.1 ms/batch staging cost seen in R12 while
+    preserving every byte and every field view.  Growth is serialized by the
+    caller's model lock and happens only when a batch is larger than every
+    previous one, so the steady-state hot path performs zero
+    ``cudaHostAlloc``/``cudaFreeHost`` and zero ``torch.Tensor.pin_memory``
+    calls.
     """
 
     _TEXT_FIELDS = ("text_ids", "text_owner", "text_valid")
@@ -301,6 +312,7 @@ class _PinnedBatchStaging:
         self._slots: dict[tuple[int, int], dict[str, Any]] = {}
         self.allocations = 0
         self.batches = 0
+        self.transfers = 0
         self.host_bytes = 0
 
     @staticmethod
@@ -311,16 +323,28 @@ class _PinnedBatchStaging:
 
     def _new_slot(self, batch: Rl6GpuBatch,
                   rows: int) -> dict[str, Any]:
-        slot: dict[str, Any] = {"rows": rows, "host": {}, "device": {},
+        slot: dict[str, Any] = {"rows": rows, "groups": {}, "layout": {},
                                 "text": None}
+        grouped: dict[torch.dtype, list[tuple[str, tuple[int, ...], int]]] = {}
         for name, value in batch.__dict__.items():
             if value is None or name in self._TEXT_FIELDS:
                 continue
             shape = (rows, *value.shape[1:])
-            host = torch.empty(shape, dtype=value.dtype, pin_memory=True)
-            device = torch.empty(shape, dtype=value.dtype, device=self.device)
-            slot["host"][name] = host
-            slot["device"][name] = device
+            count = 1
+            for extent in shape:
+                count *= int(extent)
+            grouped.setdefault(value.dtype, []).append((name, shape, count))
+        for dtype, fields in grouped.items():
+            total = sum(count for _name, _shape, count in fields)
+            host = torch.empty(total, dtype=dtype, pin_memory=True)
+            device = torch.empty(total, dtype=dtype, device=self.device)
+            group = {"host": host, "device": device,
+                     "fields": tuple(name for name, _shape, _count in fields)}
+            for name, _shape, count in fields:
+                # Keep only the per-row width; offsets are packed per batch so
+                # a smaller later batch transfers only its own bytes.
+                slot["layout"][name] = count // rows
+            slot["groups"][dtype] = group
             self.host_bytes += host.numel() * host.element_size()
         self.allocations += 1
         return slot
@@ -361,20 +385,30 @@ class _PinnedBatchStaging:
             self._slots[key] = slot
         device_fields: dict[str, Any] = {}
         for name, value in batch.__dict__.items():
-            if name in self._TEXT_FIELDS:
-                continue
-            host_field = slot["host"].get(name)
-            device_field = slot["device"].get(name)
-            if value is None:
-                if host_field is not None:
-                    raise ValueError(f"rl6_staging_field_disappeared:{name}")
-                device_fields[name] = None
-                continue
-            if host_field is None:
+            if value is not None and name not in self._TEXT_FIELDS \
+                    and name not in slot["layout"]:
                 raise ValueError(f"rl6_staging_field_missing:{name}")
-            host_field[:rows].copy_(value)
-            device_fields[name] = device_field[:rows]
-            device_field[:rows].copy_(host_field[:rows], non_blocking=True)
+        batch_offsets: dict[str, tuple[int, int]] = {}
+        for group in slot["groups"].values():
+            host = group["host"]
+            offset = 0
+            for name in group["fields"]:
+                per_row = slot["layout"][name]
+                value = getattr(batch, name)
+                if value is None:
+                    raise ValueError(f"rl6_staging_field_disappeared:{name}")
+                count = per_row * rows
+                host[offset:offset + count].copy_(value.reshape(-1))
+                batch_offsets[name] = (offset, count)
+                offset += count
+            # One pinned H2D transfer covers every used field of this dtype.
+            group["device"][:offset].copy_(host[:offset], non_blocking=True)
+            self.transfers += 1
+        for name, (offset, count) in batch_offsets.items():
+            value = getattr(batch, name)
+            device_field = slot["groups"][value.dtype]["device"]
+            device_fields[name] = device_field[offset:offset + count].view(
+                (rows, *value.shape[1:]))
         for name in self._TEXT_FIELDS:
             value = getattr(batch, name)
             if value is None:
@@ -391,9 +425,11 @@ class _PinnedBatchStaging:
                 device_view = text["device"][name][:rows_n]
             host_view.copy_(value)
             device_view.copy_(host_view, non_blocking=True)
+            self.transfers += 1
             device_fields[name] = device_view
         self.batches += 1
         return replace(batch, **device_fields)
+
 
 
 def _model_config(model: Rl6ModelConfig | str | None) -> Rl6ModelConfig:
@@ -474,6 +510,9 @@ class Rl6InferenceRuntime:
                  encoder_sha_u64: int | None = None,
                  max_batch_rows: int = DEFAULT_MAX_BATCH_ROWS,
                  max_wait_ms: float = DEFAULT_MAX_WAIT_MS,
+                 batch_aggregation: str = DEFAULT_BATCH_AGGREGATION,
+                 aggregation_target_rows: int = DEFAULT_AGGREGATION_TARGET_ROWS,
+                 aggregation_max_wait_ms: float = DEFAULT_AGGREGATION_MAX_WAIT_MS,
                  queue_capacity: int | None = None,
                  buckets: BucketSpec | None = None,
                  use_cuda_graph: bool = True,
@@ -501,6 +540,7 @@ class Rl6InferenceRuntime:
                  request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
                  max_frame_bytes: int = MAX_FRAME_BYTES,
                  simulated_forward_ms: float | None = None,
+                 simulated_forward_fixed_ms: float | None = None,
                  start: bool = True) -> None:
         self.config = _model_config(model)
         if not self.config.strict_fp32_scores:
@@ -535,6 +575,15 @@ class Rl6InferenceRuntime:
         if isinstance(max_wait_ms, bool) or not isinstance(max_wait_ms, (int, float)) \
                 or not math.isfinite(max_wait_ms) or max_wait_ms < 0:
             raise ValueError("rl6_max_wait_ms_must_be_non_negative")
+        if batch_aggregation not in BATCH_AGGREGATION_MODES:
+            raise ValueError("rl6_batch_aggregation_must_be_inline_overlap_backlog")
+        if type(aggregation_target_rows) is not int or aggregation_target_rows <= 0:
+            raise ValueError("rl6_aggregation_target_rows_must_be_positive")
+        if isinstance(aggregation_max_wait_ms, bool) or not isinstance(
+                aggregation_max_wait_ms, (int, float)) \
+                or not math.isfinite(aggregation_max_wait_ms) \
+                or aggregation_max_wait_ms < 0:
+            raise ValueError("rl6_aggregation_max_wait_ms_must_be_non_negative")
         if queue_capacity is None:
             queue_capacity = max(4096, max_batch_rows * 8)
         if type(queue_capacity) is not int or queue_capacity <= 0:
@@ -548,6 +597,14 @@ class Rl6InferenceRuntime:
                     or simulated_forward_ms < 0):
                 raise ValueError("rl6_simulated_forward_ms_must_be_non_negative")
             simulated_forward_ms = float(simulated_forward_ms)
+        if simulated_forward_fixed_ms is not None:
+            if (isinstance(simulated_forward_fixed_ms, bool)
+                    or not isinstance(simulated_forward_fixed_ms, (int, float))
+                    or not math.isfinite(simulated_forward_fixed_ms)
+                    or simulated_forward_fixed_ms < 0):
+                raise ValueError(
+                    "rl6_simulated_forward_fixed_ms_must_be_non_negative")
+            simulated_forward_fixed_ms = float(simulated_forward_fixed_ms)
         if type(max_frame_bytes) is not int or max_frame_bytes <= 0:
             raise ValueError("rl6_max_frame_bytes_must_be_positive")
         if action_selection not in {"sample", "greedy"}:
@@ -586,10 +643,16 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_buckets_must_be_a_BucketSpec")
         self.max_batch_rows = max_batch_rows
         self.max_wait_s = float(max_wait_ms) / 1000.0
+        self.batch_aggregation = batch_aggregation
+        self.aggregation_target_rows = min(aggregation_target_rows,
+                                           max_batch_rows)
+        self.aggregation_max_wait_s = max(self.max_wait_s,
+                                          float(aggregation_max_wait_ms) / 1000.0)
         self.queue_capacity = queue_capacity
         self.request_timeout_s = float(request_timeout_s)
         self.max_frame_bytes = max_frame_bytes
         self.simulated_forward_ms = simulated_forward_ms
+        self.simulated_forward_fixed_ms = simulated_forward_fixed_ms
         self.action_selection = action_selection
         self.greedy_worker_fraction = greedy_worker_fraction
         self.episode_log_path = (None if episode_log is None
@@ -696,6 +759,9 @@ class Rl6InferenceRuntime:
             "collect_batches": 0,
             "collect_ms": 0.0,
             "collect_backlog_ms": 0.0,
+            "aggregation_extended_batches": 0,
+            "aggregation_extra_wait_ms": 0.0,
+            "batch_aggregation": self.batch_aggregation,
             "decode_ms": 0.0,
             "decode_backlog_ms": 0.0,
             "forward_ms": 0.0,
@@ -757,6 +823,8 @@ class Rl6InferenceRuntime:
         self._thread: threading.Thread | None = None
         self._collect_thread: threading.Thread | None = None
         self._forward_thread: threading.Thread | None = None
+        self._gpu_ready = threading.Event()
+        self._gpu_ready.set()
         self._collect_queue: queue.Queue[list[_PendingRow] | None] = queue.Queue(
             maxsize=2)
         self._writer_thread = threading.Thread(
@@ -771,12 +839,18 @@ class Rl6InferenceRuntime:
             self._forward_thread = threading.Thread(
                 target=self._forward_loop, daemon=True, name="rl6-inference-gpu")
             self._forward_thread.start()
-            self._collect_thread = threading.Thread(
-                target=self._collect_loop, daemon=True,
-                name="rl6-inference-collect")
-            self._collect_thread.start()
-            self._thread = threading.Thread(target=self._batch_loop, daemon=True,
-                                            name="rl6-inference-decode")
+            if self.batch_aggregation == "inline":
+                self._thread = threading.Thread(
+                    target=self._batch_loop_inline, daemon=True,
+                    name="rl6-inference-decode")
+            else:
+                self._collect_thread = threading.Thread(
+                    target=self._collect_loop, daemon=True,
+                    name="rl6-inference-collect")
+                self._collect_thread.start()
+                self._thread = threading.Thread(
+                    target=self._batch_loop, daemon=True,
+                    name="rl6-inference-decode")
             self._thread.start()
 
     # -- model lifecycle -------------------------------------------------
@@ -2216,13 +2290,14 @@ class Rl6InferenceRuntime:
         self._writer_queue.put(job)
 
     # -- collection -> decode -> GPU forward workers ---------------------
-    def _collect_loop(self) -> None:
-        """Collect request batches without doing the CPU/C99 decode inline.
+    def _batch_loop_inline(self) -> None:
+        """R11 path: collect, decode and hand off on one worker.
 
-        Collection and decode used to share one thread, so every batch paid the
-        full ``max_wait_ms`` deadline *and* the decode cost serially while the
-        GPU stage idled.  The decoder now consumes ready row lists from this
-        queue, which lets the next deadline run during the previous decode.
+        This is deliberately the default.  R12's split collector raised batch
+        frequency but collapsed batch density (101 -> 55 rows) and lost 16% of
+        whole-chain throughput on Friday, so the proven serial collect/decode
+        ordering remains the dependable choice until a candidate wins a
+        closed-loop comparison.
         """
         pending: list[_PendingRow] = []
         try:
@@ -2242,6 +2317,103 @@ class Rl6InferenceRuntime:
                         pending.append(self._queue.get(timeout=remaining))
                     except queue.Empty:
                         break
+                items, pending = pending, []
+                collect_ms = (time.perf_counter() - collect_started) * 1000.0
+                with self._stats_lock:
+                    self._stats["collect_batches"] += 1
+                    self._stats["collect_ms"] += collect_ms
+                try:
+                    decoded = self._decode_batch(items)
+                except BaseException as error:  # noqa: BLE001 - refuse, never wedge a future
+                    for item in items:
+                        self._refuse(item, "batch_failed",
+                                     f"{type(error).__name__}:{str(error)[:512]}",
+                                     fatal=True)
+                    continue
+                if decoded is not None:
+                    if self._forward_thread is not None \
+                            and self._forward_thread.is_alive():
+                        put_started = time.perf_counter()
+                        self._decoded_queue.put(decoded)
+                        backlog_ms = (time.perf_counter() - put_started) * 1000.0
+                        if backlog_ms > 0.0:
+                            with self._stats_lock:
+                                self._stats["decode_backlog_ms"] += backlog_ms
+                    else:
+                        self._forward_batch(*decoded)
+        finally:
+            if self._forward_thread is not None and self._forward_thread.is_alive():
+                with contextlib.suppress(queue.Full):
+                    self._decoded_queue.put(None, timeout=5.0)
+
+    def _gpu_has_backlog(self) -> bool:
+        """Best-effort downstream pressure signal for bounded aggregation.
+
+        ``_gpu_ready`` is cleared while the forward thread owns a batch and
+        only set when it is actually waiting for the next one, so a GPU blocked
+        on finalize is still correctly reported as busy.  Queue occupancy
+        covers the short interval before the forward thread picks up an entry.
+        """
+        return (not self._gpu_ready.is_set()
+                or self._decoded_queue.qsize() > 0
+                or self._finalize_queue.qsize() > 0)
+
+    def _collect_loop(self) -> None:
+        """Collect request batches without doing the CPU/C99 decode inline.
+
+        ``overlap`` is R12's fixed-deadline collector.  ``backlog`` additionally
+        keeps coalescing after the soft deadline while the downstream GPU stage
+        has backpressure, bounded by ``aggregation_max_wait_s`` and released
+        immediately once the GPU is ready.  A row target releases a large burst
+        early.  Rows are never split: the whole pending list is handed to the
+        decoder as one batch.
+        """
+        pending: list[_PendingRow] = []
+        try:
+            while not self._stopping.is_set() or not self._queue.empty():
+                if not pending:
+                    try:
+                        pending.append(self._queue.get(timeout=0.05))
+                    except queue.Empty:
+                        continue
+                    started = time.perf_counter()
+                    deadline = started + self.max_wait_s
+                    hard_deadline = max(deadline, started + self.aggregation_max_wait_s)
+                    target = self.aggregation_target_rows
+                    extended = False
+                collect_started = time.perf_counter()
+                while len(pending) < self.max_batch_rows:
+                    if len(pending) >= target or self._stopping.is_set():
+                        break
+                    now = time.perf_counter()
+                    if self.batch_aggregation == "backlog":
+                        if now >= hard_deadline:
+                            break
+                        if now >= deadline:
+                            # GPU-ready is the release edge; downstream backlog
+                            # is the only reason to keep a batch open.
+                            if not self._gpu_has_backlog():
+                                break
+                            if not extended:
+                                extended = True
+                                with self._stats_lock:
+                                    self._stats["aggregation_extended_batches"] += 1
+                            timeout = min(0.005, hard_deadline - now)
+                        else:
+                            timeout = min(deadline - now, 0.005)
+                    else:
+                        timeout = deadline - now
+                        if timeout <= 0:
+                            break
+                    try:
+                        pending.append(self._queue.get(timeout=timeout))
+                    except queue.Empty:
+                        if self.batch_aggregation != "backlog":
+                            break
+                if extended:
+                    with self._stats_lock:
+                        self._stats["aggregation_extra_wait_ms"] += (
+                            time.perf_counter() - deadline) * 1000.0
                 items, pending = pending, []
                 collect_ms = (time.perf_counter() - collect_started) * 1000.0
                 with self._stats_lock:
@@ -2290,7 +2462,9 @@ class Rl6InferenceRuntime:
     def _forward_loop(self) -> None:
         """Dedicated GPU forward thread; Python finalization runs separately."""
         while True:
+            self._gpu_ready.set()
             entry = self._decoded_queue.get()
+            self._gpu_ready.clear()
             if entry is None:
                 self._finalize_queue.put(None)
                 return
@@ -2481,6 +2655,7 @@ class Rl6InferenceRuntime:
                             # 512-row GPU cost.
                             scaled_ms = (self.simulated_forward_ms
                                          * min(batch.batch_size, 512) / 512.0)
+                            scaled_ms += self.simulated_forward_fixed_ms or 0.0
                             time.sleep(scaled_ms / 1000.0)
                         output = self._simulated_output(device_batch)
                     else:
