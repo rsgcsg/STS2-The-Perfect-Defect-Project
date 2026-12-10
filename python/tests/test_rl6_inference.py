@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -568,6 +569,34 @@ def test_finalize_batch_delivery_is_safe_when_the_loop_closes(
         assert "batch_failed" not in runtime.stats()["refused"]
         assert runtime.stats()["refused"] == {}
     finally:
+        runtime.close()
+
+
+def test_collector_dispatches_rows_without_running_the_decoder(
+        vocabulary: Vocabulary, frame: bytes) -> None:
+    """Collection is decoupled from decode; the decoder consumes a row list."""
+    runtime = _runtime(vocabulary, start=False, require_commit_ack=False,
+                       max_batch_rows=4, max_wait_ms=10.0)
+    thread: threading.Thread | None = None
+    try:
+        for snapshot in range(3):
+            runtime.submit(frame, snapshot_id=snapshot, control_token=1)
+        thread = threading.Thread(target=runtime._collect_loop, daemon=True)
+        thread.start()
+        items = runtime._collect_queue.get(timeout=2.0)
+        assert items is not None and len(items) == 3
+        runtime._stopping.set()
+        assert runtime._collect_queue.get(timeout=2.0) is None
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+        # The collection stage is timed separately from decode/finalize.
+        stats = runtime.stats()
+        assert stats["collect_batches"] == 1
+        assert stats["collect_ms"] >= 0.0
+    finally:
+        runtime._stopping.set()
+        if thread is not None:
+            thread.join(timeout=2.0)
         runtime.close()
 
 

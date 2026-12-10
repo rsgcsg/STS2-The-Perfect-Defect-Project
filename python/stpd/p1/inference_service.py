@@ -556,9 +556,18 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     sample_metrics = bool(getattr(arguments, "sample_metrics", False))
     samples: list[dict[str, Any]] = []
     sample_keys = ("commits_acked", "commits_dropped", "rows_forwarded", "batches",
-                   "decode_ms", "forward_ms", "unanchored_tail_rows_dropped",
-                   "pages_flushed", "policy_version", "cuda_graph_replays",
-                   "cuda_graph_eager_fallbacks", "compile_inference_active")
+                   "collect_batches", "collect_ms", "collect_backlog_ms",
+                   "decode_ms", "decode_backlog_ms", "forward_ms",
+                   "model_lock_wait_ms", "staging_ms", "finalize_ms",
+                   "finalize_backlog_ms", "score_ms",
+                   "unanchored_tail_rows_dropped", "pages_flushed",
+                   "policy_version", "cuda_graph_replays",
+                   "cuda_graph_eager_fallbacks", "compile_inference_active",
+                   # Independent training-arm series: delta these 2 s samples
+                   # instead of bounding a short window with all-run greedy
+                   # totals.
+                   "trained_commits_acked", "greedy_commits_acked",
+                   "greedy_rows_forwarded")
 
     async def run() -> dict[str, int]:
         if endpoint.is_tcp:

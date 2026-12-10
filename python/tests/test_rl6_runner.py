@@ -32,6 +32,7 @@ from stpd.rl.rl6_runner import (
     Rl6ShardDataset,
     Rl6TrainConfig,
     build_parser,
+    rl6_warmup_shapes,
 )
 
 
@@ -127,6 +128,20 @@ def test_run_grad_accumulation_is_one_optimizer_step_per_group(fixture_run, data
     assert summary["last"]["rows_per_optimizer_step"] == 4
     # Single process: no DDP all-reduce was performed for this run.
     assert summary["last"]["no_sync_microbatches"] == 0
+
+
+def test_warmup_shapes_cover_the_observed_live_compile_misses():
+    shapes = set(rl6_warmup_shapes())
+    assert shapes == {
+        (48, 16), (64, 16), (96, 16), (128, 16),
+        (96, 32), (128, 32), (48, 32), (64, 64),
+    }
+    # R11 saw runtime recompiles at exactly these two shapes; both must be
+    # compiled before the live timer starts.
+    assert {(48, 32), (64, 64)} <= shapes
+    # The rare 192/256 long-tail scenes and other action-64 scenes stay cold.
+    assert all(scene <= 128 for scene, _ in shapes)
+    assert len(shapes) == 8
 
 
 def test_cli_parser_exposes_the_production_flags(tmp_path):
@@ -431,6 +446,13 @@ def test_run_live_multi_epoch_no_wrap_and_min_new_rows(tmp_path):
     assert len(lines) == 4
     assert all(line["wrapped_rows"] == 0 for line in lines)
     assert [line["epoch"] for line in lines] == [1, 2, 3, 4]
+    # The step record must now expose the pre-update phases, not just update_ms.
+    for key in ("step_wall_ms", "ingest_ms", "prefetch_wait_ms",
+                "prefetch_submit_ms", "batch_build_ms", "h2d_ms", "decode_ms",
+                "snapshot_ms"):
+        assert key in lines[0], key
+    assert lines[0]["ingest_ms"] > 0.0
+    assert lines[0]["step_wall_ms"] >= lines[0]["update_ms"]
 
 
 # ---------------------------------------------------------------------------

@@ -693,8 +693,17 @@ class Rl6InferenceRuntime:
             "rows_forwarded": 0,
             "rows_refused": 0,
             "batches": 0,
+            "collect_batches": 0,
+            "collect_ms": 0.0,
+            "collect_backlog_ms": 0.0,
             "decode_ms": 0.0,
+            "decode_backlog_ms": 0.0,
             "forward_ms": 0.0,
+            "model_lock_wait_ms": 0.0,
+            "staging_ms": 0.0,
+            "finalize_ms": 0.0,
+            "finalize_backlog_ms": 0.0,
+            "score_ms": 0.0,
             "pages_flushed": 0,
             "wire_bytes": 0,
             "queue_wait_ms": 0.0,
@@ -746,7 +755,10 @@ class Rl6InferenceRuntime:
                 name="rl6-episode-log")
             self._episode_log_thread.start()
         self._thread: threading.Thread | None = None
+        self._collect_thread: threading.Thread | None = None
         self._forward_thread: threading.Thread | None = None
+        self._collect_queue: queue.Queue[list[_PendingRow] | None] = queue.Queue(
+            maxsize=2)
         self._writer_thread = threading.Thread(
             target=self._writer_loop, daemon=True, name="rl6-shard-writer")
         self._writer_thread.start()
@@ -759,6 +771,10 @@ class Rl6InferenceRuntime:
             self._forward_thread = threading.Thread(
                 target=self._forward_loop, daemon=True, name="rl6-inference-gpu")
             self._forward_thread.start()
+            self._collect_thread = threading.Thread(
+                target=self._collect_loop, daemon=True,
+                name="rl6-inference-collect")
+            self._collect_thread.start()
             self._thread = threading.Thread(target=self._batch_loop, daemon=True,
                                             name="rl6-inference-decode")
             self._thread.start()
@@ -2199,9 +2215,15 @@ class Rl6InferenceRuntime:
                 f"background shard writer failed: {self._writer_error}", fatal=True)
         self._writer_queue.put(job)
 
-    # -- double-buffered decode -> GPU forward workers -------------------
-    def _batch_loop(self) -> None:
-        """Collect request batches, decode on CPU/C99 and push to the GPU stage."""
+    # -- collection -> decode -> GPU forward workers ---------------------
+    def _collect_loop(self) -> None:
+        """Collect request batches without doing the CPU/C99 decode inline.
+
+        Collection and decode used to share one thread, so every batch paid the
+        full ``max_wait_ms`` deadline *and* the decode cost serially while the
+        GPU stage idled.  The decoder now consumes ready row lists from this
+        queue, which lets the next deadline run during the previous decode.
+        """
         pending: list[_PendingRow] = []
         try:
             while not self._stopping.is_set() or not self._queue.empty():
@@ -2211,6 +2233,7 @@ class Rl6InferenceRuntime:
                     except queue.Empty:
                         continue
                     deadline = time.perf_counter() + self.max_wait_s
+                collect_started = time.perf_counter()
                 while len(pending) < self.max_batch_rows:
                     remaining = deadline - time.perf_counter()
                     if remaining <= 0:
@@ -2220,21 +2243,49 @@ class Rl6InferenceRuntime:
                     except queue.Empty:
                         break
                 items, pending = pending, []
-                try:
-                    decoded = self._decode_batch(items)
-                except BaseException as error:  # noqa: BLE001 - refuse, never wedge a future
-                    for item in items:
-                        self._refuse(item, "batch_failed",
-                                     f"{type(error).__name__}:{str(error)[:512]}", fatal=True)
-                    continue
-                if decoded is not None:
-                    if self._forward_thread is not None and self._forward_thread.is_alive():
-                        self._decoded_queue.put(decoded)
-                    else:
-                        self._forward_batch(*decoded)
+                collect_ms = (time.perf_counter() - collect_started) * 1000.0
+                with self._stats_lock:
+                    self._stats["collect_batches"] += 1
+                    self._stats["collect_ms"] += collect_ms
+                put_started = time.perf_counter()
+                self._collect_queue.put(items)
+                backlog_ms = (time.perf_counter() - put_started) * 1000.0
+                if backlog_ms > 0.0:
+                    with self._stats_lock:
+                        self._stats["collect_backlog_ms"] += backlog_ms
         finally:
+            # A bounded put keeps close() from hanging if the decoder already
+            # died; the collector is a daemon either way.
+            with contextlib.suppress(queue.Full):
+                self._collect_queue.put(None, timeout=5.0)
+
+    def _batch_loop(self) -> None:
+        """Decode collected row lists on CPU/C99 and push to the GPU stage."""
+        while True:
+            items = self._collect_queue.get()
+            if items is None:
+                break
+            try:
+                decoded = self._decode_batch(items)
+            except BaseException as error:  # noqa: BLE001 - refuse, never wedge a future
+                for item in items:
+                    self._refuse(item, "batch_failed",
+                                 f"{type(error).__name__}:{str(error)[:512]}", fatal=True)
+                continue
+            if decoded is None:
+                continue
             if self._forward_thread is not None and self._forward_thread.is_alive():
-                self._decoded_queue.put(None)
+                put_started = time.perf_counter()
+                self._decoded_queue.put(decoded)
+                backlog_ms = (time.perf_counter() - put_started) * 1000.0
+                if backlog_ms > 0.0:
+                    with self._stats_lock:
+                        self._stats["decode_backlog_ms"] += backlog_ms
+            else:
+                self._forward_batch(*decoded)
+        if self._forward_thread is not None and self._forward_thread.is_alive():
+            with contextlib.suppress(queue.Full):
+                self._decoded_queue.put(None, timeout=5.0)
 
     def _forward_loop(self) -> None:
         """Dedicated GPU forward thread; Python finalization runs separately."""
@@ -2252,7 +2303,12 @@ class Rl6InferenceRuntime:
                                  f"{type(error).__name__}:{str(error)[:512]}", fatal=True)
                 continue
             if prepared is not None:
+                put_started = time.perf_counter()
                 self._finalize_queue.put(prepared)
+                backlog_ms = (time.perf_counter() - put_started) * 1000.0
+                if backlog_ms > 0.0:
+                    with self._stats_lock:
+                        self._stats["finalize_backlog_ms"] += backlog_ms
 
     def _finalize_loop(self) -> None:
         """Draft construction, receipt binding and reply delivery off the GPU lock."""
@@ -2261,12 +2317,17 @@ class Rl6InferenceRuntime:
             if entry is None:
                 return
             retained = entry[0]
+            started = time.perf_counter()
             try:
                 self._finalize_batch(*entry)
             except BaseException as error:  # noqa: BLE001 - refuse, never wedge a future
                 for item in retained:
                     self._refuse(item, "batch_failed",
                                  f"{type(error).__name__}:{str(error)[:512]}", fatal=True)
+            finally:
+                with self._stats_lock:
+                    self._stats["finalize_ms"] += (
+                        time.perf_counter() - started) * 1000.0
 
     def _decode(self, item: _PendingRow) -> Any:
         try:
@@ -2376,13 +2437,16 @@ class Rl6InferenceRuntime:
     def _forward_compute(self, retained: list[_PendingRow],
                          batch: Rl6GpuBatch) -> tuple[Any, ...] | None:
         """Forward + one raw fetch; release the model lock before CPU scoring."""
+        lock_started = time.perf_counter()
         with self._model_lock:
+            lock_wait_ms = (time.perf_counter() - lock_started) * 1000.0
             runner = self.runner
             version = self.policy_version
             # The CPU decode thread overlaps this forward and graph capture.
             # Page-locked staging is allocated once per static shape, under the
             # same lock that owns forward/reload/capture.  The hot path never
             # calls ``Tensor.pin_memory`` and never calls cudaHostAlloc again.
+            staging_started = time.perf_counter()
             if self.device.type == "cuda":
                 if self._pinned_staging is None:
                     self._pinned_staging = _PinnedBatchStaging(
@@ -2390,6 +2454,10 @@ class Rl6InferenceRuntime:
                 device_batch = self._pinned_staging.prepare(batch)
             else:
                 device_batch = batch.to(self.device)
+            staging_ms = (time.perf_counter() - staging_started) * 1000.0
+            with self._stats_lock:
+                self._stats["model_lock_wait_ms"] += lock_wait_ms
+                self._stats["staging_ms"] += staging_ms
             # Receipt ids are stable per request and key the sampling draw, so
             # two singleton batches never share batch-slot-0's uniform.
             receipt_ids = self._next_receipts(len(retained))
@@ -2455,11 +2523,14 @@ class Rl6InferenceRuntime:
         classes = self.config.outcome_classes
         action_len = batch.action_len
         raw_np = raw_host.numpy()
+        score_started = time.perf_counter()
         packed_host = self._score_batch_cpu(
             raw_np[:, :action_len],
             raw_np[:, action_len:action_len + classes],
             raw_np[:, action_len + classes],
             batch, version, receipt_ids, greedy_rows)
+        with self._stats_lock:
+            self._stats["score_ms"] += (time.perf_counter() - score_started) * 1000.0
         # Vectorized host unpack: avoid per-row Python float list conversions
         # on the 416-worker Decide reply path.
         packed_np = packed_host.numpy()
@@ -3230,6 +3301,11 @@ class Rl6InferenceRuntime:
                 return self.stats()
             self._closed = True
             self._stopping.set()
+        collector = self._collect_thread
+        if collector is not None and collector is not threading.current_thread():
+            # The collector drains the request queue and then hands the decoder
+            # its sentinel, so joining it first also stops new work arriving.
+            collector.join(timeout=60.0)
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=60.0)

@@ -2804,6 +2804,23 @@ class Rl6LiveShardSource:
 # live trainer
 
 
+def rl6_warmup_shapes() -> list[tuple[int, int]]:
+    """The bounded hot-shape set compiled before the live timer starts.
+
+    This is the six-shape R11 set plus exactly the two shapes that caused its
+    three live recompiles: 48x32 (step 62) and 64x64 (steps 127/214).  The
+    remaining 48/64/96/128 x 64 combinations, and the 192/256 long-tail scenes,
+    are deliberately not warmed: each would cost another ~20 s allocation and
+    the 248-step R11 run never produced one.  If Friday sees one, it is a
+    single one-time compile, and this list is the one place to add it.
+    """
+    return [
+        (48, 16), (64, 16), (96, 16), (128, 16),
+        (96, 32), (128, 32),
+        (48, 32), (64, 64),
+    ]
+
+
 @dataclass(frozen=True)
 class Rl6LiveConfig:
     """One live RL6 run: architecture, recipe, device and publication policy."""
@@ -3610,9 +3627,10 @@ class Rl6LiveTrainer:
             a_buckets = tuple(action_buckets) if action_buckets else (16, 32)
             shapes = [(s_len, a_len) for s_len in s_buckets for a_len in a_buckets]
         elif self.config.tight_buckets:
-            # Real STS2 Defect shards land in 48/64/96/128x16 and 96/128x32.
-            # Warm every common tight bucket so a live microbatch never stalls.
-            shapes = [(48, 16), (64, 16), (96, 16), (128, 16), (96, 32), (128, 32)]
+            # R11's three ~23 s live stalls were new 48x32 and 64x64 guards (plus
+            # the action-32/64 mask axis) that the old 6-shape warmup omitted.
+            # Bound the warmup to those two observed misses; see the helper.
+            shapes = rl6_warmup_shapes()
         else:
             shapes = [(128, 32)]
         # The real microbatch can exceed 1024 rows (the 65,536-row recipe uses
@@ -3657,6 +3675,10 @@ class Rl6LiveTrainer:
                     + out.hp.float().sum() * 0.0)
             loss.backward()
             self.optimizer.zero_grad(set_to_none=True)
+            # Drop the 2048-row static batch before allocating the next shape;
+            # otherwise two full batches stay live at each loop boundary and the
+            # 40 GiB warmup ceiling depends on allocator luck.
+            del batch, out, loss
         self._sync()
         if self._distributed and _distributed_initialized() and self.world_size > 1:
             torch.distributed.barrier()
@@ -3891,6 +3913,7 @@ class Rl6LiveTrainer:
             "w", encoding="utf-8") if step_metrics_dir else None)
         try:
             while step < max_steps:
+                phase_started = time.monotonic()
                 elapsed = time.monotonic() - began
                 timed_out = bool(stop_event is not None and stop_event.is_set())
                 timed_out = timed_out or (wall_seconds is not None
@@ -3972,6 +3995,10 @@ class Rl6LiveTrainer:
                         else poll_seconds)))
                     continue
                 idle_polls = 0
+                # Scan + broadcast + page open/verify + GAE derive, before any
+                # batch decode.  Attributed to the first optimizer step of the
+                # refresh because the later steps reuse this snapshot.
+                ingest_ms = (time.monotonic() - phase_started) * 1000.0
                 # Rank-independent order + optional B2 natural-problem replay
                 # weighting (when any ingested row is marked as a problem slice).
                 # ``fresh_only`` is one on-policy pass: replaying a row would
@@ -4054,23 +4081,46 @@ class Rl6LiveTrainer:
                     pending_jobs = prefetcher.submit_many(groups_at(0)) if prefetcher else []
                     kl_stopped = False
                     for local_step in range(round_steps):
+                        step_started = time.monotonic()
+                        prefetch_wait_ms = 0.0
+                        batch_build_ms = 0.0
+                        prefetch_submit_ms = 0.0
                         if pending_jobs:
+                            collect_started = time.monotonic()
                             batches = prefetcher.collect(pending_jobs) if prefetcher \
                                 is not None else []
+                            prefetch_wait_ms = (
+                                time.monotonic() - collect_started) * 1000.0
                             pending_jobs = []
                         else:
+                            build_started = time.monotonic()
                             batches = [dataset.batch(
                                 group, pin_memory=self.config.pin_memory,
                                 problem_replay_weight=loss_problem_weight)
                                 for group in groups_at(local_step)]
+                            batch_build_ms = (
+                                time.monotonic() - build_started) * 1000.0
                         # Decode the next step while this one trains.
                         if prefetcher is not None and local_step + 1 < round_steps:
+                            submit_started = time.monotonic()
                             pending_jobs = prefetcher.submit_many(groups_at(local_step + 1))
+                            prefetch_submit_ms = (
+                                time.monotonic() - submit_started) * 1000.0
                         telemetry = self.step_ppo(
                             batches,
                             publish=(self.rank == 0 and self.publisher is not None
                                      and (self.policy_version + 1) % every == 0),
                             elapsed_seconds=time.monotonic() - began)
+                        # Persist the existing step_ppo timings plus the phases
+                        # that run before them, so the ~1.4 s/step outside
+                        # update_ms is split by evidence instead of guesswork.
+                        telemetry.update({
+                            "ingest_ms": ingest_ms if local_step == 0 else 0.0,
+                            "prefetch_wait_ms": prefetch_wait_ms,
+                            "prefetch_submit_ms": prefetch_submit_ms,
+                            "batch_build_ms": batch_build_ms,
+                            "step_wall_ms": (time.monotonic() - step_started) * 1000.0,
+                        })
                         history.append(telemetry)
                         if metrics is not None:
                             flops = sum(
@@ -4089,6 +4139,17 @@ class Rl6LiveTrainer:
                                 "approx_kl": telemetry["approx_kl"],
                                 "policy_version": telemetry["policy_version"],
                                 "update_ms": telemetry["update_ms"],
+                                "step_wall_ms": telemetry["step_wall_ms"],
+                                "ingest_ms": telemetry["ingest_ms"],
+                                "prefetch_wait_ms": telemetry["prefetch_wait_ms"],
+                                "prefetch_submit_ms": telemetry["prefetch_submit_ms"],
+                                "batch_build_ms": telemetry["batch_build_ms"],
+                                "h2d_ms": telemetry["h2d_ms"],
+                                "decode_ms": telemetry["decode_ms"],
+                                "fwd_bwd_ms": telemetry["fwd_bwd_ms"],
+                                "opt_ms": telemetry["opt_ms"],
+                                "allreduce_ms": telemetry["allreduce_ms"],
+                                "snapshot_ms": telemetry["snapshot_ms"],
                                 "scheduled_model_flops": flops,
                                 "b2_resampled": has_problem_rows,
                                 "b2_loss_weighted": loss_problem_weight != 1.0,
