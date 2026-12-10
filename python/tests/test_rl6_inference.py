@@ -457,6 +457,50 @@ def test_backlog_collector_drains_without_a_fragment_on_stop(
         runtime.close()
 
 
+@pytest.mark.parametrize("rows", [140, 100])
+def test_overlap_keeps_r12_cap_while_backlog_target_applies_iff_pending(
+        vocabulary: Vocabulary, frame: bytes, rows: int) -> None:
+    """Overlap caps at max_batch_rows; backlog's 128 target applies only when
+    that many rows are actually pending."""
+
+    def collect_first(mode: str) -> list[int]:
+        runtime = _runtime(
+            vocabulary, start=False, require_commit_ack=False,
+            max_batch_rows=200, max_wait_ms=50.0,
+            batch_aggregation=mode, aggregation_target_rows=128,
+            aggregation_max_wait_ms=200.0)
+        thread: threading.Thread | None = None
+        try:
+            for snapshot in range(rows):
+                runtime.submit(frame, snapshot_id=snapshot, control_token=1)
+            thread = threading.Thread(target=runtime._collect_loop, daemon=True)
+            thread.start()
+            items = runtime._collect_queue.get(timeout=2.0)
+            assert items is not None
+            first = [item.snapshot_id for item in items]
+            runtime._stopping.set()
+            seen = list(first)
+            while True:
+                rest = runtime._collect_queue.get(timeout=2.0)
+                if rest is None:
+                    break
+                seen.extend(item.snapshot_id for item in rest)
+            thread.join(timeout=2.0)
+            assert not thread.is_alive()
+            assert seen == list(range(rows))
+            return first
+        finally:
+            runtime._stopping.set()
+            if thread is not None:
+                thread.join(timeout=2.0)
+            runtime.close()
+
+    overlap_first = collect_first("overlap")
+    backlog_first = collect_first("backlog")
+    assert len(overlap_first) == rows
+    assert len(backlog_first) == min(rows, 128)
+
+
 def test_two_services_on_one_shard_dir_namespace_episode_ids(
         tmp_path: Path, vocabulary: Vocabulary, frame: bytes) -> None:
     """P0-3: inf0/inf1 both starting at connection=1/episode=1 never collide.

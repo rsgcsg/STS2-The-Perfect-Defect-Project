@@ -2343,8 +2343,9 @@ class Rl6InferenceRuntime:
                         self._forward_batch(*decoded)
         finally:
             if self._forward_thread is not None and self._forward_thread.is_alive():
-                with contextlib.suppress(queue.Full):
-                    self._decoded_queue.put(None, timeout=5.0)
+                # Blocking, as in R11: the sentinel must queue behind every
+                # decoded batch so the forward thread drains them all.
+                self._decoded_queue.put(None)
 
     def _gpu_has_backlog(self) -> bool:
         """Best-effort downstream pressure signal for bounded aggregation.
@@ -2379,7 +2380,11 @@ class Rl6InferenceRuntime:
                     started = time.perf_counter()
                     deadline = started + self.max_wait_s
                     hard_deadline = max(deadline, started + self.aggregation_max_wait_s)
-                    target = self.aggregation_target_rows
+                    # R12's overlap collector is bounded only by max_batch_rows.
+                    # The row target is a backlog-only early release.
+                    target = (self.aggregation_target_rows
+                              if self.batch_aggregation == "backlog"
+                              else self.max_batch_rows)
                     extended = False
                 collect_started = time.perf_counter()
                 while len(pending) < self.max_batch_rows:
