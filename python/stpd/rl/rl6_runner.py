@@ -55,7 +55,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
@@ -1439,6 +1439,7 @@ class Rl6ShardDataset:
                  vocabulary: Vocabulary | None = None,
                  metadata_paths: Sequence[str | os.PathLike[str]] | None = None,
                  preloaded_sidecars: Mapping[Path, Rl6RolloutSidecar] | None = None,
+                 preloaded_pages: Mapping[Path, ColumnarWirePage] | None = None,
                  model_config: Rl6ModelConfig | None = None,
                  bucket_spec: BucketSpec | None = None,
                  advantage: Rl6AdvantageConfig | None = None,
@@ -1477,14 +1478,22 @@ class Rl6ShardDataset:
         def load_page(page_path: Path, sidecar_path: Path
                       ) -> tuple[ColumnarWirePage, Rl6RolloutSidecar]:
             # The per-row frame scan runs once in ``_admit_page``'s verify call;
-            # ``open_page`` already did the same scan before this change.
-            page = open_page(page_path, check_rows=False)
+            # ``open_page`` already did the same scan before this change.  A
+            # page from ``Rl6LiveShardSource``'s idle cache was already
+            # opened/CRC-checked/frame-scanned, so only the identity checks and
+            # derivation remain on the ingest path.
+            cached_page = (preloaded_pages.get(page_path)
+                           if preloaded_pages is not None else None)
+            page = (cached_page if cached_page is not None
+                    else open_page(page_path, check_rows=False))
             try:
                 cached = (preloaded_sidecars.get(page_path)
                           if preloaded_sidecars is not None else None)
                 sidecar = (cached if cached is not None
                            else Rl6RolloutSidecar.from_path(sidecar_path))
-                self._admit_page(page, sidecar, verify=verify_pages)
+                self._admit_page(
+                    page, sidecar,
+                    verify=(verify_pages and cached_page is None))
             except BaseException:
                 page.close()
                 raise
@@ -2434,6 +2443,31 @@ class Rl6ReplayBuffer:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class Rl6PreparedIngest:
+    """A next-chunk snapshot built off the critical path but not yet adopted."""
+
+    dataset: Rl6ShardDataset | None = None
+    new_indices: list[int] = field(default_factory=list)
+    page_paths: tuple[Path, ...] = ()
+    new_page_ids: tuple[str, ...] = ()
+    error: BaseException | None = None
+    elapsed_ms: float = 0.0
+
+
+def _prepare_ingest_task(source: Rl6LiveShardSource,
+                         page_paths: Sequence[str]) -> Rl6PreparedIngest:
+    """Thread body: turn a prepare failure into data for the rank agreement."""
+    started = time.perf_counter()
+    try:
+        prepared = source.prepare_ingest(page_paths, preselected=True)
+    except BaseException as error:  # noqa: BLE001 - re-raised after agreement
+        return Rl6PreparedIngest(error=error,
+                                 elapsed_ms=(time.perf_counter() - started) * 1000.0)
+    prepared.elapsed_ms = (time.perf_counter() - started) * 1000.0
+    return prepared
+
+
 class Rl6LiveShardSource:
     """Rescan a live shard directory and ingest only newly finalized pages.
 
@@ -2472,6 +2506,12 @@ class Rl6LiveShardSource:
         self._page_mtime_ns: dict[Path, int] = {}
         self._page_ids: dict[Path, str] = {}
         self._sidecar_cache: dict[Path, Rl6RolloutSidecar] = {}
+        # Idle-time page cache: a page here has already been opened, CRC-checked,
+        # frame-scanned and sidecar-verified, but is not consumed until a later
+        # ingest adopts it.  It is bounded by cache_rows.
+        self._cached_pages: dict[Path, ColumnarWirePage] = {}
+        self._cached_sidecars: dict[Path, Rl6RolloutSidecar] = {}
+        self._cached_rows = 0
         self._known_paths: set[Path] = set()
         self._ingested_paths: set[Path] = set()
         self._consumed_paths: set[Path] = set()
@@ -2482,6 +2522,10 @@ class Rl6LiveShardSource:
         self.stale_pages_skipped: int = 0
         self.stale_rows_skipped: int = 0
         self.pages_cleaned: int = 0
+        self.pages_cached = 0
+        self.rows_cached = 0
+        self.cache_hit_pages = 0
+        self.cache_hit_rows = 0
 
     @property
     def pages_consumed(self) -> int:
@@ -2650,6 +2694,7 @@ class Rl6LiveShardSource:
                 self._consumed_paths.add(path)
                 self.consumed_page_ids.add(page_id)
                 self._sidecar_cache.pop(path, None)
+                self._evict_cached_page(path)
                 if self.cleanup_consumed:
                     self._retire_queue.append(path)
                 skipped_pages += 1
@@ -2685,6 +2730,7 @@ class Rl6LiveShardSource:
             self._consumed_paths.add(path)
             self.consumed_page_ids.add(page_id)
             self._sidecar_cache.pop(path, None)
+            self._evict_cached_page(path)
             if self.cleanup_consumed:
                 self._retire_queue.append(path)
             skipped_pages += 1
@@ -2701,6 +2747,7 @@ class Rl6LiveShardSource:
         pending = self._retire_queue
         self._retire_queue = []
         for path in pending:
+            self._evict_cached_page(path)
             sidecars = {
                 _sidecar_for(path),
                 Path(f"{path}.rollout.bin"),
@@ -2716,6 +2763,189 @@ class Rl6LiveShardSource:
             removed += 1
         self.pages_cleaned += removed
         return removed
+
+    def _evict_cached_page(self, path: Path) -> None:
+        page = self._cached_pages.pop(path, None)
+        self._cached_sidecars.pop(path, None)
+        if page is not None:
+            self._cached_rows = max(0, self._cached_rows - page.row_count)
+            with contextlib.suppress(BufferError):
+                page.close()
+
+    def clear_page_cache(self) -> None:
+        """Close every idle-cached page (never touches the adopted dataset)."""
+        for path in list(self._cached_pages):
+            self._evict_cached_page(path)
+        self._cached_sidecars.clear()
+        self._cached_rows = 0
+
+    def warm_page_cache(self, page_paths: Sequence[str | os.PathLike[str]] | None = None,
+                        *, max_rows: int) -> tuple[int, int]:
+        """Open/verify pages during idle time so ingest is derivation-only.
+
+        This is not path selection: it only takes pages that are not consumed,
+        in chronological order, and stops before ``max_rows``.  A DDP non-zero
+        rank warms the exact rank-0 hint list; rank 0 remains the sole authority
+        for which cached pages are actually ingested.
+        """
+        if max_rows <= 0 or self._cached_rows >= max_rows:
+            return 0, self._cached_rows
+        if page_paths is None:
+            self._scan()
+            candidates = [path for path in self._finalized.values()
+                          if path not in self._consumed_paths
+                          and path not in self._cached_pages]
+        else:
+            candidates = []
+            seen: set[Path] = set()
+            for raw in page_paths:
+                path = Path(raw)
+                if (path in self._consumed_paths or path in seen
+                        or path in self._cached_pages):
+                    continue
+                seen.add(path)
+                candidates.append(path)
+        if not candidates:
+            return 0, self._cached_rows
+        self._ensure_page_meta(candidates)
+        candidates.sort(key=self._page_sort_key)
+        warmed = 0
+        for path in candidates:
+            if self._cached_rows >= max_rows:
+                break
+            rows = self._page_row_counts.get(path, 0)
+            if rows <= 0:
+                continue
+            if self._cached_rows + rows > max_rows and warmed > 0:
+                break
+            page: ColumnarWirePage | None = None
+            try:
+                page = open_page(path, check_rows=False)
+                sidecar = (self._sidecar_cache.get(path)
+                           or Rl6RolloutSidecar.from_path(_sidecar_for(path)))
+                page.verify(vocabulary=self.vocabulary, full=False,
+                            check_crc=False)
+            except Rl6RunnerError as error:
+                if page is not None:
+                    page.close()
+                if error.code in ("rl6_sidecar_unreadable",
+                                  "rl6_corrupt_sidecar"):
+                    continue
+                raise
+            except BaseException:
+                if page is not None:
+                    page.close()
+                raise
+            self._cached_pages[path] = page
+            self._cached_sidecars[path] = sidecar
+            self._cached_rows += page.row_count
+            self.pages_cached += 1
+            self.rows_cached += page.row_count
+            warmed += 1
+        return warmed, self._cached_rows
+
+    def cache_candidates(self, max_rows: int) -> list[str]:
+        """Rank-0 hint: chronological unconsumed page paths up to ``max_rows``.
+
+        Already-cached paths stay in the hint so a non-zero rank that missed an
+        earlier poll can catch up; its own ``warm_page_cache`` skips them.
+        """
+        if max_rows <= 0:
+            return []
+        self._scan()
+        candidates = [path for path in self._finalized.values()
+                      if path not in self._consumed_paths]
+        self._ensure_page_meta(candidates)
+        candidates.sort(key=self._page_sort_key)
+        selected: list[str] = []
+        total = 0
+        for path in candidates:
+            rows = self._page_row_counts.get(path, 0)
+            if rows <= 0:
+                continue
+            if total + rows > max_rows and selected:
+                break
+            selected.append(str(path))
+            total += rows
+        return selected
+
+    def _materialize_ingest(
+            self, unconsumed: Sequence[Path]
+            ) -> tuple[Rl6ShardDataset, list[int], list[str]] | None:
+        """Open/verify/derive one new-page chunk without publishing it."""
+        if not unconsumed:
+            return None
+        preloaded = {path: self._sidecar_cache[path] for path in unconsumed
+                     if path in self._sidecar_cache}
+        preloaded_pages: dict[Path, ColumnarWirePage] = {}
+        for path in unconsumed:
+            page = self._cached_pages.pop(path, None)
+            if page is None:
+                continue
+            preloaded_pages[path] = page
+            self._cached_rows = max(0, self._cached_rows - page.row_count)
+            self.cache_hit_pages += 1
+            self.cache_hit_rows += page.row_count
+            sidecar = self._cached_sidecars.pop(path, None)
+            if sidecar is not None:
+                preloaded[path] = sidecar
+        try:
+            dataset = Rl6ShardDataset(
+                unconsumed, vocabulary=self.vocabulary,
+                preloaded_sidecars=preloaded or None,
+                preloaded_pages=preloaded_pages or None,
+                model_config=self.model_config, bucket_spec=self.bucket_spec,
+                advantage=self.advantage, verify_pages=self.verify_pages,
+                require_committed=self.require_committed)
+        except Rl6RunnerError as error:
+            for page in preloaded_pages.values():
+                with contextlib.suppress(BufferError):
+                    page.close()
+            # A segment whose successor page has not landed yet is not a bogus
+            # trajectory: leave it unconsumed and retry after the next poll.
+            if error.code in ("rl6_uncommitted_synthetic_row",
+                              "rl6_bootstrap_requires_successor",
+                              "rl6_nonterminal_trajectory_requires_boundary",
+                              "rl6_empty_dataset"):
+                return None
+            raise
+        except BaseException:
+            for page in preloaded_pages.values():
+                with contextlib.suppress(BufferError):
+                    page.close()
+            raise
+        new_ids = [page_id for page_id in dataset.page_ids
+                   if page_id not in self.consumed_page_ids]
+        new_indices = dataset.indices_for_page_ids(set(new_ids))
+        if len(new_indices) < self.min_new_rows:
+            dataset.close()
+            return None
+        return dataset, new_indices, new_ids
+
+    def _commit_ingest(self, dataset: Rl6ShardDataset,
+                       unconsumed: Sequence[Path], new_ids: Sequence[str],
+                       new_indices: list[int]
+                       ) -> tuple[Rl6ShardDataset, list[int]]:
+        """Publish a materialized chunk and close the previous snapshot.
+
+        Only the main loop calls this, after the current update and batch
+        collection are finished; a lookahead snapshot may therefore hold its
+        pages open while the previous dataset is still the live one.
+        """
+        previous = self.dataset
+        self.dataset = dataset
+        self._consumed_paths.update(unconsumed)
+        self._ingested_paths.update(unconsumed)
+        for path in unconsumed:
+            self._sidecar_cache.pop(path, None)
+        if self.cleanup_consumed and self._active_batch_paths:
+            self._retire_queue.extend(self._active_batch_paths)
+        self._active_batch_paths = list(unconsumed)
+        self._last_batch_paths = [str(path) for path in unconsumed]
+        self.consumed_page_ids.update(new_ids)
+        if previous is not None:
+            previous.close()
+        return dataset, new_indices
 
     def _ingest_paths(self, page_paths: Sequence[str | os.PathLike[str]], *,
                       preselected: bool = False
@@ -2743,46 +2973,82 @@ class Rl6LiveShardSource:
         if not unconsumed:
             self._last_batch_paths = []
             return self.dataset, []
-        preloaded = {path: self._sidecar_cache[path] for path in unconsumed
-                     if path in self._sidecar_cache}
-        try:
-            dataset = Rl6ShardDataset(
-                unconsumed, vocabulary=self.vocabulary,
-                preloaded_sidecars=preloaded or None,
-                model_config=self.model_config, bucket_spec=self.bucket_spec,
-                advantage=self.advantage, verify_pages=self.verify_pages,
-                require_committed=self.require_committed)
-        except Rl6RunnerError as error:
-            # A segment whose successor page has not landed yet is not a bogus
-            # trajectory: leave it unconsumed and retry after the next poll.
-            if error.code in ("rl6_uncommitted_synthetic_row",
-                              "rl6_bootstrap_requires_successor",
-                              "rl6_nonterminal_trajectory_requires_boundary",
-                              "rl6_empty_dataset"):
-                self._last_batch_paths = []
-                return self.dataset, []
-            raise
-        new_ids = [page_id for page_id in dataset.page_ids
-                   if page_id not in self.consumed_page_ids]
-        new_indices = dataset.indices_for_page_ids(set(new_ids))
-        if len(new_indices) < self.min_new_rows:
-            dataset.close()
+        built = self._materialize_ingest(unconsumed)
+        if built is None:
             self._last_batch_paths = []
             return self.dataset, []
-        previous = self.dataset
-        self.dataset = dataset
-        self._consumed_paths.update(unconsumed)
-        self._ingested_paths.update(unconsumed)
-        for path in unconsumed:
-            self._sidecar_cache.pop(path, None)
-        if self.cleanup_consumed and self._active_batch_paths:
-            self._retire_queue.extend(self._active_batch_paths)
-        self._active_batch_paths = list(unconsumed)
-        self._last_batch_paths = [str(path) for path in unconsumed]
-        self.consumed_page_ids.update(new_ids)
-        if previous is not None:
-            previous.close()
-        return dataset, new_indices
+        dataset, new_indices, new_ids = built
+        return self._commit_ingest(dataset, unconsumed, new_ids, new_indices)
+
+    def prepare_ingest(self, page_paths: Sequence[str | os.PathLike[str]], *,
+                       preselected: bool = True
+                       ) -> Rl6PreparedIngest:
+        """Build the next page chunk without consuming it or closing the current
+        dataset.  Safe to run in one bounded background thread while the main
+        thread is inside ``step_ppo``; it only reads source metadata.
+
+        Rank-0 selection is still the sole authority: non-zero ranks receive
+        its exact path list and call this with ``preselected=True``.  Header
+        metadata is re-read on every rank so the later freshness/membership
+        check is local and deterministic.
+        """
+        self.poll_cycles += 1
+        if preselected:
+            unconsumed: list[Path] = []
+            seen: set[Path] = set()
+            for raw in page_paths:
+                path = Path(raw)
+                if path in self._consumed_paths or path in seen:
+                    continue
+                seen.add(path)
+                unconsumed.append(path)
+        else:
+            unconsumed = self._select_unconsumed_paths(page_paths)
+        if not unconsumed:
+            return Rl6PreparedIngest()
+        self._ensure_page_meta(unconsumed)
+        built = self._materialize_ingest(unconsumed)
+        if built is None:
+            return Rl6PreparedIngest()
+        dataset, new_indices, new_ids = built
+        return Rl6PreparedIngest(
+            dataset=dataset,
+            new_indices=new_indices,
+            page_paths=tuple(unconsumed),
+            new_page_ids=tuple(new_ids))
+
+    def adopt_prepared(self, prepared: Rl6PreparedIngest, *,
+                       min_policy_version: int = 0
+                       ) -> tuple[Rl6ShardDataset | None, list[int]]:
+        """Publish a lookahead chunk after rechecking membership and freshness.
+
+        The check is deterministic on every rank: all ranks received the same
+        rank-0 path list and read the same <1 KiB sidecar headers.  If any page
+        was consumed elsewhere or is older than the current lag window, the
+        whole prepared snapshot is dropped and the next poll re-selects; no
+        partially-consumed snapshot can reach DDP.
+        """
+        if prepared.error is not None:
+            raise prepared.error
+        if prepared.dataset is None:
+            self._last_batch_paths = []
+            return self.dataset, []
+        if min_policy_version > 0:
+            stale = [path for path in prepared.page_paths
+                     if self._page_policy_versions.get(path, 0)
+                     < min_policy_version]
+            if stale:
+                prepared.dataset.close()
+                self.drop_stale_pages(min_policy_version)
+                self._last_batch_paths = []
+                return self.dataset, []
+        if any(path in self._consumed_paths for path in prepared.page_paths):
+            prepared.dataset.close()
+            self._last_batch_paths = []
+            return self.dataset, []
+        return self._commit_ingest(
+            prepared.dataset, prepared.page_paths, prepared.new_page_ids,
+            prepared.new_indices)
 
     def refresh(self) -> tuple[Rl6ShardDataset | None, list[int]]:
         """One scan; returns ``(dataset, new_row_indices)`` (``[]`` = nothing new)."""
@@ -2807,18 +3073,82 @@ class Rl6LiveShardSource:
 def rl6_warmup_shapes() -> list[tuple[int, int]]:
     """The bounded hot-shape set compiled before the live timer starts.
 
-    This is the six-shape R11 set plus exactly the two shapes that caused its
-    three live recompiles: 48x32 (step 62) and 64x64 (steps 127/214).  The
-    remaining 48/64/96/128 x 64 combinations, and the 192/256 long-tail scenes,
-    are deliberately not warmed: each would cost another ~20 s allocation and
-    the 248-step R11 run never produced one.  If Friday sees one, it is a
-    single one-time compile, and this list is the one place to add it.
+    Ten shapes, not the 18-shape Cartesian product: the six R11 shapes, the
+    two R11 live misses (48x32, 64x64), and R12's two observed misses
+    (64x32, 96x64).  Anything else is not compiled on demand: the live trainer
+    routes an unprepared (scene, action) shape to the raw eager forward, so a
+    new production combination can never trigger a ~23 s Dynamo recompile in
+    the timed window.  Adding a shape here is therefore a deliberate startup
+    cost, and this list is the one place to do it.
     """
     return [
         (48, 16), (64, 16), (96, 16), (128, 16),
         (96, 32), (128, 32),
         (48, 32), (64, 64),
+        (64, 32), (96, 64),
     ]
+
+
+class _CompiledShapeRouter:
+    """Route warmed static shapes to ``torch.compile``; send every other valid
+    shape to the raw eager forward.
+
+    ``torch.compile(dynamic=False)`` treats a new ``(scene, action)`` tensor
+    shape as a recompile.  The production bucket set is bounded but its
+    realised combinations are not: R11 saw 48x32/64x64 and R12 saw 64x32/96x64
+    only after launch.  Warming every Cartesian combination would pay 18
+    compile allocations; a router keeps the ten warmed graphs and makes an
+    unseen combination a one-step eager fallback instead of a timing hazard.
+
+    The router only replaces the module's ``_compiled_call_impl``.  The eager
+    callable is the same ``_call_impl`` the compiled wrapper wraps, so both
+    routes keep module hooks, DDP's reducer/no_sync path, the optimizer and
+    the strict-FP32 score head untouched.  Counters are cumulative; the live
+    loop reports per-step deltas plus a run total.
+    """
+
+    def __init__(self, compiled_call: Callable[..., Any],
+                 eager_call: Callable[..., Any],
+                 shapes: Sequence[tuple[int, int]], *,
+                 rows: int | None = None) -> None:
+        self._compiled = compiled_call
+        self._eager = eager_call
+        self.shapes: frozenset[tuple[int, int]] = frozenset(shapes)
+        self.rows = (int(rows) if rows is not None else None)
+        self.compiled_batches = 0
+        self.rare_batches = 0
+        self.rare_rows = 0
+        self.rare_shapes: dict[str, int] = {}
+
+    def set_shapes(self, shapes: Sequence[tuple[int, int]], *,
+                   rows: int | None = None) -> None:
+        self.shapes = frozenset((int(scene), int(action))
+                                for scene, action in shapes)
+        self.rows = int(rows) if rows is not None else self.rows
+
+    @staticmethod
+    def _shape(batch: Any) -> tuple[int, int, int] | None:
+        try:
+            return (int(batch.entity_kind.shape[0]),
+                    int(batch.entity_kind.shape[1]),
+                    int(batch.action_kind.shape[1]))
+        except (AttributeError, IndexError, TypeError):
+            return None
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        batch = args[0] if args else kwargs.get("batch")
+        shape = self._shape(batch)
+        warm = (shape is not None and shape[1:] in self.shapes
+                and (self.rows is None or shape[0] == self.rows))
+        if warm:
+            self.compiled_batches += 1
+            return self._compiled(*args, **kwargs)
+        self.rare_batches += 1
+        self.rare_rows += shape[0] if shape is not None else 0
+        key = (f"{shape[0]}x{shape[1]}x{shape[2]}"
+               if shape is not None else "unknown")
+        self.rare_shapes[key] = self.rare_shapes.get(key, 0) + 1
+        return self._eager(*args, **kwargs)
 
 
 @dataclass(frozen=True)
@@ -2965,6 +3295,8 @@ class Rl6LiveTrainer:
         self.bf16_allreduce_active = False
         self._distributed = False
         self.compiled = False
+        self.shape_router: _CompiledShapeRouter | None = None
+        self._warmup_compiled_batches = 0
         self.static_graph_primes = 0
         self._frozen_parameters: tuple[str, ...] = ()
         if config.freeze_text_encoder:
@@ -2985,9 +3317,7 @@ class Rl6LiveTrainer:
             self.world_size = 1
             self.rank = 0
         if config.compile_model:
-            self.compiled = enable_torch_compile(
-                self.module, enabled=True, device=self.device, mode="default",
-                rank=self.rank)
+            self.compiled = self._install_compiled_dispatch()
         self.optimizer.register_step_pre_hook(self._step_pre_hook)
         self.optimizer.register_step_post_hook(self._step_post_hook)
         self.cooling_state: dict[str, Any] = {
@@ -3038,6 +3368,31 @@ class Rl6LiveTrainer:
             except (RuntimeError, TypeError, ValueError):
                 pass
         return torch.optim.AdamW(groups)
+
+    def _install_compiled_dispatch(self) -> bool:
+        """Compile the module in place, then route only warmed shapes to it.
+
+        ``enable_torch_compile`` installs its compiled callable as
+        ``module._compiled_call_impl``.  Capture the original eager
+        ``_call_impl`` first, then replace the wrapper with a router so an
+        unprepared shape uses eager rather than entering Dynamo's static-shape
+        cache and recompiling inside the live timer.
+        """
+        eager_call = self.module._call_impl
+        if not enable_torch_compile(
+                self.module, enabled=True, device=self.device, mode="default",
+                rank=self.rank):
+            return False
+        compiled_call = self.module._compiled_call_impl
+        if compiled_call is None:
+            return False
+        shapes = (rl6_warmup_shapes() if self.config.tight_buckets
+                  else [(128, 32)])
+        self.shape_router = _CompiledShapeRouter(
+            compiled_call, eager_call, shapes,
+            rows=max(2, self.train_config.microbatch_rows))
+        self.module._compiled_call_impl = self.shape_router
+        return True
 
     @staticmethod
     def _resolve_device(config: Rl6LiveConfig) -> torch.device:
@@ -3440,6 +3795,11 @@ class Rl6LiveTrainer:
                 raise Rl6RunnerError("rl6_batch_exceeds_microbatch_rows")
         self._last_opt_ms = 0.0
         self._last_allreduce_ms = 0.0
+        router = self.shape_router
+        rare_batches_before = router.rare_batches if router is not None else 0
+        rare_rows_before = router.rare_rows if router is not None else 0
+        compiled_batches_before = (router.compiled_batches
+                                   if router is not None else 0)
         h2d_began = time.perf_counter()
         moved = [item.to(self.device) for item in prepared]
         h2d_ms = (time.perf_counter() - h2d_began) * 1000.0
@@ -3485,7 +3845,16 @@ class Rl6LiveTrainer:
         telemetry = self._telemetry(
             diagnostics, rows=rows, decode_ms=decode_ms, update_ms=update_ms,
             h2d_ms=h2d_ms, snapshot_ms=snapshot_ms,
-            rows_per_second=rows_per_second, grad_accum_steps=len(moved))
+            rows_per_second=rows_per_second, grad_accum_steps=len(moved),
+            compiled_route_batches=(
+                (router.compiled_batches - compiled_batches_before)
+                if router is not None else 0),
+            rare_route_batches=(
+                (router.rare_batches - rare_batches_before)
+                if router is not None else 0),
+            rare_route_rows=(
+                (router.rare_rows - rare_rows_before)
+                if router is not None else 0))
         self._last_telemetry = telemetry
         return telemetry
 
@@ -3556,9 +3925,35 @@ class Rl6LiveTrainer:
         self._last_telemetry = telemetry
         return telemetry
 
+    def _compiled_route_summary(self) -> dict[str, Any]:
+        """Run-level compile routing evidence: warmed vs explicit rare route."""
+        router = self.shape_router
+        if router is None:
+            return {
+                "compiled_shapes": [],
+                "compiled_rows": None,
+                "compiled_route_batches": 0,
+                "rare_route_batches": 0,
+                "rare_route_rows": 0,
+                "rare_route_shapes": {},
+            }
+        return {
+            "compiled_shapes": [f"{scene}x{action}"
+                                for scene, action in sorted(router.shapes)],
+            "compiled_rows": router.rows,
+            "compiled_route_batches": max(
+                0, router.compiled_batches - self._warmup_compiled_batches),
+            "rare_route_batches": int(router.rare_batches),
+            "rare_route_rows": int(router.rare_rows),
+            "rare_route_shapes": dict(sorted(router.rare_shapes.items())),
+        }
+
     def _telemetry(self, diagnostics: dict[str, Any], *, rows: int, decode_ms: float,
                    update_ms: float, h2d_ms: float, snapshot_ms: float,
-                   rows_per_second: float, grad_accum_steps: int = 1
+                   rows_per_second: float, grad_accum_steps: int = 1,
+                   compiled_route_batches: int = 0,
+                   rare_route_batches: int = 0,
+                   rare_route_rows: int = 0,
                    ) -> dict[str, Any]:
         opt_ms = self._last_opt_ms
         allreduce_ms = self._last_allreduce_ms
@@ -3606,6 +4001,9 @@ class Rl6LiveTrainer:
             "allreduce_per_optimizer_step": int(
                 diagnostics.get("allreduce_per_optimizer_step", 0)),
             "compiled": bool(self.compiled),
+            "compiled_route_batches": int(compiled_route_batches),
+            "rare_route_batches": int(rare_route_batches),
+            "rare_route_rows": int(rare_route_rows),
             "world_size": self.world_size,
         }
 
@@ -3633,6 +4031,9 @@ class Rl6LiveTrainer:
             shapes = rl6_warmup_shapes()
         else:
             shapes = [(128, 32)]
+        if self.shape_router is not None:
+            self.shape_router.set_shapes(
+                shapes, rows=max(2, self.train_config.microbatch_rows))
         # The real microbatch can exceed 1024 rows (the 65,536-row recipe uses
         # 2,048); a capped warm-up shape would compile a second graph mid-run.
         rows = max(2, self.train_config.microbatch_rows)
@@ -3682,7 +4083,69 @@ class Rl6LiveTrainer:
         self._sync()
         if self._distributed and _distributed_initialized() and self.world_size > 1:
             torch.distributed.barrier()
+        if self.shape_router is not None:
+            self._warmup_compiled_batches = self.shape_router.compiled_batches
         return (time.perf_counter() - started) * 1000.0
+
+    def _agree_new_rows(self, ingest_error: str | None, local_count: int) -> None:
+        """Prove every DDP rank ingested the same rank-0 path list.
+
+        One MAX over ``[error, count, -count]`` catches both an ingest failure
+        on any rank and a row-count divergence; no rank can advance to a step
+        whose peer did not consume the same snapshot.
+        """
+        view = torch.tensor(
+            [1 if ingest_error is not None else 0,
+             local_count, -local_count],
+            dtype=torch.int64, device=self.device)
+        torch.distributed.all_reduce(view, op=torch.distributed.ReduceOp.MAX)
+        any_error = int(view[0].item())
+        max_count = int(view[1].item())
+        min_count = -int(view[2].item())
+        if any_error or max_count != min_count:
+            raise Rl6RunnerError(
+                "rl6_live_shard_view_mismatch",
+                ingest_error or (
+                    f"rank new_rows range [{min_count}, {max_count}] "
+                    f"across {self.world_size} ranks; local={local_count}"))
+
+    def _start_ingest_lookahead(
+            self, source: Rl6LiveShardSource, *,
+            executor: ThreadPoolExecutor, distributed: bool,
+            enabled: bool) -> Future[Rl6PreparedIngest] | None:
+        """Select the next page chunk (rank 0 only) and prepare it in one thread.
+
+        The rank-0 broadcast is unconditional under DDP so an empty selection
+        can never leave a peer waiting.  Only rank 0 scans/sorts/caps paths;
+        every rank then opens exactly that list in ``prepare_ingest``.
+        """
+        if distributed:
+            payload: dict[str, Any] = {
+                "enabled": False, "page_paths": [], "error": None}
+            if self.rank == 0 and enabled:
+                try:
+                    paths = source.select_next_paths()
+                    payload = {"enabled": bool(paths), "page_paths": paths,
+                               "error": None}
+                except BaseException as error:  # noqa: BLE001
+                    payload = {"enabled": False, "page_paths": [],
+                               "error": repr(error)}
+            box: list[dict[str, Any]] = [payload]
+            torch.distributed.broadcast_object_list(box, src=0)
+            payload = box[0]
+            if payload["error"] is not None:
+                raise Rl6RunnerError("rl6_live_lookahead_rank_zero_failed",
+                                     str(payload["error"]))
+            if not payload["enabled"]:
+                return None
+            paths = payload["page_paths"]
+        else:
+            if not enabled:
+                return None
+            paths = source.select_next_paths()
+            if not paths:
+                return None
+        return executor.submit(_prepare_ingest_task, source, paths)
 
     def _prefetcher(self, dataset: Rl6ShardDataset, *,
                     problem_replay_weight: float = 1.0
@@ -3797,6 +4260,7 @@ class Rl6LiveTrainer:
             "grad_accumulated": accumulation > 1,
             "ppo_epochs": int(self.config.ppo_epochs),
             "compiled": bool(self.compiled),
+            **self._compiled_route_summary(),
             "prefetch_workers": int(self.config.prefetch_workers),
             "bf16_allreduce_active": bool(self.bf16_allreduce_active),
             "milestone_dir": self.config.milestone_dir,
@@ -3835,12 +4299,21 @@ class Rl6LiveTrainer:
         that adds a later step or the terminal row repairs the assembled target.
 
         Under DDP only rank 0 scans the directory.  It broadcasts
-        ``{"stop", "page_paths", "new_rows", "error"}`` every poll; every rank
+        ``{"stop", "page_paths", "cache_paths", "error"}`` every poll; every rank
         rebuilds the identical dataset from the broadcast path list, verifies the
         same new-row count, and only then takes its ``rank % world_size`` strided
         slice.  Each round therefore executes the exact same number of collectives
         on every rank (a short final slice is wrapped, never dropped), which is
         what keeps a live, uneven shard stream from deadlocking.
+
+        Two bounded input-path optimizations sit around that contract.  While
+        no full step is ready, both ranks open/verify the rank-0 ``cache_paths``
+        hint list into an idle page cache; selection still belongs to rank 0 and
+        ingest still verifies any page the cache missed.  When a whole next step
+        is already available, one lookahead thread prepares it while the current
+        update runs; the main loop rechecks membership and the policy-version
+        window before adopting it, and a rank-0 stop handshake prevents a peer
+        from adopting a chunk another rank abandoned at shutdown.
         """
         if fresh_only and (self.config.ppo_epochs != 1 or
                            (self.world_size > 1 and self.train_config.microbatch_rows < 2)):
@@ -3909,6 +4382,13 @@ class Rl6LiveTrainer:
         dataset = source.dataset
         prefetcher: Rl6BatchPrefetcher | None = None
         prefetcher_dataset: Rl6ShardDataset | None = None
+        lookahead: Future[Rl6PreparedIngest] | None = None
+        lookahead_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f"rl6-ingest-r{self.rank}")
+        lookahead_ingests = 0
+        lookahead_rows = 0
+        lookahead_wait_ms = 0.0
+        lookahead_prepare_ms = 0.0
         metrics = ((Path(step_metrics_dir) / f"rl6-steps-rank{self.rank}.jsonl").open(
             "w", encoding="utf-8") if step_metrics_dir else None)
         try:
@@ -3919,12 +4399,68 @@ class Rl6LiveTrainer:
                 timed_out = timed_out or (wall_seconds is not None
                                           and elapsed >= wall_seconds)
                 new_indices: list[int] = []
-                if distributed:
+                cache_paths: list[str] = []
+                adopted_lookahead = False
+                lookahead_wait_step_ms = 0.0
+                lookahead_prepare_step_ms = 0.0
+                if lookahead is not None:
+                    # A prepared chunk may outlive the wall clock.  Decide
+                    # whether to consume it with one rank-0 stop handshake
+                    # first, so every peer either adopts it or none does.
+                    if distributed:
+                        stop_box: list[dict[str, Any]] = [{
+                            "stop": bool(self.rank == 0 and timed_out)}]
+                        torch.distributed.broadcast_object_list(stop_box, src=0)
+                        if stop_box[0]["stop"]:
+                            break
+                    elif timed_out:
+                        break
+                    wait_started = time.monotonic()
+                    try:
+                        prepared = lookahead.result()
+                    except BaseException as error:  # noqa: BLE001
+                        prepared = Rl6PreparedIngest(error=error)
+                    lookahead = None
+                    lookahead_wait_step_ms = (
+                        time.monotonic() - wait_started) * 1000.0
+                    lookahead_prepare_step_ms = prepared.elapsed_ms
+                    ingest_error: str | None = None
+                    try:
+                        dataset, new_indices = source.adopt_prepared(
+                            prepared,
+                            min_policy_version=(max(0, self.policy_version - max_lag)
+                                                if max_lag > 0 else 0))
+                    except BaseException as error:  # noqa: BLE001
+                        ingest_error = repr(error)
+                        new_indices = []
+                        if (prepared.dataset is not None
+                                and prepared.dataset is not source.dataset):
+                            prepared.dataset.close()
+                    if distributed:
+                        # Same agreement as the synchronous path: every rank
+                        # must have adopted the identical page list and count.
+                        self._agree_new_rows(ingest_error, len(new_indices))
+                        if self.rank == 0:
+                            source.unlink_retired()
+                    elif ingest_error is not None:
+                        raise Rl6RunnerError(
+                            "rl6_live_ingest_lookahead_failed", ingest_error)
+                    if ingest_error is None and new_indices:
+                        lookahead_ingests += 1
+                        lookahead_rows += len(new_indices)
+                    lookahead_wait_ms += lookahead_wait_step_ms
+                    lookahead_prepare_ms += lookahead_prepare_step_ms
+                    adopted_lookahead = True
+                if adopted_lookahead:
+                    pass
+                elif distributed:
                     payload: dict[str, Any] = {
-                        "stop": bool(timed_out), "page_paths": [], "error": None}
+                        "stop": bool(timed_out), "page_paths": [],
+                        "cache_paths": [], "error": None}
                     if self.rank == 0:
                         try:
                             page_paths: list[str] = []
+                            cache_paths = []
                             if not timed_out:
                                 if max_lag > 0 and self.policy_version > max_lag:
                                     source.drop_stale_pages(self.policy_version - max_lag)
@@ -3933,16 +4469,23 @@ class Rl6LiveTrainer:
                                 # partially built dataset) is what the ranks
                                 # share.  Both ranks then ingest in parallel.
                                 page_paths = source.select_next_paths()
+                                if not page_paths:
+                                    # No full chunk yet: use the wait to warm the
+                                    # idle page cache both ranks will ingest from.
+                                    cache_paths = source.cache_candidates(
+                                        source.max_batch_rows)
                             payload = {"stop": bool(timed_out),
-                                       "page_paths": page_paths, "error": None}
+                                       "page_paths": page_paths,
+                                       "cache_paths": cache_paths, "error": None}
                         except BaseException as error:  # noqa: BLE001
                             # Never leave the peers waiting on a broadcast that
                             # this rank will not reach: report, then fail all.
                             payload = {"stop": True, "page_paths": [],
-                                       "error": repr(error)}
+                                       "cache_paths": [], "error": repr(error)}
                     box: list[dict[str, Any]] = [payload]
                     torch.distributed.broadcast_object_list(box, src=0)
                     payload = box[0]
+                    cache_paths = payload.get("cache_paths") or []
                     if payload["error"] is not None:
                         raise Rl6RunnerError("rl6_live_rank_zero_failed",
                                              str(payload["error"]))
@@ -3958,22 +4501,7 @@ class Rl6LiveTrainer:
                     # ONE MAX all_reduce over [error, count, -count] proves every
                     # rank (for any world_size >= 2) succeeded and produced the
                     # exact same new-row count on the broadcast path order.
-                    local_count = int(len(new_indices))
-                    view = torch.tensor(
-                        [1 if ingest_error is not None else 0,
-                         local_count, -local_count],
-                        dtype=torch.int64, device=self.device)
-                    torch.distributed.all_reduce(
-                        view, op=torch.distributed.ReduceOp.MAX)
-                    any_error = int(view[0].item())
-                    max_count = int(view[1].item())
-                    min_count = -int(view[2].item())
-                    if any_error or max_count != min_count:
-                        raise Rl6RunnerError(
-                            "rl6_live_shard_view_mismatch",
-                            ingest_error or (
-                                f"rank new_rows range [{min_count}, {max_count}] "
-                                f"across {self.world_size} ranks; local={local_count}"))
+                    self._agree_new_rows(ingest_error, len(new_indices))
                     if self.rank == 0:
                         # Every rank has already swapped to the new dataset and
                         # closed the previous round's mmaps before this all_reduce.
@@ -3989,6 +4517,13 @@ class Rl6LiveTrainer:
                     idle_polls += 1
                     if wall_seconds is None and idle_polls >= 1:
                         break
+                    if wall_seconds is not None:
+                        # Warm pages while no full step is ready.  The cache is
+                        # auxiliary: ingest still opens and verifies any page it
+                        # did not cache, and rank 0 still selects the chunk.
+                        source.warm_page_cache(
+                            cache_paths if distributed else None,
+                            max_rows=source.max_batch_rows)
                     time.sleep(max(0.0, min(
                         poll_seconds,
                         (wall_seconds - elapsed) if wall_seconds is not None
@@ -4079,6 +4614,14 @@ class Rl6LiveTrainer:
                                                       microbatch=microbatch)
                     round_steps = min(max_steps - step, rounds)
                     pending_jobs = prefetcher.submit_many(groups_at(0)) if prefetcher else []
+                    if (lookahead is None and round_steps == 1
+                            and step + 1 < max_steps):
+                        # One bounded lookahead, only when the next update is
+                        # guaranteed a whole single-step slice.  Under DDP the
+                        # rank-0 broadcast is still the sole path selection.
+                        lookahead = self._start_ingest_lookahead(
+                            source, executor=lookahead_executor,
+                            distributed=distributed, enabled=not timed_out)
                     kl_stopped = False
                     for local_step in range(round_steps):
                         step_started = time.monotonic()
@@ -4116,6 +4659,12 @@ class Rl6LiveTrainer:
                         # update_ms is split by evidence instead of guesswork.
                         telemetry.update({
                             "ingest_ms": ingest_ms if local_step == 0 else 0.0,
+                            "lookahead_ingest": bool(
+                                adopted_lookahead and local_step == 0),
+                            "lookahead_wait_ms": (lookahead_wait_step_ms
+                                                  if local_step == 0 else 0.0),
+                            "lookahead_prepare_ms": (lookahead_prepare_step_ms
+                                                     if local_step == 0 else 0.0),
                             "prefetch_wait_ms": prefetch_wait_ms,
                             "prefetch_submit_ms": prefetch_submit_ms,
                             "batch_build_ms": batch_build_ms,
@@ -4141,6 +4690,12 @@ class Rl6LiveTrainer:
                                 "update_ms": telemetry["update_ms"],
                                 "step_wall_ms": telemetry["step_wall_ms"],
                                 "ingest_ms": telemetry["ingest_ms"],
+                                "lookahead_ingest": telemetry.get(
+                                    "lookahead_ingest", False),
+                                "lookahead_wait_ms": telemetry.get(
+                                    "lookahead_wait_ms", 0.0),
+                                "lookahead_prepare_ms": telemetry.get(
+                                    "lookahead_prepare_ms", 0.0),
                                 "prefetch_wait_ms": telemetry["prefetch_wait_ms"],
                                 "prefetch_submit_ms": telemetry["prefetch_submit_ms"],
                                 "batch_build_ms": telemetry["batch_build_ms"],
@@ -4180,6 +4735,19 @@ class Rl6LiveTrainer:
                 prefetcher.close()
             if metrics is not None:
                 metrics.close()
+            # A lookahead snapshot is never adopted after the loop exits; close
+            # its pages after the worker has stopped, and never close the live
+            # dataset twice.
+            lookahead_executor.shutdown(wait=True, cancel_futures=True)
+            if lookahead is not None:
+                try:
+                    pending = lookahead.result()
+                except BaseException:  # noqa: BLE001 - cancelled/failed task
+                    pending = None
+                if (pending is not None and pending.dataset is not None
+                        and pending.dataset is not source.dataset):
+                    pending.dataset.close()
+            source.clear_page_cache()
         elapsed = time.monotonic() - began
         produced = self.total_rows - start_rows
         final_full = self._ensure_final_full_checkpoint()
@@ -4210,6 +4778,7 @@ class Rl6LiveTrainer:
             "grad_accumulated": accumulation > 1,
             "ppo_epochs": int(self.config.ppo_epochs),
             "compiled": bool(self.compiled),
+            **self._compiled_route_summary(),
             "prefetch_workers": int(self.config.prefetch_workers),
             "bf16_allreduce_active": bool(self.bf16_allreduce_active),
             "milestone_dir": self.config.milestone_dir,
@@ -4232,6 +4801,14 @@ class Rl6LiveTrainer:
                 "dropped_tail_rows": dropped_tail_rows,
                 "dedupe_key": "page_id",
                 "ddp_rank_zero_broadcast": distributed,
+                "lookahead_ingests": lookahead_ingests,
+                "lookahead_rows": lookahead_rows,
+                "lookahead_wait_ms": lookahead_wait_ms,
+                "lookahead_prepare_ms": lookahead_prepare_ms,
+                "pages_cached": source.pages_cached,
+                "rows_cached": source.rows_cached,
+                "cache_hit_pages": source.cache_hit_pages,
+                "cache_hit_rows": source.cache_hit_rows,
             },
             "replay_problem_weight": self.config.problem_replay_weight,
             "final_full_checkpoint": final_full,

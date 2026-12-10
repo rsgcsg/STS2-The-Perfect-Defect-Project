@@ -13,6 +13,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -28,9 +29,11 @@ from stpd.p1.v3.batch import wire_rows_to_gpu_batch
 from stpd.rl.rl6_runner import (
     Rl6BatchPrefetcher,
     Rl6LiveConfig,
+    Rl6LiveShardSource,
     Rl6LiveTrainer,
     Rl6ShardDataset,
     Rl6TrainConfig,
+    _CompiledShapeRouter,
     build_parser,
     rl6_warmup_shapes,
 )
@@ -135,13 +138,160 @@ def test_warmup_shapes_cover_the_observed_live_compile_misses():
     assert shapes == {
         (48, 16), (64, 16), (96, 16), (128, 16),
         (96, 32), (128, 32), (48, 32), (64, 64),
+        (64, 32), (96, 64),
     }
-    # R11 saw runtime recompiles at exactly these two shapes; both must be
-    # compiled before the live timer starts.
-    assert {(48, 32), (64, 64)} <= shapes
-    # The rare 192/256 long-tail scenes and other action-64 scenes stay cold.
+    # R11 saw 48x32/64x64 and R12 saw 64x32/96x64 as live misses; all four are
+    # warmed, and the bounded set is still 10 rather than the 18-shape Cartesian.
+    assert {(48, 32), (64, 64), (64, 32), (96, 64)} <= shapes
     assert all(scene <= 128 for scene, _ in shapes)
-    assert len(shapes) == 8
+    assert len(shapes) == 10
+
+
+def _shape_batch(scene: int, action: int, *, rows: int = 2) -> SimpleNamespace:
+    return SimpleNamespace(
+        entity_kind=SimpleNamespace(shape=(rows, scene)),
+        action_kind=SimpleNamespace(shape=(rows, action)))
+
+
+def test_compiled_shape_router_uses_eager_for_every_unprepared_shape():
+    routed: list[str] = []
+
+    def compiled(*_args, **_kwargs):
+        routed.append("compiled")
+        return "compiled"
+
+    def eager(*_args, **_kwargs):
+        routed.append("eager")
+        return "eager"
+
+    router = _CompiledShapeRouter(
+        compiled, eager, rl6_warmup_shapes(), rows=2)
+    # Both R12 misses and an ordinary warmed shape stay on the compiled graph.
+    assert router(_shape_batch(64, 32)) == "compiled"
+    assert router(_shape_batch(96, 64)) == "compiled"
+    assert router(_shape_batch(96, 32)) == "compiled"
+    # All unseen shapes -- including a long-tail scene and an action-64 variant
+    # that is not in the ten-shape set -- take raw eager before Dynamo sees them.
+    assert router(_shape_batch(128, 64)) == "eager"
+    assert router(_shape_batch(192, 32)) == "eager"
+    # A warmed (scene, action) with the wrong static row count is still a new
+    # tensor shape for torch.compile(dynamic=False), so it must go eager too.
+    assert router(_shape_batch(96, 32, rows=3)) == "eager"
+    assert routed == ["compiled", "compiled", "compiled", "eager", "eager",
+                      "eager"]
+    assert router.compiled_batches == 3
+    assert router.rare_batches == 3
+    assert router.rare_rows == 7
+    assert router.rare_shapes == {"2x128x64": 1, "2x192x32": 1, "3x96x32": 1}
+
+
+def test_ingest_lookahead_holds_pages_until_adopt_and_runs_two_steps(tmp_path):
+    """The one-step lookahead must not consume pages before adoption, and the
+    following live round must train the prepared snapshot exactly once."""
+    fixture = write_fixture_run(tmp_path / "lookahead", rows=8, page_size=4,
+                                trajectory_rows=4)
+    config = Rl6LiveConfig(
+        model_arch="mfast_192",
+        train=Rl6TrainConfig(microbatch_rows=2, target_kl=0.0,
+                             learning_rate=3e-4, head_lr=1e-3),
+        device="cpu", seed=7, grad_accum_steps=2, ppo_epochs=1,
+        prefetch_workers=0, async_publish=False)
+    trainer = Rl6LiveTrainer(config, vocabulary=fixture.vocabulary)
+    source = Rl6LiveShardSource(
+        fixture.root, vocabulary=fixture.vocabulary, min_new_rows=4,
+        require_committed=True)
+    source.max_batch_rows = 4
+    assert source.warm_page_cache(max_rows=4)[0] == 1
+    summary = trainer.run_live(
+        shard_root=fixture.root, vocabulary=fixture.vocabulary, steps=2,
+        poll_seconds=0.01, seed=7, source=source, fresh_only=True,
+        min_new_rows=4, no_wrap=True)
+    assert summary["steps"] == 2
+    assert summary["live_shards"]["cache_hit_rows"] == 4
+    assert summary["rows"] == 8
+    assert summary["optimizer_step"] == 2
+    assert summary["live_shards"]["lookahead_ingests"] == 1
+    assert summary["live_shards"]["lookahead_rows"] == 4
+    assert source.pages_consumed == 2
+
+
+def test_prepare_ingest_does_not_consume_or_close_the_live_snapshot(tmp_path):
+    fixture = write_fixture_run(tmp_path / "prepare", rows=8, page_size=4,
+                                trajectory_rows=4)
+    source = Rl6LiveShardSource(
+        fixture.root, vocabulary=fixture.vocabulary, min_new_rows=4,
+        require_committed=True)
+    source.max_batch_rows = 4
+    try:
+        first_paths = source.select_next_paths()
+        live, first_indices = source.ingest(first_paths, preselected=True)
+        assert live is not None and len(first_indices) == 4
+        assert source.dataset is live
+        assert source.pages_consumed == 1
+        next_paths = source.select_next_paths()
+        assert len(next_paths) == 1
+        prepared = source.prepare_ingest(next_paths, preselected=True)
+        assert prepared.dataset is not None
+        assert prepared.dataset is not live
+        assert len(prepared.new_indices) == 4
+        # Preparation is invisible until adoption: no page is consumed and the
+        # live snapshot still owns its open pages.
+        assert source.dataset is live
+        assert source.pages_consumed == 1
+        adopted, adopted_indices = source.adopt_prepared(prepared)
+        assert adopted is prepared.dataset
+        assert source.dataset is adopted
+        assert adopted_indices == prepared.new_indices
+        assert source.pages_consumed == 2
+    finally:
+        if source.dataset is not None:
+            source.dataset.close()
+
+
+def test_idle_page_cache_serves_ingest_then_clear_releases_pages(tmp_path):
+    fixture = write_fixture_run(tmp_path / "cache", rows=8, page_size=4,
+                                trajectory_rows=4)
+    source = Rl6LiveShardSource(
+        fixture.root, vocabulary=fixture.vocabulary, min_new_rows=4,
+        require_committed=True)
+    source.max_batch_rows = 4
+    try:
+        warmed, cached_rows = source.warm_page_cache(max_rows=4)
+        assert (warmed, cached_rows) == (1, 4)
+        assert source.pages_cached == 1 and source.rows_cached == 4
+        # Warming is not consumption: the page is still selectable.
+        assert source.pages_consumed == 0
+        dataset, indices = source.ingest(
+            source.select_next_paths(), preselected=True)
+        assert dataset is not None and len(indices) == 4
+        assert source.cache_hit_pages == 1 and source.cache_hit_rows == 4
+        assert source.pages_consumed == 1
+        assert source._cached_rows == 0
+    finally:
+        source.clear_page_cache()
+        if source.dataset is not None:
+            source.dataset.close()
+    assert source._cached_pages == {}
+
+
+def test_page_cache_evicts_stale_pages_without_touching_the_live_dataset(tmp_path):
+    fixture = write_fixture_run(tmp_path / "cache-stale", rows=8, page_size=4,
+                                trajectory_rows=4, policy_version=3)
+    source = Rl6LiveShardSource(
+        fixture.root, vocabulary=fixture.vocabulary, min_new_rows=4,
+        require_committed=True)
+    source.max_batch_rows = 4
+    try:
+        warmed, cached_rows = source.warm_page_cache(max_rows=4)
+        assert warmed == 1 and cached_rows == 4
+        assert source.pages_cached == 1
+        assert source._cached_rows == 4
+        skipped_pages, skipped_rows = source.drop_stale_pages(4)
+        assert (skipped_pages, skipped_rows) == (2, 8)
+        assert source._cached_pages == {}
+        assert source._cached_rows == 0
+    finally:
+        source.clear_page_cache()
 
 
 def test_cli_parser_exposes_the_production_flags(tmp_path):
