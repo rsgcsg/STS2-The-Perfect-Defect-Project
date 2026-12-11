@@ -2242,6 +2242,22 @@ class Rl6ShardDataset:
         actions = wire.COUNT_STRUCT.unpack_from(raw, wire.COUNT_OFFSET + 48)[0]
         return self.bucket_spec.bucket_for(max(1, int(entities)), max(1, int(actions)))
 
+    def sort_indices_by_bucket(self, indices: Sequence[int]) -> list[int]:
+        """Stably group a shuffled step by shape before splitting it across ranks."""
+        selected = np.asarray(indices, dtype=np.int64)
+        offsets = np.cumsum([0, *(page.row_count for page in self._pages[:-1])])
+        counts = np.concatenate([page.row_shape_counts() for page in self._pages])
+        page_rows = offsets[self._arr_page_index[selected]] + self._arr_page_row[selected]
+        counts = np.maximum(counts[page_rows], 1)
+        keys = []
+        for width, buckets in zip(counts.T, (self.bucket_spec.scene, self.bucket_spec.action),
+                                  strict=True):
+            bounds = np.asarray(buckets)
+            slots = np.searchsorted(bounds, width).clip(max=len(bounds) - 1)
+            # When a count exceeds the last bucket, BucketSpec uses its exact size.
+            keys.append(np.maximum(width, bounds[slots]))
+        return selected[np.lexsort((keys[1], keys[0]))].tolist()
+
     def decoded_row(self, page_index: int, page_row: int) -> schema.P1v3Row:
         key = (page_index, page_row)
         cached = self._decoded.get(key)
@@ -2783,14 +2799,21 @@ class Rl6LiveShardSource:
         self._cached_rows = 0
 
     def warm_page_cache(self, page_paths: Sequence[str | os.PathLike[str]] | None = None,
-                        *, max_rows: int) -> tuple[int, int]:
+                        *, max_rows: int, min_policy_version: int = 0
+                        ) -> tuple[int, int]:
         """Open/verify pages during idle time so ingest is derivation-only.
 
         This is not path selection: it only takes pages that are not consumed,
         in chronological order, and stops before ``max_rows``.  A DDP non-zero
         rank warms the exact rank-0 hint list; rank 0 remains the sole authority
-        for which cached pages are actually ingested.
+        for which cached pages are actually ingested. Peers also release
+        mappings below the agreed freshness window even when those pages are
+        no longer in rank 0's hints.
         """
+        if min_policy_version > 0:
+            for path in list(self._cached_pages):
+                if self._page_policy_versions.get(path, 0) < min_policy_version:
+                    self._evict_cached_page(path)
         if max_rows <= 0 or self._cached_rows >= max_rows:
             return 0, self._cached_rows
         if page_paths is None:
@@ -2816,7 +2839,7 @@ class Rl6LiveShardSource:
             if self._cached_rows >= max_rows:
                 break
             rows = self._page_row_counts.get(path, 0)
-            if rows <= 0:
+            if rows <= 0 or self._page_policy_versions.get(path, 0) < min_policy_version:
                 continue
             if self._cached_rows + rows > max_rows and warmed > 0:
                 break
@@ -4526,7 +4549,9 @@ class Rl6LiveTrainer:
                         # did not cache, and rank 0 still selects the chunk.
                         source.warm_page_cache(
                             cache_paths if distributed else None,
-                            max_rows=source.max_batch_rows)
+                            max_rows=source.max_batch_rows,
+                            min_policy_version=(max(0, self.policy_version - max_lag)
+                                                if max_lag > 0 else 0))
                     # Polling and idle cache work both consume the interval.
                     # A slow idle iteration should recheck immediately, and
                     # the wall limit must include the time just spent warming.
@@ -4587,7 +4612,7 @@ class Rl6LiveTrainer:
                     # getting padded to 128 by a single long row.  The
                     # accumulated step gradient is mathematically identical.
                     if dataset.bucket_spec.scene[0] < 128 and len(shuffled) > microbatch:
-                        shuffled.sort(key=dataset.row_bucket)
+                        shuffled = dataset.sort_indices_by_bucket(shuffled)
                     local = shuffled[self.rank::self.world_size] or shuffled
                     use_balanced = (
                         (fresh_only or no_wrap)
@@ -4698,6 +4723,7 @@ class Rl6LiveTrainer:
                                 "update_ms": telemetry["update_ms"],
                                 "step_wall_ms": telemetry["step_wall_ms"],
                                 "ingest_ms": telemetry["ingest_ms"],
+                                "page_cache_hit_rows_total": source.cache_hit_rows,
                                 "lookahead_ingest": telemetry.get(
                                     "lookahead_ingest", False),
                                 "lookahead_wait_ms": telemetry.get(

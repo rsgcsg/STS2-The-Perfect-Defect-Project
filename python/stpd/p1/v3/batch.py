@@ -313,6 +313,13 @@ def _check_row_frame(raw: memoryview | bytes) -> int:
     return int(total_bytes)
 
 
+_ROW_SHAPE_COUNT_OFFSETS = tuple(
+    wire.COUNT_OFFSET + index * wire.COUNT_STRUCT.size
+    for index, table in enumerate(schema.TABLES)
+    if table.name in ("entities", "actions")
+)
+
+
 class ColumnarWirePage:
     """An immutable packed page of ``stpd/p1-v3-wire-1`` rows.
 
@@ -427,6 +434,20 @@ class ColumnarWirePage:
     def rows(self) -> Iterator[memoryview]:
         for index in range(self.row_count):
             yield self.row(index)
+
+    def row_shape_counts(self) -> np.ndarray:
+        """Read the entity and action counts in row order from fixed headers."""
+        if self._closed:
+            raise PageError("page_closed", "page is closed")
+        offsets = np.asarray(self.row_offsets, dtype=np.intp)
+        if np.any(np.diff(offsets) < wire.HEADER_BYTES):
+            raise PageError("page_row_truncated", "wire row header is truncated")
+        fields = np.asarray(_ROW_SHAPE_COUNT_OFFSETS)
+        data = np.frombuffer(self.data, dtype=np.uint8)
+        starts = offsets[:-1, None] + fields
+        # Counts are little-endian uint16. Gather their bytes directly: row
+        # starts need not share two-byte alignment.
+        return data[starts].astype(np.int64) | (data[starts + 1].astype(np.int64) << 8)
 
     def digest(self, index: int) -> bytes:
         return self.row_digests[self._check_index(index)]

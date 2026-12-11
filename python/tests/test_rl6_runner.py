@@ -294,6 +294,26 @@ def test_page_cache_evicts_stale_pages_without_touching_the_live_dataset(tmp_pat
         source.clear_page_cache()
 
 
+def test_peer_cache_releases_pruned_versions_before_warming_new_hints(tmp_path):
+    vocabulary = _frozen_vocabulary()
+    old_page = _write_versioned_page(tmp_path, "old", 3, vocabulary=vocabulary)
+    new_page = _write_versioned_page(tmp_path, "new", 4, vocabulary=vocabulary)
+    peer = Rl6LiveShardSource(tmp_path, vocabulary=vocabulary, min_new_rows=4)
+    try:
+        assert peer.warm_page_cache([old_page], max_rows=4) == (1, 4)
+        # A nonzero rank follows hints without scanning the directory. The
+        # dropped page does not appear in rank 0's next hint.
+        assert peer.warm_page_cache([new_page], max_rows=4, min_policy_version=4) == (1, 4)
+        assert peer.page_paths == []
+        dataset, indices = peer.ingest([new_page], preselected=True)
+        assert dataset is not None and len(indices) == 4
+        assert peer.cache_hit_rows == 4
+    finally:
+        peer.clear_page_cache()
+        if peer.dataset is not None:
+            peer.dataset.close()
+
+
 def test_cli_parser_exposes_the_production_flags(tmp_path):
     args = build_parser().parse_args([
         "--mode", "ppo", "--shard-root", str(tmp_path), "--live",
@@ -435,8 +455,9 @@ def test_two_rank_gloo_run_live_broadcasts_dynamic_shards_and_counts_globally(tm
 
 
 def _ddp_accum_worker(rank: int, fixture_root: str, init_file: str,
-                      vocabulary_path: str, messages) -> None:
+                      vocabulary_path: str, frozen: bool, microbatches: int, messages) -> None:
     import torch.distributed as dist
+    from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
 
     from stpd.p1.v3.vocab import Vocabulary
 
@@ -451,14 +472,27 @@ def _ddp_accum_worker(rank: int, fixture_root: str, init_file: str,
             train=Rl6TrainConfig(microbatch_rows=2, target_kl=0.0,
                                  learning_rate=1e-3, head_lr=1e-3),
             device="cpu", seed=9, world_size=2, rank=rank, backend="gloo",
-            grad_accum_steps=2, freeze_text_encoder=True, async_publish=False)
+            grad_accum_steps=microbatches, freeze_text_encoder=frozen, async_publish=False)
         trainer = Rl6LiveTrainer(config, vocabulary=vocabulary)
+        reducer_rounds = []
+
+        def count_completed_reducer_round(state, bucket):
+            if bucket.is_last():
+                reducer_rounds.append(bucket.index())
+            return default_hooks.allreduce_hook(state, bucket)
+
+        assert trainer.ddp is not None
+        trainer.ddp.register_comm_hook(None, count_completed_reducer_round)
         indices = dataset.rank_indices(rank, 2)
         telemetry = None
-        for base in (0, 4):
+        rounds_per_step = []
+        rows_per_step = 2 * microbatches
+        for base in (0, rows_per_step):
             batches = [dataset.batch(indices[offset:offset + 2])
-                       for offset in (base, base + 2)]
+                       for offset in range(base, base + rows_per_step, 2)]
+            before = len(reducer_rounds)
             telemetry = trainer.step_ppo(batches)
+            rounds_per_step.append(len(reducer_rounds) - before)
         flat = torch.cat([parameter.detach().reshape(-1).double()
                           for parameter in trainer.module.parameters()])
         weights = Path(init_file).with_name(f"accum-rank{rank}.pt")
@@ -473,7 +507,8 @@ def _ddp_accum_worker(rank: int, fixture_root: str, init_file: str,
             "frozen_text_encoder": all(
                 not parameter.requires_grad
                 for parameter in trainer.module.text_layers.parameters()),
-            "static_graph": bool(getattr(trainer.ddp, "static_graph", False)),
+            "static_graph": trainer.ddp.static_graph,
+            "reducer_rounds": rounds_per_step,
             "static_graph_primes": int(trainer.static_graph_primes),
             "optimizer_step": trainer.optimizer_step,
             "total_rows": trainer.total_rows,
@@ -487,16 +522,13 @@ def _ddp_accum_worker(rank: int, fixture_root: str, init_file: str,
             dist.destroy_process_group()
 
 
+@pytest.mark.parametrize(
+    ("frozen", "microbatches"), [(True, 2), (False, 16)],
+    ids=["static", "dynamic-16"])
 def test_two_rank_gloo_accumulation_uses_one_allreduce_and_syncs_weights(
-        fixture_run, tmp_path):
-    import shutil
-
+        tmp_path, frozen, microbatches):
     shard_root = tmp_path / "shards"
-    shard_root.mkdir()
-    for path in fixture_run.pages:
-        shutil.copy(path, shard_root / path.name)
-    for sidecar in fixture_run.sidecars:
-        shutil.copy(sidecar, shard_root / sidecar.name)
+    write_fixture_run(shard_root, rows=8 * microbatches, page_size=8 * microbatches)
     vocab_path = tmp_path / "vocab.json"
     vocab_path.write_bytes((Path(__file__).resolve().parents[2]
                             / "components/direct-host/fixtures/p1v3_vocab_sts2_v01110.json"
@@ -507,7 +539,7 @@ def test_two_rank_gloo_accumulation_uses_one_allreduce_and_syncs_weights(
     messages = context.Queue()
     processes = torch.multiprocessing.start_processes(
         _ddp_accum_worker,
-        args=(str(shard_root), str(init_file), str(vocab_path), messages),
+        args=(str(shard_root), str(init_file), str(vocab_path), frozen, microbatches, messages),
         nprocs=2, start_method="spawn", join=False).processes
     deadline = time.monotonic() + 300.0
     while any(process.is_alive() for process in processes) \
@@ -533,18 +565,19 @@ def test_two_rank_gloo_accumulation_uses_one_allreduce_and_syncs_weights(
     for result in results:
         assert result["stepped"] is True
         assert result["optimizer_step"] == 2
-        assert result["total_rows"] == 8
-        assert result["grad_accum_steps"] == 2
-        assert result["no_sync_microbatches"] == 1
+        assert result["total_rows"] == 4 * microbatches
+        assert result["grad_accum_steps"] == microbatches
+        assert result["no_sync_microbatches"] == microbatches - 1
         assert result["allreduce_per_optimizer_step"] == 1
-        assert result["frozen_text_encoder"] is True
+        assert result["frozen_text_encoder"] is frozen
     first, second = sorted(results, key=lambda item: item["rank"])
     for result in results:
-        assert result["static_graph"] is True
+        assert result["static_graph"] is frozen
         # DDP's static-graph first-iteration sink must be primed before the
         # accumulated step, otherwise its one-shot all-reduce lands on the first
         # ``no_sync`` microbatch and the final weights differ across ranks.
-        assert result["static_graph_primes"] == 1
+        assert result["static_graph_primes"] == int(frozen)
+        assert result["reducer_rounds"] == [1 + int(frozen), 1]
     assert torch.allclose(torch.load(first["weights"], weights_only=True),
                           torch.load(second["weights"], weights_only=True),
                           rtol=1e-6, atol=1e-7)

@@ -855,26 +855,25 @@ def rl6_ppo_step_accumulated(
     losses: list[Tensor] = []
     distributed = _distributed_world_size() > 1 and hasattr(model, "no_sync")
     for index, (batch, targets) in enumerate(items):
-        state = _ppo_loss_state(
-            model, batch, targets, config, validate_batch=validate_batch,
-            validate_targets=validate_targets, value_config=value_config)
-        # Exact global weighted mean: each microbatch contributes its own
-        # numerator, scaled by its share of the global denominator.  When no
-        # sample weights exist this is the row share, matching the previous
-        # count-based accumulation exactly.
-        policy_scale = state.policy_weight / policy_total.clamp_min(1.0e-12)
-        td_scale = state.td_weight / td_total.clamp_min(1.0e-12)
-        terminal_scale = state.terminal_weight / terminal_total.clamp_min(1.0e-12)
-        hp_scale = state.hp_weight / hp_total.clamp_min(1.0e-12)
-        loss = (state.policy_component * policy_scale
-                + config.value_coef * state.value_loss * td_scale
-                + config.terminal_coef * state.terminal_loss * terminal_scale
-                + config.hp_coef * state.hp_loss * hp_scale)
-        losses.append(loss.detach())
         sync = (model.no_sync() if distributed and index < len(items) - 1
                 else contextlib.nullcontext())
+        # DDP decides whether to reduce during forward, so the context must
+        # cover the loss's forward call as well as backward.
         with sync:
+            state = _ppo_loss_state(
+                model, batch, targets, config, validate_batch=validate_batch,
+                validate_targets=validate_targets, value_config=value_config)
+            # Each microbatch contributes its share of the whole step's weight.
+            policy_scale = state.policy_weight / policy_total.clamp_min(1.0e-12)
+            td_scale = state.td_weight / td_total.clamp_min(1.0e-12)
+            terminal_scale = state.terminal_weight / terminal_total.clamp_min(1.0e-12)
+            hp_scale = state.hp_weight / hp_total.clamp_min(1.0e-12)
+            loss = (state.policy_component * policy_scale
+                    + config.value_coef * state.value_loss * td_scale
+                    + config.terminal_coef * state.terminal_loss * terminal_scale
+                    + config.hp_coef * state.hp_loss * hp_scale)
             loss.backward()
+        losses.append(loss.detach())
         terms = {
             "policy_component": state.policy_component * policy_scale,
             "policy_loss": state.policy_loss * policy_scale,

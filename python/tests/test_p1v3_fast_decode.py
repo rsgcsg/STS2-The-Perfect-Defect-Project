@@ -91,6 +91,9 @@ def test_fast_decode_is_bit_for_bit_identical_to_python(monkeypatch,
     vocabulary, frames = _encoded_rows()
     page = ColumnarWirePage.build(frames)
     assert _fast_bridge.fast_bridge_available()
+    decoded = [page.decode(i, vocabulary=vocabulary) for i in range(page.row_count)]
+    assert page.row_shape_counts().tolist() == [
+        [row.entities.count, row.actions.count] for row in decoded]
 
     # The native bridge itself must handle this batch (not silently fall back).
     frames_view = [page.row(index) for index in range(page.row_count)]
@@ -118,6 +121,36 @@ def test_fast_decode_is_bit_for_bit_identical_to_python(monkeypatch,
     # The boss witness / unknown-text facts really were exercised.
     assert int(fast.bosses_cleared.max()) >= 1
     assert fast.text_ids is not None and int(fast.text_ids.shape[0]) >= 1
+
+
+def test_learner_shape_order_preserves_stable_sort_across_pages(tmp_path):
+    import json
+
+    from stpd.p1.v3.batch import write_page
+    from stpd.rl.rl6_runner import Rl6ShardDataset, build_fixture_sidecar
+
+    vocabulary, frames = _encoded_rows()
+    paths = []
+    for index, selected in enumerate((frames[::2], frames[1::2])):
+        page = ColumnarWirePage.build(selected, page_id=f"mixed-{index}")
+        path = write_page(page, tmp_path / f"mixed-{index}.p1v3")
+        sidecar = build_fixture_sidecar(
+            page, vocabulary=vocabulary, trajectories=1, trajectory_rows=len(selected),
+            trajectory_prefix=f"{index}-")
+        path.with_name(path.name + ".rollout.json").write_text(
+            json.dumps(sidecar.to_json()), encoding="utf-8")
+        paths.append(path)
+
+    # Tiny buckets deliberately exercise the exact-length overflow path.
+    dataset = Rl6ShardDataset(
+        paths, vocabulary=vocabulary, bucket_spec=BucketSpec(scene=(2, 4), action=(1, 2)))
+    try:
+        shuffled = [6, 2, 5, 3, 0, 4, 1, 2]
+        assert len({dataset.row_bucket(index) for index in shuffled}) > 2
+        assert dataset.sort_indices_by_bucket(shuffled) == sorted(
+            shuffled, key=dataset.row_bucket)
+    finally:
+        dataset.close()
 
 
 @requires_fast
