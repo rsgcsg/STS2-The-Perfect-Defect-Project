@@ -2005,17 +2005,28 @@ def _proc_env(proc: Path) -> dict[str, str]:
     return values
 
 
-def _proc_thread_ticks(proc: Path) -> dict[str, int]:
-    ticks: dict[str, int] = {}
+def _proc_threads(proc: Path) -> dict[str, tuple[int, int, int | None]]:
+    """Record CPU ticks, thread start tick, and runnable wait if readable."""
+    threads = {}
     try:
         tasks = list((proc / "task").iterdir())
     except OSError:
-        return ticks
+        return threads
     for task in tasks:
-        value = parse_proc_stat_cpu(_proc_text(task / "stat"))
-        if value is not None:
-            ticks[task.name] = value
-    return ticks
+        stat = _proc_text(task / "stat")
+        ticks = parse_proc_stat_cpu(stat)
+        if ticks is None:
+            continue
+        try:
+            start_tick = int(stat.rsplit(")", 1)[1].split()[19])
+        except (IndexError, ValueError):
+            continue
+        try:
+            wait_ns = int(_proc_text(task / "schedstat").split()[1])
+        except (IndexError, ValueError):
+            wait_ns = None
+        threads[task.name] = (ticks, start_tick, wait_ns)
+    return threads
 
 
 def _proc_rss_kb(proc: Path) -> int | None:
@@ -2076,6 +2087,7 @@ def sample_rl6_cpu_witness(output: str | os.PathLike[str], *,
     job = int(job or 0)
     wanted_uid = os.getuid() if uid is None else int(uid)
     job_cgroup = re.compile(rf"(?:^|/)job_{job}(?:/|$)", re.MULTILINE) if job else None
+    schedstats = _proc_text(root / "sys/kernel/sched_schedstats").strip()
     targets: list[dict[str, Any]] = []
     for proc in sorted(root.iterdir(), key=lambda item: int(item.name)
                        if item.name.isdecimal() else 0):
@@ -2093,11 +2105,10 @@ def sample_rl6_cpu_witness(output: str | os.PathLike[str], *,
         if info is None:
             continue
         targets.append({"pid": int(proc.name), **info,
-                        "threads": _proc_thread_ticks(proc),
+                        "threads": _proc_threads(proc),
                         "rss_kb": _proc_rss_kb(proc),
                         "allowed_cpus": _proc_allowed_cpus(proc)})
     started = float(clock())
-    before = {item["role"]: item["threads"] for item in targets}
     sleep(float(seconds))
     ended = float(clock())
     elapsed = max(1e-9, ended - started)
@@ -2108,28 +2119,40 @@ def sample_rl6_cpu_witness(output: str | os.PathLike[str], *,
     observed = []
     for item in targets:
         role = item["role"]
-        after_threads = _proc_thread_ticks(root / str(item["pid"]))
-        before_threads = before.get(role) or {}
-        common = sorted(set(before_threads) & set(after_threads))
-        deltas = {thread: after_threads[thread] - before_threads[thread]
-                  for thread in common
-                  if after_threads[thread] >= before_threads[thread]}
+        after = _proc_threads(root / str(item["pid"]))
+        before = item["threads"]
+        deltas, waits = [], []
+        for tid in set(before) & set(after):
+            ticks0, start0, wait0 = before[tid]
+            ticks1, start1, wait1 = after[tid]
+            if start0 != start1 or ticks1 < ticks0:
+                continue
+            deltas.append(ticks1 - ticks0)
+            if wait0 is not None and wait1 is not None and wait1 >= wait0:
+                waits.append(wait1 - wait0)
+        # Kernels with waiting accounting disabled can expose zero counters.
+        wait_valid = bool(waits) and (schedstats == "1" or any(waits))
         observed.append({
             "pid": item["pid"], "role": role, "kind": item["kind"],
             "gpu": item["gpu"], "mps": item["mps"],
             "local_rank": item.get("local_rank"),
             "allowed_cpus": item["allowed_cpus"],
             "allowed_count": len(item["allowed_cpus"]),
-            "threads": len(after_threads),
+            "threads": len(after),
             "rss_kb": item["rss_kb"],
             "running_core_equivalents": round(
-                sum(deltas.values()) / tick_hz / elapsed, 3),
+                sum(deltas) / tick_hz / elapsed, 3),
             "peak_threads": [round(value / tick_hz / elapsed, 3) for value in
-                             sorted(deltas.values(), reverse=True)[:3]],
+                             sorted(deltas, reverse=True)[:3]],
+            "runnable_wait_core_equivalents": (
+                round(sum(waits) / 1e9 / elapsed, 3) if wait_valid else None),
+            "runnable_wait_threads": len(waits) if wait_valid else 0,
+            "matched_running_threads": len(deltas),
         })
     result = {
         "schema": RL6_CPU_WITNESS_SCHEMA,
         "kind": "cpu_affinity",
+        "kernel_schedstats": {"1": True, "0": False}.get(schedstats),
         "interval_s": round(elapsed, 3),
         "job": job,
         "started_unix": started,

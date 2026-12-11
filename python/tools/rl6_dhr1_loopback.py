@@ -2048,7 +2048,7 @@ def _make_bench_report(
             "definition": ("native workers spawn to exit, including startup"
                            if config.client_kind == "native" else
                            "synthetic measurement after client warmup"),
-            "steady_state": config.client_kind == "synthetic",
+            "includes_worker_startup": config.client_kind == "native",
             "requested_seconds": (config.seconds if config.client_kind == "synthetic"
                                   else None),
             "actual_seconds": actual_seconds,
