@@ -56,7 +56,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -955,28 +955,158 @@ class Rl6TrainingBatch:
     def to(self, device: torch.device | str) -> Rl6TrainingBatch:
         target = torch.device(device)
         # Pinned (or already-device) tensors copy asynchronously on CUDA; a CPU
-        # target stays a plain synchronous copy.
+        # target stays a plain synchronous copy.  The dense batch fields follow
+        # the same rule as the targets: the old ``Rl6GpuBatch.to`` used the
+        # blocking default and made 16 x ~16 per-field copies wait one by one.
         non_blocking = target.type == "cuda"
-
-        def move(value: Tensor | None) -> Tensor | None:
-            return None if value is None else value.to(target, non_blocking=non_blocking)
-
         targets = replace(
             self.targets,
-            actions=move(self.targets.actions),
-            old_logp=move(self.targets.old_logp),
-            advantages=move(self.targets.advantages),
-            outcome_classes=move(self.targets.outcome_classes),
-            hp_targets=move(self.targets.hp_targets),
-            policy_mask=move(self.targets.policy_mask),
-            terminal_mask=move(self.targets.terminal_mask),
-            td_mask=move(self.targets.td_mask),
-            hp_mask=move(self.targets.hp_mask),
-            noncombat=move(self.targets.noncombat),
-            outcome_soft=move(self.targets.outcome_soft),
-            sample_weights=move(self.targets.sample_weights),
+            **{name: _move_tensor(getattr(self.targets, name), target,
+                                  non_blocking=non_blocking)
+               for name in _RL6_TARGET_FIELDS},
         )
-        return replace(self, batch=self.batch.to(target), targets=targets)
+        return replace(
+            self, batch=_move_gpu_batch(self.batch, target,
+                                        non_blocking=non_blocking),
+            targets=targets)
+
+
+_RL6_TARGET_FIELDS = tuple(
+    field_.name for field_ in fields(Rl6PpoTargets))
+
+
+def _move_tensor(value: Tensor | None, target: torch.device, *,
+                 non_blocking: bool) -> Tensor | None:
+    """Move one optional tensor with an explicit copy-synchronisation rule."""
+    return None if value is None else value.to(target, non_blocking=non_blocking)
+
+
+def _move_gpu_batch(batch: Rl6GpuBatch, target: torch.device, *,
+                    non_blocking: bool) -> Rl6GpuBatch:
+    """Move every present dense batch field, preserving ``None`` and values.
+
+    ``Rl6GpuBatch.to`` (the frozen model layout owner) keeps PyTorch's blocking
+    default, so a live step issues one host-blocking copy per field.  The live
+    runner needs the same tensors on the device but wants to queue every copy
+    asynchronously and synchronise once; this helper is that runner-local mover.
+    """
+    moved = {
+        name: _move_tensor(value, target, non_blocking=non_blocking)
+        for name, value in batch.__dict__.items()
+    }
+    return replace(batch, **moved)
+
+
+def _training_batch_on_device(batch: Rl6TrainingBatch,
+                              device: torch.device) -> bool:
+    """True when every dense field and target already lives on ``device``."""
+    for field_ in fields(batch.batch):
+        value = getattr(batch.batch, field_.name)
+        if value is not None and value.device != device:
+            return False
+    for field_ in fields(batch.targets):
+        value = getattr(batch.targets, field_.name)
+        if value is not None and value.device != device:
+            return False
+    return True
+
+
+class _HostToDevicePrefetch:
+    """Queue one decoded step's host-to-device copies on a side CUDA stream.
+
+    R15 W8 measured ``h2d_ms`` 34.2-42.0 ms per rank (median over 47 updates)
+    after the previous update had already synchronised.  The lookahead thread
+    owns the next step's pinned CPU batches before adoption, so it can queue the
+    copies there while the current update still runs.  The consumer stream waits
+    on the returned event before the forward; the tensors, targets, plan, row
+    order and optimizer step are unchanged.
+
+    Every failure is fail-closed: the caller keeps the CPU batches and the
+    normal ``step_ppo`` copy path runs, so a stream/OOM problem can cost speed
+    but cannot train on a partially moved batch.
+    """
+
+    def __init__(self, device: torch.device, *, enabled: bool | None = None,
+                 move: Callable[[Rl6TrainingBatch, torch.device],
+                                Rl6TrainingBatch] | None = None,
+                 stream_factory: Callable[[], Any] | None = None,
+                 event_factory: Callable[[], Any] | None = None,
+                 stream_context: Callable[[Any], Any] | None = None,
+                 current_stream: Callable[[torch.device], Any] | None = None,
+                 device_context: Callable[[], Any] | None = None
+                 ) -> None:
+        self.device = torch.device(device)
+        self.enabled = (
+            self.device.type == "cuda" and torch.cuda.is_available()
+            if enabled is None else bool(enabled))
+        self._move = move or (lambda batch, target: batch.to(target))
+        self._stream_factory = stream_factory or (
+            lambda: torch.cuda.Stream(device=self.device))
+        self._event_factory = event_factory or torch.cuda.Event
+        self._stream_context = stream_context or torch.cuda.stream
+        self._current_stream = current_stream or torch.cuda.current_stream
+        # The producer thread starts with CUDA's process-wide default device,
+        # which need not be this rank's local device.  Every CUDA call is made
+        # under an explicit device guard so rank 1 can never allocate or copy
+        # against card 0.
+        self._device_context = device_context or (
+            lambda: torch.cuda.device(self.device))
+        self._stream: Any | None = None
+        self.last_error: str | None = None
+        self.last_issue_ms = 0.0
+        self.last_rows = 0
+
+    def begin(self) -> Any | None:
+        """Reset per-step evidence and return the side stream, or ``None``."""
+        self.last_error = None
+        self.last_issue_ms = 0.0
+        self.last_rows = 0
+        if not self.enabled:
+            return None
+        try:
+            if self._stream is None:
+                with self._device_context():
+                    self._stream = self._stream_factory()
+            return self._stream
+        except BaseException as error:  # noqa: BLE001 - fail closed to CPU
+            self.last_error = repr(error)
+            self.enabled = False
+            self._stream = None
+            return None
+
+    def move_one(self, batch: Rl6TrainingBatch, stream: Any) -> Rl6TrainingBatch | None:
+        """Queue one microbatch on ``stream``; ``None`` means use the CPU copy."""
+        if stream is None or not self.enabled:
+            return None
+        started = time.perf_counter()
+        try:
+            with self._device_context(), self._stream_context(stream):
+                moved = self._move(batch, self.device)
+        except BaseException as error:  # noqa: BLE001 - fail closed to CPU
+            self.last_error = repr(error)
+            self.enabled = False
+            return None
+        self.last_issue_ms += (time.perf_counter() - started) * 1000.0
+        self.last_rows += batch.rows
+        return moved
+
+    def finish(self, stream: Any) -> Any | None:
+        """Record the event the consumer stream must wait on."""
+        if stream is None:
+            return None
+        try:
+            with self._device_context():
+                event = self._event_factory()
+                event.record(stream)
+            return event
+        except BaseException as error:  # noqa: BLE001 - fail closed to CPU
+            self.last_error = repr(error)
+            self.enabled = False
+            return None
+
+    def wait(self, event: Any) -> None:
+        """Order every later consumer-stream operation after the copies."""
+        self._current_stream(self.device).wait_event(event)
 
 
 @dataclass
@@ -2499,6 +2629,15 @@ class Rl6PreparedIngest:
     plan: Rl6LiveStepPlan | None = None
     batches: list[Rl6TrainingBatch] | None = None
     batch_decode_ms: float = 0.0
+    # Optional third producer stage: the same batches already queued on a side
+    # CUDA stream, plus the event the consumer stream waits on.  ``batches``
+    # stays the host copy so any prefetch failure falls back without losing the
+    # step or changing its rows.
+    device_batches: list[Rl6TrainingBatch] | None = None
+    device_event: Any | None = None
+    h2d_issue_ms: float = 0.0
+    h2d_prefetch_rows: int = 0
+    h2d_prefetch_error: str | None = None
 
 
 def _prepare_ingest_task(source: Rl6LiveShardSource,
@@ -2526,6 +2665,8 @@ def _prepare_ingest_task(source: Rl6LiveShardSource,
         except BaseException as error:  # noqa: BLE001 - re-raised after agreement
             prepared.plan = None
             prepared.batches = None
+            prepared.device_batches = None
+            prepared.device_event = None
             prepared.error = error
         prepared.batch_decode_ms = (time.perf_counter() - decode_started) * 1000.0
     return prepared
@@ -3257,6 +3398,10 @@ class Rl6LiveConfig:
     max_policy_lag: int = 0
     bf16_allreduce: bool = True
     cleanup_consumed_shards: bool = False
+    # Queue the lookahead step's pinned H2D copies on a side CUDA stream while
+    # the current update runs.  CUDA-only; a CPU run, a missing pin, or a
+    # stream/OOM failure falls back to the normal ``step_ppo`` copy path.
+    prefetch_h2d: bool = True
 
     def __post_init__(self) -> None:
         if self.model_arch not in RL6_MODEL_ARCHES:
@@ -3291,8 +3436,8 @@ class Rl6LiveConfig:
             raise Rl6RunnerError("rl6_invalid_max_policy_lag",
                                  repr(self.max_policy_lag))
         for name in ("compile_model", "freeze_text_encoder", "async_publish",
-                     "pin_memory", "tight_buckets", "bf16_allreduce",
-                     "cleanup_consumed_shards"):
+                     "pin_memory", "prefetch_h2d", "tight_buckets",
+                     "bf16_allreduce", "cleanup_consumed_shards"):
             if not isinstance(getattr(self, name), bool):
                 raise Rl6RunnerError(f"rl6_invalid_{name}", repr(getattr(self, name)))
 
@@ -3367,6 +3512,11 @@ class Rl6LiveTrainer:
         self._distributed = False
         self.compiled = False
         self.shape_router: _CompiledShapeRouter | None = None
+        self._h2d_prefetch: _HostToDevicePrefetch | None = (
+            _HostToDevicePrefetch(self.device)
+            if (config.prefetch_h2d and config.pin_memory
+                and self.device.type == "cuda"
+                and torch.cuda.is_available()) else None)
         self._warmup_compiled_batches = 0
         self.static_graph_primes = 0
         self._frozen_parameters: tuple[str, ...] = ()
@@ -3873,10 +4023,18 @@ class Rl6LiveTrainer:
                                    if router is not None else 0)
         # Include the existing synchronization in the transfer phase. With
         # timing sync enabled this is wall time, not isolated CUDA memcpy time.
+        # A producer-prefetched step is already on the device; its side-stream
+        # event was ordered before the consumer stream in ``run_live``, so this
+        # phase measures only the exposed copy tail (normally ~0) and never
+        # recopies the same tensors.
         h2d_began = time.perf_counter()
-        moved = [item.to(self.device) for item in prepared]
+        on_device = [_training_batch_on_device(item, self.device)
+                     for item in prepared]
+        moved = [item if ready else item.to(self.device)
+                 for item, ready in zip(prepared, on_device, strict=True)]
         self._sync()
         h2d_ms = (time.perf_counter() - h2d_began) * 1000.0
+        h2d_prefetched = all(on_device)
         rows = sum(item.rows for item in moved)
         decode_ms = sum(item.decode_ms for item in moved)
         update_began = time.perf_counter()
@@ -3919,6 +4077,7 @@ class Rl6LiveTrainer:
             diagnostics, rows=rows, decode_ms=decode_ms, update_ms=update_ms,
             h2d_ms=h2d_ms, snapshot_ms=snapshot_ms,
             rows_per_second=rows_per_second, grad_accum_steps=len(moved),
+            h2d_prefetched=h2d_prefetched,
             compiled_route_batches=(
                 (router.compiled_batches - compiled_batches_before)
                 if router is not None else 0),
@@ -4024,6 +4183,7 @@ class Rl6LiveTrainer:
     def _telemetry(self, diagnostics: dict[str, Any], *, rows: int, decode_ms: float,
                    update_ms: float, h2d_ms: float, snapshot_ms: float,
                    rows_per_second: float, grad_accum_steps: int = 1,
+                   h2d_prefetched: bool = False,
                    compiled_route_batches: int = 0,
                    rare_route_batches: int = 0,
                    rare_route_rows: int = 0,
@@ -4040,6 +4200,7 @@ class Rl6LiveTrainer:
             "update_ms": update_ms,
             "decode_ms": decode_ms,
             "h2d_ms": h2d_ms,
+            "h2d_prefetched": bool(h2d_prefetched),
             "fwd_bwd_ms": max(0.0, update_ms - opt_ms - allreduce_ms),
             "opt_ms": opt_ms,
             "allreduce_ms": allreduce_ms,
@@ -4308,9 +4469,50 @@ class Rl6LiveTrainer:
             return
         try:
             jobs = prefetcher.submit_many(plan.groups_at(0))
-            prepared.batches = prefetcher.collect(jobs)
+            prepared.batches = self._collect_live_batches(jobs, prepared)
         finally:
             prefetcher.close()
+
+    def _collect_live_batches(
+            self, jobs: Sequence[Rl6PrefetchJob],
+            prepared: Rl6PreparedIngest) -> list[Rl6TrainingBatch]:
+        """Collect decoded microbatches and queue their device copies.
+
+        Each microbatch is queued as soon as it arrives, so the side stream
+        overlaps the remaining decode as well as the current update.  The host
+        batches are always returned; ``device_batches``/``device_event`` are
+        set only when every batch was queued and the event was recorded.  A
+        partial move is dropped and leaves the normal ``step_ppo`` copy path.
+        """
+        host: list[Rl6TrainingBatch] = []
+        mover = self._h2d_prefetch
+        stream = mover.begin() if mover is not None else None
+        device: list[Rl6TrainingBatch] = []
+        failed = stream is None
+        for job in jobs:
+            batch = job.result()
+            host.append(batch)
+            if failed:
+                continue
+            moved = mover.move_one(batch, stream)
+            if moved is None:
+                failed = True
+                device = []
+            else:
+                device.append(moved)
+        if mover is not None:
+            prepared.h2d_issue_ms = mover.last_issue_ms
+            prepared.h2d_prefetch_error = mover.last_error
+        if (not failed and mover is not None and device
+                and len(device) == len(host)):
+            event = mover.finish(stream)
+            if event is not None:
+                prepared.device_batches = device
+                prepared.device_event = event
+                prepared.h2d_prefetch_rows = sum(batch.rows for batch in device)
+            else:
+                prepared.h2d_prefetch_error = mover.last_error
+        return host
 
     def _start_ingest_lookahead(
             self, source: Rl6LiveShardSource, *,
@@ -4620,6 +4822,10 @@ class Rl6LiveTrainer:
                 lookahead_batch_step_ms = 0.0
                 prefetched_plan: Rl6LiveStepPlan | None = None
                 prefetched_batches: list[Rl6TrainingBatch] | None = None
+                prefetched_device_batches: list[Rl6TrainingBatch] | None = None
+                prefetched_h2d_issue_ms = 0.0
+                prefetched_h2d_rows = 0
+                prefetched_h2d_error: str | None = None
                 if lookahead is not None:
                     # A prepared chunk may outlive the wall clock.  Decide
                     # whether to consume it with one rank-0 stop handshake
@@ -4653,6 +4859,8 @@ class Rl6LiveTrainer:
                         new_indices = []
                         prepared.plan = None
                         prepared.batches = None
+                        prepared.device_batches = None
+                        prepared.device_event = None
                         if (prepared.dataset is not None
                                 and prepared.dataset is not source.dataset):
                             prepared.dataset.close()
@@ -4670,6 +4878,8 @@ class Rl6LiveTrainer:
                         # from a snapshot that adopt_prepared just closed.
                         prepared.plan = None
                         prepared.batches = None
+                        prepared.device_batches = None
+                        prepared.device_event = None
                     if (ingest_error is None and new_indices
                             and prepared.plan is not None
                             and prepared.batches is not None
@@ -4681,8 +4891,25 @@ class Rl6LiveTrainer:
                         # adoption above never reaches this branch.
                         prefetched_plan = prepared.plan
                         prefetched_batches = prepared.batches
+                        prefetched_h2d_issue_ms = prepared.h2d_issue_ms
+                        prefetched_h2d_rows = prepared.h2d_prefetch_rows
+                        prefetched_h2d_error = prepared.h2d_prefetch_error
+                        if (prepared.device_batches is not None
+                                and prepared.device_event is not None
+                                and self._h2d_prefetch is not None):
+                            try:
+                                # Only orders the consumer stream; the copies
+                                # were issued on the producer's side stream.
+                                self._h2d_prefetch.wait(prepared.device_event)
+                                prefetched_device_batches = prepared.device_batches
+                            except BaseException as error:  # noqa: BLE001
+                                # Fail closed to the host batches kept below.
+                                prefetched_h2d_error = repr(error)
+                                prefetched_device_batches = None
                         prepared.plan = None
                         prepared.batches = None
+                        prepared.device_batches = None
+                        prepared.device_event = None
                     elif ingest_error is None and new_indices:
                         # A multi-epoch chunk can advance the optimizer step
                         # between the producer's selection and this adoption.
@@ -4690,6 +4917,8 @@ class Rl6LiveTrainer:
                         # for a different shuffle seed.
                         prepared.plan = None
                         prepared.batches = None
+                        prepared.device_batches = None
+                        prepared.device_event = None
                     if ingest_error is None and new_indices:
                         lookahead_ingests += 1
                         lookahead_rows += len(new_indices)
@@ -4802,6 +5031,9 @@ class Rl6LiveTrainer:
                     # the decoded batches are not interchangeable.
                     prefetched_plan = None
                     prefetched_batches = None
+                    prefetched_device_batches = None
+                    prefetched_h2d_issue_ms = 0.0
+                    prefetched_h2d_rows = 0
                 if prefetcher is not None and (
                         prefetcher_dataset is not dataset
                         or not math.isclose(prefetcher.problem_replay_weight,
@@ -4828,6 +5060,9 @@ class Rl6LiveTrainer:
                         # interchangeable: its shuffle/B2 seed would change.
                         prefetched_plan = None
                         prefetched_batches = None
+                        prefetched_device_batches = None
+                        prefetched_h2d_issue_ms = 0.0
+                        prefetched_h2d_rows = 0
                         plan = self._live_step_plan(
                             dataset, new_indices, step=step, epoch=epoch,
                             seed=seed, fresh_only=fresh_only, no_wrap=no_wrap,
@@ -4835,9 +5070,21 @@ class Rl6LiveTrainer:
                             loss_problem_weight=loss_problem_weight)
                     dropped_tail_rows += plan.dropped_tail_rows
                     round_steps = min(max_steps - step, plan.rounds)
+                    h2d_prefetched_step = False
+                    host_batches_for_step0: list[Rl6TrainingBatch] | None = None
                     if use_prefetched and prefetched_batches is not None:
-                        batches_for_step0 = prefetched_batches
+                        # Prefer the batches already queued on the side stream.
+                        # Keep the host list referenced until step_ppo has
+                        # synchronised, so a pinned source cannot be recycled
+                        # while its copy is still in flight.
+                        if prefetched_device_batches is not None:
+                            batches_for_step0 = prefetched_device_batches
+                            host_batches_for_step0 = prefetched_batches
+                            h2d_prefetched_step = True
+                        else:
+                            batches_for_step0 = prefetched_batches
                         prefetched_batches = None
+                        prefetched_device_batches = None
                         pending_jobs: list[Rl6PrefetchJob] = []
                     else:
                         batches_for_step0 = None
@@ -4894,6 +5141,12 @@ class Rl6LiveTrainer:
                             publish=(self.rank == 0 and self.publisher is not None
                                      and (self.policy_version + 1) % every == 0),
                             elapsed_seconds=time.monotonic() - began)
+                        # step_ppo synchronised the consumer stream, so every
+                        # side-stream copy has completed; release the pinned
+                        # host source now instead of at the next epoch.  Only
+                        # the first round can own one.
+                        if local_step == 0:
+                            del host_batches_for_step0
                         # Persist the existing step_ppo timings plus the phases
                         # that run before them, so the ~1.4 s/step outside
                         # update_ms is split by evidence instead of guesswork.
@@ -4911,6 +5164,14 @@ class Rl6LiveTrainer:
                             "prefetch_submit_ms": prefetch_submit_ms,
                             "batch_build_ms": batch_build_ms,
                             "prefetched_step": prefetched_step,
+                            "h2d_prefetched": bool(
+                                h2d_prefetched_step and local_step == 0),
+                            "h2d_prefetch_issue_ms": (prefetched_h2d_issue_ms
+                                                if local_step == 0 else 0.0),
+                            "h2d_prefetch_rows": (prefetched_h2d_rows
+                                                  if local_step == 0 else 0),
+                            "h2d_prefetch_error": (prefetched_h2d_error
+                                                   if local_step == 0 else None),
                             "plan_step": plan.step,
                             "plan_epoch": plan.epoch,
                             "step_wall_ms": (time.monotonic() - step_started) * 1000.0,
@@ -4948,6 +5209,10 @@ class Rl6LiveTrainer:
                                 "prefetch_submit_ms": telemetry["prefetch_submit_ms"],
                                 "batch_build_ms": telemetry["batch_build_ms"],
                                 "prefetched_step": telemetry["prefetched_step"],
+                                "h2d_prefetched": telemetry["h2d_prefetched"],
+                                "h2d_prefetch_issue_ms": telemetry["h2d_prefetch_issue_ms"],
+                                "h2d_prefetch_rows": telemetry["h2d_prefetch_rows"],
+                                "h2d_prefetch_error": telemetry["h2d_prefetch_error"],
                                 "plan_step": telemetry["plan_step"],
                                 "plan_epoch": telemetry["plan_epoch"],
                                 "h2d_ms": telemetry["h2d_ms"],
@@ -5004,6 +5269,8 @@ class Rl6LiveTrainer:
                         and pending.dataset is not source.dataset):
                     pending.plan = None
                     pending.batches = None
+                    pending.device_batches = None
+                    pending.device_event = None
                     pending.dataset.close()
             source.clear_page_cache()
         elapsed = time.monotonic() - began - final_checkpoint_seconds
@@ -5037,6 +5304,8 @@ class Rl6LiveTrainer:
             "compiled": bool(self.compiled),
             **self._compiled_route_summary(),
             "prefetch_workers": int(self.config.prefetch_workers),
+            "prefetch_h2d": bool(self._h2d_prefetch is not None
+                                 and self._h2d_prefetch.enabled),
             "bf16_allreduce_active": bool(self.bf16_allreduce_active),
             "milestone_dir": self.config.milestone_dir,
             "dropped_tail_rows": dropped_tail_rows,
@@ -5658,6 +5927,7 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         async_publish=bool(rl6.get("async_publish", True)),
         prefetch_workers=int(rl6.get("prefetch_workers", 0)),
         pin_memory=bool(rl6.get("pin_memory", False)),
+        prefetch_h2d=bool(rl6.get("prefetch_h2d", True)),
         bf16_allreduce=bool(rl6.get("bf16_allreduce", True)),
         cleanup_consumed_shards=bool(rl6.get("cleanup_consumed_shards", False)),
     )
