@@ -375,15 +375,25 @@ def test_cpu_witness_samples_the_fake_proc_tree(tmp_path):
     task = directory / "task" / "100"
     task.mkdir(parents=True)
     (task / "stat").write_text(_stat_line(100, 50, 10))
+    schedstat = task / "schedstat"
+    schedstat.write_text("600000000 5000000 100\n")
+    schedstats = proc / "sys/kernel/sched_schedstats"
+    schedstats.parent.mkdir(parents=True)
+    schedstats.write_text("1\n")
+    times = iter([10.0, 10.1])
     output = tmp_path / "witness.json"
     summary = rl6_launch.sample_rl6_cpu_witness(
         output, seconds=0.1, job=123, proc_root=proc, uid=os.getuid(),
-        sleep=lambda _seconds: None)
+        clock=lambda: next(times),
+        sleep=lambda _: schedstat.write_text("600000000 25000000 101\n"))
     assert summary["schema"] == rl6_launch.RL6_CPU_WITNESS_SCHEMA
     assert summary["complete"] is True
     assert [item["role"] for item in summary["targets"]] == ["learner-rank-0"]
     assert summary["targets"][0]["gpu"] == "1,2"
     assert summary["targets"][0]["allowed_count"] > 0
+    assert summary["kernel_schedstats"] is True
+    assert summary["targets"][0]["runnable_wait_threads"] == 1
+    assert summary["targets"][0]["runnable_wait_core_equivalents"] == 0.2
     assert json.loads(output.read_text())["targets"] == summary["targets"]
 
 
