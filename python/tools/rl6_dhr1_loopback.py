@@ -65,6 +65,7 @@ from stpd.p1.v3.transport import (
     Dhr1TcpServer,
     DirectReceiptStatus,
 )
+from stpd.rl.rl6_checkpoint import Rl6CheckpointError, Rl6WeightPublisher, load_checkpoint
 from stpd.rl.rl6_runner import _sidecar_for
 
 PY_ROOT = Path(__file__).resolve().parents[1]
@@ -131,6 +132,7 @@ class BenchConfig:
     episode_chunk_steps: int = 8
     sidecar_format: str = "json"
     timing_every: int = 1
+    async_staging: bool = False
     greedy_worker_fraction: float = 0.0
     seed: int = 1601
     scan_interval_ms: float = 10.0
@@ -684,6 +686,8 @@ def _service_command(*, port: int, ready: Path, report: Path, shard_dir: Path,
     ]
     if config.timing_every > 0:
         command.append("--sample-metrics")
+    if config.async_staging:
+        command.append("--async-staging")
     if config.greedy_worker_fraction > 0:
         command += ["--greedy-worker-fraction",
                     str(config.greedy_worker_fraction)]
@@ -1251,7 +1255,8 @@ def _service_summary(report: dict[str, Any], index: int,
                 "unanchored_tail_rows_dropped", "pages_flushed",
                 "page_write_failures", "flush_error", "policy_version",
                 "reloads", "avg_batch_size", "batches", "decide_queue_rows",
-                "decide_queue_ms", "forward_ms", "finalize_ms", "score_ms")
+                "decide_queue_ms", "forward_ms", "finalize_ms", "score_ms",
+                "async_staging_hits", "async_staging_misses", "async_staging_active")
         },
         "commit_failures": dict(runtime.get("commit_failures") or {}),
         "refused": dict(runtime.get("refused") or {}),
@@ -1344,8 +1349,23 @@ def _finish_learner(learner: dict[str, Any], grace_s: float = 8.0) -> dict[str, 
     handle = learner.get("handle")
     if handle is not None:
         handle.close()
+    loaded = None
+    try:
+        publisher = Rl6WeightPublisher(learner["published"])
+        latest = publisher.latest()
+        if latest is not None:
+            checkpoint = load_checkpoint(publisher.root / latest["checkpoint"])
+            loaded = {
+                "policy_version": checkpoint.policy_version,
+                "optimizer_step": checkpoint.optimizer_step,
+                "total_rows": checkpoint.total_rows,
+                "sha256": latest["sha256"],
+            }
+    except Rl6CheckpointError as error:
+        # Keep path-bearing exception details out of the portable report.
+        loaded = {"error": error.code}
     return {"exit_code": exit_code, "output_present": bool(summary),
-            "summary": summary, "metrics": metrics}
+            "summary": summary, "metrics": metrics, "cold_read": loaded}
 
 
 def _run_native_clients(
@@ -1572,6 +1592,7 @@ def bench_report(config: BenchConfig) -> dict[str, Any]:
                         cwd=REPO_ROOT, env=_service_env(), stdout=learner_log,
                         stderr=subprocess.STDOUT, start_new_session=True),
                     "output": run_dir / "learner.json",
+                    "published": published,
                     "metrics": metrics / "rl6-steps-rank0.jsonl",
                     "handle": learner_log,
                 }
@@ -1707,9 +1728,9 @@ def _make_bench_report(
             "rows_expected_admitted": admitted,
             "rows_expected_written": expected_written,
             "rows_verified": 0,
-            "rows_label_mismatched": 0,
-            "rows_missing": 0,
-            "rows_unexpected": 0,
+            "rows_label_mismatched": None,
+            "rows_missing": missing_unexplained,
+            "rows_unexpected": unexpected_rows,
             "rows_tail_dropped": tail_dropped,
         }
         ack_correctness = {
@@ -1772,7 +1793,7 @@ def _make_bench_report(
             "ack_correctness": ack_correctness,
             "row_timeliness": row_timeliness,
             "per_connection": [],
-            "success": {"definition": _success_definition(),
+            "success": {"definition": _success_definition(native=True),
                         "checks": checks, "passed": passed},
         }
     else:
@@ -1972,7 +1993,8 @@ def _make_bench_report(
         "handler_errors": handler_errors,
         "rows_missing_unexplained": missing_unexplained,
         "rows_unexpected": unexpected_rows,
-        "rows_label_mismatched": verify["mismatched"],
+        "rows_label_mismatched": (None if config.client_kind == "native"
+                                  else verify["mismatched"]),
         "rows_admission_mismatch": append_mismatch,
         "duplicate_expected_receipts": expected_counts["duplicate"],
         "causal_violations": causal_violations,
@@ -2001,6 +2023,10 @@ def _make_bench_report(
         "max_wait_ms": config.max_wait_ms,
         "episode_chunk_steps": config.episode_chunk_steps,
         "sidecar_format": config.sidecar_format, "seed": config.seed,
+        "timing_every": config.timing_every, "async_staging": config.async_staging,
+        "native_workers": config.native_workers if config.client_kind == "native" else None,
+        "native_episodes": config.native_episodes if config.client_kind == "native" else None,
+        "native_seed_prefix": config.native_seed_prefix if config.client_kind == "native" else None,
         "learner": config.learner, "client_kind": config.client_kind,
         "learner_steps": config.learner_steps if config.learner else None,
         "learner_microbatch_rows": (
@@ -2083,15 +2109,28 @@ def _learner_checks(learner: dict[str, Any]) -> dict[str, bool]:
     summary = learner.get("summary") or {}
     steps = int(summary.get("steps") or 0)
     published = int(summary.get("published_version") or 0)
+    readout = learner.get("cold_read") or {}
     return {
         "learner_exit_zero": int(learner.get("exit_code") or 0) == 0,
         "learner_output_present": bool(learner.get("output_present")),
         "learner_steps_positive": steps > 0,
+        "learner_optimizer_steps_positive": int(summary.get("optimizer_step") or 0) > 0,
+        "learner_successful_td_rows_positive": (
+            int(summary.get("successful_optimizer_td_rows") or 0) > 0),
         "learner_published_positive": published > 0,
+        "learner_cold_reads_latest": published > 0 and readout.get("policy_version") == published,
     }
 
 
-def _success_definition() -> list[str]:
+def _success_definition(*, native: bool = False) -> list[str]:
+    if native:
+        return [
+            "all requested games reached natural terminal with clean process exits",
+            "service Decide and CommitAck totals match independently per service",
+            "training admissions match committed page rows after reported tails",
+            "no detected page, protocol, handler or sidecar errors",
+            "with --learner: a successful PPO update and cold read of the published version",
+        ]
     return [
         "every synthetic Decide has exactly one delivered CommitAck reply",
         "every CommitAck receipt matches its Decide receipt",
@@ -2100,8 +2139,7 @@ def _success_definition() -> list[str]:
         "no unexplained missing/unexpected rows; tail drops are reported",
         "no page write, protocol, handler or sidecar parse failures",
         "the measurement window covered at least 90% of the requested time",
-        "with --learner: the learner exits 0, steps and publishes a positive "
-        "policy version",
+        "with --learner: a successful PPO update and cold read of the published version",
     ]
 
 
@@ -2173,6 +2211,7 @@ def _bench_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sidecar-format", choices=("json", "bin"),
                         default="json")
     parser.add_argument("--timing-every", type=int, default=1)
+    parser.add_argument("--async-staging", action="store_true")
     parser.add_argument("--greedy-worker-fraction", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=1601)
     parser.add_argument("--scan-interval-ms", type=float, default=10.0)
@@ -2260,6 +2299,7 @@ def _bench_config_from_args(args: argparse.Namespace) -> BenchConfig:
         max_batch_rows=args.max_batch_rows, max_wait_ms=args.max_wait_ms,
         episode_chunk_steps=args.episode_chunk_steps,
         sidecar_format=args.sidecar_format, timing_every=args.timing_every,
+        async_staging=args.async_staging,
         greedy_worker_fraction=args.greedy_worker_fraction, seed=args.seed,
         scan_interval_ms=args.scan_interval_ms,
         scan_settle_ms=args.scan_settle_ms, learner=args.learner,
