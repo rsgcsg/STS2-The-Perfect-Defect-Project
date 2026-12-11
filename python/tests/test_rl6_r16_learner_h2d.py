@@ -98,6 +98,10 @@ class _FakeStream:
     def __init__(self) -> None:
         self.entered = 0
         self.exited = 0
+        self.synchronized = 0
+
+    def synchronize(self) -> None:
+        self.synchronized += 1
 
     def __enter__(self) -> _FakeStream:
         self.entered += 1
@@ -445,6 +449,7 @@ def test_live_consumes_producer_prefetched_batches(tmp_path):
     assert all(line["h2d_prefetch_rows"] == 2 for line in lines[1:])
     assert all(line["h2d_prefetch_error"] is None for line in lines)
     assert stream.entered >= 2
+    assert stream.synchronized == 1
     assert len(current.waited) == 2
 
 

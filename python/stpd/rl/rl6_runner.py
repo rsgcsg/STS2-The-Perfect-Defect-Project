@@ -1118,6 +1118,12 @@ class _HostToDevicePrefetch:
                     if tensor is not None and tensor.device.type == "cuda":
                         tensor.record_stream(stream)
 
+    def close(self) -> None:
+        """Quiesce copies after the producer has stopped."""
+        if self._stream is not None:
+            self._stream.synchronize()
+            self._stream = None
+
 
 @dataclass
 class Rl6LiveStepPlan:
@@ -5275,6 +5281,8 @@ class Rl6LiveTrainer:
             # its pages after the worker has stopped, and never close the live
             # dataset twice.
             lookahead_executor.shutdown(wait=True, cancel_futures=True)
+            if self._h2d_prefetch is not None:
+                self._h2d_prefetch.close()
             if lookahead is not None:
                 try:
                     pending = lookahead.result()
