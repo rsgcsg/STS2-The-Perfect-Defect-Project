@@ -1332,10 +1332,8 @@ def rl6_cpu_witness(output: Path, seconds: float) -> int:
     """
     rl6_launch = importlib.import_module("rl6_launch")
     job = rl6_int("SLURM_JOB_ID", 0)
-    # torchrun spawns the two ranks just after the launcher; a witness taken in
-    # the same millisecond would report the launcher only.  One second is far
-    # below the steady window and makes the rank affinity observable.
-    time.sleep(1.0)
+    # Delay beyond torchrun startup when a trial needs a steady-window sample.
+    time.sleep(rl6_number("FC_RL6_CPU_WITNESS_DELAY_SECONDS", 1.0))
     summary = rl6_launch.sample_rl6_cpu_witness(
         output, seconds=seconds, job=job)
     print(json.dumps({"rl6_cpu_witness": {

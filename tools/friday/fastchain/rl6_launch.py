@@ -1176,6 +1176,8 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_RESOURCE_SAMPLING": int(bool(rl6.get("resource_sampling", True))),
         "FC_RL6_GPU_SAMPLE_SECONDS": float(
             rl6.get("gpu_sample_seconds", RL6_GPU_SAMPLE_DEFAULT_INTERVAL_S)),
+        "FC_RL6_CPU_WITNESS_DELAY_SECONDS": float(
+            rl6.get("cpu_witness_delay_seconds", 1.0)),
         "FC_RL6_CPU_WITNESS_SECONDS": float(
             rl6.get("cpu_witness_seconds", RL6_CPU_WITNESS_DEFAULT_SECONDS)),
         "FC_RL6_RESOURCE_SAMPLES": str(

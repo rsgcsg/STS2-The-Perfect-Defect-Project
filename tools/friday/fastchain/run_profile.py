@@ -971,6 +971,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "resource_sampling": _bool,
     "gpu_sample_seconds": _num(0.5, 60.0),
     "cpu_witness_seconds": _num(0.5, 60.0),
+    "cpu_witness_delay_seconds": _num(1.0, 120.0),
     # Learner allocator/network overrides: empty/unset preserves the current
     # deployment (PyTorch default allocator; inherit the site's NCCL env).
     "learner_alloc_conf": _str_or_empty,
