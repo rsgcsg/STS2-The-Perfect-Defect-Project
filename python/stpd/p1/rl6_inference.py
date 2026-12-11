@@ -332,6 +332,9 @@ class _PinnedBatchStaging:
         self.max_rows = int(max_rows)
         self.device = torch.device(device)
         self._slots: dict[tuple[int, int], dict[str, Any]] = {}
+        self._pending: tuple[Rl6GpuBatch, int, dict[str, Any],
+                             dict[str, tuple[int, int]],
+                             dict[str, Any]] | None = None
         self.allocations = 0
         self.batches = 0
         self.transfers = 0
@@ -358,7 +361,11 @@ class _PinnedBatchStaging:
             grouped.setdefault(value.dtype, []).append((name, shape, count))
         for dtype, fields in grouped.items():
             total = sum(count for _name, _shape, count in fields)
-            host = torch.empty(total, dtype=dtype, pin_memory=True)
+            # Page-locked host memory is only meaningful for a CUDA target;
+            # on some hosts pin_memory=True with no CUDA device returns an MPS
+            # tensor, which would silently move the "host" buffer off the CPU.
+            host = torch.empty(total, dtype=dtype,
+                               pin_memory=(self.device.type == "cuda"))
             device = torch.empty(total, dtype=dtype, device=self.device)
             group = {"host": host, "device": device,
                      "fields": tuple(name for name, _shape, _count in fields)}
@@ -388,7 +395,9 @@ class _PinnedBatchStaging:
                     ("text_valid", batch.text_valid, (capacity, new_width))):
                 if value is None:
                     continue
-                host = torch.empty(trailing, dtype=value.dtype, pin_memory=True)
+                host = torch.empty(
+                    trailing, dtype=value.dtype,
+                    pin_memory=(self.device.type == "cuda"))
                 device = torch.empty(trailing, dtype=value.dtype, device=self.device)
                 text["host"][name] = host
                 text["device"][name] = device
@@ -397,19 +406,24 @@ class _PinnedBatchStaging:
             self.allocations += 1
         return text
 
-    def prepare(self, batch: Rl6GpuBatch) -> Rl6GpuBatch:
-        """Copy one CPU batch into staging and return the device view."""
+    def _ensure_slot(self, batch: Rl6GpuBatch) -> tuple[dict[str, Any], int]:
+        """Return the shape slot, allocating it on first use or growth."""
         rows = batch.batch_size
         key = (batch.scene_len, batch.action_len)
         slot = self._slots.get(key)
         if slot is None or int(slot["rows"]) < rows:
             slot = self._new_slot(batch, max(self.max_rows, rows))
             self._slots[key] = slot
-        device_fields: dict[str, Any] = {}
         for name, value in batch.__dict__.items():
             if value is not None and name not in self._TEXT_FIELDS \
                     and name not in slot["layout"]:
                 raise ValueError(f"rl6_staging_field_missing:{name}")
+        return slot, rows
+
+    def prepare(self, batch: Rl6GpuBatch) -> Rl6GpuBatch:
+        """Copy one CPU batch into staging and return the device view."""
+        slot, rows = self._ensure_slot(batch)
+        device_fields: dict[str, Any] = {}
         batch_offsets: dict[str, tuple[int, int]] = {}
         for group in slot["groups"].values():
             host = group["host"]
@@ -452,6 +466,308 @@ class _PinnedBatchStaging:
         self.batches += 1
         return replace(batch, **device_fields)
 
+    def fill(self, batch: Rl6GpuBatch) -> None:
+        """Copy one CPU batch into the pinned host half of a staged transfer.
+
+        ``transfer`` must follow.  Splitting the two halves lets the opt-in
+        double-buffer stager run the host copy for batch N+1 while batch N is
+        still on the GPU.  The synchronous ``prepare`` keeps the original
+        host-copy/H2D interleaving for the default path.
+        """
+        slot, rows = self._ensure_slot(batch)
+        batch_offsets: dict[str, tuple[int, int]] = {}
+        for group in slot["groups"].values():
+            host = group["host"]
+            offset = 0
+            for name in group["fields"]:
+                per_row = slot["layout"][name]
+                value = getattr(batch, name)
+                if value is None:
+                    raise ValueError(f"rl6_staging_field_disappeared:{name}")
+                count = per_row * rows
+                host[offset:offset + count].copy_(value.reshape(-1))
+                batch_offsets[name] = (offset, count)
+                offset += count
+        text_fields: dict[str, Any] = {}
+        for name in self._TEXT_FIELDS:
+            value = getattr(batch, name)
+            if value is None:
+                text_fields[name] = None
+                continue
+            text = self._text_slot(slot, batch)
+            rows_n = int(value.shape[0])
+            if value.ndim == 2:
+                width_n = int(value.shape[1])
+                host_view = text["host"][name][:rows_n, :width_n]
+                device_view = text["device"][name][:rows_n, :width_n]
+            else:
+                host_view = text["host"][name][:rows_n]
+                device_view = text["device"][name][:rows_n]
+            host_view.copy_(value)
+            text_fields[name] = (host_view, device_view)
+        self._pending = (batch, rows, slot, batch_offsets, text_fields)
+
+    def transfer(self) -> Rl6GpuBatch:
+        """Enqueue the H2D half prepared by :meth:`fill` on the current stream."""
+        pending = self._pending
+        if pending is None:
+            raise RuntimeError("rl6_staging_transfer_without_fill")
+        batch, rows, slot, batch_offsets, text_fields = pending
+        try:
+            device_fields: dict[str, Any] = {}
+            for group in slot["groups"].values():
+                host = group["host"]
+                used = 0
+                for name in group["fields"]:
+                    _offset, count = batch_offsets[name]
+                    used += count
+                # One pinned H2D transfer covers every used field of this dtype.
+                group["device"][:used].copy_(host[:used], non_blocking=True)
+                self.transfers += 1
+            for name, (offset, count) in batch_offsets.items():
+                value = getattr(batch, name)
+                device_field = slot["groups"][value.dtype]["device"]
+                device_fields[name] = device_field[offset:offset + count].view(
+                    (rows, *value.shape[1:]))
+            for name, entry in text_fields.items():
+                if entry is None:
+                    device_fields[name] = None
+                    continue
+                host_view, device_view = entry
+                device_view.copy_(host_view, non_blocking=True)
+                self.transfers += 1
+                device_fields[name] = device_view
+        finally:
+            self._pending = None
+        self.batches += 1
+        return replace(batch, **device_fields)
+
+
+@dataclass(slots=True)
+class _StagedBatch:
+    """One batch whose H2D may still be in flight on the copy stream."""
+
+    batch: Rl6GpuBatch
+    device_batch: Rl6GpuBatch
+    slot: int
+    ready: Any = None
+    prefetched: bool = False
+    wait_ms: float = 0.0
+    released: bool = False
+
+
+def _copy_stream_context(stream: Any) -> Any:
+    """Context manager for one copy stream; monkeypatched by the CPU tests."""
+    return torch.cuda.stream(stream)
+
+
+def _compute_waits_event(device: torch.device, event: Any) -> None:
+    """Order the compute stream after one H2D event."""
+    torch.cuda.current_stream(device).wait_event(event)
+
+
+def _synchronize_compute(device: torch.device) -> None:
+    """Best-effort barrier used only when an async staging handle is abandoned."""
+    torch.cuda.current_stream(device).synchronize()
+
+
+class _AsyncBatchStaging:
+    """Two pinned/device buffer sets driven by a dedicated CUDA copy stream.
+
+    Batch N's H2D is enqueued on ``stream`` while batch N-1 is still being
+    replayed on the compute stream.  ``ready`` events order the compute stream
+    after each H2D; ``release`` events record when the compute stream has
+    consumed an input buffer, so the next transfer into that slot cannot
+    overwrite live data.  Host fills never touch the slot being computed.
+
+    With ``stream=None`` (the CPU stand-in) the same double-buffer/refcount
+    path runs synchronously; it preserves results and lets shutdown/bad-batch
+    tests exercise the lifecycle without a CUDA device.  No benefit is claimed
+    on CPU.
+    """
+
+    _BUFFERS = 2
+
+    def __init__(self, *, max_rows: int, device: torch.device,
+                 stream: Any | None = None,
+                 event_factory: Any | None = None) -> None:
+        if max_rows <= 0:
+            raise ValueError("rl6_async_staging_rows_must_be_positive")
+        self.device = torch.device(device)
+        self._stream = stream
+        self._buffers = [
+            _PinnedBatchStaging(max_rows=max_rows, device=self.device)
+            for _ in range(self._BUFFERS)
+        ]
+        if stream is not None:
+            make_event = event_factory or (lambda: torch.cuda.Event())
+            self._ready = [make_event() for _ in range(self._BUFFERS)]
+            self._release = [make_event() for _ in range(self._BUFFERS)]
+        else:
+            self._ready = [None] * self._BUFFERS
+            self._release = [None] * self._BUFFERS
+        self._busy = [False] * self._BUFFERS
+        self._current_slot: int | None = None
+        self._next_slot = 0
+        self.prefetches = 0
+        self.prefetch_failures = 0
+        self.misses = 0
+        self.hits = 0
+        self.slot_waits = 0
+        self.slot_wait_ms = 0.0
+        self.fill_ms = 0.0
+        self.wait_ms = 0.0
+        self.closed = False
+
+    @property
+    def allocations(self) -> int:
+        return sum(buffer.allocations for buffer in self._buffers)
+
+    @property
+    def batches(self) -> int:
+        return sum(buffer.batches for buffer in self._buffers)
+
+    @property
+    def transfers(self) -> int:
+        return sum(buffer.transfers for buffer in self._buffers)
+
+    @property
+    def host_bytes(self) -> int:
+        return sum(buffer.host_bytes for buffer in self._buffers)
+
+    def _acquire_slot(self) -> int:
+        if self.closed:
+            raise RuntimeError("rl6_async_staging_closed")
+        for offset in range(self._BUFFERS):
+            slot = (self._next_slot + offset) % self._BUFFERS
+            if slot == self._current_slot or self._busy[slot]:
+                continue
+            event = self._release[slot]
+            if event is not None:
+                started = time.perf_counter()
+                if not event.query():
+                    self.slot_waits += 1
+                    event.synchronize()
+                    self.slot_wait_ms += (
+                        time.perf_counter() - started) * 1000.0
+            self._busy[slot] = True
+            self._next_slot = (slot + 1) % self._BUFFERS
+            return slot
+        raise RuntimeError("rl6_async_staging_no_free_slot")
+
+    def _stage(self, batch: Rl6GpuBatch, *, prefetched: bool) -> _StagedBatch:
+        slot = self._acquire_slot()
+        buffer = self._buffers[slot]
+        started = time.perf_counter()
+        try:
+            buffer.fill(batch)
+            self.fill_ms += (time.perf_counter() - started) * 1000.0
+            if self._stream is None:
+                device_batch = buffer.transfer()
+            else:
+                with _copy_stream_context(self._stream):
+                    device_batch = buffer.transfer()
+                    ready = self._ready[slot]
+                    if ready is not None:
+                        ready.record()
+                    else:  # pragma: no cover - stream implies events
+                        raise RuntimeError("rl6_async_staging_missing_ready_event")
+        except BaseException:
+            # A partially filled slot may also have partially enqueued H2D.
+            # Mark copy-stream completion before releasing it for reuse.
+            if self._stream is not None:
+                with contextlib.suppress(Exception):
+                    self._release[slot].record(self._stream)
+            self._busy[slot] = False
+            raise
+        staged = _StagedBatch(batch=batch, device_batch=device_batch,
+                              slot=slot, ready=self._ready[slot],
+                              prefetched=prefetched)
+        if prefetched:
+            self.prefetches += 1
+        else:
+            self.misses += 1
+        return staged
+
+    def stage(self, batch: Rl6GpuBatch) -> _StagedBatch:
+        """Stage the batch that is about to be computed (a prefetch miss)."""
+        return self._stage(batch, prefetched=False)
+
+    def prefetch(self, batch: Rl6GpuBatch) -> _StagedBatch:
+        """Stage the next batch while the current one is on the GPU."""
+        try:
+            return self._stage(batch, prefetched=True)
+        except BaseException:
+            self.prefetch_failures += 1
+            raise
+
+    def wait(self, staged: _StagedBatch) -> Rl6GpuBatch:
+        """Order the compute stream after ``staged``'s H2D and return its view."""
+        if staged.released:
+            raise RuntimeError("rl6_async_staging_wait_after_release")
+        self._current_slot = staged.slot
+        started = time.perf_counter()
+        if staged.ready is not None:
+            _compute_waits_event(self.device, staged.ready)
+        staged.wait_ms = (time.perf_counter() - started) * 1000.0
+        self.wait_ms += staged.wait_ms
+        if staged.prefetched:
+            self.hits += 1
+        return staged.device_batch
+
+    def release(self, staged: _StagedBatch) -> None:
+        """Mark a consumed slot reusable once its compute work has been read."""
+        if staged.released:
+            return
+        if self._stream is not None:
+            with contextlib.suppress(Exception):
+                self._release[staged.slot].record()
+        staged.released = True
+        self._busy[staged.slot] = False
+        if self._current_slot == staged.slot:
+            self._current_slot = None
+
+    def abandon(self, staged: _StagedBatch) -> None:
+        """Release a slot after an error without leaving a reader in flight."""
+        if staged.released:
+            return
+        if self._stream is not None:
+            # An error can arrive after the H2D was enqueued but before the
+            # compute stream waited on it, so drain both sides before the slot
+            # is offered for reuse.
+            if staged.ready is not None:
+                with contextlib.suppress(Exception):
+                    staged.ready.synchronize()
+            with contextlib.suppress(Exception):
+                _synchronize_compute(self.device)
+        self.release(staged)
+
+    def close(self) -> None:
+        self.closed = True
+        if self._stream is not None:
+            with contextlib.suppress(Exception):
+                self._stream.synchronize()
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "async_staging_buffers": self._BUFFERS,
+            "async_staging_prefetches": self.prefetches,
+            "async_staging_prefetch_failures": self.prefetch_failures,
+            "async_staging_hits": self.hits,
+            "async_staging_misses": self.misses,
+            "async_staging_slot_waits": self.slot_waits,
+            "async_staging_slot_wait_ms": self.slot_wait_ms,
+            "async_staging_fill_ms": self.fill_ms,
+            "async_staging_wait_ms": self.wait_ms,
+            "async_staging_allocations": self.allocations,
+            "async_staging_batches": self.batches,
+            "async_staging_transfers": self.transfers,
+            "async_staging_host_bytes": self.host_bytes,
+        }
+
+    def debug_slots(self) -> tuple[bool, ...]:
+        """Read-only slot state used by the focused lifecycle tests."""
+        return tuple(self._busy)
 
 
 def _model_config(model: Rl6ModelConfig | str | None) -> Rl6ModelConfig:
@@ -546,6 +862,7 @@ class Rl6InferenceRuntime:
                  compact_graph_extra_keys: list[list[int]] | None = None,
                  reuse_graph_shapes: bool = False,
                  shape_counters: bool = False,
+                 async_staging: bool = False,
                  require_commit_ack: bool = True,
                  commit_ttl_s: float = DEFAULT_COMMIT_TTL_S,
                  max_pending_commits: int = DEFAULT_MAX_PENDING_COMMITS,
@@ -579,6 +896,8 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_use_bf16_must_be_boolean")
         if type(compile_inference) is not bool:
             raise ValueError("rl6_compile_inference_must_be_boolean")
+        if type(async_staging) is not bool:
+            raise ValueError("rl6_async_staging_must_be_boolean")
         if type(compact_graphs) is not bool:
             raise ValueError("rl6_compact_graphs_must_be_boolean")
         if compact_graphs and (not compile_inference or not use_cuda_graph):
@@ -727,6 +1046,7 @@ class Rl6InferenceRuntime:
         self._use_cuda_graph = bool(use_cuda_graph)
         self.use_bf16 = use_bf16
         self.compile_inference = compile_inference
+        self.async_staging = async_staging
         self.require_commit_ack = require_commit_ack
         self.commit_ttl_s = float(commit_ttl_s)
         self.max_pending_commits = max_pending_commits
@@ -775,6 +1095,11 @@ class Rl6InferenceRuntime:
         self._shard_sequence = 0
         self._model_lock = threading.RLock()
         self._pinned_staging: _PinnedBatchStaging | None = None
+        self._async_staging: _AsyncBatchStaging | None = None
+        # ``(decoded entry, staged handle)`` prefetched by the forward thread.
+        # A ``(None, None)`` pair carries the decoded-queue stop sentinel.
+        self._staged_next: tuple[_DecodedBatch | None,
+                                 _StagedBatch | None] | None = None
         self._warmup_report: dict[str, Any] | None = None
         self._protocol_loop: asyncio.AbstractEventLoop | None = None
         self._protocol_deliver: Any = None
@@ -837,6 +1162,11 @@ class Rl6InferenceRuntime:
             "forward_ms": 0.0,
             "model_lock_wait_ms": 0.0,
             "staging_ms": 0.0,
+            "staging_wait_ms": 0.0,
+            "prefetch_ms": 0.0,
+            "async_staging": bool(async_staging),
+            "async_staging_active": False,
+            "async_staging_bad_batches": 0,
             "finalize_ms": 0.0,
             "finalize_backlog_ms": 0.0,
             "finalize_queue_ms": 0.0,
@@ -2594,27 +2924,81 @@ class Rl6InferenceRuntime:
             with contextlib.suppress(queue.Full):
                 self._decoded_queue.put(None, timeout=5.0)
 
+    def _note_decoded_take(self, entry: _DecodedBatch, take_ns: int) -> None:
+        """Stamp one decoded-queue residence measurement at its real take."""
+        retained = entry.retained
+        queue_ms = (take_ns - entry.put_ns) / 1_000_000.0
+        for item in retained:
+            if item.timing is not None:
+                item.timing.gpu_take_ns = take_ns
+        with self._stats_lock:
+            self._stats["decoded_queue_ms"] += queue_ms
+            self._stats["decoded_queue_rows"] += len(retained)
+
+    def _prefetch_next_locked(self) -> None:
+        """Start the next decoded batch's H2D while this batch is on the GPU.
+
+        Called with ``_model_lock`` held, after the current compute has been
+        enqueued and before its D2H sync.  A missing next batch is a normal
+        miss; a bad next batch is refused on its own so the current batch's
+        already-launched compute can still be delivered.
+        """
+        stager = self._async_staging
+        if stager is None or self._staged_next is not None:
+            return
+        try:
+            entry = self._decoded_queue.get_nowait()
+        except queue.Empty:
+            return
+        if entry is None:
+            self._staged_next = (None, None)
+            return
+        self._note_decoded_take(entry, time.perf_counter_ns())
+        started = time.perf_counter()
+        try:
+            staged = stager.prefetch(entry.batch)
+        except BaseException as error:  # noqa: BLE001 - one bad batch, not the runtime
+            with self._stats_lock:
+                self._stats["async_staging_bad_batches"] += 1
+            detail = f"{type(error).__name__}:{str(error)[:_ERROR_DETAIL_CHARS]}"
+            for item in entry.retained:
+                self._refuse(item, "batch_failed", detail)
+            return
+        with self._stats_lock:
+            self._stats["prefetch_ms"] += (
+                time.perf_counter() - started) * 1000.0
+        self._staged_next = (entry, staged)
+
     def _forward_loop(self) -> None:
         """Dedicated GPU forward thread; Python finalization runs separately."""
         while True:
-            self._gpu_ready.set()
-            entry = self._decoded_queue.get()
-            take_ns = time.perf_counter_ns()
-            self._gpu_ready.clear()
-            if entry is None:
-                self._finalize_queue.put(None)
-                return
+            staged: _StagedBatch | None = None
+            prefetched = self._staged_next
+            if prefetched is not None:
+                # A prefetched entry was already taken and stamped by
+                # ``_prefetch_next_locked``; keep the GPU-busy signal clear.
+                self._staged_next = None
+                entry, staged = prefetched
+                self._gpu_ready.clear()
+                if entry is None:
+                    self._finalize_queue.put(None)
+                    return
+            else:
+                self._gpu_ready.set()
+                entry = self._decoded_queue.get()
+                take_ns = time.perf_counter_ns()
+                self._gpu_ready.clear()
+                if entry is None:
+                    self._finalize_queue.put(None)
+                    return
+                self._note_decoded_take(entry, take_ns)
             retained, batch = entry.retained, entry.batch
-            queue_ms = (take_ns - entry.put_ns) / 1_000_000.0
-            for item in retained:
-                if item.timing is not None:
-                    item.timing.gpu_take_ns = take_ns
-            with self._stats_lock:
-                self._stats["decoded_queue_ms"] += queue_ms
-                self._stats["decoded_queue_rows"] += len(retained)
             try:
-                prepared = self._forward_compute(retained, batch)
+                prepared = self._forward_compute(
+                    retained, batch, staged=staged, prefetch=True)
             except BaseException as error:  # noqa: BLE001 - refuse, never wedge a future
+                if staged is not None and self._async_staging is not None:
+                    self._async_staging.abandon(staged)
                 for item in retained:
                     self._refuse(item, "batch_failed",
                                  f"{type(error).__name__}:{str(error)[:512]}", fatal=True)
@@ -2803,8 +3187,16 @@ class Rl6InferenceRuntime:
         return True
 
     def _forward_compute(self, retained: list[_PendingRow],
-                         batch: Rl6GpuBatch) -> tuple[Any, ...] | None:
-        """Forward + one raw fetch; release the model lock before CPU scoring."""
+                         batch: Rl6GpuBatch, *,
+                         staged: _StagedBatch | None = None,
+                         prefetch: bool = False) -> tuple[Any, ...] | None:
+        """Forward + one raw fetch; release the model lock before CPU scoring.
+
+        With ``async_staging`` enabled, ``staged`` is the handle prefetched by
+        the previous forward (or ``None`` on a miss), and ``prefetch`` asks the
+        forward to start the next decoded batch's host copy + H2D on the copy
+        stream after this batch's compute is enqueued.
+        """
         lock_started = time.perf_counter()
         lock_start_ns = (time.perf_counter_ns()
                          if self._protocol_timing_enabled else 0)
@@ -2821,6 +3213,10 @@ class Rl6InferenceRuntime:
             timing_rows = ([item.timing for item in retained
                             if item.timing is not None]
                            if self._protocol_timing_enabled else [])
+            # With async staging, event[0] is recorded after the prefetch's H2D
+            # was already enqueued, so ``gpu_h2d_ns`` measures the on-path wait
+            # for that transfer, not its full off-path duration.  The split is
+            # reported by ``staging_ms``/``staging_wait_ms``/``prefetch_ms``.
             gpu_events: tuple[Any, Any, Any, Any] | None = None
             if (self.cuda_event_every and timing_rows and self.device.type == "cuda"
                     and self.simulated_forward_ms is None):
@@ -2842,7 +3238,25 @@ class Rl6InferenceRuntime:
             # same lock that owns forward/reload/capture.  The hot path never
             # calls ``Tensor.pin_memory`` and never calls cudaHostAlloc again.
             staging_started = time.perf_counter()
-            if self.device.type == "cuda":
+            if self.async_staging:
+                stager = self._async_staging
+                if stager is None:
+                    stager = _AsyncBatchStaging(
+                        max_rows=self.max_batch_rows, device=self.device,
+                        stream=(torch.cuda.Stream(device=self.device)
+                                if self.device.type == "cuda" else None))
+                    self._async_staging = stager
+                    with self._stats_lock:
+                        self._stats["async_staging_active"] = True
+                try:
+                    if staged is None:
+                        staged = stager.stage(batch)
+                    device_batch = stager.wait(staged)
+                except BaseException:
+                    if staged is not None:
+                        stager.abandon(staged)
+                    raise
+            elif self.device.type == "cuda":
                 if self._pinned_staging is None:
                     self._pinned_staging = _PinnedBatchStaging(
                         max_rows=self.max_batch_rows, device=self.device)
@@ -2850,6 +3264,9 @@ class Rl6InferenceRuntime:
             else:
                 device_batch = batch.to(self.device)
             staging_ms = (time.perf_counter() - staging_started) * 1000.0
+            if staged is not None:
+                with self._stats_lock:
+                    self._stats["staging_wait_ms"] += staged.wait_ms
             if self._protocol_timing_enabled:
                 staging_end_ns = time.perf_counter_ns()
                 for item in retained:
@@ -2882,6 +3299,8 @@ class Rl6InferenceRuntime:
                         # Benchmark-only simulation of one GPU forward; the
                         # decode, batching, drafts, CommitAck and writer paths
                         # remain the real production code.
+                        if prefetch and self.async_staging:
+                            self._prefetch_next_locked()
                         if self.simulated_forward_ms:
                             # The configured latency is for a full 512-row
                             # production forward; scale it with the actual
@@ -2897,6 +3316,8 @@ class Rl6InferenceRuntime:
                     if gpu_events is not None and not self._record_gpu_stage_event(
                             gpu_events[2]):
                         gpu_events = None
+                    if self.simulated_forward_ms is None and prefetch and self.async_staging:
+                        self._prefetch_next_locked()
                     fetch_started_ns = time.perf_counter_ns() if gpu_events else 0
                     raw_host = self._fetch_raw(
                         batch, output,
@@ -2930,6 +3351,8 @@ class Rl6InferenceRuntime:
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
                 with self._stats_lock:
                     self._stats["forward_ms"] += forward_ms
+                if staged is not None and self._async_staging is not None:
+                    self._async_staging.abandon(staged)
                 for item in retained:
                     self._refuse(item, error.code, error.detail)
                 return None
@@ -2939,6 +3362,8 @@ class Rl6InferenceRuntime:
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
                 with self._stats_lock:
                     self._stats["forward_ms"] += forward_ms
+                if staged is not None and self._async_staging is not None:
+                    self._async_staging.abandon(staged)
                 for item in retained:
                     self._refuse(item, "forward_failed",
                                  f"{type(error).__name__}:{str(error)[:_ERROR_DETAIL_CHARS]}",
@@ -2954,6 +3379,10 @@ class Rl6InferenceRuntime:
                 self._stats["compile_inference_error"] = runner.compile_error
                 self._stats["compile_fallback_reason"] = (
                     runner.compile_fallback_reason)
+        if staged is not None and self._async_staging is not None:
+            # The D2H sync above is the point at which the graph input buffer
+            # is no longer read; the release event documents that boundary.
+            self._async_staging.release(staged)
         if self._protocol_timing_enabled:
             forward_stage_end_ns = time.perf_counter_ns()
             for item in retained:
@@ -3108,6 +3537,10 @@ class Rl6InferenceRuntime:
                 self._stats["pinned_staging_allocations"] = (
                     self._pinned_staging.allocations)
                 self._stats["pinned_staging_batches"] = self._pinned_staging.batches
+            elif self._async_staging is not None:
+                self._stats["pinned_staging_allocations"] = (
+                    self._async_staging.allocations)
+                self._stats["pinned_staging_batches"] = self._async_staging.batches
         if self.require_commit_ack:
             # Decide answers immediately.  The row stays in flight until its
             # native CommitAck arrives; no shard write is on the reply path.
@@ -3800,6 +4233,10 @@ class Rl6InferenceRuntime:
             snapshot["commits_pending_bytes"] = self._pending_bytes
             snapshot["episodes_buffered"] = len(self._episode_buffers)
             snapshot["writer_queue_depth"] = self._writer_queue.qsize()
+        stager = self._async_staging
+        snapshot["async_staging_active"] = stager is not None
+        if stager is not None:
+            snapshot.update(stager.report())
         if self._compact_plan is not None:
             with self._model_lock:
                 snapshot["graph_policy"] = self.runner.graph_policy_report()
@@ -3822,6 +4259,19 @@ class Rl6InferenceRuntime:
         fwd_thread = self._forward_thread
         if fwd_thread is not None and fwd_thread is not threading.current_thread():
             fwd_thread.join(timeout=60.0)
+        stager = self._async_staging
+        if stager is not None and (fwd_thread is None or not fwd_thread.is_alive()):
+            prefetched = self._staged_next
+            self._staged_next = None
+            if prefetched is not None:
+                entry, staged = prefetched
+                if entry is not None:
+                    for item in entry.retained:
+                        self._refuse(item, "runtime_stopped",
+                                     "runtime closed with a prefetched batch")
+                if staged is not None:
+                    stager.abandon(staged)
+            stager.close()
         finalize_thread = self._finalize_thread
         if finalize_thread is not None and finalize_thread.is_alive() \
                 and finalize_thread is not threading.current_thread():
