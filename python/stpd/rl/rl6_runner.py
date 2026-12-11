@@ -980,6 +980,30 @@ class Rl6TrainingBatch:
 
 
 @dataclass
+class Rl6LiveStepPlan:
+    """Deterministic microbatch plan for one live optimizer step.
+
+    ``groups_at(round)`` is the exact list of row-index groups the synchronous
+    loop would decode for that round.  The lookahead worker computes this plan
+    from the *prepared* dataset and decodes round 0 before the main thread
+    adopts the snapshot, so the GPU update of step ``n`` overlaps the CPU
+    decode of step ``n+1``.  The plan is pure data: it never mutates the source,
+    consumes a page or advances a counter.
+    """
+
+    step: int
+    epoch: int
+    rounds: int
+    groups_at: Callable[[int], list[Sequence[int]]]
+    batch_rows_slice: list[Any] | None
+    has_problem_rows: bool
+    loss_problem_weight: float
+    use_balanced: bool
+    local_len: int
+    dropped_tail_rows: int
+
+
+@dataclass
 class Rl6PrefetchJob:
     """One submitted batch and its one-slot result channel (ordered results)."""
 
@@ -2469,11 +2493,25 @@ class Rl6PreparedIngest:
     new_page_ids: tuple[str, ...] = ()
     error: BaseException | None = None
     elapsed_ms: float = 0.0
+    # Optional producer stage: the exact next-step plan plus its round-0 CPU
+    # batches, decoded while the current GPU update runs.  Both are discarded
+    # unless adoption publishes this exact dataset.
+    plan: Rl6LiveStepPlan | None = None
+    batches: list[Rl6TrainingBatch] | None = None
+    batch_decode_ms: float = 0.0
 
 
 def _prepare_ingest_task(source: Rl6LiveShardSource,
-                         page_paths: Sequence[str]) -> Rl6PreparedIngest:
-    """Thread body: turn a prepare failure into data for the rank agreement."""
+                         page_paths: Sequence[str], *,
+                         decode: Callable[[Rl6PreparedIngest], None] | None = None
+                         ) -> Rl6PreparedIngest:
+    """Thread body: turn a prepare failure into data for the rank agreement.
+
+    ``decode`` is the optional second producer stage.  It receives the prepared
+    snapshot before it is published, so a page is still consumed only by the
+    main thread's later ``adopt_prepared`` call.  A decode failure is carried on
+    the same object and fails the rank-agreement barrier instead of hanging.
+    """
     started = time.perf_counter()
     try:
         prepared = source.prepare_ingest(page_paths, preselected=True)
@@ -2481,6 +2519,15 @@ def _prepare_ingest_task(source: Rl6LiveShardSource,
         return Rl6PreparedIngest(error=error,
                                  elapsed_ms=(time.perf_counter() - started) * 1000.0)
     prepared.elapsed_ms = (time.perf_counter() - started) * 1000.0
+    if decode is not None and prepared.error is None and prepared.dataset is not None:
+        decode_started = time.perf_counter()
+        try:
+            decode(prepared)
+        except BaseException as error:  # noqa: BLE001 - re-raised after agreement
+            prepared.plan = None
+            prepared.batches = None
+            prepared.error = error
+        prepared.batch_decode_ms = (time.perf_counter() - decode_started) * 1000.0
     return prepared
 
 
@@ -4135,16 +4182,155 @@ class Rl6LiveTrainer:
                     f"rank new_rows range [{min_count}, {max_count}] "
                     f"across {self.world_size} ranks; local={local_count}"))
 
+    def _live_problem_context(
+            self, dataset: Rl6ShardDataset, new_indices: Sequence[int], *,
+            fresh_only: bool) -> tuple[list[Any] | None, bool, float]:
+        """B2 replay weight and row view for one freshly ingested chunk."""
+        problem_rows = (
+            not math.isclose(self.config.problem_replay_weight, 1.0)
+            and dataset.any_problem_rows(new_indices)
+        )
+        has_problem_rows = problem_rows and not fresh_only
+        loss_problem_weight = (self.config.problem_replay_weight
+                               if problem_rows and fresh_only else 1.0)
+        batch_rows_slice = ([dataset.rows[idx] for idx in new_indices]
+                            if has_problem_rows else None)
+        return batch_rows_slice, has_problem_rows, loss_problem_weight
+
+    def _live_step_plan(
+            self, dataset: Rl6ShardDataset, new_indices: Sequence[int], *,
+            step: int, epoch: int, seed: int, fresh_only: bool, no_wrap: bool,
+            batch_rows_slice: Sequence[Any] | None,
+            loss_problem_weight: float) -> Rl6LiveStepPlan:
+        """Build the exact microbatches the sync loop would use for one step.
+
+        This is the single owner of live shuffle/bucket/rank-slice/round logic.
+        The main thread and the lookahead producer call it with identical
+        inputs; neither touches ``dataset`` state or the trainer counters.
+        """
+        microbatch = self.train_config.microbatch_rows
+        accumulation = max(1, self.config.grad_accum_steps)
+        rows_per_step = microbatch * accumulation
+        if not new_indices:
+            return Rl6LiveStepPlan(
+                step=step, epoch=epoch, rounds=0, groups_at=lambda _round: [],
+                batch_rows_slice=list(batch_rows_slice) if batch_rows_slice else None,
+                has_problem_rows=batch_rows_slice is not None,
+                loss_problem_weight=loss_problem_weight,
+                use_balanced=False, local_len=0, dropped_tail_rows=0)
+        if batch_rows_slice is not None:
+            replay = Rl6ReplayBuffer(
+                list(batch_rows_slice),
+                problem_replay_weight=self.config.problem_replay_weight,
+                seed=seed + step + epoch)
+            shuffled = [new_indices[index]
+                        for index in replay.sample(len(new_indices))]
+        else:
+            generator = torch.Generator().manual_seed(seed + step + epoch)
+            shuffled = [new_indices[index] for index in torch.randperm(
+                len(new_indices), generator=generator).tolist()]
+        # When tight buckets are enabled, stably group rows by
+        # (scene_bucket, action_bucket) before striding across ranks
+        # so short frames pack into 48/64/96 buckets instead of
+        # getting padded to 128 by a single long row.  The
+        # accumulated step gradient is mathematically identical.
+        if dataset.bucket_spec.scene[0] < 128 and len(shuffled) > microbatch:
+            shuffled = dataset.sort_indices_by_bucket(shuffled)
+        local = shuffled[self.rank::self.world_size] or shuffled
+        use_balanced = (
+            (fresh_only or no_wrap)
+            and len(new_indices) >= self.world_size
+            and (self.world_size == 1 or microbatch >= 2)
+        )
+        static_full_rounds = (
+            len(new_indices) // (self.world_size * rows_per_step)
+            if (use_balanced and self.compiled) else 0
+        )
+        dropped_tail_rows = 0
+        if static_full_rounds >= 1:
+            # Under torch.compile(dynamic=False), keep every microbatch
+            # at the exact static batch size `microbatch` so Dynamo
+            # never recompiles on varying 982/1009/977 chunk sizes.
+            local_static = local[:static_full_rounds * rows_per_step]
+            dropped_tail_rows = len(local) - len(local_static)
+            rounds = static_full_rounds
+            groups_at = functools.partial(
+                _live_microbatch_groups, local_static,
+                accumulation=accumulation, microbatch=microbatch)
+        elif use_balanced:
+            common_microbatches = math.ceil(
+                len(new_indices) / (self.world_size * microbatch))
+            rounds = math.ceil(common_microbatches / accumulation)
+            groups_at = functools.partial(
+                _fresh_microbatch_groups, local, accumulation=accumulation,
+                common_microbatches=common_microbatches)
+        else:
+            rounds = math.ceil(len(new_indices) / (self.world_size * rows_per_step))
+            groups_at = functools.partial(_live_microbatch_groups, local,
+                                          accumulation=accumulation,
+                                          microbatch=microbatch)
+        return Rl6LiveStepPlan(
+            step=step, epoch=epoch, rounds=rounds, groups_at=groups_at,
+            batch_rows_slice=list(batch_rows_slice) if batch_rows_slice else None,
+            has_problem_rows=batch_rows_slice is not None,
+            loss_problem_weight=loss_problem_weight,
+            use_balanced=use_balanced, local_len=len(local),
+            dropped_tail_rows=dropped_tail_rows)
+
+    def _decode_live_step(self, prepared: Rl6PreparedIngest, *,
+                          step: int, epoch: int, seed: int,
+                          fresh_only: bool, no_wrap: bool) -> None:
+        """Producer stage: plan and decode round 0 of the next step.
+
+        Runs in the single lookahead thread.  ``prepared.dataset`` is not yet
+        the live snapshot, so this only reads immutable pages; the main thread
+        still decides whether to adopt it.
+        """
+        if prepared.dataset is None or not prepared.new_indices:
+            return
+        batch_rows_slice, _has_problem_rows, loss_problem_weight = (
+            self._live_problem_context(
+                prepared.dataset, prepared.new_indices, fresh_only=fresh_only))
+        plan = self._live_step_plan(
+            prepared.dataset, prepared.new_indices, step=step, epoch=epoch,
+            seed=seed, fresh_only=fresh_only, no_wrap=no_wrap,
+            batch_rows_slice=batch_rows_slice,
+            loss_problem_weight=loss_problem_weight)
+        if plan.rounds < 1:
+            return
+        prepared.plan = plan
+        # Decode with the same worker width as the live prefetcher: a single
+        # lookahead thread would serialise 16 microbatches and lose the wall
+        # time the old bounded prefetcher already achieved.
+        prefetcher = self._prefetcher(
+            prepared.dataset, problem_replay_weight=loss_problem_weight)
+        if prefetcher is None:
+            return
+        try:
+            jobs = prefetcher.submit_many(plan.groups_at(0))
+            prepared.batches = prefetcher.collect(jobs)
+        finally:
+            prefetcher.close()
+
     def _start_ingest_lookahead(
             self, source: Rl6LiveShardSource, *,
             executor: ThreadPoolExecutor, distributed: bool,
-            enabled: bool) -> Future[Rl6PreparedIngest] | None:
+            enabled: bool, step: int, epoch: int, seed: int,
+            fresh_only: bool, no_wrap: bool
+            ) -> Future[Rl6PreparedIngest] | None:
         """Select the next page chunk (rank 0 only) and prepare it in one thread.
 
         The rank-0 broadcast is unconditional under DDP so an empty selection
         can never leave a peer waiting.  Only rank 0 scans/sorts/caps paths;
-        every rank then opens exactly that list in ``prepare_ingest``.
+        every rank then opens exactly that list in ``prepare_ingest``.  When
+        batch prefetch is enabled the same thread also decodes the next step's
+        round 0, so its CPU work overlaps the current GPU update.
         """
+        decode = None
+        if self.config.prefetch_workers:
+            decode = functools.partial(
+                self._decode_live_step, step=step, epoch=epoch, seed=seed,
+                fresh_only=fresh_only, no_wrap=no_wrap)
         if distributed:
             payload: dict[str, Any] = {
                 "enabled": False, "page_paths": [], "error": None}
@@ -4171,7 +4357,8 @@ class Rl6LiveTrainer:
             paths = source.select_next_paths()
             if not paths:
                 return None
-        return executor.submit(_prepare_ingest_task, source, paths)
+        return executor.submit(_prepare_ingest_task, source, paths,
+                               decode=decode)
 
     def _prefetcher(self, dataset: Rl6ShardDataset, *,
                     problem_replay_weight: float = 1.0
@@ -4415,6 +4602,7 @@ class Rl6LiveTrainer:
         lookahead_rows = 0
         lookahead_wait_ms = 0.0
         lookahead_prepare_ms = 0.0
+        lookahead_batch_ms = 0.0
         metrics = ((Path(step_metrics_dir) / f"rl6-steps-rank{self.rank}.jsonl").open(
             "w", encoding="utf-8") if step_metrics_dir else None)
         try:
@@ -4429,6 +4617,9 @@ class Rl6LiveTrainer:
                 adopted_lookahead = False
                 lookahead_wait_step_ms = 0.0
                 lookahead_prepare_step_ms = 0.0
+                lookahead_batch_step_ms = 0.0
+                prefetched_plan: Rl6LiveStepPlan | None = None
+                prefetched_batches: list[Rl6TrainingBatch] | None = None
                 if lookahead is not None:
                     # A prepared chunk may outlive the wall clock.  Decide
                     # whether to consume it with one rank-0 stop handshake
@@ -4450,6 +4641,7 @@ class Rl6LiveTrainer:
                     lookahead_wait_step_ms = (
                         time.monotonic() - wait_started) * 1000.0
                     lookahead_prepare_step_ms = prepared.elapsed_ms
+                    lookahead_batch_step_ms = prepared.batch_decode_ms
                     ingest_error: str | None = None
                     try:
                         dataset, new_indices = source.adopt_prepared(
@@ -4459,6 +4651,8 @@ class Rl6LiveTrainer:
                     except BaseException as error:  # noqa: BLE001
                         ingest_error = repr(error)
                         new_indices = []
+                        prepared.plan = None
+                        prepared.batches = None
                         if (prepared.dataset is not None
                                 and prepared.dataset is not source.dataset):
                             prepared.dataset.close()
@@ -4471,11 +4665,37 @@ class Rl6LiveTrainer:
                     elif ingest_error is not None:
                         raise Rl6RunnerError(
                             "rl6_live_ingest_lookahead_failed", ingest_error)
+                    if ingest_error is None and not new_indices:
+                        # Empty/stale adoption must not retain tensors decoded
+                        # from a snapshot that adopt_prepared just closed.
+                        prepared.plan = None
+                        prepared.batches = None
+                    if (ingest_error is None and new_indices
+                            and prepared.plan is not None
+                            and prepared.batches is not None
+                            and dataset is prepared.dataset
+                            and (prepared.plan.step, prepared.plan.epoch)
+                            == (step, 0)):
+                        # The producer decoded round 0 of this exact snapshot.
+                        # Ownership moves to the main thread; a stale/empty
+                        # adoption above never reaches this branch.
+                        prefetched_plan = prepared.plan
+                        prefetched_batches = prepared.batches
+                        prepared.plan = None
+                        prepared.batches = None
+                    elif ingest_error is None and new_indices:
+                        # A multi-epoch chunk can advance the optimizer step
+                        # between the producer's selection and this adoption.
+                        # Keep the prepared pages, but never apply a plan built
+                        # for a different shuffle seed.
+                        prepared.plan = None
+                        prepared.batches = None
                     if ingest_error is None and new_indices:
                         lookahead_ingests += 1
                         lookahead_rows += len(new_indices)
                     lookahead_wait_ms += lookahead_wait_step_ms
                     lookahead_prepare_ms += lookahead_prepare_step_ms
+                    lookahead_batch_ms += lookahead_batch_step_ms
                     adopted_lookahead = True
                 if adopted_lookahead:
                     pass
@@ -4572,15 +4792,16 @@ class Rl6LiveTrainer:
                 # ``fresh_only`` is one on-policy pass: replaying a row would
                 # break that contract, so the same weight becomes a per-row loss
                 # weight instead (zero duplicate rows, zero extra device work).
-                problem_rows = (
-                    not math.isclose(self.config.problem_replay_weight, 1.0)
-                    and dataset.any_problem_rows(new_indices)
-                )
-                has_problem_rows = problem_rows and not fresh_only
-                loss_problem_weight = (self.config.problem_replay_weight
-                                       if problem_rows and fresh_only else 1.0)
-                batch_rows_slice = ([dataset.rows[idx] for idx in new_indices]
-                                    if has_problem_rows else None)
+                batch_rows_slice, has_problem_rows, loss_problem_weight = (
+                    self._live_problem_context(
+                        dataset, new_indices, fresh_only=fresh_only))
+                if (prefetched_plan is not None
+                        and not math.isclose(prefetched_plan.loss_problem_weight,
+                                             loss_problem_weight)):
+                    # The producer and the consumer disagreed on the B2 weight;
+                    # the decoded batches are not interchangeable.
+                    prefetched_plan = None
+                    prefetched_batches = None
                 if prefetcher is not None and (
                         prefetcher_dataset is not dataset
                         or not math.isclose(prefetcher.problem_replay_weight,
@@ -4595,73 +4816,58 @@ class Rl6LiveTrainer:
                 for epoch in range(ppo_epochs):
                     if step >= max_steps:
                         break
-                    if batch_rows_slice is not None:
-                        replay = Rl6ReplayBuffer(
-                            batch_rows_slice,
-                            problem_replay_weight=self.config.problem_replay_weight,
-                            seed=seed + step + epoch)
-                        shuffled = [new_indices[index]
-                                    for index in replay.sample(len(new_indices))]
+                    use_prefetched = (
+                        epoch == 0 and prefetched_plan is not None
+                        and (prefetched_plan.step, prefetched_plan.epoch)
+                        == (step, epoch))
+                    if use_prefetched:
+                        plan = prefetched_plan
+                        prefetched_plan = None
                     else:
-                        generator = torch.Generator().manual_seed(seed + step + epoch)
-                        shuffled = [new_indices[index] for index in torch.randperm(
-                            len(new_indices), generator=generator).tolist()]
-                    # When tight buckets are enabled, stably group rows by
-                    # (scene_bucket, action_bucket) before striding across ranks
-                    # so short frames pack into 48/64/96 buckets instead of
-                    # getting padded to 128 by a single long row.  The
-                    # accumulated step gradient is mathematically identical.
-                    if dataset.bucket_spec.scene[0] < 128 and len(shuffled) > microbatch:
-                        shuffled = dataset.sort_indices_by_bucket(shuffled)
-                    local = shuffled[self.rank::self.world_size] or shuffled
-                    use_balanced = (
-                        (fresh_only or no_wrap)
-                        and len(new_indices) >= self.world_size
-                        and (self.world_size == 1 or microbatch >= 2)
-                    )
-                    static_full_rounds = (
-                        len(new_indices) // (self.world_size * rows_per_step)
-                        if (use_balanced and self.compiled) else 0
-                    )
-                    if static_full_rounds >= 1:
-                        # Under torch.compile(dynamic=False), keep every microbatch
-                        # at the exact static batch size `microbatch` so Dynamo
-                        # never recompiles on varying 982/1009/977 chunk sizes.
-                        local_static = local[:static_full_rounds * rows_per_step]
-                        dropped_tail_rows += len(local) - len(local_static)
-                        rounds = static_full_rounds
-                        groups_at = functools.partial(
-                            _live_microbatch_groups, local_static,
-                            accumulation=accumulation, microbatch=microbatch)
-                    elif use_balanced:
-                        common_microbatches = math.ceil(
-                            len(new_indices) / (self.world_size * microbatch))
-                        rounds = math.ceil(common_microbatches / accumulation)
-                        groups_at = functools.partial(
-                            _fresh_microbatch_groups, local, accumulation=accumulation,
-                            common_microbatches=common_microbatches)
+                        # A plan built for another optimizer step is not
+                        # interchangeable: its shuffle/B2 seed would change.
+                        prefetched_plan = None
+                        prefetched_batches = None
+                        plan = self._live_step_plan(
+                            dataset, new_indices, step=step, epoch=epoch,
+                            seed=seed, fresh_only=fresh_only, no_wrap=no_wrap,
+                            batch_rows_slice=batch_rows_slice,
+                            loss_problem_weight=loss_problem_weight)
+                    dropped_tail_rows += plan.dropped_tail_rows
+                    round_steps = min(max_steps - step, plan.rounds)
+                    if use_prefetched and prefetched_batches is not None:
+                        batches_for_step0 = prefetched_batches
+                        prefetched_batches = None
+                        pending_jobs: list[Rl6PrefetchJob] = []
                     else:
-                        rounds = math.ceil(len(new_indices) / (self.world_size * rows_per_step))
-                        groups_at = functools.partial(_live_microbatch_groups, local,
-                                                      accumulation=accumulation,
-                                                      microbatch=microbatch)
-                    round_steps = min(max_steps - step, rounds)
-                    pending_jobs = prefetcher.submit_many(groups_at(0)) if prefetcher else []
+                        batches_for_step0 = None
+                        pending_jobs = (prefetcher.submit_many(plan.groups_at(0))
+                                        if prefetcher else [])
                     if (lookahead is None and round_steps == 1
+                            and epoch + 1 == ppo_epochs
                             and step + 1 < max_steps):
                         # One bounded lookahead, only when the next update is
                         # guaranteed a whole single-step slice.  Under DDP the
                         # rank-0 broadcast is still the sole path selection.
+                        # The same thread decodes the next step's round 0 so the
+                        # CPU decode wall overlaps this update's GPU compute.
                         lookahead = self._start_ingest_lookahead(
                             source, executor=lookahead_executor,
-                            distributed=distributed, enabled=not timed_out)
+                            distributed=distributed, enabled=not timed_out,
+                            step=step + 1, epoch=0, seed=seed,
+                            fresh_only=fresh_only, no_wrap=no_wrap)
                     kl_stopped = False
                     for local_step in range(round_steps):
                         step_started = time.monotonic()
                         prefetch_wait_ms = 0.0
                         batch_build_ms = 0.0
                         prefetch_submit_ms = 0.0
-                        if pending_jobs:
+                        prefetched_step = False
+                        if local_step == 0 and batches_for_step0 is not None:
+                            batches = batches_for_step0
+                            batches_for_step0 = None
+                            prefetched_step = True
+                        elif pending_jobs:
                             collect_started = time.monotonic()
                             batches = prefetcher.collect(pending_jobs) if prefetcher \
                                 is not None else []
@@ -4673,13 +4879,14 @@ class Rl6LiveTrainer:
                             batches = [dataset.batch(
                                 group, pin_memory=self.config.pin_memory,
                                 problem_replay_weight=loss_problem_weight)
-                                for group in groups_at(local_step)]
+                                for group in plan.groups_at(local_step)]
                             batch_build_ms = (
                                 time.monotonic() - build_started) * 1000.0
                         # Decode the next step while this one trains.
                         if prefetcher is not None and local_step + 1 < round_steps:
                             submit_started = time.monotonic()
-                            pending_jobs = prefetcher.submit_many(groups_at(local_step + 1))
+                            pending_jobs = prefetcher.submit_many(
+                                plan.groups_at(local_step + 1))
                             prefetch_submit_ms = (
                                 time.monotonic() - submit_started) * 1000.0
                         telemetry = self.step_ppo(
@@ -4698,9 +4905,14 @@ class Rl6LiveTrainer:
                                                   if local_step == 0 else 0.0),
                             "lookahead_prepare_ms": (lookahead_prepare_step_ms
                                                      if local_step == 0 else 0.0),
+                            "lookahead_batch_ms": (lookahead_batch_step_ms
+                                                   if local_step == 0 else 0.0),
                             "prefetch_wait_ms": prefetch_wait_ms,
                             "prefetch_submit_ms": prefetch_submit_ms,
                             "batch_build_ms": batch_build_ms,
+                            "prefetched_step": prefetched_step,
+                            "plan_step": plan.step,
+                            "plan_epoch": plan.epoch,
                             "step_wall_ms": (time.monotonic() - step_started) * 1000.0,
                         })
                         history.append(telemetry)
@@ -4709,9 +4921,9 @@ class Rl6LiveTrainer:
                                 3.0 * float(estimate_flops_per_row(
                                     self.model_config, item.batch.scene_len, item.batch.action_len))
                                 * item.rows for item in batches)
-                            wrapped = 0 if use_balanced else max(
+                            wrapped = 0 if plan.use_balanced else max(
                                 0, (local_step + 1) * rows_per_step
-                                - max(len(local), local_step * rows_per_step))
+                                - max(plan.local_len, local_step * rows_per_step))
                             metrics.write(json.dumps({
                                 "t": time.time(), "step": step + 1, "epoch": epoch + 1,
                                 "rows": telemetry["rows"], "wrapped_rows": wrapped,
@@ -4730,9 +4942,14 @@ class Rl6LiveTrainer:
                                     "lookahead_wait_ms", 0.0),
                                 "lookahead_prepare_ms": telemetry.get(
                                     "lookahead_prepare_ms", 0.0),
+                                "lookahead_batch_ms": telemetry.get(
+                                    "lookahead_batch_ms", 0.0),
                                 "prefetch_wait_ms": telemetry["prefetch_wait_ms"],
                                 "prefetch_submit_ms": telemetry["prefetch_submit_ms"],
                                 "batch_build_ms": telemetry["batch_build_ms"],
+                                "prefetched_step": telemetry["prefetched_step"],
+                                "plan_step": telemetry["plan_step"],
+                                "plan_epoch": telemetry["plan_epoch"],
                                 "h2d_ms": telemetry["h2d_ms"],
                                 "decode_ms": telemetry["decode_ms"],
                                 "fwd_bwd_ms": telemetry["fwd_bwd_ms"],
@@ -4780,6 +4997,8 @@ class Rl6LiveTrainer:
                     pending = None
                 if (pending is not None and pending.dataset is not None
                         and pending.dataset is not source.dataset):
+                    pending.plan = None
+                    pending.batches = None
                     pending.dataset.close()
             source.clear_page_cache()
         elapsed = time.monotonic() - began
@@ -4839,6 +5058,7 @@ class Rl6LiveTrainer:
                 "lookahead_rows": lookahead_rows,
                 "lookahead_wait_ms": lookahead_wait_ms,
                 "lookahead_prepare_ms": lookahead_prepare_ms,
+                "lookahead_batch_ms": lookahead_batch_ms,
                 "pages_cached": source.pages_cached,
                 "rows_cached": source.rows_cached,
                 "cache_hit_pages": source.cache_hit_pages,
