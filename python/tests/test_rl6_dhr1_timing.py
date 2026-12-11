@@ -93,13 +93,22 @@ class _Handler:
             timing.decode_start_ns = time.perf_counter_ns()
             time.sleep(0.0002)
             timing.decode_end_ns = time.perf_counter_ns()
-            timing.forward_start_ns = time.perf_counter_ns()
-            timing.forward_end_ns = timing.forward_start_ns + 50_000
-            timing.finalize_start_ns = time.perf_counter_ns()
+            timing.decoded_put_ns = timing.decode_end_ns + 1_000
+            timing.gpu_take_ns = timing.decoded_put_ns + 1_000
+            timing.lock_start_ns = timing.gpu_take_ns + 500
+            timing.forward_start_ns = timing.lock_start_ns + 500
+            timing.staging_end_ns = timing.forward_start_ns + 1_000
+            timing.forward_exec_start_ns = timing.staging_end_ns + 500
+            timing.forward_exec_end_ns = timing.forward_exec_start_ns + 2_000
+            timing.forward_end_ns = timing.forward_exec_end_ns + 500
+            timing.finalize_put_start_ns = time.perf_counter_ns()
+            timing.finalize_put_ns = timing.finalize_put_start_ns + 500
+            timing.finalize_start_ns = timing.finalize_put_ns + 500
             time.sleep(0.00005)
             timing.reply_ready_ns = time.perf_counter_ns()
             timing.arm = "control"
             timing.policy_version = 3
+            timing.schedule_ns = time.perf_counter_ns()
         responder._send(DirectReceiptStatus.Delivered, 1, snapshot_id, "",
                         timing=timing)
 
@@ -152,7 +161,11 @@ def test_first_byte_span_covers_split_chunks_and_stage_spans() -> None:
     assert timing["stages"]["arrival_to_frame"]["count"] == 1
     assert timing["stages"]["arrival_to_frame"]["p50_upper_ms"] >= 0.4
     for stage in ("frame_to_enqueue", "enqueue_to_decode", "decode",
-                  "forward", "finalize", "reply_to_write",
+                  "decode_to_put", "put_to_gpu_take", "gpu_take_to_lock",
+                  "lock_wait", "staging", "forward_exec", "forward",
+                  "finalize_put_wait", "finalize_put_to_take", "finalize",
+                  "decode_to_reply", "reply_ready_to_schedule",
+                  "schedule_to_loop", "reply_to_write",
                   "first_byte_to_write"):
         assert timing["stages"][stage]["count"] == 1, stage
     assert timing["by_arm"] == {"control": 1}
@@ -305,6 +318,164 @@ def test_timing_does_not_change_the_response_bytes() -> None:
         encode_response(DirectReceiptStatus.Delivered, 1, 7, "")]
 
 
+def test_closed_loop_reports_put_wait_and_queue_residence_separately(
+        tmp_path: Path) -> None:
+    """A one-slot queue must show producer blocking and real queue residence.
+
+    The headline ``decode_to_reply`` includes both; ``decode_to_put`` is the
+    producer's blocked ``put`` and ``put_to_gpu_take`` is the batch's actual
+    wait in the queue.  This is the distinction R15's ``decode_backlog_ms``
+    could not make.
+    """
+    frame = _frame()
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        runtime = _runtime(
+            tmp_path, shard_dir=None, max_batch_rows=4, max_wait_ms=4.0,
+            decoded_queue_capacity=1,
+            simulated_forward_ms=1e-6, simulated_forward_fixed_ms=15.0)
+        server = Dhr1TcpServer(
+            "127.0.0.1", 0, runtime.async_handle_request,
+            max_connections=16, timing_sample_every=1)
+        await server.start()
+        try:
+            port = int(server.bound_port)
+
+            async def client(index: int) -> None:
+                async with AsyncDhr1TcpClient("127.0.0.1", port) as client:
+                    snapshot_id = 100 * (index + 1)
+                    control_token = 0x2000 + index
+                    for step in range(4):
+                        reply = await client.exchange(
+                            frame, snapshot_id, control_token)
+                        ack = CommitAckPayload(
+                            receipt_id=reply.receipt_id,
+                            commit_status=DirectReceiptStatus.Delivered,
+                            terminal=False, outcome_class=0, ascension=10,
+                            combat=True, reward=0.0, hp_target=1.0,
+                            episode_id=index + 1, step_index=step)
+                        await client.send_commit_ack(
+                            ack, next_snapshot_id=snapshot_id + 1,
+                            control_token=control_token)
+                        snapshot_id += 1
+
+            await asyncio.gather(*(client(i) for i in range(8)))
+            timing = server.timing_snapshot()
+            stats = runtime.stats()
+        finally:
+            await server.close()
+            runtime.close()
+        return timing, stats
+
+    timing, stats = asyncio.run(scenario())
+    stages = timing["stages"]
+    assert stages["decode_to_put"]["count"] == 32
+    assert stages["put_to_gpu_take"]["count"] == 32
+    assert stages["decode_to_put"]["sum_ms"] > 0
+    assert stages["put_to_gpu_take"]["sum_ms"] > 0
+    assert stages["frame_to_write"]["count"] == 32
+    assert stats["decoded_queue_capacity"] == 1
+    assert stats["decoded_queue_max_depth"] <= 1
+    assert stats["decoded_queue_ms"] > 0
+    assert stats["decode_backlog_ms"] > 0
+    assert stats["finalize_queue_max_depth"] <= 4
+
+
+def test_queue_capacity_moves_wait_but_not_end_to_end_latency(
+        tmp_path: Path) -> None:
+    """Pin the R16 negative result: do not sell queue shrinking as throughput.
+
+    With the forward thread as the bottleneck, a deeper decoded queue holds
+    more inventory and raises the headline ``decode_to_reply``; a one-slot
+    queue blocks the producer's ``put`` instead.  ``frame_to_write`` and
+    rows/s must stay flat, otherwise the comparison is invalid.
+    """
+    frame = _frame()
+
+    async def scenario(capacity: int) -> dict[str, Any]:
+        runtime = _runtime(
+            tmp_path, shard_dir=None, max_batch_rows=8, max_wait_ms=8.0,
+            decoded_queue_capacity=capacity,
+            simulated_forward_ms=1e-6, simulated_forward_fixed_ms=20.0)
+        server = Dhr1TcpServer(
+            "127.0.0.1", 0, runtime.async_handle_request,
+            max_connections=48, timing_sample_every=8)
+        await server.start()
+        started = time.monotonic()
+        try:
+            port = int(server.bound_port)
+
+            async def client(index: int) -> None:
+                async with AsyncDhr1TcpClient("127.0.0.1", port) as client:
+                    snapshot_id = 100 * (index + 1)
+                    control_token = 0x4000 + index
+                    for step in range(12):
+                        reply = await client.exchange(
+                            frame, snapshot_id, control_token)
+                        ack = CommitAckPayload(
+                            receipt_id=reply.receipt_id,
+                            commit_status=DirectReceiptStatus.Delivered,
+                            terminal=False, outcome_class=0, ascension=10,
+                            combat=True, reward=0.0, hp_target=1.0,
+                            episode_id=index + 1, step_index=step)
+                        await client.send_commit_ack(
+                            ack, next_snapshot_id=snapshot_id + 1,
+                            control_token=control_token)
+                        snapshot_id += 1
+
+            await asyncio.gather(*(client(i) for i in range(32)))
+            elapsed = time.monotonic() - started
+            await asyncio.sleep(0.05)
+            timing = server.timing_snapshot()
+            stats = runtime.stats()
+        finally:
+            await server.close()
+            runtime.close()
+        stages = timing["stages"]
+        return {
+            "rows_per_s": stats["rows_forwarded"] / elapsed,
+            "batch": stats["avg_batch_size"],
+            "max_depth": stats["decoded_queue_max_depth"],
+            "decode_to_reply": (stages["decode_to_reply"]["sum_ms"]
+                                / stages["decode_to_reply"]["count"]),
+            "frame_to_write": (stages["frame_to_write"]["sum_ms"]
+                               / stages["frame_to_write"]["count"]),
+        }
+
+    deep = asyncio.run(scenario(4))
+    shallow = asyncio.run(scenario(1))
+    assert deep["max_depth"] >= 2
+    assert shallow["max_depth"] <= 1
+    assert shallow["decode_to_reply"] < 0.9 * deep["decode_to_reply"]
+    assert abs(shallow["frame_to_write"] - deep["frame_to_write"]) \
+        <= 0.20 * deep["frame_to_write"]
+    assert shallow["rows_per_s"] >= 0.80 * deep["rows_per_s"]
+    assert abs(shallow["batch"] - deep["batch"]) <= 0.15 * deep["batch"]
+
+
+def test_decoded_queue_capacity_is_bounded_and_validated(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path, decoded_queue_capacity=2)
+    try:
+        assert runtime._decoded_queue.maxsize == 2
+        stats = runtime.stats()
+        assert stats["decoded_queue_capacity"] == 2
+        assert stats["decoded_queue_depth"] == 0
+        assert stats["finalize_queue_depth"] == 0
+    finally:
+        runtime.close()
+    with pytest.raises(ValueError, match="decoded_queue_capacity"):
+        _runtime(tmp_path, decoded_queue_capacity=0)
+
+
+def test_gpu_event_fields_are_absent_and_not_fabricated_on_cpu() -> None:
+    connection, _transport, server = _connection(_Handler())
+    connection.data_received(encode_request(b"frame", 7, 9))
+    timing = server.timing_snapshot()
+    for stage in ("gpu_h2d", "gpu_exec", "gpu_d2h", "gpu_fetch"):
+        assert timing["stages"][stage]["count"] == 0
+        assert timing["counters"].get(f"missing_{stage}", 0) == 0
+
+
 def test_latency_histogram_edges_and_open_overflow_bin() -> None:
     assert latency_bin_index(0) == 0
     assert latency_bin_upper_ns(0) == 2_000
@@ -357,19 +528,21 @@ def test_gil_probe_rejects_bad_rate() -> None:
         GilProbe(1001)
 
 
-def _runtime(tmp_path: Path) -> Rl6InferenceRuntime:
-    return Rl6InferenceRuntime(
-        "MFast-192", device="cpu", vocabulary_path=VOCAB_FILE,
+def _runtime(tmp_path: Path, **overrides: Any) -> Rl6InferenceRuntime:
+    kwargs: dict[str, Any] = dict(
+        model="MFast-192", device="cpu", vocabulary_path=VOCAB_FILE,
         shard_dir=tmp_path / "shards", max_batch_rows=4, max_wait_ms=1.0,
         require_commit_ack=True, use_cuda_graph=False,
         compile_inference=False, episode_chunk_steps=8, page_prefix="timing")
+    kwargs.update(overrides)
+    return Rl6InferenceRuntime(**kwargs)
 
 
 def test_real_tcp_closed_loop_fixed_payload() -> None:
     frame = _frame()
     assert len(frame) == 4898
 
-    async def scenario(tmp_path: Path) -> dict[str, Any]:
+    async def scenario(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         runtime = _runtime(tmp_path)
         server = Dhr1TcpServer(
             "127.0.0.1", 0, runtime.async_handle_request,
@@ -401,14 +574,15 @@ def test_real_tcp_closed_loop_fixed_payload() -> None:
 
             await asyncio.gather(client(0), client(1))
             timing = server.timing_snapshot()
+            runtime_stats = runtime.flush()
             await server.close()
         finally:
             runtime.close()
-        return timing
+        return timing, runtime_stats
 
     import tempfile
     with tempfile.TemporaryDirectory(prefix="rl6-dhr1-timing-") as directory:
-        timing = asyncio.run(scenario(Path(directory)))
+        timing, runtime_stats = asyncio.run(scenario(Path(directory)))
 
     assert timing["enabled"] is True
     assert timing["counters"]["sampled"] == 6
@@ -423,4 +597,17 @@ def test_real_tcp_closed_loop_fixed_payload() -> None:
     assert timing["timeline"]["decide_reply_to_next_decide"]["count"] == 4
     assert timing["by_arm"] == {"control": 6}
     assert timing["policy_versions"] == [0]
+    # The new handoff spans must be measured on the production TCP path, and
+    # the bounded queues must stay inside their configured capacities.
+    assert timing["stages"]["put_to_gpu_take"]["count"] == 6
+    assert timing["stages"]["staging"]["count"] == 6
+    assert timing["stages"]["forward_exec"]["count"] == 6
+    assert timing["stages"]["finalize_put_to_take"]["count"] == 6
+    assert timing["stages"]["reply_ready_to_schedule"]["count"] == 6
+    assert runtime_stats["decoded_queue_max_depth"] <= 4
+    assert runtime_stats["finalize_queue_max_depth"] <= 4
+    assert runtime_stats["gpu_event_errors"] == 0
+    assert runtime_stats["writer_pages"] >= 1
+    assert runtime_stats["writer_write_ms"] > 0
     json.dumps(timing)
+    json.dumps(runtime_stats)

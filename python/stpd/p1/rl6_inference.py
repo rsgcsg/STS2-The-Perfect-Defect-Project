@@ -265,6 +265,25 @@ class _PendingCommit:
 
 
 @dataclass(slots=True)
+class _DecodedBatch:
+    """One decoded batch plus the real queue handoff clocks."""
+
+    retained: list[_PendingRow]
+    batch: Rl6GpuBatch
+    put_started_ns: int
+    put_ns: int = 0
+
+
+class _StampedQueue(queue.Queue):
+    """Queue that stamps the exact enqueue instant before the item is visible."""
+
+    def _put(self, item: Any) -> None:
+        if item is not None:
+            item.put_ns = time.perf_counter_ns()
+        super()._put(item)
+
+
+@dataclass(slots=True)
 class _EpisodeBuffer:
     """Contiguous committed rows of one episode, ready for multi-step chunks."""
 
@@ -288,6 +307,7 @@ class _PageJob:
     drafts: tuple[dict[str, Any], ...]
     policy_version: int
     done: Future[_PageEmission] | None = None
+    enqueued_ns: int = 0
 
 
 class _PinnedBatchStaging:
@@ -516,6 +536,7 @@ class Rl6InferenceRuntime:
                  aggregation_target_rows: int = DEFAULT_AGGREGATION_TARGET_ROWS,
                  aggregation_max_wait_ms: float = DEFAULT_AGGREGATION_MAX_WAIT_MS,
                  queue_capacity: int | None = None,
+                 decoded_queue_capacity: int = 4,
                  buckets: BucketSpec | None = None,
                  use_cuda_graph: bool = True,
                  use_bf16: bool = True,
@@ -595,6 +616,8 @@ class Rl6InferenceRuntime:
             queue_capacity = max(4096, max_batch_rows * 8)
         if type(queue_capacity) is not int or queue_capacity <= 0:
             raise ValueError("rl6_queue_capacity_must_be_positive")
+        if type(decoded_queue_capacity) is not int or decoded_queue_capacity <= 0:
+            raise ValueError("rl6_decoded_queue_capacity_must_be_positive")
         if type(request_timeout_s) not in (int, float) or request_timeout_s <= 0:
             raise ValueError("rl6_request_timeout_must_be_positive")
         if simulated_forward_ms is not None:
@@ -668,6 +691,7 @@ class Rl6InferenceRuntime:
         self.aggregation_max_wait_s = max(self.max_wait_s,
                                           float(aggregation_max_wait_ms) / 1000.0)
         self.queue_capacity = queue_capacity
+        self.decoded_queue_capacity = decoded_queue_capacity
         self.request_timeout_s = float(request_timeout_s)
         self.max_frame_bytes = max_frame_bytes
         self.simulated_forward_ms = simulated_forward_ms
@@ -749,8 +773,12 @@ class Rl6InferenceRuntime:
         self._stopping = threading.Event()
         self._closed = False
         self._queue: queue.Queue[_PendingRow] = queue.Queue(maxsize=queue_capacity)
-        self._decoded_queue: queue.Queue[tuple[list[_PendingRow], Rl6GpuBatch] | None] = (
-            queue.Queue(maxsize=4))
+        # Keep R15's four slots by default.  A local closed loop showed that
+        # shrinking this to one moves the same wait into the producer's put
+        # (frame_to_write and rows/s stayed flat), so capacity is an
+        # experiment/AB knob, not a throughput fix by itself.
+        self._decoded_queue: queue.Queue[_DecodedBatch | None] = _StampedQueue(
+            maxsize=decoded_queue_capacity)
         self._pending_lock = threading.RLock()
         self._episode_lock = threading.RLock()
         self._pending_commits: OrderedDict[int, _PendingCommit] = OrderedDict()
@@ -786,12 +814,26 @@ class Rl6InferenceRuntime:
             "decide_queue_rows": 0,
             "decide_queue_ms": 0.0,
             "decode_backlog_ms": 0.0,
+            "decoded_queue_ms": 0.0,
+            "decoded_queue_rows": 0,
+            "decoded_queue_max_depth": 0,
             "forward_ms": 0.0,
             "model_lock_wait_ms": 0.0,
             "staging_ms": 0.0,
             "finalize_ms": 0.0,
             "finalize_backlog_ms": 0.0,
+            "finalize_queue_ms": 0.0,
+            "finalize_queue_rows": 0,
+            "finalize_queue_max_depth": 0,
             "score_ms": 0.0,
+            "writer_put_wait_ms": 0.0,
+            "writer_queue_ms": 0.0,
+            "writer_queue_pages": 0,
+            "writer_write_ms": 0.0,
+            "writer_pages": 0,
+            "writer_max_queue_ms": 0.0,
+            "writer_max_write_ms": 0.0,
+            "gpu_event_errors": 0,
             "pages_flushed": 0,
             "wire_bytes": 0,
             "queue_wait_ms": 0.0,
@@ -2330,7 +2372,16 @@ class Rl6InferenceRuntime:
             raise Rl6InferenceError(
                 "page_flush_failed",
                 f"background shard writer failed: {self._writer_error}", fatal=True)
+        put_started_ns = time.perf_counter_ns()
         self._writer_queue.put(job)
+        put_ns = time.perf_counter_ns()
+        if job.enqueued_ns == 0:
+            # Stamp the visible enqueue, not the pre-put waiting time: the
+            # writer queue residence is separate from this producer's block.
+            object.__setattr__(job, "enqueued_ns", put_ns)
+        with self._stats_lock:
+            self._stats["writer_put_wait_ms"] += (
+                (put_ns - put_started_ns) / 1_000_000.0)
 
     # -- collection -> decode -> GPU forward workers ---------------------
     def _batch_loop_inline(self) -> None:
@@ -2376,19 +2427,40 @@ class Rl6InferenceRuntime:
                 if decoded is not None:
                     if self._forward_thread is not None \
                             and self._forward_thread.is_alive():
-                        put_started = time.perf_counter()
-                        self._decoded_queue.put(decoded)
-                        backlog_ms = (time.perf_counter() - put_started) * 1000.0
-                        if backlog_ms > 0.0:
-                            with self._stats_lock:
-                                self._stats["decode_backlog_ms"] += backlog_ms
+                        self._handoff_decoded(decoded)
                     else:
-                        self._forward_batch(*decoded)
+                        self._forward_batch(decoded[0], decoded[1])
         finally:
             if self._forward_thread is not None and self._forward_thread.is_alive():
                 # Blocking, as in R11: the sentinel must queue behind every
                 # decoded batch so the forward thread drains them all.
                 self._decoded_queue.put(None)
+
+    def _handoff_decoded(self, decoded: tuple[list[_PendingRow],
+                                             Rl6GpuBatch]) -> None:
+        """Publish one decoded batch and stamp its real ``put``/queue split.
+
+        ``queue.Queue.put`` returning is not the same as the batch reaching the
+        forward thread: with a multi-slot queue a batch can wait several
+        forwards after a non-blocking put.  The sampled row keeps both clocks so
+        the report can separate producer backpressure from queue residence.
+        """
+        retained, batch = decoded
+        envelope = _DecodedBatch(retained, batch, time.perf_counter_ns())
+        self._decoded_queue.put(envelope)
+        # ``_StampedQueue`` writes ``put_ns`` under the queue mutex before the
+        # item becomes visible, so even a blocked producer cannot race it.
+        put_ns = envelope.put_ns
+        backlog_ms = (put_ns - envelope.put_started_ns) / 1_000_000.0
+        for item in retained:
+            if item.timing is not None:
+                item.timing.decoded_put_ns = put_ns
+        depth = self._decoded_queue.qsize()
+        with self._stats_lock:
+            if backlog_ms > 0.0:
+                self._stats["decode_backlog_ms"] += backlog_ms
+            self._stats["decoded_queue_max_depth"] = max(
+                int(self._stats["decoded_queue_max_depth"]), depth)
 
     def _gpu_has_backlog(self) -> bool:
         """Best-effort downstream pressure signal for bounded aggregation.
@@ -2495,14 +2567,9 @@ class Rl6InferenceRuntime:
             if decoded is None:
                 continue
             if self._forward_thread is not None and self._forward_thread.is_alive():
-                put_started = time.perf_counter()
-                self._decoded_queue.put(decoded)
-                backlog_ms = (time.perf_counter() - put_started) * 1000.0
-                if backlog_ms > 0.0:
-                    with self._stats_lock:
-                        self._stats["decode_backlog_ms"] += backlog_ms
+                self._handoff_decoded(decoded)
             else:
-                self._forward_batch(*decoded)
+                self._forward_batch(decoded[0], decoded[1])
         if self._forward_thread is not None and self._forward_thread.is_alive():
             with contextlib.suppress(queue.Full):
                 self._decoded_queue.put(None, timeout=5.0)
@@ -2512,11 +2579,19 @@ class Rl6InferenceRuntime:
         while True:
             self._gpu_ready.set()
             entry = self._decoded_queue.get()
+            take_ns = time.perf_counter_ns()
             self._gpu_ready.clear()
             if entry is None:
                 self._finalize_queue.put(None)
                 return
-            retained, batch = entry
+            retained, batch = entry.retained, entry.batch
+            queue_ms = (take_ns - entry.put_ns) / 1_000_000.0
+            for item in retained:
+                if item.timing is not None:
+                    item.timing.gpu_take_ns = take_ns
+            with self._stats_lock:
+                self._stats["decoded_queue_ms"] += queue_ms
+                self._stats["decoded_queue_rows"] += len(retained)
             try:
                 prepared = self._forward_compute(retained, batch)
             except BaseException as error:  # noqa: BLE001 - refuse, never wedge a future
@@ -2525,20 +2600,43 @@ class Rl6InferenceRuntime:
                                  f"{type(error).__name__}:{str(error)[:512]}", fatal=True)
                 continue
             if prepared is not None:
-                put_started = time.perf_counter()
+                put_started_ns = time.perf_counter_ns()
                 self._finalize_queue.put(prepared)
-                backlog_ms = (time.perf_counter() - put_started) * 1000.0
-                if backlog_ms > 0.0:
-                    with self._stats_lock:
+                put_ns = time.perf_counter_ns()
+                for item in prepared[0]:
+                    if item.timing is not None:
+                        item.timing.finalize_put_start_ns = put_started_ns
+                        item.timing.finalize_put_ns = put_ns
+                backlog_ms = (put_ns - put_started_ns) / 1_000_000.0
+                depth = self._finalize_queue.qsize()
+                sampled_rows = sum(item.timing is not None
+                                   for item in prepared[0])
+                with self._stats_lock:
+                    if backlog_ms > 0.0:
                         self._stats["finalize_backlog_ms"] += backlog_ms
+                    self._stats["finalize_queue_max_depth"] = max(
+                        int(self._stats["finalize_queue_max_depth"]), depth)
+                    # ``finalize_queue_ms`` is one batch-wide value, so only
+                    # add the full row count of batches that carry a sampled
+                    # row; ms/rows then has the same per-row denominator.
+                    if sampled_rows:
+                        self._stats["finalize_queue_rows"] += len(prepared[0])
 
     def _finalize_loop(self) -> None:
         """Draft construction, receipt binding and reply delivery off the GPU lock."""
         while True:
             entry = self._finalize_queue.get()
+            take_ns = time.perf_counter_ns()
             if entry is None:
                 return
             retained = entry[0]
+            put_ns = next((item.timing.finalize_put_ns for item in retained
+                           if item.timing is not None
+                           and item.timing.finalize_put_ns > 0), 0)
+            if put_ns:
+                with self._stats_lock:
+                    self._stats["finalize_queue_ms"] += (
+                        (take_ns - put_ns) / 1_000_000.0)
             started = time.perf_counter()
             try:
                 self._finalize_batch(*entry)
@@ -2664,6 +2762,13 @@ class Rl6InferenceRuntime:
 
     def _forward_batch(self, retained: list[_PendingRow], batch: Rl6GpuBatch) -> None:
         """Synchronous compute + finalize (used by the single-step test helpers)."""
+        now_ns = time.perf_counter_ns()
+        for item in retained:
+            if item.timing is not None:
+                item.timing.decoded_put_ns = now_ns
+                item.timing.gpu_take_ns = now_ns
+                item.timing.finalize_put_start_ns = now_ns
+                item.timing.finalize_put_ns = now_ns
         prepared = self._forward_compute(retained, batch)
         if prepared is not None:
             self._finalize_batch(*prepared)
@@ -2672,15 +2777,34 @@ class Rl6InferenceRuntime:
                          batch: Rl6GpuBatch) -> tuple[Any, ...] | None:
         """Forward + one raw fetch; release the model lock before CPU scoring."""
         lock_started = time.perf_counter()
+        lock_start_ns = (time.perf_counter_ns()
+                         if self._protocol_timing_enabled else 0)
         with self._model_lock:
             lock_wait_ms = (time.perf_counter() - lock_started) * 1000.0
             if self._protocol_timing_enabled:
                 forward_stage_start_ns = time.perf_counter_ns()
                 for item in retained:
                     if item.timing is not None:
+                        item.timing.lock_start_ns = lock_start_ns
                         item.timing.forward_start_ns = forward_stage_start_ns
             runner = self.runner
             version = self.policy_version
+            timing_rows = ([item.timing for item in retained
+                            if item.timing is not None]
+                           if self._protocol_timing_enabled else [])
+            gpu_events: tuple[Any, Any, Any, Any] | None = None
+            if (timing_rows and self.device.type == "cuda"
+                    and self.simulated_forward_ms is None):
+                try:
+                    gpu_events = (torch.cuda.Event(enable_timing=True),
+                                  torch.cuda.Event(enable_timing=True),
+                                  torch.cuda.Event(enable_timing=True),
+                                  torch.cuda.Event(enable_timing=True))
+                    gpu_events[0].record()
+                except Exception:  # noqa: BLE001 - diagnostics must not fail serving
+                    gpu_events = None
+                    with self._stats_lock:
+                        self._stats["gpu_event_errors"] += 1
             # The CPU decode thread overlaps this forward and graph capture.
             # Page-locked staging is allocated once per static shape, under the
             # same lock that owns forward/reload/capture.  The hot path never
@@ -2694,6 +2818,13 @@ class Rl6InferenceRuntime:
             else:
                 device_batch = batch.to(self.device)
             staging_ms = (time.perf_counter() - staging_started) * 1000.0
+            if self._protocol_timing_enabled:
+                staging_end_ns = time.perf_counter_ns()
+                for item in retained:
+                    if item.timing is not None:
+                        item.timing.staging_end_ns = staging_end_ns
+            if gpu_events is not None:
+                gpu_events[1].record()
             with self._stats_lock:
                 self._stats["model_lock_wait_ms"] += lock_wait_ms
                 self._stats["staging_ms"] += staging_ms
@@ -2703,7 +2834,13 @@ class Rl6InferenceRuntime:
             greedy_rows = [self._connection_is_greedy(item.connection_id)
                            for item in retained]
             graph_before = (runner.captures, runner.replays, runner.eager_fallbacks)
+            if self._protocol_timing_enabled:
+                forward_exec_start_ns = time.perf_counter_ns()
+                for item in retained:
+                    if item.timing is not None:
+                        item.timing.forward_exec_start_ns = forward_exec_start_ns
             forward_started = time.perf_counter()
+            forward_exec_end_ns = 0
             try:
                 with torch.no_grad(), precision_scope(self.device, self.use_bf16):
                     # ``_model_lock`` serializes graph replay and the one packed
@@ -2725,8 +2862,35 @@ class Rl6InferenceRuntime:
                         output = self._simulated_output(device_batch)
                     else:
                         output = runner.run(device_batch, validate=False, clone=False)
-                    raw_host = self._fetch_raw(batch, output)
+                    if gpu_events is not None:
+                        gpu_events[2].record()
+                    fetch_started_ns = time.perf_counter_ns()
+                    raw_host = self._fetch_raw(
+                        batch, output,
+                        event=(None if gpu_events is None else gpu_events[3]))
+                    fetch_ns = time.perf_counter_ns() - fetch_started_ns
+                if self._protocol_timing_enabled:
+                    forward_exec_end_ns = time.perf_counter_ns()
+                if gpu_events is not None:
+                    try:
+                        h2d_ns = max(1, round(
+                            gpu_events[0].elapsed_time(gpu_events[1]) * 1e6))
+                        exec_ns = max(1, round(
+                            gpu_events[1].elapsed_time(gpu_events[2]) * 1e6))
+                        d2h_ns = max(1, round(
+                            gpu_events[2].elapsed_time(gpu_events[3]) * 1e6))
+                    except Exception:  # noqa: BLE001 - diagnostics only
+                        h2d_ns = exec_ns = d2h_ns = 0
+                        with self._stats_lock:
+                            self._stats["gpu_event_errors"] += 1
+                    for timing in timing_rows:
+                        timing.gpu_h2d_ns = h2d_ns
+                        timing.gpu_exec_ns = exec_ns
+                        timing.gpu_d2h_ns = d2h_ns
+                        timing.gpu_fetch_ns = fetch_ns
             except Rl6InferenceError as error:
+                if self._protocol_timing_enabled:
+                    forward_exec_end_ns = time.perf_counter_ns()
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
                 with self._stats_lock:
                     self._stats["forward_ms"] += forward_ms
@@ -2734,6 +2898,8 @@ class Rl6InferenceRuntime:
                     self._refuse(item, error.code, error.detail)
                 return None
             except Exception as error:  # noqa: BLE001 - device failure is fatal
+                if self._protocol_timing_enabled:
+                    forward_exec_end_ns = time.perf_counter_ns()
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
                 with self._stats_lock:
                     self._stats["forward_ms"] += forward_ms
@@ -2756,6 +2922,7 @@ class Rl6InferenceRuntime:
             forward_stage_end_ns = time.perf_counter_ns()
             for item in retained:
                 if item.timing is not None:
+                    item.timing.forward_exec_end_ns = forward_exec_end_ns
                     item.timing.forward_end_ns = forward_stage_end_ns
         return (retained, batch, raw_host, version, receipt_ids,
                 greedy_rows, forward_ms)
@@ -2988,7 +3155,8 @@ class Rl6InferenceRuntime:
             hp=torch.ones((rows,), dtype=torch.float32, device=device),
             pooled=torch.zeros((rows, 1), dtype=torch.float32, device=device))
 
-    def _fetch_raw(self, batch: Rl6GpuBatch, output: Any) -> torch.Tensor:
+    def _fetch_raw(self, batch: Rl6GpuBatch, output: Any, *,
+                   event: Any = None) -> torch.Tensor:
         """One pinned D2H copy of ``scores | outcome logits | hp``.
 
         The returned CPU tensor is ``[rows, action_len + classes + 1]`` float32
@@ -3025,6 +3193,10 @@ class Rl6InferenceRuntime:
         device[:, action_len + classes].copy_(output.hp)
         host = raw_host[:rows]
         host.copy_(device, non_blocking=True)
+        if event is not None:
+            # Optional diagnostic event: it is recorded after the D2H enqueue
+            # and before the sync, so elapsed_time measures the transfer only.
+            event.record()
         # One sync for the one packed D2H copy; nothing else is read from device.
         torch.cuda.current_stream(self.device).synchronize()
         return host.clone()
@@ -3273,6 +3445,12 @@ class Rl6InferenceRuntime:
         """
         if not deliveries:
             return
+        schedule_ns = (time.perf_counter_ns()
+                       if self._protocol_timing_enabled else 0)
+        if schedule_ns:
+            for delivery in deliveries:
+                if len(delivery) == 6 and delivery[5] is not None:
+                    delivery[5].schedule_ns = schedule_ns
         loop = self._protocol_loop
         deliver = self._protocol_deliver
         if loop is None or deliver is None:
@@ -3361,7 +3539,7 @@ class Rl6InferenceRuntime:
             buf_trajectories = set()
             buf_deadline = None
             try:
-                self._write_page_job(packed)
+                self._timed_write_page(packed)
             except BaseException as error:  # noqa: BLE001 - never kill the writer
                 self._record_writer_error(error)
 
@@ -3370,11 +3548,13 @@ class Rl6InferenceRuntime:
                 timeout = max(0.0, buf_deadline - time.monotonic())
                 try:
                     job = self._writer_queue.get(timeout=timeout)
+                    take_ns = time.perf_counter_ns()
                 except queue.Empty:
                     flush_buffered()
                     continue
             else:
                 job = self._writer_queue.get()
+                take_ns = time.perf_counter_ns()
             try:
                 if job is None:
                     flush_buffered()
@@ -3384,10 +3564,18 @@ class Rl6InferenceRuntime:
                     continue
                 if not isinstance(job, _PageJob):  # pragma: no cover - defensive
                     continue
+                if job.enqueued_ns:
+                    residence_ms = (take_ns - job.enqueued_ns) / 1_000_000.0
+                    with self._stats_lock:
+                        self._stats["writer_queue_ms"] += residence_ms
+                        self._stats["writer_queue_pages"] += 1
+                        self._stats["writer_max_queue_ms"] = max(
+                            float(self._stats["writer_max_queue_ms"]),
+                            residence_ms)
                 if job.done is not None:
                     flush_buffered()
                     try:
-                        emission = self._write_page_job(job)
+                        emission = self._timed_write_page(job)
                     except BaseException as error:  # noqa: BLE001
                         self._record_writer_error(error)
                         if not job.done.done():
@@ -3404,7 +3592,7 @@ class Rl6InferenceRuntime:
                 if self.page_pack_rows <= 1:
                     flush_buffered()
                     try:
-                        self._write_page_job(job)
+                        self._timed_write_page(job)
                     except BaseException as error:  # noqa: BLE001
                         self._record_writer_error(error)
                     continue
@@ -3425,6 +3613,18 @@ class Rl6InferenceRuntime:
                     flush_buffered()
             finally:
                 self._writer_queue.task_done()
+
+    def _timed_write_page(self, job: _PageJob) -> _PageEmission:
+        started_ns = time.perf_counter_ns()
+        try:
+            return self._write_page_job(job)
+        finally:
+            write_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
+            with self._stats_lock:
+                self._stats["writer_write_ms"] += write_ms
+                self._stats["writer_pages"] += 1
+                self._stats["writer_max_write_ms"] = max(
+                    float(self._stats["writer_max_write_ms"]), write_ms)
 
     def _write_page_job(self, job: _PageJob) -> _PageEmission:
         if self.shard_dir is None:
@@ -3549,6 +3749,9 @@ class Rl6InferenceRuntime:
             snapshot["avg_batch_size"] = (forwarded / batches) if batches else 0.0
             snapshot["queue_depth"] = self._queue.qsize()
             snapshot["queue_capacity"] = self.queue_capacity
+            snapshot["decoded_queue_depth"] = self._decoded_queue.qsize()
+            snapshot["decoded_queue_capacity"] = self.decoded_queue_capacity
+            snapshot["finalize_queue_depth"] = self._finalize_queue.qsize()
             snapshot["policy_version"] = self.policy_version
             snapshot["device"] = str(self.device)
             snapshot["model"] = self.config.name

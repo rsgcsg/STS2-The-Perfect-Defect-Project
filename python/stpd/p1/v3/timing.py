@@ -22,8 +22,35 @@ Stage names are transport observations, not model-time estimates:
     graph replay and the one packed D2H fetch; ``finalize`` is the finalize
     thread from entry to the per-batch reply-ready stamp.  All three are
     batch-wide and are not additive with the per-row queue/delivery spans.
+``decode_to_put`` / ``put_to_gpu_take`` / ``gpu_take_to_lock``
+    split the decoder-to-forward handoff.  ``decode_to_put`` ends when the
+    bounded queue accepts the item (stamped inside ``put``, so it includes any
+    producer blocking), ``put_to_gpu_take`` is the time the decoded batch
+    actually waited in the queue before the forward thread received it, and
+    ``gpu_take_to_lock`` ends when the model lock is acquired.  ``put``
+    returning is not queueing: a batch can sit in the queue long after a
+    non-blocking ``put``.
+``staging`` / ``forward_exec``
+    split the lock-held forward span.  ``staging`` is the pinned host copy and
+    H2D enqueue; ``forward_exec`` is the device graph/eager call plus the one
+    packed D2H fetch and its synchronisation.  ``forward`` remains their
+    enclosing span plus receipt/greedy/stat work.
+``gpu_h2d`` / ``gpu_exec`` / ``gpu_d2h`` / ``gpu_fetch``
+    CUDA-event stream time for the three phases and the wall time of the fetch
+    call.  Wall ``staging`` does not prove the H2D completed; ``forward_exec``
+    can absorb H2D completion because the graph waits on the same stream.
+    These four fields are populated only on a CUDA device with timing enabled;
+    CPU/offline samples leave them zero and the missing counters show that the
+    GPU transfer was **unmeasured**, not zero.
+``finalize_put_wait`` / ``finalize_put_to_take``
+    the forward-to-finalize handoff.  The first is the producer's blocked
+    ``put`` time; the second is the batch's actual residence in the bounded
+    finalize queue before the finalize thread took it.
 ``decode_to_reply``
     decoder end -> every row of the batch has a receipt and a delivery tuple.
+``reply_ready_to_schedule`` / ``schedule_to_loop``
+    reply ready -> the cross-thread delivery call (includes the delivery tuple
+    build) -> the event-loop callback starts.
 ``reply_to_loop``
     reply ready (finalize thread) -> the ``call_soon_threadsafe`` delivery
     callback runs on the event-loop thread.
@@ -72,9 +99,23 @@ DHR1_STAGES = (
     "frame_to_enqueue",
     "enqueue_to_decode",
     "decode",
+    "decode_to_put",
+    "put_to_gpu_take",
+    "gpu_take_to_lock",
+    "lock_wait",
+    "staging",
+    "forward_exec",
+    "gpu_h2d",
+    "gpu_exec",
+    "gpu_d2h",
+    "gpu_fetch",
     "forward",
+    "finalize_put_wait",
+    "finalize_put_to_take",
     "finalize",
     "decode_to_reply",
+    "reply_ready_to_schedule",
+    "schedule_to_loop",
     "reply_to_loop",
     "loop_to_write",
     "write",
@@ -207,10 +248,23 @@ class Dhr1TimingSample:
         "enqueue_ns",
         "decode_start_ns",
         "decode_end_ns",
+        "decoded_put_ns",
+        "gpu_take_ns",
+        "lock_start_ns",
         "forward_start_ns",
+        "staging_end_ns",
+        "forward_exec_start_ns",
+        "forward_exec_end_ns",
+        "gpu_h2d_ns",
+        "gpu_exec_ns",
+        "gpu_d2h_ns",
+        "gpu_fetch_ns",
         "forward_end_ns",
+        "finalize_put_start_ns",
+        "finalize_put_ns",
         "finalize_start_ns",
         "reply_ready_ns",
+        "schedule_ns",
         "loop_ns",
         "write_enter_ns",
         "write_return_ns",
@@ -228,10 +282,23 @@ class Dhr1TimingSample:
         self.enqueue_ns = 0
         self.decode_start_ns = 0
         self.decode_end_ns = 0
+        self.decoded_put_ns = 0
+        self.gpu_take_ns = 0
+        self.lock_start_ns = 0
         self.forward_start_ns = 0
+        self.staging_end_ns = 0
+        self.forward_exec_start_ns = 0
+        self.forward_exec_end_ns = 0
+        self.gpu_h2d_ns = 0
+        self.gpu_exec_ns = 0
+        self.gpu_d2h_ns = 0
+        self.gpu_fetch_ns = 0
         self.forward_end_ns = 0
+        self.finalize_put_start_ns = 0
+        self.finalize_put_ns = 0
         self.finalize_start_ns = 0
         self.reply_ready_ns = 0
+        self.schedule_ns = 0
         self.loop_ns = 0
         self.write_enter_ns = 0
         self.write_return_ns = 0
@@ -368,12 +435,37 @@ class Dhr1TimingRecorder:
         self._add_span("enqueue_to_decode", sample.enqueue_ns,
                        sample.decode_start_ns)
         self._add_span("decode", sample.decode_start_ns, sample.decode_end_ns)
+        self._add_span("decode_to_put", sample.decode_end_ns,
+                       sample.decoded_put_ns)
+        self._add_span("put_to_gpu_take", sample.decoded_put_ns,
+                       sample.gpu_take_ns)
+        self._add_span("gpu_take_to_lock", sample.gpu_take_ns,
+                       sample.forward_start_ns)
+        self._add_span("lock_wait", sample.lock_start_ns,
+                       sample.forward_start_ns)
+        self._add_span("staging", sample.forward_start_ns,
+                       sample.staging_end_ns)
+        self._add_span("forward_exec", sample.forward_exec_start_ns,
+                       sample.forward_exec_end_ns)
+        if (sample.gpu_h2d_ns or sample.gpu_exec_ns
+                or sample.gpu_d2h_ns or sample.gpu_fetch_ns):
+            self._add_duration("gpu_h2d", sample.gpu_h2d_ns)
+            self._add_duration("gpu_exec", sample.gpu_exec_ns)
+            self._add_duration("gpu_d2h", sample.gpu_d2h_ns)
+            self._add_duration("gpu_fetch", sample.gpu_fetch_ns)
         self._add_span("forward", sample.forward_start_ns,
                        sample.forward_end_ns)
+        self._add_span("finalize_put_wait", sample.finalize_put_start_ns,
+                       sample.finalize_put_ns)
+        self._add_span("finalize_put_to_take", sample.finalize_put_ns,
+                       sample.finalize_start_ns)
         self._add_span("finalize", sample.finalize_start_ns,
                        sample.reply_ready_ns)
         self._add_span("decode_to_reply", sample.decode_end_ns,
                        sample.reply_ready_ns)
+        self._add_span("reply_ready_to_schedule", sample.reply_ready_ns,
+                       sample.schedule_ns)
+        self._add_span("schedule_to_loop", sample.schedule_ns, sample.loop_ns)
         self._add_span("reply_to_loop", sample.reply_ready_ns, sample.loop_ns)
         self._add_span("loop_to_write", sample.loop_ns,
                        sample.write_return_ns)
@@ -406,6 +498,12 @@ class Dhr1TimingRecorder:
             return
         self._counters["dropped"] += 1
         self._counters[f"dropped_{reason}"] += 1
+
+    def _add_duration(self, name: str, duration_ns: int) -> None:
+        if duration_ns <= 0:
+            self._counters[f"missing_{name}"] += 1
+            return
+        self._stages[name].add(duration_ns)
 
     def _add_span(self, name: str, start_ns: int, end_ns: int) -> None:
         if start_ns <= 0 or end_ns <= 0 or end_ns < start_ns:

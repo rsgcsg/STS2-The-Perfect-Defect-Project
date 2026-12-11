@@ -366,6 +366,10 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
     parser.add_argument("--episode-chunk-steps", type=int, default=64,
                         help="rows per non-terminal episode page flush (default 64)")
     parser.add_argument("--queue-rows", type=int, default=None)
+    parser.add_argument(
+        "--decoded-queue-capacity", type=int, default=4,
+        help="decoded-batch slots between the decoder and forward thread "
+             "(default 4; lowering it moves wait into the producer's put)")
     parser.add_argument("--max-frame-bytes", type=int, default=1 << 20)
     parser.add_argument("--max-connections", type=int, default=256)
     parser.add_argument("--greedy", action="store_true",
@@ -542,6 +546,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         aggregation_max_wait_ms=arguments.aggregation_max_wait_ms,
         episode_chunk_steps=arguments.episode_chunk_steps,
         queue_capacity=arguments.queue_rows,
+        decoded_queue_capacity=arguments.decoded_queue_capacity,
         use_cuda_graph=not arguments.no_cuda_graph,
         compile_inference=bool(getattr(arguments, "compile_inference", False)),
         compact_graphs=bool(getattr(arguments, "compact_graphs", False)),
@@ -601,10 +606,18 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
                    "collect_batches", "collect_ms", "collect_backlog_ms",
                    "aggregation_extended_batches", "aggregation_extra_wait_ms",
                    "batch_aggregation",
-                   "decode_ms", "decode_backlog_ms", "forward_ms",
-                   "decide_queue_rows", "decide_queue_ms",
+                   "decode_ms", "decode_backlog_ms",
+                   "decoded_queue_ms", "decoded_queue_rows",
+                   "decoded_queue_max_depth",
+                   "forward_ms", "decide_queue_rows", "decide_queue_ms",
+                   "queue_wait_ms", "max_queue_depth",
                    "model_lock_wait_ms", "staging_ms", "finalize_ms",
-                   "finalize_backlog_ms", "score_ms",
+                   "finalize_backlog_ms", "finalize_queue_ms",
+                   "finalize_queue_rows", "finalize_queue_max_depth",
+                   "score_ms", "writer_put_wait_ms", "writer_queue_ms",
+                   "writer_queue_pages", "writer_write_ms", "writer_pages",
+                   "writer_max_queue_ms", "writer_max_write_ms",
+                   "gpu_event_errors",
                    "unanchored_tail_rows_dropped", "pages_flushed",
                    "policy_version", "cuda_graph_replays",
                    "cuda_graph_eager_fallbacks", "compile_inference_active",
