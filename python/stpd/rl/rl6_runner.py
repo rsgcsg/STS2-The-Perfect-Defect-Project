@@ -3909,7 +3909,12 @@ class Rl6LiveTrainer:
 
     def _sync(self) -> None:
         if self.config.sync_timing and self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+            if self._h2d_prefetch is None:
+                torch.cuda.synchronize(self.device)
+            else:
+                # The consumer orders only its own input event. A device-wide
+                # fence also charges unrelated next-step copies to this update.
+                torch.cuda.current_stream(self.device).synchronize()
 
     def _update_ema(self) -> None:
         decay = float(self.train_config.ema_decay)
