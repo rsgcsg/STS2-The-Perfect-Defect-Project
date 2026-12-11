@@ -409,8 +409,14 @@ def effective_ready_timeout_s(rl6: dict[str, Any]) -> float:
 def inference_probe_flags(rl6: dict[str, Any]) -> list[str]:
     """Optional serving controls shared by dry-run and the started role."""
     flags = ["--compact-graphs"] if rl6.get("compact_graphs") else []
+    if rl6.get("reuse_graph_shapes"):
+        flags.append("--reuse-graph-shapes")
+    if keys := rl6.get("compact_graph_extra_keys"):
+        flags += ["--compact-graph-extra-keys", json.dumps(keys, separators=(",", ":"))]
     for key, flag in (("cuda_memory_fraction", "--cuda-memory-fraction"),
+                      ("decoded_queue_capacity", "--decoded-queue-capacity"),
                       ("dhr1_timing_every", "--dhr1-timing-every"),
+                      ("cuda_event_every", "--cuda-event-every"),
                       ("gil_probe_hz", "--gil-probe-hz")):
         if key in rl6:
             flags += [flag, str(rl6[key])]
@@ -627,6 +633,9 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
     rl6 = knobs.get("rl6")
     if not isinstance(rl6, dict):
         raise Rl6PlanError("profile has no [rl6] section: RL6 planning is opt-in")
+    if (rl6.get("reuse_graph_shapes") or rl6.get("compact_graph_extra_keys")) \
+            and not rl6.get("compact_graphs"):
+        raise Rl6PlanError("explicit graph keys and shape reuse require compact_graphs")
     if cards != RL6_CARDS:
         raise Rl6PlanError(f"rl6 layout {RL6_LAYOUT} needs exactly {RL6_CARDS} cards, "
                            f"got {cards}")

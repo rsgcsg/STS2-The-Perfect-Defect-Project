@@ -310,6 +310,18 @@ def test_plan_writes_an_explicit_nccl_override_only_when_set(tmp_path):
     assert "export NCCL_IB_DISABLE=1" in env
 
 
+def test_graph_trial_flags_reach_the_serving_role(tmp_path):
+    trial = ("rl6.reuse_graph_shapes=true", "rl6.compact_graph_extra_keys=[[48,16,64]]",
+             "rl6.decoded_queue_capacity=3")
+    with pytest.raises(rl6_launch.Rl6PlanError, match="require compact_graphs"):
+        rl6_plan(tmp_path, trial)
+    plan = rl6_plan(tmp_path, (*trial, "rl6.compact_graphs=true"))
+    command = role(plan, rl6_launch.RL6_ROLE_INFERENCE)["command"]
+    assert "--reuse-graph-shapes" in command
+    assert json.loads(option(command, "--compact-graph-extra-keys")) == [[48, 16, 64]]
+    assert option(command, "--decoded-queue-capacity") == "3"
+
+
 def test_mixed_profile_is_the_measured_four_plus_two_plus_two(tmp_path):
     profile = run_profile.load_profile(FASTCHAIN / "rl6-mixed.toml")
     assert profile["rl6"]["value"]["inference_workers"] == 8

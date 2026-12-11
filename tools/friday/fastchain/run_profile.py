@@ -834,6 +834,15 @@ OPTIONAL_KNOB_DEFAULTS: dict[str, Any] = {
 }
 
 
+def _graph_keys(value: Any) -> str | None:
+    if not isinstance(value, list) or not all(
+            isinstance(key, list) and len(key) == 3
+            and all(type(dim) is int and 0 < dim <= 4096 for dim in key)
+            for key in value):
+        return "expected a list of positive [scene, action, rows] keys"
+    return None
+
+
 def _int_list(value: Any) -> str | None:
     ok = (isinstance(value, list) and bool(value)
           and all(type(item) is int and item > 0 for item in value))
@@ -945,9 +954,13 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "compile_model": _bool,
     "compile_inference": _bool,
     "compact_graphs": _bool,
+    "compact_graph_extra_keys": _graph_keys,
+    "reuse_graph_shapes": _bool,
+    "decoded_queue_capacity": _int(1, 16),
     "inference_per_learner_card": _int(0, 2),
     "cuda_memory_fraction": _num(0.001, 1.0),
     "dhr1_timing_every": _int(0, 4096),
+    "cuda_event_every": _int(0, 4096),
     "gil_probe_hz": _num(0.0, 1000.0),
     # Runtime resource evidence: per-card nvidia-smi samples and one short
     # /proc affinity sample of the learner ranks.  Both are read-only, fail-soft

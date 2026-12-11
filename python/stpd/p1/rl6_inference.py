@@ -537,11 +537,14 @@ class Rl6InferenceRuntime:
                  aggregation_max_wait_ms: float = DEFAULT_AGGREGATION_MAX_WAIT_MS,
                  queue_capacity: int | None = None,
                  decoded_queue_capacity: int = 4,
+                 cuda_event_every: int = 0,
                  buckets: BucketSpec | None = None,
                  use_cuda_graph: bool = True,
                  use_bf16: bool = True,
                  compile_inference: bool = False,
                  compact_graphs: bool = False,
+                 compact_graph_extra_keys: list[list[int]] | None = None,
+                 reuse_graph_shapes: bool = False,
                  require_commit_ack: bool = True,
                  commit_ttl_s: float = DEFAULT_COMMIT_TTL_S,
                  max_pending_commits: int = DEFAULT_MAX_PENDING_COMMITS,
@@ -671,6 +674,9 @@ class Rl6InferenceRuntime:
         self.buckets = buckets or BucketSpec.common()
         if not isinstance(self.buckets, BucketSpec):
             raise ValueError("rl6_buckets_must_be_a_BucketSpec")
+        if (compact_graph_extra_keys or reuse_graph_shapes) and not compact_graphs:
+            raise ValueError("rl6_graph_options_require_compact_graphs")
+        self._reuse_graph_shapes = reuse_graph_shapes
         self._compact_plan = None
         if compact_graphs:
             keys = [
@@ -682,7 +688,12 @@ class Rl6InferenceRuntime:
             ]
             if not keys:
                 raise ValueError("rl6_compact_graphs_needs_supported_tight_buckets")
-            self._compact_plan = CompactGraphPlan.from_keys(keys)
+            self._compact_plan = CompactGraphPlan.explicit(
+                (*keys, *(compact_graph_extra_keys or ())))
+            if self._compact_plan.graph_count > 128:
+                raise ValueError("rl6_compact_graph_plan_exceeds_128_keys")
+            if any(rows > max_batch_rows for _, _, rows in self._compact_plan.keys):
+                raise ValueError("rl6_compact_graph_rows_exceed_max_batch_rows")
         self.max_batch_rows = max_batch_rows
         self.max_wait_s = float(max_wait_ms) / 1000.0
         self.batch_aggregation = batch_aggregation
@@ -692,6 +703,10 @@ class Rl6InferenceRuntime:
                                           float(aggregation_max_wait_ms) / 1000.0)
         self.queue_capacity = queue_capacity
         self.decoded_queue_capacity = decoded_queue_capacity
+        if type(cuda_event_every) is not int or cuda_event_every < 0:
+            raise ValueError("rl6_cuda_event_every_must_be_non_negative")
+        self.cuda_event_every = cuda_event_every
+        self._cuda_event_sequence = 0
         self.request_timeout_s = float(request_timeout_s)
         self.max_frame_bytes = max_frame_bytes
         self.simulated_forward_ms = simulated_forward_ms
@@ -834,6 +849,7 @@ class Rl6InferenceRuntime:
             "writer_max_queue_ms": 0.0,
             "writer_max_write_ms": 0.0,
             "gpu_event_errors": 0,
+            "gpu_event_sampled_batches": 0,
             "pages_flushed": 0,
             "wire_bytes": 0,
             "queue_wait_ms": 0.0,
@@ -924,6 +940,7 @@ class Rl6InferenceRuntime:
             enabled=self._use_cuda_graph and self.device.type == "cuda",
             max_graphs=len(self._compact_plan.keys) if self._compact_plan else 128,
             compact_plan=self._compact_plan,
+            reuse_graph_shapes=self._reuse_graph_shapes,
             use_bf16=self.use_bf16,
             compile_inference=self.compile_inference)
 
@@ -2773,6 +2790,15 @@ class Rl6InferenceRuntime:
         if prepared is not None:
             self._finalize_batch(*prepared)
 
+    def _record_gpu_stage_event(self, event: Any) -> bool:
+        try:
+            event.record()
+        except Exception:  # noqa: BLE001 - a telemetry fault must not fail a valid batch
+            with self._stats_lock:
+                self._stats["gpu_event_errors"] += 1
+            return False
+        return True
+
     def _forward_compute(self, retained: list[_PendingRow],
                          batch: Rl6GpuBatch) -> tuple[Any, ...] | None:
         """Forward + one raw fetch; release the model lock before CPU scoring."""
@@ -2793,18 +2819,21 @@ class Rl6InferenceRuntime:
                             if item.timing is not None]
                            if self._protocol_timing_enabled else [])
             gpu_events: tuple[Any, Any, Any, Any] | None = None
-            if (timing_rows and self.device.type == "cuda"
+            if (self.cuda_event_every and timing_rows and self.device.type == "cuda"
                     and self.simulated_forward_ms is None):
-                try:
-                    gpu_events = (torch.cuda.Event(enable_timing=True),
-                                  torch.cuda.Event(enable_timing=True),
-                                  torch.cuda.Event(enable_timing=True),
-                                  torch.cuda.Event(enable_timing=True))
-                    gpu_events[0].record()
-                except Exception:  # noqa: BLE001 - diagnostics must not fail serving
-                    gpu_events = None
-                    with self._stats_lock:
-                        self._stats["gpu_event_errors"] += 1
+                sample_events = self._cuda_event_sequence % self.cuda_event_every == 0
+                self._cuda_event_sequence += 1
+                if sample_events:
+                    try:
+                        gpu_events = (torch.cuda.Event(enable_timing=True),
+                                      torch.cuda.Event(enable_timing=True),
+                                      torch.cuda.Event(enable_timing=True),
+                                      torch.cuda.Event(enable_timing=True))
+                    except Exception:  # noqa: BLE001 - diagnostics must not fail serving
+                        with self._stats_lock:
+                            self._stats["gpu_event_errors"] += 1
+                    if gpu_events is not None and not self._record_gpu_stage_event(gpu_events[0]):
+                        gpu_events = None
             # The CPU decode thread overlaps this forward and graph capture.
             # Page-locked staging is allocated once per static shape, under the
             # same lock that owns forward/reload/capture.  The hot path never
@@ -2823,8 +2852,8 @@ class Rl6InferenceRuntime:
                 for item in retained:
                     if item.timing is not None:
                         item.timing.staging_end_ns = staging_end_ns
-            if gpu_events is not None:
-                gpu_events[1].record()
+            if gpu_events is not None and not self._record_gpu_stage_event(gpu_events[1]):
+                gpu_events = None
             with self._stats_lock:
                 self._stats["model_lock_wait_ms"] += lock_wait_ms
                 self._stats["staging_ms"] += staging_ms
@@ -2862,13 +2891,14 @@ class Rl6InferenceRuntime:
                         output = self._simulated_output(device_batch)
                     else:
                         output = runner.run(device_batch, validate=False, clone=False)
-                    if gpu_events is not None:
-                        gpu_events[2].record()
-                    fetch_started_ns = time.perf_counter_ns()
+                    if gpu_events is not None and not self._record_gpu_stage_event(
+                            gpu_events[2]):
+                        gpu_events = None
+                    fetch_started_ns = time.perf_counter_ns() if gpu_events else 0
                     raw_host = self._fetch_raw(
                         batch, output,
                         event=(None if gpu_events is None else gpu_events[3]))
-                    fetch_ns = time.perf_counter_ns() - fetch_started_ns
+                    fetch_ns = time.perf_counter_ns() - fetch_started_ns if gpu_events else 0
                 if self._protocol_timing_enabled:
                     forward_exec_end_ns = time.perf_counter_ns()
                 if gpu_events is not None:
@@ -2883,6 +2913,9 @@ class Rl6InferenceRuntime:
                         h2d_ns = exec_ns = d2h_ns = 0
                         with self._stats_lock:
                             self._stats["gpu_event_errors"] += 1
+                    else:
+                        with self._stats_lock:
+                            self._stats["gpu_event_sampled_batches"] += 1
                     for timing in timing_rows:
                         timing.gpu_h2d_ns = h2d_ns
                         timing.gpu_exec_ns = exec_ns
@@ -3196,7 +3229,7 @@ class Rl6InferenceRuntime:
         if event is not None:
             # Optional diagnostic event: it is recorded after the D2H enqueue
             # and before the sync, so elapsed_time measures the transfer only.
-            event.record()
+            self._record_gpu_stage_event(event)
         # One sync for the one packed D2H copy; nothing else is read from device.
         torch.cuda.current_stream(self.device).synchronize()
         return host.clone()

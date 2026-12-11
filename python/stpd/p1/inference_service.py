@@ -366,6 +366,8 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
     parser.add_argument("--episode-chunk-steps", type=int, default=64,
                         help="rows per non-terminal episode page flush (default 64)")
     parser.add_argument("--queue-rows", type=int, default=None)
+    parser.add_argument("--cuda-event-every", type=int, default=0,
+                        help="sample CUDA events every N timed batches (0=off)")
     parser.add_argument(
         "--decoded-queue-capacity", type=int, default=4,
         help="decoded-batch slots between the decoder and forward thread "
@@ -399,6 +401,10 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
                              "while CudaGraphBucketRunner keeps the explicit CUDA graphs")
     parser.add_argument("--compact-graphs", action="store_true",
                         help="pre-capture the RL6 hot graph family and route other shapes eagerly")
+    parser.add_argument("--compact-graph-extra-keys", type=json.loads, default=None,
+                        help="JSON array of additional static [scene, action, rows] keys")
+    parser.add_argument("--reuse-graph-shapes", action="store_true",
+                        help="allow masked reuse of a nearby pre-captured compact shape")
     parser.add_argument("--cuda-memory-fraction", type=float, default=None,
                         help="optional per-process CUDA allocator fraction for a layout trial")
     parser.add_argument("--sidecar-format", choices=("json", "bin"), default="json",
@@ -546,10 +552,13 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         aggregation_max_wait_ms=arguments.aggregation_max_wait_ms,
         episode_chunk_steps=arguments.episode_chunk_steps,
         queue_capacity=arguments.queue_rows,
-        decoded_queue_capacity=arguments.decoded_queue_capacity,
+        decoded_queue_capacity=getattr(arguments, "decoded_queue_capacity", 4),
+        cuda_event_every=getattr(arguments, "cuda_event_every", 0),
         use_cuda_graph=not arguments.no_cuda_graph,
         compile_inference=bool(getattr(arguments, "compile_inference", False)),
         compact_graphs=bool(getattr(arguments, "compact_graphs", False)),
+        compact_graph_extra_keys=getattr(arguments, "compact_graph_extra_keys", None),
+        reuse_graph_shapes=bool(getattr(arguments, "reuse_graph_shapes", False)),
         buckets=(BucketSpec.tight() if getattr(arguments, "tight_buckets", False)
                  else BucketSpec.common()),
         sidecar_format=getattr(arguments, "sidecar_format", "json"),
@@ -617,7 +626,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
                    "score_ms", "writer_put_wait_ms", "writer_queue_ms",
                    "writer_queue_pages", "writer_write_ms", "writer_pages",
                    "writer_max_queue_ms", "writer_max_write_ms",
-                   "gpu_event_errors",
+                   "gpu_event_errors", "gpu_event_sampled_batches",
                    "unanchored_tail_rows_dropped", "pages_flushed",
                    "policy_version", "cuda_graph_replays",
                    "cuda_graph_eager_fallbacks", "compile_inference_active",
