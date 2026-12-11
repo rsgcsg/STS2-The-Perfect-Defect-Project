@@ -393,6 +393,10 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
     parser.add_argument("--compile-inference", action="store_true",
                         help="torch.compile the eval forward (Triton operator fusion) "
                              "while CudaGraphBucketRunner keeps the explicit CUDA graphs")
+    parser.add_argument("--compact-graphs", action="store_true",
+                        help="pre-capture the RL6 hot graph family and route other shapes eagerly")
+    parser.add_argument("--cuda-memory-fraction", type=float, default=None,
+                        help="optional per-process CUDA allocator fraction for a layout trial")
     parser.add_argument("--sidecar-format", choices=("json", "bin"), default="json",
                         help="rollout sidecar format emitted alongside *.p1v3page")
     parser.add_argument("--tight-buckets", action="store_true",
@@ -410,7 +414,7 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
         help="closed-loop TCP timing: sample every N-th Decide (0=off; 1=all)")
     parser.add_argument(
         "--gil-probe-hz", type=float, default=0.0,
-        help="scheduled-wake lateness probe rate (0=off; 50 is low-overhead) "
+        help="scheduled-wake lateness probe rate (0=off) "
              "for GIL-contention evidence, not a direct GIL wait")
     return parser
 
@@ -519,6 +523,13 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     if not math.isfinite(interval_s) or interval_s <= 0:
         raise ValueError("rl6_poll_interval_must_be_positive")
 
+    memory_fraction = getattr(arguments, "cuda_memory_fraction", None)
+    if memory_fraction is not None:
+        device = torch.device(arguments.device)
+        if device.type != "cuda" or not 0 < memory_fraction <= 1:
+            raise SystemExit("--cuda-memory-fraction requires a CUDA device and a value in (0, 1]")
+        torch.cuda.set_per_process_memory_fraction(memory_fraction, device)
+
     runtime = Rl6InferenceRuntime(
         arguments.model, device=arguments.device,
         vocabulary_path=arguments.vocabulary,
@@ -533,6 +544,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         queue_capacity=arguments.queue_rows,
         use_cuda_graph=not arguments.no_cuda_graph,
         compile_inference=bool(getattr(arguments, "compile_inference", False)),
+        compact_graphs=bool(getattr(arguments, "compact_graphs", False)),
         buckets=(BucketSpec.tight() if getattr(arguments, "tight_buckets", False)
                  else BucketSpec.common()),
         sidecar_format=getattr(arguments, "sidecar_format", "json"),
@@ -550,11 +562,12 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     if checkpoint_path:
         initial_checkpoint = runtime.load_initial_checkpoint(
             checkpoint_path, use_ema=use_ema)
-    # Pre-capture every production tight-bucket graph once, before the listener
-    # opens.  Later hot updates replay these graphs and never recapture.
-    warmup_report = runtime.warmup_graphs()
-    if probe is not None:
-        probe.start()
+    # Warm the configured CUDA-graph shapes before opening the listener.
+    try:
+        warmup_report = runtime.warmup_graphs()
+    except Exception:
+        runtime.close()
+        raise
     poll_stop = threading.Event()
     poll_report: dict[str, Any] = {
         "enabled": publish_dir is not None,
@@ -615,6 +628,8 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
                 max_frame_bytes=arguments.max_frame_bytes,
                 max_connections=arguments.max_connections)
         await server.start()
+        if probe is not None:
+            probe.start()
         _write_rl6_ready(ready_file, endpoint,
                          bound_port=getattr(server, "bound_port", None))
         sample_at = 0.0
@@ -628,10 +643,14 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
                     timing_compact = getattr(server, "timing_compact", None)
                     if callable(timing_compact):
                         sample["dhr1_timing"] = timing_compact()
+                    if probe is not None:
+                        sample["gil_probe"] = probe.compact()
                     samples.append(sample)
                     sample_at = now + 2.0
                 await asyncio.sleep(0.2)
         finally:
+            if probe is not None:
+                probe.stop()
             timing_report = (server.timing_snapshot()
                              if hasattr(server, "timing_snapshot")
                              else {"enabled": False})

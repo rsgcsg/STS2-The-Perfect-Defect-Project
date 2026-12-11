@@ -28,7 +28,8 @@ Stage names are transport observations, not model-time estimates:
     reply ready (finalize thread) -> the ``call_soon_threadsafe`` delivery
     callback runs on the event-loop thread.
 ``loop_to_write``
-    delivery callback -> ``transport.write`` returned.
+    delivery callback -> ``transport.write`` returned, including earlier
+    writes from the same batch.
 ``write``
     duration of the ``transport.write`` call itself.
 ``reply_to_write`` / ``frame_to_write`` / ``first_byte_to_write``
@@ -86,7 +87,7 @@ DHR1_STAGES = (
 # "field not collected".  Dynamic missing_*/dropped_* keys are added on demand.
 DHR1_ZERO_COUNTERS = (
     "sampled", "completed", "delivered_replies", "dropped", "error_replies",
-    "first_decide", "commit_without_matching_reply",
+    "first_decide", "episode_boundary", "commit_without_matching_reply",
     "decide_without_previous_reply", "decide_without_commit_ack",
     "decide_without_commit_ack_reply", "commit_reply_without_ack",
     "write_buffer_unknown", "write_kernel_accept_inferred",
@@ -135,10 +136,11 @@ class LatencyHistogram:
     never allocates per sample beyond the fixed ``array``.
     """
 
-    __slots__ = ("_bins", "sum_ns", "max_ns")
+    __slots__ = ("_bins", "count", "sum_ns", "max_ns")
 
     def __init__(self) -> None:
         self._bins = array("Q", bytes(8 * TOTAL_BINS))
+        self.count = 0
         self.sum_ns = 0
         self.max_ns = 0
 
@@ -146,18 +148,16 @@ class LatencyHistogram:
         if ns < 0:
             ns = 0
         self._bins[latency_bin_index(ns)] += 1
+        self.count += 1
         self.sum_ns += ns
         if ns > self.max_ns:
             self.max_ns = ns
 
     def reset(self) -> None:
         self._bins = array("Q", bytes(8 * TOTAL_BINS))
+        self.count = 0
         self.sum_ns = 0
         self.max_ns = 0
-
-    @property
-    def count(self) -> int:
-        return sum(self._bins)
 
     def percentile_ns(self, fraction: float) -> tuple[int, bool]:
         """Return ``(upper_edge_ns, overflow)`` for one quantile."""
@@ -254,8 +254,9 @@ class Dhr1TimingRecorder:
             raise ValueError("dhr1_timing_sample_every_must_be_non_negative")
         self.sample_every = sample_every
         self._sequence = 0
-        self._stages = {name: LatencyHistogram() for name in DHR1_STAGES}
-        self._timeline = {name: LatencyHistogram() for name in DHR1_TIMELINE}
+        self._stages = {name: LatencyHistogram() for name in DHR1_STAGES} if self.enabled else {}
+        self._timeline = ({name: LatencyHistogram() for name in DHR1_TIMELINE}
+                          if self.enabled else {})
         self._counters: Counter[str] = Counter()
         self._by_arm: Counter[str] = Counter()
         self._versions: set[int] = set()
@@ -279,14 +280,18 @@ class Dhr1TimingRecorder:
         return Dhr1TimingSample(connection_id, sequence, first_byte_ns,
                                 frame_ns)
 
-    def observe_decide(self, connection: Any, frame_ns: int) -> None:
+    def observe_decide(self, connection: Any, frame_ns: int,
+                       control_token: int) -> None:
         """Record the same-connection edges ending at this Decide frame."""
         if not self.enabled:
             return
-        sequence = connection._dhr1_timing_decide_seq
-        connection._dhr1_timing_decide_seq = sequence + 1
-        if sequence == 0:
+        previous_token = connection._dhr1_timing_control_token
+        connection._dhr1_timing_control_token = control_token
+        if previous_token is None:
             self._counters["first_decide"] += 1
+            return
+        if previous_token != control_token or connection._dhr1_timing_terminal:
+            self._counters["episode_boundary"] += 1
             return
         last_reply = connection._dhr1_timing_last_decide_write_ns
         if last_reply > 0:
@@ -306,7 +311,7 @@ class Dhr1TimingRecorder:
             self._counters["decide_without_commit_ack_reply"] += 1
 
     def observe_commit(self, connection: Any, receipt_id: int,
-                       frame_ns: int) -> None:
+                       frame_ns: int, *, terminal: bool) -> None:
         """Record the Decide-reply -> CommitAck edge for one connection."""
         if not self.enabled:
             return
@@ -316,8 +321,11 @@ class Dhr1TimingRecorder:
             self._add_timeline("decide_reply_to_commit_ack", last_reply, frame_ns)
         else:
             self._counters["commit_without_matching_reply"] += 1
+            return
+        connection._dhr1_timing_last_commit_ack_reply_ns = 0
         connection._dhr1_timing_last_commit_ack_ns = frame_ns
         connection._dhr1_timing_last_commit_ack_receipt = receipt_id
+        connection._dhr1_timing_terminal = terminal
 
     def note_decide_reply(self, connection: Any, receipt_id: int,
                           write_ns: int) -> None:
@@ -334,9 +342,9 @@ class Dhr1TimingRecorder:
         ack_receipt = connection._dhr1_timing_last_commit_ack_receipt
         if ack_ns > 0 and ack_receipt == receipt_id:
             self._add_timeline("commit_ack_to_reply", ack_ns, write_ns)
+            connection._dhr1_timing_last_commit_ack_reply_ns = write_ns
         else:
             self._counters["commit_reply_without_ack"] += 1
-        connection._dhr1_timing_last_commit_ack_reply_ns = write_ns
 
     def record_reply(self, sample: Dhr1TimingSample | None, *,
                      receipt_id: int, write_ns: int, buffer_bytes: int,
@@ -480,10 +488,9 @@ class GilProbe:
     scheduler delay.
 
     This is a proxy, not a direct per-thread GIL wait measurement.  The
-    ``self_check`` helper validates its sensitivity: a known pure-Python GIL
-    holder raises the lateness roughly by one switch interval, a torch CPU
-    kernel (which releases the GIL in C) does not, and changing
-    ``sys.setswitchinterval`` moves the Python-contention lateness with it.
+    loopback self-check compares the same probe against a pure-Python GIL
+    holder, a torch CPU kernel that releases the GIL, and a shorter
+    CPython switch interval. Its results depend on the host scheduler.
     """
 
     def __init__(self, hz: float = 50.0) -> None:
@@ -495,7 +502,7 @@ class GilProbe:
         self._histogram = LatencyHistogram()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._ticks = 0
+        self._histogram_lock = threading.Lock()
 
     @property
     def running(self) -> bool:
@@ -517,8 +524,8 @@ class GilProbe:
             thread.join(timeout=5.0)
 
     def reset(self) -> None:
-        self._histogram.reset()
-        self._ticks = 0
+        with self._histogram_lock:
+            self._histogram.reset()
 
     def _loop(self) -> None:
         interval = self._interval_ns
@@ -530,19 +537,24 @@ class GilProbe:
             if self._stop.is_set():
                 break
             now = time.perf_counter_ns()
-            self._histogram.add(max(0, now - deadline))
-            self._ticks += 1
+            with self._histogram_lock:
+                self._histogram.add(max(0, now - deadline))
             deadline += interval
             if now - deadline > interval:
                 # Never run a catch-up burst after a long stall.
                 deadline = now + interval
 
+    def compact(self) -> dict[str, int]:
+        with self._histogram_lock:
+            return {"ticks": self._histogram.count, "wake_lateness_sum_ns": self._histogram.sum_ns}
+
     def snapshot(self) -> dict[str, Any]:
-        latency = self._histogram.snapshot()
+        with self._histogram_lock:
+            latency = self._histogram.snapshot()
         return {
             "enabled": True,
             "hz": self.hz,
-            "ticks": self._ticks,
+            "ticks": latency["count"],
             "wake_lateness": latency,
             "implementation": "Event.wait(deadline) -> timestamp after GIL "
                               "reacquisition",

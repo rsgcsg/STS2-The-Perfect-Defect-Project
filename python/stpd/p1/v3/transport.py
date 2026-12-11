@@ -835,7 +835,11 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
         self._buffer_started_ns = 0
         # Same-connection timeline state, updated only on the event-loop
         # thread.  Zero means "not observed", never "zero latency".
-        self._dhr1_timing_decide_seq = 0
+        self._dhr1_timing_control_token: int | None = None
+        self._clear_timing_edges()
+
+    def _clear_timing_edges(self) -> None:
+        self._dhr1_timing_terminal = False
         self._dhr1_timing_last_decide_write_ns = 0
         self._dhr1_timing_last_decide_receipt = -1
         self._dhr1_timing_last_commit_ack_ns = 0
@@ -927,7 +931,8 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
                         else:
                             first_byte_ns = self._buffer_started_ns or chunk_ns
                         frame_ns = time.perf_counter_ns()
-                        timing.observe_decide(self, frame_ns)
+                        timing.observe_decide(self, frame_ns, int(control_token))
+                        self._clear_timing_edges()
                         sample = timing.begin_decide(
                             self.connection_id, first_byte_ns, frame_ns)
                     try:
@@ -979,7 +984,8 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
                         continue
                     if timing.enabled:
                         timing.observe_commit(self, ack.receipt_id,
-                                              time.perf_counter_ns())
+                                              time.perf_counter_ns(),
+                                              terminal=ack.terminal)
                     self._commit(ack, int(snapshot_id), int(control_token))
                 else:
                     raise Dhr1ProtocolError(
@@ -1020,8 +1026,8 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
 
     def _send(self, status: DirectReceiptStatus | int, action_index: int,
               receipt_id: int, detail: str, *, reply_to_decide: bool = True,
-              timing: Dhr1TimingSample | None = None) -> None:
-        loop_ns = time.perf_counter_ns() if timing is not None else 0
+              timing: Dhr1TimingSample | None = None, callback_ns: int = 0) -> None:
+        loop_ns = (callback_ns or time.perf_counter_ns()) if timing is not None else 0
         if reply_to_decide:
             # Only a Decide reply releases the one-in-flight-Decide guard; a
             # CommitAck reply must leave the next Decide blocked until its own
@@ -1051,14 +1057,11 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
         if not self.server.timing.enabled:
             return
         write_return_ns = time.perf_counter_ns()
-        get_buffer_size = getattr(transport, "get_write_buffer_size", None)
-        if get_buffer_size is None:
-            buffer_bytes = -1
-        else:
-            try:
-                buffer_bytes = int(get_buffer_size())
-            except (TypeError, ValueError, OSError):
-                buffer_bytes = -1
+        buffer_bytes = -1
+        if timing is not None:
+            # A diagnostic failure cannot interrupt the remaining batch replies.
+            with contextlib.suppress(Exception):
+                buffer_bytes = transport.get_write_buffer_size()
         delivered = int(status) == int(DirectReceiptStatus.Delivered)
         if timing is not None:
             timing.write_return_ns = write_return_ns
@@ -1113,9 +1116,9 @@ class _Dhr1ProtocolServer:
         self._loop = asyncio.get_running_loop()
         self.handler.dhr1_fast_attach(self._loop, self._deliver)
         if self.timing.enabled:
-            setter = getattr(self.handler, "dhr1_timing_drop", None)
+            setter = getattr(self.handler, "dhr1_enable_timing", None)
             if callable(setter):
-                setter(self.timing.drop)
+                setter()
         options: dict[str, Any] = {
             "backlog": max(int(self.backlog), min(int(self.max_connections), 4096))}
         if self.reuse_port:
@@ -1142,17 +1145,24 @@ class _Dhr1ProtocolServer:
         return self.timing.snapshot()
 
     def reset_timing(self) -> None:
-        """Drop warmup measurements (used by closed-loop benchmarks)."""
+        """Drop warmup measurements when benchmark clients are all idle."""
         self.timing.reset()
+        for connection in self._connections:
+            connection._clear_timing_edges()
+            connection._dhr1_timing_control_token = None
 
     def _deliver(self, deliveries: list[tuple[Any, ...]]) -> None:
+        callback_ns = time.perf_counter_ns() if self.timing.enabled else 0
         for delivery in deliveries:
-            responder, status, action_index, receipt_id, detail = delivery[:5]
-            timing = delivery[5] if len(delivery) > 5 else None
+            if len(delivery) == 5:
+                responder, status, action_index, receipt_id, detail = delivery
+                timing = None
+            else:
+                responder, status, action_index, receipt_id, detail, timing = delivery
             # ``status`` is already the wire integer produced by the runtime;
             # _send's detail-free path packs it without an Enum round-trip.
             responder._send(status, action_index, receipt_id, detail,
-                            timing=timing)
+                            timing=timing, callback_ns=callback_ns)
 
     async def close(self) -> dict[str, int]:
         server = self._server

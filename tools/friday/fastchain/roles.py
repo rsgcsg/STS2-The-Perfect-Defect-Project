@@ -827,6 +827,7 @@ def rl6_inference() -> int:
         argv += ["--sidecar-format", sidecar_format]
     if rl6_int("FC_RL6_TIGHT_BUCKETS", int(bool(config.get("tight_buckets", False)))):
         argv.append("--tight-buckets")
+    argv += rl6_launch.inference_probe_flags(config)
     if os.environ.get("FC_RL6_SAMPLE_METRICS") == "1":
         argv.append("--sample-metrics")
     # A resumed generation must serve the checkpoint the learner restored from

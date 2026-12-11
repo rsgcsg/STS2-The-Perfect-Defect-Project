@@ -93,6 +93,7 @@ from stpd.p1.v3.vocab import Vocabulary
 from stpd.rl.rl6_heads import NUM_PRESENT, outcome_reward_table
 
 from .rl6_forward import BucketSpec, CudaGraphBucketRunner, precision_scope
+from .rl6_graph_policy import PRODUCTION_ROW_TIERS, PRODUCTION_SCENE_ACTION, CompactGraphPlan
 from .rl6_model import Rl6ForwardOutput, Rl6GpuBatch, Rl6MFast, Rl6ModelConfig
 from .rl6_sidecar import (
     RL6_SIDECAR_COMMIT_STATUS_FIELD,
@@ -519,6 +520,7 @@ class Rl6InferenceRuntime:
                  use_cuda_graph: bool = True,
                  use_bf16: bool = True,
                  compile_inference: bool = False,
+                 compact_graphs: bool = False,
                  require_commit_ack: bool = True,
                  commit_ttl_s: float = DEFAULT_COMMIT_TTL_S,
                  max_pending_commits: int = DEFAULT_MAX_PENDING_COMMITS,
@@ -552,6 +554,10 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_use_bf16_must_be_boolean")
         if type(compile_inference) is not bool:
             raise ValueError("rl6_compile_inference_must_be_boolean")
+        if type(compact_graphs) is not bool:
+            raise ValueError("rl6_compact_graphs_must_be_boolean")
+        if compact_graphs and (not compile_inference or not use_cuda_graph):
+            raise ValueError("rl6_compact_graphs_requires_compiled_cuda_graph")
         if type(shard_fsync) is not bool:
             raise ValueError("rl6_shard_fsync_must_be_boolean")
         if sidecar_format not in ("json", "bin"):
@@ -642,6 +648,18 @@ class Rl6InferenceRuntime:
         self.buckets = buckets or BucketSpec.common()
         if not isinstance(self.buckets, BucketSpec):
             raise ValueError("rl6_buckets_must_be_a_BucketSpec")
+        self._compact_plan = None
+        if compact_graphs:
+            keys = [
+                (scene, action, rows)
+                for scene, action in PRODUCTION_SCENE_ACTION
+                if self.buckets.graphable(scene, action)
+                for rows in PRODUCTION_ROW_TIERS
+                if rows <= min(max_batch_rows, 256)
+            ]
+            if not keys:
+                raise ValueError("rl6_compact_graphs_needs_supported_tight_buckets")
+            self._compact_plan = CompactGraphPlan.from_keys(keys)
         self.max_batch_rows = max_batch_rows
         self.max_wait_s = float(max_wait_ms) / 1000.0
         self.batch_aggregation = batch_aggregation
@@ -719,7 +737,7 @@ class Rl6InferenceRuntime:
         self._warmup_report: dict[str, Any] | None = None
         self._protocol_loop: asyncio.AbstractEventLoop | None = None
         self._protocol_deliver: Any = None
-        self._protocol_timing_drop: Any = None
+        self._protocol_timing_enabled = False
         self._stats_lock = threading.Lock()
         self._receipt_lock = threading.Lock()
         self._step_lock = threading.Lock()
@@ -862,7 +880,8 @@ class Rl6InferenceRuntime:
         return CudaGraphBucketRunner(
             model, self.buckets, device=self.device,
             enabled=self._use_cuda_graph and self.device.type == "cuda",
-            max_graphs=128,
+            max_graphs=len(self._compact_plan.keys) if self._compact_plan else 128,
+            compact_plan=self._compact_plan,
             use_bf16=self.use_bf16,
             compile_inference=self.compile_inference)
 
@@ -873,14 +892,13 @@ class Rl6InferenceRuntime:
     def _bucket_parity(self, model: Rl6MFast, runner: CudaGraphBucketRunner,
                        probe: Rl6GpuBatch) -> dict[str, Any]:
         batch = probe.to(self.device)
-        key = runner.graph_key(batch)
-        graphable = key is not None
         replays_before = runner.replays
         compile_active_before = runner.compile_active
         compiled_output: Rl6ForwardOutput | None = None
         with torch.no_grad(), precision_scope(self.device, self.use_bf16):
+            key = runner.graph_key(batch)
             eager = model(batch, validate=False)
-            if compile_active_before:
+            if compile_active_before and (runner.compact_plan is None or key is not None):
                 # The captured graph holds the compiled callable's kernels.  Run
                 # the same compiled forward eagerly so a graph-capture defect is
                 # separated from a legitimate Inductor-vs-eager numeric delta.
@@ -924,7 +942,7 @@ class Rl6InferenceRuntime:
                 f"eager/bucketed max|dlogp|={maximum:.3e} tolerance={tolerance:.0e} "
                 f"agreement={agreement:.4f}",
                 fatal=True)
-        if graphable and (key not in runner.graphs
+        if key is not None and (key not in runner.graphs
                           or runner.replays <= replays_before):
             # A "passing" parity probe on an eager fallback would silently keep
             # the benchmark's graph path unverified in live serving.  Checking
@@ -1145,7 +1163,9 @@ class Rl6InferenceRuntime:
         once, records ``compile_fallback_reason`` and retries eagerly, so a
         broken Inductor kernel cannot wedge startup or later hot updates.
         """
-        if shapes is None:
+        if shapes is None and self._compact_plan is not None:
+            shapes = sorted({key[:2] for key in self._compact_plan.keys})
+        elif shapes is None:
             # Compiled startup pays cold Inductor compilation per static shape:
             # 5 shapes x 6 batch buckets = 30 cold compiles x 2 workers can
             # exceed ready_timeout_s and inflate VRAM on rare shapes like
@@ -1197,6 +1217,8 @@ class Rl6InferenceRuntime:
                     if rows > self.max_batch_rows:
                         continue
                     key = (scene_len, action_len, rows)
+                    if self._compact_plan is not None and key not in self._compact_plan:
+                        continue
                     before = runner.captures
                     try:
                         batch = self._synthetic_batch(rows, scene_len, action_len)
@@ -1204,6 +1226,8 @@ class Rl6InferenceRuntime:
                             self._pinned_staging.prepare(batch)
                         runner.capture(batch)
                     except BaseException as error:  # noqa: BLE001 - warmup is best effort
+                        if self._compact_plan is not None:
+                            raise
                         if runner.compile_active and not report.get(
                                 "compile_fallback_reason"):
                             report["compile_fallback_reason"] = (
@@ -1227,6 +1251,13 @@ class Rl6InferenceRuntime:
                                 [scene_len, action_len, rows,
                                  f"{type(error).__name__}:{str(error)[:160]}"])
                             continue
+                    if self._compact_plan is not None and self._probe is None:
+                        # Use a captured shape at reload. A real request may
+                        # first arrive in the intentionally eager tail.
+                        probe = batch.to("cpu")
+                        probe.action_valid[:, :2] = True
+                        probe.action_kind[:, 1] = 1
+                        self._probe = probe
                     if runner.captures > before:
                         report["captured"].append(list(key))
                     else:
@@ -1671,26 +1702,8 @@ class Rl6InferenceRuntime:
         self._protocol_loop = loop
         self._protocol_deliver = deliver
 
-    def dhr1_timing_drop(self, drop: Any) -> None:
-        """Attach the transport's timing ``drop`` sink (closed-loop timing only)."""
-        self._protocol_timing_drop = drop
-
-    def _drop_timing(self, sample: Any, reason: str) -> None:
-        """Schedule a timing-sample drop on the event-loop thread.
-
-        Refusals happen on the batch/finalize threads; the recorder's counters
-        stay single-threaded by running the drop as a loop callback.
-        """
-        drop = self._protocol_timing_drop
-        loop = self._protocol_loop
-        if drop is None or loop is None:
-            return
-        try:
-            if loop.is_closed():
-                return
-            loop.call_soon_threadsafe(drop, sample, reason)
-        except RuntimeError:
-            return
+    def dhr1_enable_timing(self) -> None:
+        self._protocol_timing_enabled = True
 
     def dhr1_fast_decide(self, frame: bytes, *, snapshot_id: int,
                          control_token: int, connection_id: int,
@@ -1702,20 +1715,18 @@ class Rl6InferenceRuntime:
                         connection_id=connection_id, timeout_s=0.0,
                         lightweight=True, responder=responder, timing=timing)
         except Rl6InferenceError as error:
-            self._drop_timing(timing, "submit_error")
             status = (DirectReceiptStatus.EnvCrash if error.fatal
                       else DirectReceiptStatus.NotStarted)
             self._protocol_loop.call_soon_threadsafe(
                 self._protocol_deliver,
                 [(responder, int(status), 0, 0,
-                  self._receipt_detail(error)), None])
+                  self._receipt_detail(error), timing)])
         except Exception as error:  # noqa: BLE001 - fail closed per request
-            self._drop_timing(timing, "submit_error")
             self._protocol_loop.call_soon_threadsafe(
                 self._protocol_deliver,
                 [(responder, int(DirectReceiptStatus.EnvCrash), 0, 0,
                   f"inference_failed:{type(error).__name__}:"
-                  f"{str(error)[:_ERROR_DETAIL_CHARS]}"), None])
+                  f"{str(error)[:_ERROR_DETAIL_CHARS]}", timing)])
 
     def dhr1_fast_commit(self, ack: CommitAckPayload | CommitAckView, *,
                          next_snapshot_id: int, control_token: int,
@@ -2565,7 +2576,7 @@ class Rl6InferenceRuntime:
             vocabulary=self.vocabulary, verify_digests=True)
 
     def _remember_probe(self, frames: list[bytes]) -> None:
-        if self._probe is not None or not frames:
+        if self._compact_plan is not None or self._probe is not None or not frames:
             return
         min_probe_rows = (16 if self.compile_inference else _PROBE_ROWS)
         probe_frames = list(frames[:min_probe_rows])
@@ -2602,7 +2613,6 @@ class Rl6InferenceRuntime:
     def _decode_batch(self, items: list[_PendingRow]
                       ) -> tuple[list[_PendingRow], Rl6GpuBatch] | None:
         started = time.perf_counter()
-        started_ns = time.perf_counter_ns()
         # Fast path: raw frames straight into the dense bridge.  A mixed batch
         # is retried per row so one corrupt frame cannot refuse its neighbours.
         try:
@@ -2629,11 +2639,12 @@ class Rl6InferenceRuntime:
                     self._refuse(item, "bridge_failed", str(batch_error)[:512],
                                  fatal=True)
                 return None
-        decode_end_ns = time.perf_counter_ns()
-        for item in accepted:
-            if item.timing is not None:
-                item.timing.decode_start_ns = started_ns
-                item.timing.decode_end_ns = decode_end_ns
+        if self._protocol_timing_enabled:
+            decode_end_ns = time.perf_counter_ns()
+            for item in accepted:
+                if item.timing is not None:
+                    item.timing.decode_start_ns = round(started * 1e9)
+                    item.timing.decode_end_ns = decode_end_ns
         # Measure residence for rows accepted by the decoder. Hard rejects
         # are counted separately and never enter this denominator.
         queued_at = [item.enqueued_at for item in accepted if item.enqueued_at > 0]
@@ -2663,10 +2674,11 @@ class Rl6InferenceRuntime:
         lock_started = time.perf_counter()
         with self._model_lock:
             lock_wait_ms = (time.perf_counter() - lock_started) * 1000.0
-            forward_stage_start_ns = time.perf_counter_ns()
-            for item in retained:
-                if item.timing is not None:
-                    item.timing.forward_start_ns = forward_stage_start_ns
+            if self._protocol_timing_enabled:
+                forward_stage_start_ns = time.perf_counter_ns()
+                for item in retained:
+                    if item.timing is not None:
+                        item.timing.forward_start_ns = forward_stage_start_ns
             runner = self.runner
             version = self.policy_version
             # The CPU decode thread overlaps this forward and graph capture.
@@ -2740,10 +2752,11 @@ class Rl6InferenceRuntime:
                 self._stats["compile_inference_error"] = runner.compile_error
                 self._stats["compile_fallback_reason"] = (
                     runner.compile_fallback_reason)
-        forward_stage_end_ns = time.perf_counter_ns()
-        for item in retained:
-            if item.timing is not None:
-                item.timing.forward_end_ns = forward_stage_end_ns
+        if self._protocol_timing_enabled:
+            forward_stage_end_ns = time.perf_counter_ns()
+            for item in retained:
+                if item.timing is not None:
+                    item.timing.forward_end_ns = forward_stage_end_ns
         return (retained, batch, raw_host, version, receipt_ids,
                 greedy_rows, forward_ms)
 
@@ -2752,10 +2765,11 @@ class Rl6InferenceRuntime:
                         receipt_ids: list[int], greedy_rows: list[bool],
                         forward_ms: float) -> None:
         """Build drafts, bind receipts and deliver replies off the GPU lock."""
-        finalize_start_ns = time.perf_counter_ns()
-        for item in retained:
-            if item.timing is not None:
-                item.timing.finalize_start_ns = finalize_start_ns
+        if self._protocol_timing_enabled:
+            finalize_start_ns = time.perf_counter_ns()
+            for item in retained:
+                if item.timing is not None:
+                    item.timing.finalize_start_ns = finalize_start_ns
         classes = self.config.outcome_classes
         action_len = batch.action_len
         raw_np = raw_host.numpy()
@@ -2897,13 +2911,14 @@ class Rl6InferenceRuntime:
             for index, item in enumerate(retained):
                 item.draft = drafts[index]
             self._remember_pending_batch(receipt_ids, retained)
-            reply_ready_ns = time.perf_counter_ns()
-            for index, item in enumerate(retained):
-                if item.timing is not None:
-                    item.timing.arm = ("greedy" if greedy_rows[index]
-                                       else "control")
-                    item.timing.policy_version = version
-                    item.timing.reply_ready_ns = reply_ready_ns
+            if self._protocol_timing_enabled:
+                reply_ready_ns = time.perf_counter_ns()
+                for index, item in enumerate(retained):
+                    if item.timing is not None:
+                        item.timing.arm = ("greedy" if greedy_rows[index]
+                                           else "control")
+                        item.timing.policy_version = version
+                        item.timing.reply_ready_ns = reply_ready_ns
             # The protocol fast path returns one whole forward batch with a
             # single cross-thread wakeup instead of one Future per row.
             deliveries: list[tuple[Any, ...]] = []
@@ -2920,12 +2935,13 @@ class Rl6InferenceRuntime:
                 self._deliver_batch(deliveries)
             return
         emission = self._emit_page([item.frame for item in retained], drafts, version)
-        reply_ready_ns = time.perf_counter_ns()
-        for index, item in enumerate(retained):
-            if item.timing is not None:
-                item.timing.arm = ("greedy" if greedy_rows[index] else "control")
-                item.timing.policy_version = version
-                item.timing.reply_ready_ns = reply_ready_ns
+        if self._protocol_timing_enabled:
+            reply_ready_ns = time.perf_counter_ns()
+            for index, item in enumerate(retained):
+                if item.timing is not None:
+                    item.timing.arm = ("greedy" if greedy_rows[index] else "control")
+                    item.timing.policy_version = version
+                    item.timing.reply_ready_ns = reply_ready_ns
         deliveries: list[tuple[Any, ...]] = []
         for index, item in enumerate(retained):
             if item.responder is not None:
@@ -3246,7 +3262,7 @@ class Rl6InferenceRuntime:
             refused = self._stats["refused"]
             refused[code] = refused.get(code, 0) + 1
 
-    def _deliver_batch(self, deliveries: list[tuple[Any, int, int, int, str]]) -> None:
+    def _deliver_batch(self, deliveries: list[tuple[Any, ...]]) -> None:
         """Best-effort cross-thread reply delivery that is safe during shutdown.
 
         ``_finalize_batch`` runs on its own thread while the protocol loop can
@@ -3271,8 +3287,6 @@ class Rl6InferenceRuntime:
     def _refuse(self, item: _PendingRow, code: str, detail: str = "", *,
                 fatal: bool = False) -> None:
         self._count_refusal(code)
-        if item.timing is not None:
-            self._drop_timing(item.timing, "refused")
         if item.responder is not None:
             loop = self._protocol_loop
             deliver = self._protocol_deliver
@@ -3285,7 +3299,7 @@ class Rl6InferenceRuntime:
                     loop.call_soon_threadsafe(
                         deliver,
                         [(item.responder, int(status), 0, 0, detail[:4096],
-                          None)])
+                          item.timing)])
                 except RuntimeError:
                     # ``asyncio.run`` closed the loop before the forward/batch
                     # thread drained its queue; a late refusal must never make
@@ -3547,6 +3561,9 @@ class Rl6InferenceRuntime:
             snapshot["commits_pending_bytes"] = self._pending_bytes
             snapshot["episodes_buffered"] = len(self._episode_buffers)
             snapshot["writer_queue_depth"] = self._writer_queue.qsize()
+        if self._compact_plan is not None:
+            with self._model_lock:
+                snapshot["graph_policy"] = self.runner.graph_policy_report()
         return snapshot
 
     def close(self) -> dict[str, Any]:

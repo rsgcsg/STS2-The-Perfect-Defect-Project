@@ -1430,6 +1430,8 @@ if role == "rl6-nic-sampler":
     while True:
         time.sleep(1)
 if role == "rl6-inference":
+    print(json.dumps({"gpu": os.environ["CUDA_VISIBLE_DEVICES"],
+                      "mps": os.environ.get("CUDA_MPS_PIPE_DIRECTORY")}), flush=True)
     Path(os.environ["FC_RL6_LISTENING_FILE"]).write_text("ready\n")
     Path(os.environ["FC_RL6_SHARD_DIR"], "stub.p1v3page").write_bytes(b"x")
     while True:
@@ -1486,6 +1488,12 @@ def _run_gpu_rl6_branch(tmp_path: Path, workers: int, *,
     tmpdir.mkdir()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    compute_mode = bin_dir / "nvidia-smi"
+    compute_mode.write_text(
+        '#!/bin/sh\n'
+        '[ "$1" = "-i" ] && [ "$2" != "2" ] || exit 1\n'
+        'printf "%s\\n" "${TEST_COMPUTE_MODE:-Default}"\n')
+    compute_mode.chmod(0o755)
     mps_log = tmp_path / "mps.log"
     mps = bin_dir / "nvidia-cuda-mps-control"
     date_stub = bin_dir / "date"
@@ -1614,6 +1622,29 @@ def test_gpu_sh_rl6_branch_runs_under_set_u_without_the_removed_ip(
         assert "stdin:quit" in mps_log
     else:
         assert "mps daemon" not in out.stdout
+
+
+@pytest.mark.parametrize("compute_mode", ["Default", "Exclusive_Process"])
+def test_gpu_sh_places_mixed_inference_outside_service_mps(tmp_path, compute_mode):
+    result = _run_gpu_rl6_branch(
+        tmp_path, 4, mps_works=True, pin=True,
+        extra_env={
+            "CUDA_VISIBLE_DEVICES": "2,5,7",
+            "FC_RL6_WORKER_CARDS": "0,0,1,2",
+            "TEST_COMPUTE_MODE": compute_mode,
+        },
+    )
+    if compute_mode != "Default":
+        assert result.returncode == 5
+        assert "requires Default CUDA compute mode" in (tmp_path / "run/STOP").read_text()
+        assert not (tmp_path / "mps.log").exists()
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    workers = [json.loads((tmp_path / f"inference-{index}.log").read_text())
+               for index in range(4)]
+    assert [worker["gpu"] for worker in workers] == ["2", "2", "5", "7"]
+    mps_pipe = str(tmp_path / "tmp/rl6-mps-pipe")
+    assert [worker["mps"] for worker in workers] == [mps_pipe, mps_pipe, None, None]
 
 
 def test_gpu_sh_rl6_branch_falls_back_without_mps(tmp_path: Path) -> None:

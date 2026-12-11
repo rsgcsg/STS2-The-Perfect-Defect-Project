@@ -170,9 +170,34 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     && [ ${#EPISODES[@]} -eq "$IW" ] && [ ${#PREFIXES[@]} -eq "$IW" ] \
     && [ ${#ILOGS[@]} -eq "$IW" ] \
     || { echo "rl6 worker artifact lists do not match W=$IW"; stop_once "service failure: rl6 worker lists"; exit 5; }
-  # W>1 shares one card between independent processes.  Start a dedicated MPS
-  # daemon on the inference card only (same pattern as the RL5 branch).  This is
-  # best effort: a site without the command or permission falls back to direct
+  # The plan maps each inference process to an allocated local card slot.
+  # Shared learner cards keep their own CUDA contexts, outside service MPS.
+  WORKER_CARD_SPEC=${FC_RL6_WORKER_CARDS:-}
+  if [ -n "$WORKER_CARD_SPEC" ]; then
+    read -ra WORKER_CARDS <<< "${WORKER_CARD_SPEC//,/ }"
+  else
+    WORKER_CARDS=()
+    for ((w=0; w<IW; w++)); do WORKER_CARDS+=("$FC_SERVICE_CARD"); done
+  fi
+  [ "${#WORKER_CARDS[@]}" -eq "$IW" ] || {
+    stop_once "service failure: rl6 worker card mapping"; exit 5;
+  }
+  CHECKED_CARDS=()
+  for card_slot in "${WORKER_CARDS[@]}"; do
+    case "$card_slot" in 0|1|2) ;; *)
+      stop_once "service failure: rl6 invalid worker card"; exit 5;;
+    esac
+    if [ "$card_slot" != "$FC_SERVICE_CARD" ] && [ -z "${CHECKED_CARDS[$card_slot]:-}" ]; then
+      mode=$(nvidia-smi -i "${JG[$card_slot]}" --query-gpu=compute_mode --format=csv,noheader)
+      [ "$mode" = "Default" ] || {
+        stop_once "service failure: shared learner card requires Default CUDA compute mode"
+        exit 5
+      }
+      CHECKED_CARDS[$card_slot]=1
+    fi
+  done
+  # W>1 may share the dedicated service card. Start MPS only on that card.
+  # This is best effort: a site without the command or permission falls back to direct
   # CUDA contexts with a loud hint instead of failing the job.
   if [ "$IW" -gt 1 ]; then
     if command -v nvidia-cuda-mps-control >/dev/null 2>&1; then
@@ -197,34 +222,30 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   if [ -n "$SCPU" ]; then
     IFS=',' read -ra SCPUS <<< "$SCPU"
     NCP=${#SCPUS[@]}
-    for w in $(seq 0 $((IW - 1))); do
+  fi
+  for ((w=0; w<IW; w++)); do
+    card_slot=${WORKER_CARDS[$w]}
+    WENV=(env)
+    if [ "$card_slot" != "$FC_SERVICE_CARD" ]; then
+      WENV+=(-u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY)
+    fi
+    WENV+=(CUDA_VISIBLE_DEVICES=${JG[$card_slot]} FC_RL6_WORKER_INDEX=$w
+          FC_RL6_LISTENING_FILE=${LISTENINGS[$w]}
+          FC_RL6_REPORT_FILE=${REPORTS[$w]}
+          FC_RL6_PAGE_PREFIX=${PREFIXES[$w]})
+    if [ "${EPISODES[$w]}" = "-" ]; then WENV+=(FC_RL6_EPISODE_LOG=)
+    else WENV+=(FC_RL6_EPISODE_LOG=${EPISODES[$w]}); fi
+    if [ -n "$SCPU" ]; then
       A=$(( w * NCP / IW )); B=$(( (w + 1) * NCP / IW ))
       [ "$B" -le "$A" ] && B=$(( A + 1 ))
       CHUNK=$(IFS=,; echo "${SCPUS[*]:$A:$((B - A))}")
       THR=$(( B - A )); [ "$THR" -gt 12 ] && THR=12; [ "$THR" -lt 1 ] && THR=1
-      WENV=(CUDA_VISIBLE_DEVICES=$SVCG FC_RL6_WORKER_INDEX=$w
-            FC_RL6_LISTENING_FILE=${LISTENINGS[$w]}
-            FC_RL6_REPORT_FILE=${REPORTS[$w]}
-            FC_RL6_PAGE_PREFIX=${PREFIXES[$w]}
-            RL6_FAST_DECODE_THREADS=$THR)
-      if [ "${EPISODES[$w]}" = "-" ]; then WENV+=(FC_RL6_EPISODE_LOG=)
-      else WENV+=(FC_RL6_EPISODE_LOG=${EPISODES[$w]}); fi
-      env "${WENV[@]}" taskset -c "$CHUNK" $PY -u $H/roles.py rl6-inference "$RUN" > "${ILOGS[$w]}" 2>&1 &
-      IPIDS+=($!); BG+=($!)
-      echo "rl6 inference worker $w endpoint cpus=[$CHUNK] decode_threads=$THR log=${ILOGS[$w]}"
-    done
-  else
-    for w in $(seq 0 $((IW - 1))); do
-      WENV=(CUDA_VISIBLE_DEVICES=$SVCG FC_RL6_WORKER_INDEX=$w
-            FC_RL6_LISTENING_FILE=${LISTENINGS[$w]}
-            FC_RL6_REPORT_FILE=${REPORTS[$w]}
-            FC_RL6_PAGE_PREFIX=${PREFIXES[$w]})
-      if [ "${EPISODES[$w]}" = "-" ]; then WENV+=(FC_RL6_EPISODE_LOG=)
-      else WENV+=(FC_RL6_EPISODE_LOG=${EPISODES[$w]}); fi
-      env "${WENV[@]}" $PY -u $H/roles.py rl6-inference "$RUN" > "${ILOGS[$w]}" 2>&1 &
-      IPIDS+=($!); BG+=($!)
-    done
-  fi
+      WENV+=(RL6_FAST_DECODE_THREADS=$THR taskset -c "$CHUNK")
+    fi
+    "${WENV[@]}" $PY -u $H/roles.py rl6-inference "$RUN" > "${ILOGS[$w]}" 2>&1 &
+    IPIDS+=($!); BG+=($!)
+    echo "rl6 inference worker $w card-slot=$card_slot"
+  done
   READY=0; T0=$(date +%s); LIMIT=${FC_RL6_READY_TIMEOUT_S%.*}; [ -n "$LIMIT" ] || LIMIT=300
   while :; do
     DEAD=0; for pid in "${IPIDS[@]}"; do rl6_alive "$pid" || DEAD=1; done

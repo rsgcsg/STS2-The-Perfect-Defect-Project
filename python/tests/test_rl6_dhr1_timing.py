@@ -74,6 +74,7 @@ class _Handler:
 
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
+        self.fail_commit = False
         self.decisions: list[tuple[int, int]] = []
         self.commits: list[int] = []
 
@@ -104,6 +105,8 @@ class _Handler:
 
     def dhr1_fast_commit(self, ack: Any, *, next_snapshot_id: int,
                          control_token: int, connection_id: int) -> None:
+        if self.fail_commit:
+            raise ValueError("intentional CommitAck refusal")
         self.commits.append(int(ack.receipt_id))
 
 
@@ -179,6 +182,56 @@ def test_same_connection_reply_ack_and_next_decide_timeline() -> None:
     assert timing["timeline"]["decide_reply_to_next_decide"]["count"] == 1
 
 
+def test_timeline_excludes_episode_boundaries_and_stale_ack_replies() -> None:
+    handler = _Handler()
+    connection, _transport, server = _connection(handler)
+
+    def commit(snapshot_id: int) -> None:
+        ack = CommitAckPayload(
+            receipt_id=snapshot_id, commit_status=DirectReceiptStatus.Delivered,
+            terminal=False, outcome_class=0, ascension=0, combat=False,
+            reward=0.0, hp_target=1.0, episode_id=1, step_index=0)
+        connection.data_received(encode_commit_ack_request(
+            ack, next_snapshot_id=snapshot_id + 1, control_token=9))
+
+    connection.data_received(encode_request(b"frame", 7, 9))
+    commit(7)
+    connection.data_received(encode_request(b"frame", 8, 9))
+    handler.fail_commit = True
+    commit(8)
+    connection.data_received(encode_request(b"frame", 9, 9))
+    connection.data_received(encode_request(b"frame", 10, 10))
+
+    timing = server.timing_snapshot()
+    assert timing["timeline"]["commit_ack_reply_to_next_decide"]["count"] == 1
+    assert timing["timeline"]["decide_reply_to_next_decide"]["count"] == 2
+    assert timing["counters"]["decide_without_commit_ack_reply"] == 1
+    assert timing["counters"]["episode_boundary"] == 1
+
+
+def test_tcp_submit_rejection_replies_and_releases_the_connection(tmp_path) -> None:
+    async def scenario():
+        runtime = _runtime(tmp_path)
+        server = Dhr1TcpServer(
+            "127.0.0.1", 0, runtime.async_handle_request, timing_sample_every=1)
+        await server.start()
+        try:
+            async with AsyncDhr1TcpClient("127.0.0.1", server.bound_port) as client:
+                refusal = await asyncio.wait_for(client.exchange(b"bad", 7, 9), timeout=5)
+                assert refusal.status is DirectReceiptStatus.NotStarted
+                assert refusal.detail.startswith("wire_truncated:")
+                decision = await asyncio.wait_for(client.exchange(_frame(), 8, 9), timeout=5)
+                assert decision.status is DirectReceiptStatus.Delivered
+            counters = server.timing_snapshot()["counters"]
+            assert counters["error_replies"] == 1
+            assert counters["delivered_replies"] == 1
+        finally:
+            await server.close()
+            runtime.close()
+
+    asyncio.run(scenario())
+
+
 def test_handler_failure_drops_the_sample_without_entering_latency() -> None:
     connection, _transport, server = _connection(_Handler(fail=True))
     connection.data_received(encode_request(b"frame", 7, 9))
@@ -209,6 +262,34 @@ def test_asyncio_write_buffer_is_counted_separately() -> None:
     assert timing["counters"]["write_kernel_accept_inferred"] == 0
     assert timing["write_buffer"]["buffered_bytes_sum"] == 7
     assert timing["write_buffer"]["buffered_bytes_max"] == 7
+
+
+def test_timing_buffer_probe_failure_preserves_delivery(monkeypatch) -> None:
+    connection, transport, server = _connection(_Handler())
+
+    def unavailable() -> int:
+        raise RuntimeError("no transport buffer metric")
+
+    monkeypatch.setattr(transport, "get_write_buffer_size", unavailable)
+    connection.data_received(encode_request(b"frame", 7, 9))
+    connection.data_received(encode_request(b"frame", 8, 9))
+    assert len(transport.writes) == 2
+    assert server.timing_snapshot()["write_buffer"]["unknown_replies"] == 2
+
+
+def test_batched_delivery_shares_callback_timestamp() -> None:
+    connection, _transport, server = _connection(_Handler())
+    now = time.perf_counter_ns()
+    first = server.timing.begin_decide(1, now, now)
+    second = server.timing.begin_decide(1, now, now)
+    assert first is not None and second is not None
+    first.reply_ready_ns = second.reply_ready_ns = now
+    server._deliver([
+        (connection, int(DirectReceiptStatus.Delivered), 1, 1, "", first),
+        (connection, int(DirectReceiptStatus.Delivered), 1, 2, "", second),
+    ])
+    assert first.loop_ns == second.loop_ns
+    assert now <= first.loop_ns <= first.write_return_ns <= second.write_return_ns
 
 
 def test_timing_does_not_change_the_response_bytes() -> None:
@@ -253,6 +334,7 @@ def test_gil_probe_reports_a_wake_lateness_distribution() -> None:
     assert snapshot["ticks"] > 0
     assert snapshot["wake_lateness"]["count"] > 0
     assert snapshot["wake_lateness"]["p99_upper_ms"] >= 0
+    assert probe.compact()["ticks"] == snapshot["ticks"]
 
 
 def test_timing_refuses_the_unix_stream_transport() -> None:

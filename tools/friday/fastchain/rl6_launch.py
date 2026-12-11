@@ -405,6 +405,17 @@ def effective_ready_timeout_s(rl6: dict[str, Any]) -> float:
     return timeout
 
 
+def inference_probe_flags(rl6: dict[str, Any]) -> list[str]:
+    """Optional serving controls shared by dry-run and the started role."""
+    flags = ["--compact-graphs"] if rl6.get("compact_graphs") else []
+    for key, flag in (("cuda_memory_fraction", "--cuda-memory-fraction"),
+                      ("dhr1_timing_every", "--dhr1-timing-every"),
+                      ("gil_probe_hz", "--gil-probe-hz")):
+        if key in rl6:
+            flags += [flag, str(rl6[key])]
+    return flags
+
+
 def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
                        paths: dict[str, Any], run: Path,
                        worker: int = 0, workers: int = 1) -> list[str]:
@@ -439,6 +450,7 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
         command.append(INFERENCE_FLAGS["use_cuda_graph"])
     if bool(rl6.get("compile_inference", False)):
         command.append(INFERENCE_FLAGS["compile_inference"])
+    command += inference_probe_flags(rl6)
     sidecar_format = str(rl6.get("sidecar_format") or "").strip().lower()
     if sidecar_format in ("json", "bin"):
         command += [INFERENCE_FLAGS["sidecar_format"], sidecar_format]
@@ -681,6 +693,17 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                               rank_cores=int(knobs.get("rank_cores", 16)))
     service_card = placement.service_card
     train_cards = list(placement.train_cards)
+    extra = rl6.get("inference_per_learner_card", 0)
+    if type(extra) is not int or not 0 <= extra <= 2:
+        raise Rl6PlanError("inference_per_learner_card must be 0, 1, or 2")
+    if extra and (inference_workers <= len(train_cards) * extra
+                  or not rl6.get("compact_graphs")
+                  or not 0 < rl6.get("cuda_memory_fraction", 0) <= 0.125):
+        raise Rl6PlanError(
+            "shared learner cards require a dedicated inference worker, compact "
+            "graphs, and a CUDA inference allocator cap of at most 12.5%")
+    worker_cards = [service_card] * (inference_workers - len(train_cards) * extra)
+    worker_cards.extend(card for card in train_cards for _ in range(extra))
     # The job runs the source checkout named by the site: resolve a portable
     # relative vocabulary/teacher path there, never against the login checkout.
     path_base = Path(str(site.get("src_dir") or REPO_ROOT))
@@ -852,7 +875,8 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                         "report", "log", "episode_log", "page_prefix")}
             for artifact in artifacts]
     roles: list[dict[str, Any]] = [
-        {"role": RL6_ROLE_INFERENCE, "cards": [service_card],
+        {"role": RL6_ROLE_INFERENCE, "cards": sorted(set(worker_cards)),
+         "worker_cards": worker_cards,
          "visible_cards": str(service_card), "command": inference_command,
          "commands": inference_commands,
          "artifacts": readiness.get("workers"),
@@ -1086,6 +1110,7 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_HARNESS": f"{run}/harness", "FC_RUNTAG": plan["runtag"],
         "FC_CARDS": RL6_CARDS, "FC_SERVICE_CARD": plan["placement"]["service_card"],
         "FC_LEARNER_VISIBLE": ",".join(map(str, plan["placement"]["train_cards"])),
+        "FC_RL6_WORKER_CARDS": ",".join(map(str, inference["worker_cards"])),
         "FC_LEARNER_DEVICE": "cuda", "FC_RANKS": 2,
         "FC_LEARNER_CORES": int(knobs.get("rank_cores", 16)) * 2,
         "FC_SHARED_CARD": 0, "FC_WALL": plan["wall_seconds"],
@@ -1249,7 +1274,9 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
     inference, learner, env_role = (roles[RL6_ROLE_INFERENCE], roles[RL6_ROLE_LEARNER],
                                     roles[RL6_ROLE_ENV])
     add("inference.card",
-        inference.get("cards") == [plan["placement"]["service_card"]],
+        inference.get("cards") == sorted(set(inference.get("worker_cards") or ()))
+        and len(inference.get("worker_cards") or ()) == plan["inference_workers"]
+        and plan["placement"]["service_card"] in inference.get("cards", []),
         f"cards {inference.get('cards')}")
     add("learner.cards", learner.get("cards") == plan["placement"]["train_cards"],
         f"cards {learner.get('cards')}")
