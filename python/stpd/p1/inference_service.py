@@ -403,6 +403,8 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
                         help="pre-capture the RL6 hot graph family and route other shapes eagerly")
     parser.add_argument("--compact-graph-extra-keys", type=json.loads, default=None,
                         help="JSON array of additional static [scene, action, rows] keys")
+    parser.add_argument("--async-staging", action="store_true",
+                        help="stage the next decoded batch on a separate CUDA copy stream")
     parser.add_argument("--shape-counters", action="store_true",
                         help="record requested keys in compact graph service statistics")
     parser.add_argument("--reuse-graph-shapes", action="store_true",
@@ -562,6 +564,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         compact_graph_extra_keys=getattr(arguments, "compact_graph_extra_keys", None),
         reuse_graph_shapes=bool(getattr(arguments, "reuse_graph_shapes", False)),
         shape_counters=bool(getattr(arguments, "shape_counters", False)),
+        async_staging=bool(getattr(arguments, "async_staging", False)),
         buckets=(BucketSpec.tight() if getattr(arguments, "tight_buckets", False)
                  else BucketSpec.common()),
         sidecar_format=getattr(arguments, "sidecar_format", "json"),

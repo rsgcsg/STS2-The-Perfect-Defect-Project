@@ -409,6 +409,8 @@ def effective_ready_timeout_s(rl6: dict[str, Any]) -> float:
 def inference_probe_flags(rl6: dict[str, Any]) -> list[str]:
     """Optional serving controls shared by dry-run and the started role."""
     flags = ["--compact-graphs"] if rl6.get("compact_graphs") else []
+    if rl6.get("async_staging"):
+        flags.append("--async-staging")
     if rl6.get("shape_counters"):
         flags.append("--shape-counters")
     if rl6.get("reuse_graph_shapes"):

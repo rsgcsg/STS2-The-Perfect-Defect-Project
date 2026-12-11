@@ -957,6 +957,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "compact_graph_extra_keys": _graph_keys,
     "reuse_graph_shapes": _bool,
     "shape_counters": _bool,
+    "async_staging": _bool,
     "decoded_queue_capacity": _int(1, 16),
     "inference_per_learner_card": _int(0, 2),
     "cuda_memory_fraction": _num(0.001, 1.0),

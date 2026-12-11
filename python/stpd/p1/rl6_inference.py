@@ -274,6 +274,13 @@ class _DecodedBatch:
     put_ns: int = 0
 
 
+@dataclass(slots=True)
+class _FinalizeBatch:
+    prepared: tuple[Any, ...]
+    put_started_ns: int
+    put_ns: int = 0
+
+
 class _StampedQueue(queue.Queue):
     """Queue that stamps the exact enqueue instant before the item is visible."""
 
@@ -1242,7 +1249,7 @@ class Rl6InferenceRuntime:
         self._writer_thread = threading.Thread(
             target=self._writer_loop, daemon=True, name="rl6-shard-writer")
         self._writer_thread.start()
-        self._finalize_queue: queue.Queue[tuple[Any, ...] | None] = queue.Queue(
+        self._finalize_queue: queue.Queue[_FinalizeBatch | None] = _StampedQueue(
             maxsize=4)
         self._finalize_thread = threading.Thread(
             target=self._finalize_loop, daemon=True, name="rl6-inference-finalize")
@@ -2802,9 +2809,6 @@ class Rl6InferenceRuntime:
         # item becomes visible, so even a blocked producer cannot race it.
         put_ns = envelope.put_ns
         backlog_ms = (put_ns - envelope.put_started_ns) / 1_000_000.0
-        for item in retained:
-            if item.timing is not None:
-                item.timing.decoded_put_ns = put_ns
         depth = self._decoded_queue.qsize()
         with self._stats_lock:
             if backlog_ms > 0.0:
@@ -2930,6 +2934,7 @@ class Rl6InferenceRuntime:
         queue_ms = (take_ns - entry.put_ns) / 1_000_000.0
         for item in retained:
             if item.timing is not None:
+                item.timing.decoded_put_ns = entry.put_ns
                 item.timing.gpu_take_ns = take_ns
         with self._stats_lock:
             self._stats["decoded_queue_ms"] += queue_ms
@@ -3004,27 +3009,15 @@ class Rl6InferenceRuntime:
                                  f"{type(error).__name__}:{str(error)[:512]}", fatal=True)
                 continue
             if prepared is not None:
-                put_started_ns = time.perf_counter_ns()
-                self._finalize_queue.put(prepared)
-                put_ns = time.perf_counter_ns()
-                for item in prepared[0]:
-                    if item.timing is not None:
-                        item.timing.finalize_put_start_ns = put_started_ns
-                        item.timing.finalize_put_ns = put_ns
-                backlog_ms = (put_ns - put_started_ns) / 1_000_000.0
+                envelope = _FinalizeBatch(prepared, time.perf_counter_ns())
+                self._finalize_queue.put(envelope)
+                backlog_ms = (envelope.put_ns - envelope.put_started_ns) / 1_000_000.0
                 depth = self._finalize_queue.qsize()
-                sampled_rows = sum(item.timing is not None
-                                   for item in prepared[0])
                 with self._stats_lock:
                     if backlog_ms > 0.0:
                         self._stats["finalize_backlog_ms"] += backlog_ms
                     self._stats["finalize_queue_max_depth"] = max(
                         int(self._stats["finalize_queue_max_depth"]), depth)
-                    # ``finalize_queue_ms`` is one batch-wide value, so only
-                    # add the full row count of batches that carry a sampled
-                    # row; ms/rows then has the same per-row denominator.
-                    if sampled_rows:
-                        self._stats["finalize_queue_rows"] += len(prepared[0])
 
     def _finalize_loop(self) -> None:
         """Draft construction, receipt binding and reply delivery off the GPU lock."""
@@ -3033,17 +3026,18 @@ class Rl6InferenceRuntime:
             take_ns = time.perf_counter_ns()
             if entry is None:
                 return
-            retained = entry[0]
-            put_ns = next((item.timing.finalize_put_ns for item in retained
-                           if item.timing is not None
-                           and item.timing.finalize_put_ns > 0), 0)
-            if put_ns:
-                with self._stats_lock:
-                    self._stats["finalize_queue_ms"] += (
-                        (take_ns - put_ns) / 1_000_000.0)
+            retained = entry.prepared[0]
+            for item in retained:
+                if item.timing is not None:
+                    item.timing.finalize_put_start_ns = entry.put_started_ns
+                    item.timing.finalize_put_ns = entry.put_ns
+            with self._stats_lock:
+                self._stats["finalize_queue_ms"] += (
+                    (take_ns - entry.put_ns) / 1_000_000.0)
+                self._stats["finalize_queue_rows"] += len(retained)
             started = time.perf_counter()
             try:
-                self._finalize_batch(*entry)
+                self._finalize_batch(*entry.prepared)
             except BaseException as error:  # noqa: BLE001 - refuse, never wedge a future
                 for item in retained:
                     self._refuse(item, "batch_failed",
