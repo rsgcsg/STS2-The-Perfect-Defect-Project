@@ -103,6 +103,11 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   fi
   CPUS=($($PY -c "import os; print(' '.join(map(str, sorted(os.sched_getaffinity(0)))))" 2>/dev/null))
   SCPU=""; LCPU=""; INF_DECODE_THREADS=""
+  if [ "${FC_RL6_RANK_CORES:-0}" -gt 0 ] &&
+     { [ "${#CPUS[@]}" -lt 8 ] || ! command -v taskset >/dev/null 2>&1; }; then
+    stop_once "service failure: rl6 cannot apply the planned CPU affinity"
+    exit 8
+  fi
   if [ "${#CPUS[@]}" -ge 8 ] && command -v taskset >/dev/null 2>&1; then
     SC=${FC_RL6_SERVICE_CORES:-0}
     if [ "$SC" -le 0 ] 2>/dev/null; then
@@ -110,9 +115,11 @@ if [ "${FC_RL6:-0}" = 1 ]; then
       [ "$SC" -gt 16 ] && SC=16
       [ "$SC" -lt 4 ] && SC=4
     fi
-    if [ "$SC" -ge "${#CPUS[@]}" ]; then SC=$(( ${#CPUS[@]} / 2 )); fi
-    SCPU=$(IFS=,; echo "${CPUS[*]:0:$SC}")
     RC=${FC_RL6_RANK_CORES:-0}
+    if [ "$RC" -le 0 ] && [ "$SC" -ge "${#CPUS[@]}" ]; then
+      SC=$(( ${#CPUS[@]} / 2 ))
+    fi
+    SCPU=$(IFS=,; echo "${CPUS[*]:0:$SC}")
     RANKS=${FC_RANKS:-2}
     if [ "$RC" -gt 0 ] 2>/dev/null; then
       LC=$(( RC * RANKS ))

@@ -709,7 +709,7 @@ class _AsyncBatchStaging:
             raise
 
     def wait(self, staged: _StagedBatch) -> Rl6GpuBatch:
-        """Order the compute stream after ``staged``'s H2D and return its view."""
+        """Enqueue compute's dependency and return the staged tensor view."""
         if staged.released:
             raise RuntimeError("rl6_async_staging_wait_after_release")
         self._current_slot = staged.slot
@@ -765,7 +765,7 @@ class _AsyncBatchStaging:
             "async_staging_slot_waits": self.slot_waits,
             "async_staging_slot_wait_ms": self.slot_wait_ms,
             "async_staging_fill_ms": self.fill_ms,
-            "async_staging_wait_ms": self.wait_ms,
+            "async_staging_wait_enqueue_ms": self.wait_ms,
             "async_staging_allocations": self.allocations,
             "async_staging_batches": self.batches,
             "async_staging_transfers": self.transfers,
@@ -1169,7 +1169,7 @@ class Rl6InferenceRuntime:
             "forward_ms": 0.0,
             "model_lock_wait_ms": 0.0,
             "staging_ms": 0.0,
-            "staging_wait_ms": 0.0,
+            "staging_wait_enqueue_ms": 0.0,
             "prefetch_ms": 0.0,
             "async_staging": bool(async_staging),
             "async_staging_active": False,
@@ -3215,7 +3215,7 @@ class Rl6InferenceRuntime:
             # With async staging, event[0] is recorded after the prefetch's H2D
             # was already enqueued, so ``gpu_h2d_ns`` measures the on-path wait
             # for that transfer, not its full off-path duration.  The split is
-            # reported by ``staging_ms``/``staging_wait_ms``/``prefetch_ms``.
+            # reported by ``staging_ms``/``staging_wait_enqueue_ms``/``prefetch_ms``.
             gpu_events: tuple[Any, Any, Any, Any] | None = None
             if (self.cuda_event_every and timing_rows and self.device.type == "cuda"
                     and self.simulated_forward_ms is None):
@@ -3265,7 +3265,7 @@ class Rl6InferenceRuntime:
             staging_ms = (time.perf_counter() - staging_started) * 1000.0
             if staged is not None:
                 with self._stats_lock:
-                    self._stats["staging_wait_ms"] += staged.wait_ms
+                    self._stats["staging_wait_enqueue_ms"] += staged.wait_ms
             if self._protocol_timing_enabled:
                 staging_end_ns = time.perf_counter_ns()
                 for item in retained:

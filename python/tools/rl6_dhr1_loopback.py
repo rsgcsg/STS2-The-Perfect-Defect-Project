@@ -1948,23 +1948,21 @@ def _make_bench_report(
                 verify["commit_to_page_by_process"].get(item["index"], [])),
         })
 
+    rate_seconds = actual_seconds if config.client_kind == "synthetic" else 0.0
     rates = {
-        "decisions_per_s": (counts["measure_decisions"] / actual_seconds
-                            if actual_seconds > 0 else 0.0),
-        "decisions_per_h": (counts["measure_decisions"] * 3600.0
-                            / actual_seconds if actual_seconds > 0 else 0.0),
-        "commit_acks_per_s": (counts["measure_commit_acks"] / actual_seconds
-                              if actual_seconds > 0 else 0.0),
-        "rows_written_per_s": ((measure_written if config.client_kind == "synthetic"
-                                else written) / actual_seconds
-                               if actual_seconds > 0 else 0.0),
-        "rows_written_per_h": ((measure_written if config.client_kind == "synthetic"
-                                else written) * 3600.0 / actual_seconds
-                               if actual_seconds > 0 else 0.0),
-        "rows_written_denominator": "measure-phase page rows only" if
-        config.client_kind == "synthetic" else "native page rows",
-        "note": ("native rates use the entire worker lifetime and are diagnostic only; "
-                 "rows_written is page supply"
+        "decisions_per_s": (counts["measure_decisions"] / rate_seconds
+                            if rate_seconds > 0 else None),
+        "decisions_per_h": (counts["measure_decisions"] * 3600.0 / rate_seconds
+                            if rate_seconds > 0 else None),
+        "commit_acks_per_s": (counts["measure_commit_acks"] / rate_seconds
+                              if rate_seconds > 0 else None),
+        "rows_written_per_s": (measure_written / rate_seconds
+                               if rate_seconds > 0 else None),
+        "rows_written_per_h": (measure_written * 3600.0 / rate_seconds
+                               if rate_seconds > 0 else None),
+        "rows_written_denominator": ("measure-phase page rows only"
+                                     if rate_seconds > 0 else None),
+        "note": ("native has no steady measurement window; only lifetime counts"
                  if config.client_kind == "native" else
                  "rows_written is page supply, not learner-used TD rows"),
     }

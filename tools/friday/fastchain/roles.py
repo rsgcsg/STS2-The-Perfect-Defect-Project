@@ -923,7 +923,8 @@ def rl6_learner() -> int:
 
     mode = os.environ.get("FC_RL6_MODE", "ppo")
     config = rl6_config()
-    argv = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node=2",
+    argv = [sys.executable, "-m", "torch.distributed.run",
+            f"--nproc_per_node={rl6_int('FC_RANKS', 2)}",
             "--standalone", "-m", "stpd.rl.rl6_runner",
             "--mode", mode,
             "--model", os.environ["FC_RL6_MODEL_ARCH"],

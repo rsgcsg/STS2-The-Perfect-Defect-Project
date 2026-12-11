@@ -977,6 +977,8 @@ class CudaGraphBucketRunner:
             report["reused_replays"] = self.reuse_replays
         if self.shape_tally is not None:
             report["shape_tally"] = self.shape_tally.report()
+            report["target_miss_counts"] = self.shape_tally.traffic_rows(
+                outcomes=("miss",))
         return report
 
     def run_many(self, batches: Sequence[Rl6GpuBatch], *,
