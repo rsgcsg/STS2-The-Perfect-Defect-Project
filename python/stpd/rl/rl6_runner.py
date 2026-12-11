@@ -1104,9 +1104,19 @@ class _HostToDevicePrefetch:
             self.enabled = False
             return None
 
-    def wait(self, event: Any) -> None:
-        """Order every later consumer-stream operation after the copies."""
-        self._current_stream(self.device).wait_event(event)
+    def wait(self, event: Any, batches: Sequence[Rl6TrainingBatch] = ()) -> None:
+        """Order the consumer and record its use for the CUDA allocator."""
+        stream = self._current_stream(self.device)
+        stream.wait_event(event)
+        # The side stream owns these allocations. Timing synchronization is
+        # configurable, so the consumer's reference can disappear before its
+        # GPU work completes. Register borrowed storage on the consumer stream.
+        for batch in batches:
+            for group in (batch.batch, batch.targets):
+                for field_ in fields(group):
+                    tensor = getattr(group, field_.name)
+                    if tensor is not None and tensor.device.type == "cuda":
+                        tensor.record_stream(stream)
 
 
 @dataclass
@@ -4900,7 +4910,8 @@ class Rl6LiveTrainer:
                             try:
                                 # Only orders the consumer stream; the copies
                                 # were issued on the producer's side stream.
-                                self._h2d_prefetch.wait(prepared.device_event)
+                                self._h2d_prefetch.wait(
+                                    prepared.device_event, prepared.device_batches)
                                 prefetched_device_batches = prepared.device_batches
                             except BaseException as error:  # noqa: BLE001
                                 # Fail closed to the host batches kept below.
@@ -5141,10 +5152,9 @@ class Rl6LiveTrainer:
                             publish=(self.rank == 0 and self.publisher is not None
                                      and (self.policy_version + 1) % every == 0),
                             elapsed_seconds=time.monotonic() - began)
-                        # step_ppo synchronised the consumer stream, so every
-                        # side-stream copy has completed; release the pinned
-                        # host source now instead of at the next epoch.  Only
-                        # the first round can own one.
+                        # Nonblocking CUDA copies register the pinned source
+                        # with PyTorch's host allocator. Drop our owning list
+                        # when the first round is done.
                         if local_step == 0:
                             del host_batches_for_step0
                         # Persist the existing step_ppo timings plus the phases
