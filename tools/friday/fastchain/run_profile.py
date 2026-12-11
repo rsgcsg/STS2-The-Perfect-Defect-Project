@@ -979,6 +979,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "inference_workers": _int(1, 8),
     "prefetch_workers": _int(0),
     "pin_memory": _bool,
+    "prefetch_h2d": _bool,
     "freeze_text_encoder": _bool,
     "poll_seconds": _num(0),
     "target_kl": _num(0),

@@ -3401,7 +3401,7 @@ class Rl6LiveConfig:
     # Queue the lookahead step's pinned H2D copies on a side CUDA stream while
     # the current update runs.  CUDA-only; a CPU run, a missing pin, or a
     # stream/OOM failure falls back to the normal ``step_ppo`` copy path.
-    prefetch_h2d: bool = True
+    prefetch_h2d: bool = False
 
     def __post_init__(self) -> None:
         if self.model_arch not in RL6_MODEL_ARCHES:
@@ -5927,7 +5927,7 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         async_publish=bool(rl6.get("async_publish", True)),
         prefetch_workers=int(rl6.get("prefetch_workers", 0)),
         pin_memory=bool(rl6.get("pin_memory", False)),
-        prefetch_h2d=bool(rl6.get("prefetch_h2d", True)),
+        prefetch_h2d=bool(rl6.get("prefetch_h2d", False)),
         bf16_allreduce=bool(rl6.get("bf16_allreduce", True)),
         cleanup_consumed_shards=bool(rl6.get("cleanup_consumed_shards", False)),
     )
@@ -6106,6 +6106,7 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         freeze_text_encoder=args.freeze_text_encoder,
         prefetch_workers=args.prefetch_workers,
         pin_memory=bool(args.pin_memory and args.device == "cuda"),
+        prefetch_h2d=args.prefetch_h2d,
         tight_buckets=bool(args.tight_buckets),
         max_policy_lag=int(args.max_policy_lag),
         bf16_allreduce=not bool(args.no_bf16_allreduce),
@@ -6232,6 +6233,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="torch.compile the trunk on CUDA (graceful no-op on CPU)")
     parser.add_argument("--prefetch-workers", type=int, default=2,
                         help="background decode/pack worker threads (0 = synchronous)")
+    parser.add_argument("--prefetch-h2d", action="store_true",
+                        help="issue the next pinned live microbatches on a CUDA copy stream")
     parser.add_argument("--pin-memory", action="store_true",
                         help="pin CPU microbatches for async H2D on CUDA")
     parser.add_argument("--freeze-text-encoder", action="store_true",
