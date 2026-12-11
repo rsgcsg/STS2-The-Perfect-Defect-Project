@@ -11,6 +11,15 @@ dependent. `enable_torch_compile` optionally compiles the same model in place on
 CUDA (fusing RMSNorm/RoPE/SwiGLU/tables and the flag projection) and is a no-op
 on CPU or when Dynamo rejects the module. `check_zero_lag_logp_parity` is the
 same-weight gate over the full valid action set.
+
+`CudaGraphBucketRunner` also accepts an optional
+:class:`~stpd.p1.rl6_graph_policy.CompactGraphPlan`.  A compact runner captures
+only the explicitly planned static keys; every unplanned or not-yet-captured key
+takes the raw eager path with an attributed reason.  It never captures from
+``run`` (so parity probes and hot weight updates cannot grow the graph set), and
+it keeps one static output per key instead of sharing a graph pool.  The default
+construction (``compact_plan=None``) preserves the historical lazy-capture
+behaviour exactly.
 """
 from __future__ import annotations
 
@@ -20,12 +29,13 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .rl6_graph_policy import CompactGraphPlan
 from .rl6_model import Rl6ForwardOutput, Rl6GpuBatch, Rl6MFast
 
 
@@ -308,6 +318,7 @@ class CudaGraphBucketRunner:
                  max_graphs: int = 64, use_bf16: bool = True,
                  batch_buckets: tuple[int, ...] | None = DEFAULT_BATCH_BUCKETS,
                  compile_inference: bool = False,
+                 compact_plan: CompactGraphPlan | None = None,
                  compiler: Callable[..., Any] | None = None) -> None:
         if not isinstance(model, Rl6MFast):
             raise TypeError("rl6_graph_runner_requires_mfast_model")
@@ -335,6 +346,16 @@ class CudaGraphBucketRunner:
         self.batch_buckets = (tuple(sorted(set(batch_buckets)))
                               if batch_buckets else None)
         self.compile_requested = bool(compile_inference)
+        # Optional bounded graph set.  ``None`` keeps the legacy lazy capture
+        # policy; a plan caps the graph count and makes every other key eager.
+        if compact_plan is not None and not isinstance(compact_plan, CompactGraphPlan):
+            raise TypeError("rl6_compact_plan_must_be_a_CompactGraphPlan")
+        self.compact_plan = compact_plan
+        # Explicit ``capture`` calls for keys outside a compact plan are refused
+        # and counted, so a stray probe/warmup path cannot silently grow VRAM.
+        self.capture_refusals = 0
+        if compact_plan is not None:
+            self._validate_compact_plan(compact_plan)
         self.compiled = False
         self.compile_error: str | None = None
         # The first reason compilation was abandoned for the life of this
@@ -365,6 +386,33 @@ class CudaGraphBucketRunner:
             "ungraphable_shape": 0,
             "capture_failed": 0,
         }
+        if compact_plan is not None:
+            # Compact-only reasons.  Keeping them out of the default mapping
+            # preserves the historical six-key report schema for every caller
+            # that does not opt in.
+            self.eager_fallback_reasons["not_in_graph_plan"] = 0
+            self.eager_fallback_reasons["graph_not_captured"] = 0
+
+    def _validate_compact_plan(self, plan: CompactGraphPlan) -> None:
+        """Reject a plan the runner could never capture or hit.
+
+        Every planned scene/action pair must be one of the configured buckets,
+        every row tier must be reachable under the padding rule (a configured
+        batch bucket or an exact-length overflow above the last bucket), and the
+        graph budget must cover the whole plan.  Failing at construction is
+        cheaper than silently serving every batch eagerly after a typo.
+        """
+        if plan.graph_count > self.max_graphs:
+            raise ValueError("rl6_compact_plan_exceeds_max_graphs")
+        for scene, action in plan.scene_action:
+            if not self.buckets.graphable(scene, action):
+                raise ValueError("rl6_compact_plan_shape_not_graphable")
+        if self.batch_buckets is not None:
+            last_bucket = self.batch_buckets[-1]
+            for rows in plan.row_tiers:
+                if rows in self.batch_buckets or rows > last_bucket:
+                    continue
+                raise ValueError("rl6_compact_plan_row_not_reachable")
 
     @property
     def compile_active(self) -> bool:
@@ -389,11 +437,15 @@ class CudaGraphBucketRunner:
         self._static_outputs.clear()
 
     def fallback_to_eager_graphs(self, reason: str | None = None) -> str:
-        """Disable compilation and force the next graph to capture eagerly.
+        """Disable compilation and drop every captured graph.
 
         Used when a compiled graph cannot reproduce the compiled forward or a
         startup capture fails.  Returns the recorded reason.  Must be called
-        with the owning runtime's model lock held.
+        with the owning runtime's model lock held.  A legacy runner recaptures
+        lazily on the next graphable batch; a compact runner deliberately does
+        not, because that call site is normally a hot weight update.  Restore a
+        compact runner's graphs with an explicit :meth:`capture` from startup or
+        another maintenance point.
         """
         if reason is None:
             reason = "compile_fallback_requested"
@@ -428,14 +480,13 @@ class CudaGraphBucketRunner:
             self._disable_compile(error)
             return self._raw_model(batch, validate=validate)
 
-    def _eager_fallback_reason(self, batch: Rl6GpuBatch, *,
+    def _batch_fallback_reason(self, batch: Rl6GpuBatch, *,
                                value_config: bool = False) -> str | None:
-        """The single reason this batch cannot use a captured graph, or None.
+        """The stateless reason this batch cannot use a graph, or None.
 
-        ``graph_key`` and :meth:`run` both derive their decision from this
-        helper, so the fallback predicate and the six-name counter dict can
-        never drift.  ``value_config`` is a per-call argument (the same batch is
-        graphable without it) and therefore is checked first.
+        This is the historical predicate.  It deliberately excludes the compact
+        plan so :meth:`capture` can distinguish "shape is not graphable at all"
+        from "shape is graphable but outside the explicit plan".
         """
         if value_config:
             return "value_config"
@@ -449,6 +500,30 @@ class CudaGraphBucketRunner:
             return "text_ids"
         if not self.buckets.graphable(batch.scene_len, batch.action_len):
             return "ungraphable_shape"
+        return None
+
+    def _shape_key(self, batch: Rl6GpuBatch) -> tuple[int, int, int]:
+        """The static key this batch maps to after row padding."""
+        return (batch.scene_len, batch.action_len,
+                self._padded_batch_size(batch.batch_size))
+
+    def _eager_fallback_reason(self, batch: Rl6GpuBatch, *,
+                               value_config: bool = False) -> str | None:
+        """The single reason this batch cannot use a captured graph, or None.
+
+        ``graph_key`` and :meth:`run` both derive their decision from this
+        helper, so the fallback predicate and the counter dict can never drift.
+        ``value_config`` is a per-call argument (the same batch is graphable
+        without it) and therefore is checked first.  In compact mode a graphable
+        key outside the explicit plan is an attributable eager fallback rather
+        than an invitation to capture a new graph.
+        """
+        reason = self._batch_fallback_reason(batch, value_config=value_config)
+        if reason is not None:
+            return reason
+        if (self.compact_plan is not None
+                and self._shape_key(batch) not in self.compact_plan):
+            return "not_in_graph_plan"
         return None
 
     def _note_eager_fallback(self, reason: str) -> None:
@@ -472,11 +547,20 @@ class CudaGraphBucketRunner:
         return rows
 
     def graph_key(self, batch: Rl6GpuBatch) -> tuple[int, int, int] | None:
-        """The capture key, or None when this batch must fall back to eager."""
+        """The key this batch can replay now, or None for the eager path.
+
+        Legacy runners return the key before the first capture: the next
+        :meth:`run` captures it.  A compact runner returns a key only after that
+        planned graph exists, because it never captures from :meth:`run`; a
+        parity probe on an uncaptured key therefore compares eager with eager
+        instead of forcing a hidden capture.
+        """
         if self._eager_fallback_reason(batch) is not None:
             return None
-        return (batch.scene_len, batch.action_len,
-                self._padded_batch_size(batch.batch_size))
+        key = self._shape_key(batch)
+        if self.compact_plan is not None and key not in self.graphs:
+            return None
+        return key
 
     @staticmethod
     def _allocate_static_batch(source: Rl6GpuBatch, padded_rows: int) -> Rl6GpuBatch:
@@ -513,10 +597,19 @@ class CudaGraphBucketRunner:
             destination[:rows].copy_(value)
 
     def capture(self, batch: Rl6GpuBatch) -> tuple[int, int, int]:
-        """Capture one static shape; raises when the batch is not graphable."""
-        key = self.graph_key(batch)
-        if key is None:
+        """Capture one static shape; raises when the batch is not graphable.
+
+        This is the only method that allocates a graph.  A compact runner
+        refuses keys outside its explicit plan and counts the refusal, so a
+        startup warmup or parity probe that happens to see a rare shape cannot
+        silently add VRAM.  Call it from startup/maintenance code only.
+        """
+        if self._batch_fallback_reason(batch) is not None:
             raise ValueError("rl6_batch_not_graphable")
+        key = self._shape_key(batch)
+        if self.compact_plan is not None and key not in self.compact_plan:
+            self.capture_refusals += 1
+            raise ValueError("rl6_batch_not_in_compact_plan")
         if key in self.graphs:
             return key
         if len(self.graphs) >= self.max_graphs:
@@ -548,44 +641,66 @@ class CudaGraphBucketRunner:
         self.captures += 1
         return key
 
+    def _run_eager(self, batch: Rl6GpuBatch, *, value_config: Tensor | None = None,
+                   validate: bool = False, raw: bool) -> Rl6ForwardOutput:
+        """The one eager path: raw model for attributed fallbacks when possible."""
+        with precision_scope(self.device, self.use_bf16):
+            # Compact mode keeps the raw model on CUDA even when graph capture
+            # is disabled: an unplanned shape must not reach the compiled
+            # callable and start a fresh Inductor compile from the hot path.
+            raw_on_cuda = (raw and self.device.type == "cuda"
+                           and (self.enabled or self.compact_plan is not None))
+            if raw_on_cuda:
+                if value_config is not None:
+                    return cast(Rl6ForwardOutput, self._raw_model(
+                        batch, value_config=value_config, validate=validate))
+                return cast(Rl6ForwardOutput, self._raw_model(
+                    batch, validate=validate))
+            if value_config is not None:
+                return self._forward(batch, value_config=value_config,
+                                     validate=validate)
+            return self._forward(batch, validate=validate)
+
     def run(self, batch: Rl6GpuBatch, *, value_config: Tensor | None = None,
             validate: bool = False, clone: bool = True) -> Rl6ForwardOutput:
-        """Replay a captured graph, or run the model eagerly when not graphable."""
+        """Replay a captured graph, or run the model eagerly when not graphable.
+
+        A compact runner never captures here.  Every planned graph must already
+        exist from an explicit warmup; a missing one is served eagerly and
+        counted as ``graph_not_captured``.  Graphs and static outputs stay
+        per-key (no shared pool), so a replay of key B cannot overwrite key A's
+        buffers.  ``clone=True`` (the default) copies the sliced output; the
+        live hot path passes ``clone=False`` and copies the packed tensors to
+        pinned host memory under the same model lock before the next replay.
+        """
         if value_config is not None:
             value_reason = self._eager_fallback_reason(batch, value_config=True)
             assert value_reason is not None
             self._note_eager_fallback(value_reason)
-            with precision_scope(self.device, self.use_bf16):
-                eager: Rl6ForwardOutput = (
-                    self._raw_model(batch, value_config=value_config,
-                                    validate=validate)
-                    if (self.enabled and self.device.type == "cuda")
-                    else self._forward(batch, value_config=value_config,
-                                       validate=validate))
-            return eager
+            return self._run_eager(batch, value_config=value_config,
+                                   validate=validate, raw=True)
         reason = self._eager_fallback_reason(batch)
         if reason is not None:
             self._note_eager_fallback(reason)
-            with precision_scope(self.device, self.use_bf16):
-                # A non-graphable batch (text_ids, unbucketed shape, training or
-                # a disabled runner) stays on the raw/eager path so it never
-                # triggers an unbounded Inductor compile storm.
-                eager = (
-                    self._raw_model(batch, validate=validate)
-                    if (self.enabled and self.device.type == "cuda")
-                    else self._forward(batch, validate=validate))
-            return eager
-        key = (batch.scene_len, batch.action_len,
-               self._padded_batch_size(batch.batch_size))
+            # A non-graphable batch (text_ids, unbucketed shape, training, a
+            # disabled runner or a compact-mode miss) stays on the raw/eager
+            # path so it never triggers an unbounded Inductor compile storm.
+            return self._run_eager(batch, validate=validate, raw=True)
+        key = self._shape_key(batch)
         if key not in self.graphs:
+            if self.compact_plan is not None:
+                # The plan was not fully captured (startup failure, or a compile
+                # fallback dropped the graphs).  Capture is deliberately not
+                # retried from the hot path/parity probe: serve eager and let an
+                # explicit startup/maintenance precapture restore the graphs.
+                self._note_eager_fallback("graph_not_captured")
+                return self._run_eager(batch, validate=validate, raw=True)
             try:
                 self.capture(batch)
             except (RuntimeError, ValueError):
                 self.capture_failures += 1
                 self._note_eager_fallback("capture_failed")
-                with precision_scope(self.device, self.use_bf16):
-                    eager = self._forward(batch, validate=validate)
-                return eager
+                return self._run_eager(batch, validate=validate, raw=False)
         rows = batch.batch_size
         self._copy_batch(batch, self._static_batches[key])
         self.graphs[key].replay()
@@ -605,14 +720,39 @@ class CudaGraphBucketRunner:
             hp=output.hp[:rows],
             pooled=output.pooled[:rows])
 
+    def graph_policy_report(self) -> dict[str, Any]:
+        """Host-side graph policy state for a startup/readout report.
+
+        Purely descriptive: it does not capture, replay or mutate any graph.
+        ``captured_keys`` exposes what actually exists, which is the honest
+        input for a VRAM discussion; ``planned_graphs`` is unchanged when a
+        capture fails.  A caller that invokes this while another thread may
+        capture or replay must hold the runtime's model lock for a consistent
+        snapshot.
+        """
+        plan = self.compact_plan
+        return {
+            "mode": "legacy" if plan is None else "compact",
+            "planned_graphs": 0 if plan is None else plan.graph_count,
+            "planned_keys": [] if plan is None else [list(key) for key in plan.keys],
+            "captured_graphs": len(self.graphs),
+            "captured_keys": [list(key) for key in sorted(self.graphs)],
+            "max_graphs": self.max_graphs,
+            "captures": self.captures,
+            "replays": self.replays,
+            "capture_refusals": self.capture_refusals,
+            "capture_failures": self.capture_failures,
+        }
+
     def run_many(self, batches: Sequence[Rl6GpuBatch], *,
                  value_config: Tensor | None = None, validate: bool = False,
                  clone: bool = True) -> list[Rl6ForwardOutput]:
         """Replay a multi-batch stream through the same runner.
 
         The steady-throughput Gate 1 loop submits every ``256/512/1024``-row
-        bucket here: the first occurrence of a shape captures, later ones replay
-        with no host synchronization inside the loop.
+        bucket here: a legacy runner captures on the first occurrence of a shape
+        and replays later ones; a compact runner replays only its pre-captured
+        plan and serves every other key eagerly.
         """
         return [self.run(batch, value_config=value_config, validate=validate,
                          clone=clone)
