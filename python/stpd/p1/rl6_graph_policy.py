@@ -13,30 +13,38 @@ and unit-tested without CUDA.  ``CudaGraphBucketRunner(compact_plan=...)``
 enforces it.  The constructor default is ``None``: the historical lazy-capture
 behaviour is unchanged unless a caller explicitly passes a plan.
 
-Evidence for the production default: the compiled inference warmup has
-pre-captured ``(64, 16)`` and ``(96, 16)`` across the six production row tiers
+Evidence for the production warmup: the compiled inference warmup has
+pre-captured ``(64, 16)`` and ``(96, 16)`` across the six row tiers
 ``16, 32, 64, 128, 256, 512`` since the tenth RL6 round.  R14 workers recorded
-``warmup_graph_captures == 12`` each and a further 28-32 lazy captures per
-process.  The compact plan keeps exactly the twelve startup keys; the lazy tail
-becomes explicit eager traffic and is counted as ``not_in_graph_plan`` or
-``graph_not_captured`` rather than silently growing the graph set.
+``warmup_graph_captures == 12`` each.  Compact serving is narrower: the runtime
+caps its compact row tiers at 256, so ``max_batch_rows=512`` produces the ten
+keys actually observed in R15 W8 (five row tiers x two scene/action pairs).
+``CompactGraphPlan.production()`` keeps the twelve warmup keys for that caller;
+``CompactGraphPlan.serving(max_batch_rows)`` describes the compact runtime set.
+R15 W8 attributed 44,188 of 281,379 batches to ``not_in_graph_plan``, but the
+published per-process stats only count reasons, not the missed keys.
 
 Integration contract: the serving entry point must capture exactly the planned
-keys before serving.  The compiled warmup requests exactly these twelve keys
-when ``max_batch_rows`` is in ``[512, 1024)``; any other value must align its
-warmup row set with the plan (or the plan with it) before enabling compact mode.
-Never retry capture from a hot weight update, parity probe or benchmark timing
-loop -- ``run`` never captures in compact mode.  A benchmark that enables a
-compact plan must call ``capture`` explicitly before timing.  A plan miss is
-always explicit eager traffic, never a new graph.
+keys before serving.  Never retry capture from a hot weight update, parity probe
+or benchmark timing loop -- ``run`` never captures in compact mode.  A benchmark
+that enables a compact plan must call ``capture`` explicitly before timing.  A
+plan miss is always explicit eager traffic, never a new graph.
+
+``GraphShapeTally`` is the bounded, host-only counter that records which keys
+actually hit or miss.  ``CompactGraphPlan.from_counts`` turns a previous run's
+counters into a finite explicit plan.  Both are pure Python and do not capture,
+compile or replay anything.  Plan selection is deliberately a startup decision:
+collect counts in one bounded run, persist ``GraphShapeTally.traffic_rows()``,
+then build and capture the next plan before serving.  ``run`` never adapts or
+adds a graph on the hot path.
 
 This is a local candidate only: throughput and VRAM savings are unmeasured until
 a CUDA/Friday run compares it with the current default.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 # The compiled production warmup core (R10-R14); see ``warmup_graphs`` in
@@ -46,8 +54,11 @@ PRODUCTION_SCENE_ACTION: tuple[tuple[int, int], ...] = ((64, 16), (96, 16))
 
 # The six batch buckets the compiled warmup covers, capped at the stage-3
 # ``max_batch_rows = 512``.  Rows above 512 are exact-length overflow and are
-# deliberately not part of the compact production plan.
+# deliberately not part of the compact production plan.  Compact serving caps
+# the tier list at 256 (see ``Rl6InferenceRuntime``), which is why R15 W8
+# captured ten, not twelve, graphs per process.
 PRODUCTION_ROW_TIERS: tuple[int, ...] = (16, 32, 64, 128, 256, 512)
+SERVING_ROW_CAP = 256
 
 # ``Rl6InferenceRuntime`` accepts ``max_batch_rows`` up to 4096.  A plan tier
 # above that can never be a production batch, so reject it at construction.
@@ -62,20 +73,50 @@ def _positive_int(value: object, name: str) -> int:
     return value
 
 
+def _normalize_graph_key(key: Sequence[int]) -> GraphKey:
+    """Validate one ``(scene, action, padded_rows)`` triple."""
+    if len(key) != 3:
+        raise ValueError("rl6_compact_plan_keys_must_be_triples")
+    return (_positive_int(key[0], "scene"),
+            _positive_int(key[1], "action"),
+            _positive_int(key[2], "row"))
+
+
 @dataclass(frozen=True)
 class CompactGraphPlan:
     """A finite set of static ``(scene, action, padded_rows)`` graph keys.
 
-    ``scene_action`` and ``row_tiers`` must be sorted and unique so two
-    logically identical plans compare and describe identically.  The resulting
-    key set is every cross product entry, which is what the runner can capture:
-    a graph needs one fixed scene length, action length and padded row count.
+    The historical constructor builds the full cross product of
+    ``scene_action`` x ``row_tiers``.  ``explicit``/``from_counts`` instead keep
+    an arbitrary sparse tuple of keys, which is what an observed-shape plan
+    needs.  Both forms are immutable, sorted and unique so a plan is
+    deterministic and comparable.
     """
 
     scene_action: tuple[tuple[int, int], ...]
     row_tiers: tuple[int, ...]
+    _explicit_keys: tuple[GraphKey, ...] | None = field(
+        default=None, repr=False, compare=False)
+    _key_set: frozenset[GraphKey] = field(
+        default=frozenset(), init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if self._explicit_keys is not None:
+            keys = tuple(sorted({
+                _normalize_graph_key(key) for key in self._explicit_keys}))
+            if not keys:
+                raise ValueError("rl6_compact_plan_keys_must_not_be_empty")
+            if max(key[2] for key in keys) > MAX_ROW_TIER:
+                raise ValueError("rl6_compact_plan_row_tier_exceeds_service_limit")
+            object.__setattr__(self, "_explicit_keys", keys)
+            object.__setattr__(self, "_key_set", frozenset(keys))
+            # The bounding cross product remains a useful description even
+            # when the actual key set is sparse.
+            object.__setattr__(self, "scene_action", tuple(sorted({
+                (scene, action) for scene, action, _ in keys})))
+            object.__setattr__(self, "row_tiers", tuple(sorted({
+                rows for _, _, rows in keys})))
+            return
         pairs: list[tuple[int, int]] = []
         for pair in self.scene_action:
             if len(pair) != 2:
@@ -100,27 +141,44 @@ class CompactGraphPlan:
             raise ValueError("rl6_compact_plan_row_tier_exceeds_service_limit")
         object.__setattr__(self, "scene_action", tuple(pairs))
         object.__setattr__(self, "row_tiers", rows)
+        keys = tuple((scene, action, tier)
+                     for scene, action in pairs
+                     for tier in rows)
+        object.__setattr__(self, "_key_set", frozenset(keys))
 
     @classmethod
     def production(cls) -> CompactGraphPlan:
-        """The twelve evidence-based compiled-warmup keys (R10-R14)."""
+        """The twelve evidence-based compiled-warmup keys (R10-R15)."""
         return cls(PRODUCTION_SCENE_ACTION, PRODUCTION_ROW_TIERS)
 
     @classmethod
+    def serving(cls, max_batch_rows: int = 512) -> CompactGraphPlan:
+        """The compact serving plan the runtime can actually warm.
+
+        ``Rl6InferenceRuntime`` caps its compact row tiers at 256 regardless of
+        a larger ``max_batch_rows``.  At the stage-3 value 512 this is the ten
+        keys R15 W8 captured (``(64,16)`` and ``(96,16)`` x 16/32/64/128/256).
+        Calling this instead of duplicating the key construction keeps a future
+        serving change in one place.
+        """
+        if type(max_batch_rows) is not int or max_batch_rows <= 0:
+            raise ValueError("rl6_compact_plan_max_batch_rows_must_be_positive")
+        rows = tuple(rows for rows in PRODUCTION_ROW_TIERS
+                     if rows <= min(max_batch_rows, SERVING_ROW_CAP))
+        if not rows:
+            raise ValueError("rl6_compact_plan_needs_a_serving_row_tier")
+        return cls(PRODUCTION_SCENE_ACTION, rows)
+
+    @classmethod
     def from_keys(cls, keys: Iterable[Sequence[int]]) -> CompactGraphPlan:
-        """Build the smallest plan that contains exactly ``keys``.
+        """Build the smallest cross-product plan that contains exactly ``keys``.
 
         Useful for tests, benchmark plans and a serving warmup that already has
         an explicit shape list: the plan is the sorted unique cross product of
-        the observed ``(scene, action, rows)`` triples.
+        the observed ``(scene, action, rows)`` triples.  Use :meth:`explicit`
+        when the caller really wants only those keys.
         """
-        triples: set[tuple[int, int, int]] = set()
-        for key in keys:
-            if len(key) != 3:
-                raise ValueError("rl6_compact_plan_keys_must_be_triples")
-            triples.add((_positive_int(key[0], "scene"),
-                         _positive_int(key[1], "action"),
-                         _positive_int(key[2], "row")))
+        triples = {_normalize_graph_key(key) for key in keys}
         if not triples:
             raise ValueError("rl6_compact_plan_keys_must_not_be_empty")
         pairs = tuple(sorted({(scene, action) for scene, action, _ in triples}))
@@ -134,22 +192,83 @@ class CompactGraphPlan:
             raise ValueError("rl6_compact_plan_keys_must_be_a_cross_product")
         return plan
 
+    @classmethod
+    def explicit(cls, keys: Iterable[Sequence[int]]) -> CompactGraphPlan:
+        """Keep exactly ``keys`` (sorted, unique) instead of a cross product."""
+        normalized = tuple(sorted({_normalize_graph_key(key) for key in keys}))
+        if not normalized:
+            raise ValueError("rl6_compact_plan_keys_must_not_be_empty")
+        return cls((), (), _explicit_keys=normalized)
+
+    @classmethod
+    def from_counts(cls, counts: Mapping[Sequence[int], int], *,
+                    max_graphs: int,
+                    allowed: Iterable[Sequence[int]] | None = None,
+                    required: Iterable[Sequence[int]] = ()) -> CompactGraphPlan:
+        """Select a finite plan from observed per-key batch counts.
+
+        ``counts`` is normally ``GraphShapeTally.traffic(by="target")`` from a
+        previous run.  Do not feed ``by="requested"`` rows directly: those are
+        raw live shapes with unpadded row counts, while a graph key needs the
+        padded rows/action/scene buckets.  ``required`` keys are always kept
+        (for example the current production plan); the remaining slots go to
+        the highest-count keys, with a deterministic lexicographic tie-break.
+        ``allowed``, when given, filters out keys the runner could not capture.
+        Returns a sparse
+        explicit plan, so a hot key does not drag in three cold cross-product
+        neighbours.  Counting and selection are host-only; no graph is captured
+        or replayed here.
+        """
+        if type(max_graphs) is not int or max_graphs <= 0:
+            raise ValueError("rl6_compact_plan_max_graphs_must_be_positive")
+        allowed_keys = (None if allowed is None
+                        else {_normalize_graph_key(key) for key in allowed})
+        required_keys = tuple(_normalize_graph_key(key) for key in required)
+        if len(set(required_keys)) != len(required_keys):
+            raise ValueError("rl6_compact_plan_required_must_be_unique")
+        if len(required_keys) > max_graphs:
+            raise ValueError("rl6_compact_plan_required_exceeds_max_graphs")
+        if allowed_keys is not None and not set(required_keys) <= allowed_keys:
+            raise ValueError("rl6_compact_plan_required_not_allowed")
+        normalized: dict[GraphKey, int] = {}
+        for key, count in counts.items():
+            normalized_key = _normalize_graph_key(key)
+            if type(count) is not int or count < 0:
+                raise ValueError("rl6_compact_plan_counts_must_be_nonnegative_ints")
+            if allowed_keys is not None and normalized_key not in allowed_keys:
+                continue
+            normalized[normalized_key] = count
+        selected: list[GraphKey] = list(required_keys)
+        selected_set = set(selected)
+        for key, count in sorted(normalized.items(),
+                                 key=lambda item: (-item[1], item[0])):
+            if len(selected) >= max_graphs:
+                break
+            if count <= 0 or key in selected_set:
+                continue
+            selected.append(key)
+            selected_set.add(key)
+        if not selected:
+            raise ValueError("rl6_compact_plan_from_counts_is_empty")
+        return cls.explicit(selected)
+
     @property
     def keys(self) -> tuple[GraphKey, ...]:
         """Every planned key, sorted by scene, action and padded rows."""
+        if self._explicit_keys is not None:
+            return self._explicit_keys
         return tuple((scene, action, rows)
                      for scene, action in self.scene_action
                      for rows in self.row_tiers)
 
     @property
     def graph_count(self) -> int:
-        return len(self.scene_action) * len(self.row_tiers)
+        return len(self._key_set)
 
     def contains(self, key: object) -> bool:
         if not isinstance(key, tuple) or len(key) != 3:
             return False
-        return (key[2] in self.row_tiers
-                and (key[0], key[1]) in self.scene_action)
+        return key in self._key_set
 
     def __contains__(self, key: object) -> bool:
         return self.contains(key)
@@ -161,4 +280,146 @@ class CompactGraphPlan:
             "row_tiers": list(self.row_tiers),
             "keys": [list(key) for key in self.keys],
             "graph_count": self.graph_count,
+            "cross_product": self._explicit_keys is None,
         }
+
+
+_OUTCOME_INDEX = {"hit": 0, "miss": 1, "other": 2}
+_OUTCOME_NAMES = ("hit", "miss", "other")
+
+
+class GraphShapeTally:
+    """Bounded host-side hit/miss counts for the graph routing decision.
+
+    One ``observe`` is a dict lookup plus three integer increments: it never
+    touches a tensor, synchronises CUDA, or captures a graph.  The table is
+    capped at ``max_keys``; after that, later keys are counted only in
+    ``overflow_batches`` so memory cannot grow with an adversarial shape stream.
+    A realistic serving process has well under two hundred keys, so the cap is
+    effectively exact for a bounded experiment.
+
+    The runtime calls this under its existing model lock; this class itself is
+    not internally locked.  ``report`` is JSON-safe and deliberately small
+    (top-N rows) because ``graph_policy_report`` is copied into the periodic
+    stats snapshot.
+    """
+
+    SCHEMA = "rl6-graph-shape-tally-1"
+
+    def __init__(self, max_keys: int = 4096) -> None:
+        if type(max_keys) is not int or max_keys <= 0:
+            raise ValueError("rl6_graph_shape_tally_max_keys_must_be_positive")
+        self.max_keys = max_keys
+        self._requested: dict[GraphKey, list[int]] = {}
+        self._target: dict[GraphKey, list[int]] = {}
+        self._totals = [0, 0, 0]
+        self._overflow_batches = 0
+        self._target_overflow_batches = 0
+
+    def _bump(self, table: dict[GraphKey, list[int]],
+              key: GraphKey, index: int) -> bool:
+        row = table.get(key)
+        if row is None:
+            if len(table) >= self.max_keys:
+                return False
+            row = [0, 0, 0]
+            table[key] = row
+        row[index] += 1
+        return True
+
+    def observe(self, requested_key: Sequence[int], outcome: str,
+                target_key: Sequence[int] | None = None) -> None:
+        """Count one batch; ``outcome`` is ``hit``, ``miss`` or ``other``."""
+        if outcome not in _OUTCOME_INDEX:
+            raise ValueError("rl6_graph_shape_tally_outcome_must_be_hit_miss_other")
+        requested = _normalize_graph_key(requested_key)
+        target = (None if target_key is None
+                  else _normalize_graph_key(target_key))
+        index = _OUTCOME_INDEX[outcome]
+        self._totals[index] += 1
+        if not self._bump(self._requested, requested, index):
+            self._overflow_batches += 1
+            return
+        if target is not None and not self._bump(self._target, target, index):
+            self._target_overflow_batches += 1
+
+    def traffic(self, *, by: str = "target",
+                outcomes: Sequence[str] = ("hit", "miss")) -> dict[GraphKey, int]:
+        """Per-key counts, optionally filtered by outcome.
+
+        ``by="target"`` keys are capturable graph keys and the only valid
+        input to :meth:`CompactGraphPlan.from_counts`; ``by="requested"`` keys
+        are raw live shapes (unpadded rows) and are diagnostic only.
+        """
+        if by not in ("requested", "target"):
+            raise ValueError("rl6_graph_shape_tally_by_must_be_requested_or_target")
+        if not outcomes or any(name not in _OUTCOME_INDEX for name in outcomes):
+            raise ValueError("rl6_graph_shape_tally_invalid_outcomes")
+        table = self._requested if by == "requested" else self._target
+        indices = [_OUTCOME_INDEX[name] for name in outcomes]
+        result: dict[GraphKey, int] = {}
+        for key, row in table.items():
+            count = sum(row[index] for index in indices)
+            if count:
+                result[key] = count
+        return result
+
+    def misses(self, *, by: str = "target") -> dict[GraphKey, int]:
+        """Per-key miss counts.
+
+        The default ``by="target"`` is the direct input for an eager-reduction
+        plan.  ``by="requested"`` misses are raw live shapes and must be
+        canonicalized to target keys before plan selection.
+        """
+        return self.traffic(by=by, outcomes=("miss",))
+
+    def traffic_rows(self, *, by: str = "target",
+                     outcomes: Sequence[str] = ("hit", "miss")
+                     ) -> list[list[int]]:
+        """JSON-safe ``[scene, action, rows, count]`` rows for persistence.
+
+        A GPU job restarts its runtime; this is the lossless form to save and
+        feed back through :meth:`CompactGraphPlan.from_counts` on the next job.
+        Only ``by="target"`` (the default) rows are capturable plan keys.
+        ``by="requested"`` rows are raw live shapes with unpadded rows and are
+        diagnostic only; canonicalize them through the target table first.
+        """
+        return [[key[0], key[1], key[2], count]
+                for key, count in sorted(
+                    self.traffic(by=by, outcomes=outcomes).items())]
+
+    def report(self, *, top: int = 16) -> dict[str, Any]:
+        """A compact JSON-safe summary for a stats snapshot."""
+        if type(top) is not int or top <= 0:
+            raise ValueError("rl6_graph_shape_tally_top_must_be_positive")
+        requested_total = sum(self._totals)
+        top_requested = sorted(
+            ((key, row) for key, row in self._requested.items()),
+            key=lambda item: (-(item[1][0] + item[1][1] + item[1][2]), item[0]))
+        top_missed = sorted(
+            ((key, row) for key, row in self._target.items() if row[1]),
+            key=lambda item: (-item[1][1], item[0]))
+        return {
+            "schema": self.SCHEMA,
+            "max_keys": self.max_keys,
+            "batches": requested_total,
+            "hits": self._totals[0],
+            "misses": self._totals[1],
+            "other": self._totals[2],
+            "hit_rate": (self._totals[0] / requested_total
+                         if requested_total else 0.0),
+            "requested_keys": len(self._requested),
+            "overflow_batches": self._overflow_batches,
+            "target_keys": len(self._target),
+            "target_overflow_batches": self._target_overflow_batches,
+            "top_requested": [
+                [key[0], key[1], key[2], row[0], row[1], row[2]]
+                for key, row in top_requested[:top]],
+            "top_missed_targets": [
+                [key[0], key[1], key[2], row[1]]
+                for key, row in top_missed[:top]],
+        }
+
+    def __len__(self) -> int:
+        """Number of distinct requested keys retained."""
+        return len(self._requested)

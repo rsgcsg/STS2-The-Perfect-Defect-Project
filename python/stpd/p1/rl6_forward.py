@@ -20,10 +20,17 @@ takes the raw eager path with an attributed reason.  It never captures from
 it keeps one static output per key instead of sharing a graph pool.  The default
 construction (``compact_plan=None``) preserves the historical lazy-capture
 behaviour exactly.
+
+Compact opt-ins add observation and reuse without changing that default:
+``shape_counters`` counts one requested key per batch for plan selection, and
+``reuse_graph_shapes`` lets a planned larger key serve a smaller batch by padding
+rows, scene tokens and actions with already-masked slots.  The plan itself is
+finite and explicit; neither option captures from ``run``.
 """
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -35,7 +42,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .rl6_graph_policy import CompactGraphPlan
+from .rl6_graph_policy import CompactGraphPlan, GraphShapeTally
 from .rl6_model import Rl6ForwardOutput, Rl6GpuBatch, Rl6MFast
 
 
@@ -208,6 +215,49 @@ class BucketSpec:
         return scene_len in self.scene and action_len in self.action
 
 
+def graph_plan_candidates(buckets: BucketSpec,
+                          row_tiers: Sequence[int]) -> tuple[tuple[int, int, int], ...]:
+    """Every static key a compact runner can capture under this bucket spec.
+
+    This is the host-side ``allowed`` set for
+    :meth:`CompactGraphPlan.from_counts`: graphable scene/action buckets crossed
+    with the row tiers the caller is willing to warm (normally
+    ``runner.batch_buckets`` filtered to ``max_batch_rows``).  It does not
+    capture, compile or touch CUDA.
+    """
+    if not isinstance(buckets, BucketSpec):
+        raise TypeError("rl6_graph_plan_candidates_requires_BucketSpec")
+    rows = tuple(sorted(set(row_tiers)))
+    if not rows:
+        raise ValueError("rl6_graph_plan_candidates_need_row_tiers")
+    for rows_value in rows:
+        if type(rows_value) is not int or rows_value <= 0:
+            raise ValueError("rl6_graph_plan_candidates_row_tiers_must_be_positive")
+    return tuple((scene, action, rows_value)
+                 for scene in buckets.scene
+                 for action in buckets.action
+                 for rows_value in rows
+                 if buckets.graphable(scene, action))
+
+
+# ``Rl6GpuBatch`` fields grouped by how a static graph batch is padded.  Keeping
+# this explicit avoids guessing from shapes when ``scene_len == action_len``;
+# tests pin that the three sets cover every dataclass field exactly once.
+_SCENE_FIELDS = frozenset({
+    "entity_kind", "entity_def", "entity_zone", "entity_flags", "entity_nums",
+    "entity_num_mask", "scene_valid", "entity_pos", "pos_mask",
+})
+_ACTION_FIELDS = frozenset({
+    "action_kind", "action_src_idx", "action_dst_idx", "action_nums",
+    "action_num_mask", "action_valid",
+})
+_ACTION_INDEX_FIELDS = frozenset({"action_src_idx", "action_dst_idx"})
+_ROW_FIELDS = frozenset({
+    "global_nums", "global_mask", "floor", "bosses_cleared", "ascension",
+})
+_TEXT_FIELDS = frozenset({"text_ids", "text_valid", "text_owner"})
+
+
 @dataclass(frozen=True)
 class Rl6RowShape:
     """The two lengths the packer needs; the dense batch owns everything else."""
@@ -319,7 +369,11 @@ class CudaGraphBucketRunner:
                  batch_buckets: tuple[int, ...] | None = DEFAULT_BATCH_BUCKETS,
                  compile_inference: bool = False,
                  compact_plan: CompactGraphPlan | None = None,
-                 compiler: Callable[..., Any] | None = None) -> None:
+                 compiler: Callable[..., Any] | None = None,
+                 shape_counters: bool = False,
+                 reuse_graph_shapes: bool = False,
+                 max_reuse_ratio: float = 2.0,
+                 shape_tally_max_keys: int = 4096) -> None:
         if not isinstance(model, Rl6MFast):
             raise TypeError("rl6_graph_runner_requires_mfast_model")
         if type(max_graphs) is not int or max_graphs <= 0:
@@ -328,6 +382,17 @@ class CudaGraphBucketRunner:
             raise ValueError("rl6_use_bf16_must_be_boolean")
         if type(compile_inference) is not bool:
             raise ValueError("rl6_compile_inference_must_be_boolean")
+        if type(reuse_graph_shapes) is not bool:
+            raise ValueError("rl6_reuse_graph_shapes_must_be_boolean")
+        if (type(max_reuse_ratio) not in (int, float)
+                or isinstance(max_reuse_ratio, bool)
+                or not math.isfinite(float(max_reuse_ratio))
+                or max_reuse_ratio <= 0):
+            raise ValueError("rl6_max_reuse_ratio_must_be_finite_positive")
+        if type(shape_tally_max_keys) is not int or shape_tally_max_keys <= 0:
+            raise ValueError("rl6_shape_tally_max_keys_must_be_positive")
+        if type(shape_counters) is not bool:
+            raise ValueError("rl6_shape_counters_must_be_boolean")
         # ``model`` is the single raw Rl6MFast: state_dict()/named_parameters()
         # and every in-place weight copy target it.  ``_forward_model`` may be
         # the torch.compile wrapper; graph replay and eager fallback both call
@@ -350,7 +415,22 @@ class CudaGraphBucketRunner:
         # policy; a plan caps the graph count and makes every other key eager.
         if compact_plan is not None and not isinstance(compact_plan, CompactGraphPlan):
             raise TypeError("rl6_compact_plan_must_be_a_CompactGraphPlan")
+        if reuse_graph_shapes and compact_plan is None:
+            raise ValueError("rl6_reuse_graph_shapes_requires_compact_plan")
         self.compact_plan = compact_plan
+        # Observation is explicit: a pilot serving run must pass
+        # shape_counters=True.  The default keeps existing serving behavior,
+        # stats schema and per-batch overhead unchanged.
+        self.shape_tally = (GraphShapeTally(max_keys=shape_tally_max_keys)
+                            if shape_counters else None)
+        self.reuse_graph_shapes = reuse_graph_shapes
+        self.max_reuse_ratio = float(max_reuse_ratio)
+        # Distinct-shape cache for the reuse search.  The key set is small in
+        # serving; the cap only protects against an adversarial shape stream.
+        self._reuse_cache: dict[tuple[int, int, int], tuple[int, int, int] | None] = {}
+        # Counts deterministic (scene, action, rows) reuse hits, i.e. replays
+        # whose graph was larger than the live batch.  Pure reporting.
+        self.reuse_replays = 0
         # Explicit ``capture`` calls for keys outside a compact plan are refused
         # and counted, so a stray probe/warmup path cannot silently grow VRAM.
         self.capture_refusals = 0
@@ -503,20 +583,77 @@ class CudaGraphBucketRunner:
         return None
 
     def _shape_key(self, batch: Rl6GpuBatch) -> tuple[int, int, int]:
-        """The static key this batch maps to after row padding."""
+        """The canonical static key this batch maps to after row padding."""
         return (batch.scene_len, batch.action_len,
                 self._padded_batch_size(batch.batch_size))
 
+    def _reuse_key(self, batch: Rl6GpuBatch, canonical: tuple[int, int, int]
+                   ) -> tuple[int, int, int] | None:
+        """A planned key that can serve this batch by masked padding, or None.
+
+        Only a *larger* scene/action/row shape can cover the live batch.  The
+        candidate must stay within ``max_reuse_ratio`` of the live padded-token
+        volume so a tiny batch is never padded into a hugely more expensive
+        graph; the smallest such key wins deterministically.  This ratio is a
+        linear token bound, not a latency model: scene attention is quadratic,
+        so a GPU experiment must compare forward time rather than trust it.
+        This is a pure host lookup and never captures a graph.
+        """
+        if not self.reuse_graph_shapes or self.compact_plan is None:
+            return None
+        if canonical in self.compact_plan:
+            return None
+        cache_key = (batch.scene_len, batch.action_len, batch.batch_size)
+        if cache_key in self._reuse_cache:
+            return self._reuse_cache[cache_key]
+        actual_tokens = batch.batch_size * (batch.scene_len + batch.action_len)
+        best_rank: tuple[int, int, tuple[int, int, int]] | None = None
+        best_key: tuple[int, int, int] | None = None
+        for candidate in self.compact_plan.keys:
+            if (candidate[0] < batch.scene_len
+                    or candidate[1] < batch.action_len
+                    or candidate[2] < batch.batch_size):
+                continue
+            padded_tokens = candidate[2] * (candidate[0] + candidate[1])
+            if padded_tokens > actual_tokens * self.max_reuse_ratio:
+                continue
+            rank = (padded_tokens,
+                    candidate[0] * candidate[1] * candidate[2], candidate)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_key = candidate
+        if len(self._reuse_cache) >= 4096:
+            self._reuse_cache.clear()
+        self._reuse_cache[cache_key] = best_key
+        return best_key
+
+    def _planned_key(self, batch: Rl6GpuBatch) -> tuple[int, int, int] | None:
+        """The planned key to try, exact/canonical first, then masked reuse."""
+        canonical = self._shape_key(batch)
+        if self.compact_plan is None:
+            return canonical
+        if canonical in self.compact_plan:
+            return canonical
+        return self._reuse_key(batch, canonical)
+
+    def _note_shape(self, batch: Rl6GpuBatch, outcome: str,
+                    target_key: tuple[int, int, int] | None) -> None:
+        """Record one routing outcome without touching CUDA or tensors."""
+        if self.shape_tally is not None:
+            self.shape_tally.observe(
+                (batch.scene_len, batch.action_len, batch.batch_size),
+                outcome, target_key)
+
     def _eager_fallback_reason(self, batch: Rl6GpuBatch, *,
                                value_config: bool = False) -> str | None:
-        """The single reason this batch cannot use a captured graph, or None.
+        """The canonical-shape reason this batch cannot use a graph, or None.
 
-        ``graph_key`` and :meth:`run` both derive their decision from this
-        helper, so the fallback predicate and the counter dict can never drift.
         ``value_config`` is a per-call argument (the same batch is graphable
-        without it) and therefore is checked first.  In compact mode a graphable
-        key outside the explicit plan is an attributable eager fallback rather
-        than an invitation to capture a new graph.
+        without it) and is checked first.  In compact mode a canonical key
+        outside the explicit plan is an attributable eager fallback rather than
+        an invitation to capture a new graph.  :meth:`run`/``graph_key`` use
+        :meth:`_planned_key` on top of this so masked shape reuse can still
+        serve a size the canonical key does not name.
         """
         reason = self._batch_fallback_reason(batch, value_config=value_config)
         if reason is not None:
@@ -553,48 +690,120 @@ class CudaGraphBucketRunner:
         :meth:`run` captures it.  A compact runner returns a key only after that
         planned graph exists, because it never captures from :meth:`run`; a
         parity probe on an uncaptured key therefore compares eager with eager
-        instead of forcing a hidden capture.
+        instead of forcing a hidden capture.  With ``reuse_graph_shapes`` this
+        can be a larger padded key; the serving warmup probe stays an exact
+        planned key, so its parity comparison remains same-shape.
         """
-        if self._eager_fallback_reason(batch) is not None:
+        if self._batch_fallback_reason(batch) is not None:
             return None
-        key = self._shape_key(batch)
+        key = self._planned_key(batch)
+        if key is None:
+            return None
         if self.compact_plan is not None and key not in self.graphs:
             return None
         return key
 
     @staticmethod
-    def _allocate_static_batch(source: Rl6GpuBatch, padded_rows: int) -> Rl6GpuBatch:
-        rows = source.batch_size
-        if padded_rows == rows:
-            return replace(source, **{
-                name: (None if value is None else value.detach().clone())
-                for name, value in source.__dict__.items()})
+    def _clone_batch(source: Rl6GpuBatch) -> Rl6GpuBatch:
+        return replace(source, **{
+            name: (None if value is None else value.detach().clone())
+            for name, value in source.__dict__.items()})
+
+    @staticmethod
+    def _allocate_static_batch(source: Rl6GpuBatch,
+                               target_key: tuple[int, int, int]) -> Rl6GpuBatch:
+        """Allocate one static batch, padding rows, scene and action slots.
+
+        Padded rows duplicate row 0 so every batch slot has a legal action and
+        progress contract.  Padded scene positions are ``scene_valid=False``
+        with zero/N/A features; padded actions are ``action_valid=False`` with
+        source/target index -1.  Those slots are masked out by the model's
+        existing attention/score masks, so valid rows are unchanged.
+        """
+        rows, scene, action = source.batch_size, source.scene_len, source.action_len
+        # ``target_key`` is the graph key order (scene, action, padded_rows),
+        # matching ``_shape_key``/``CompactGraphPlan``; unpack it exactly once.
+        tscene, taction, trows = target_key
+        if trows < rows or tscene < scene or taction < action:
+            raise ValueError("rl6_static_batch_target_smaller_than_source")
+        if (trows, tscene, taction) == (rows, scene, action):
+            return CudaGraphBucketRunner._clone_batch(source)
         allocated: dict[str, Any] = {}
         for name, value in source.__dict__.items():
             if value is None:
                 allocated[name] = None
                 continue
-            target_shape = (padded_rows, *value.shape[1:])
-            buf = torch.zeros(target_shape, dtype=value.dtype, device=value.device)
-            # Duplicate row 0 into padded slots so every padded row has a valid
-            # action/scene/progress contract and never produces NaN/illegal masks.
-            buf[:rows].copy_(value)
-            if padded_rows > rows:
-                buf[rows:].copy_(value[0:1].expand(padded_rows - rows, *value.shape[1:]))
+            if name in _SCENE_FIELDS:
+                target_shape = (trows, tscene, *value.shape[2:])
+                buf = torch.zeros(target_shape, dtype=value.dtype,
+                                  device=value.device)
+                buf[:rows, :scene].copy_(value)
+            elif name in _ACTION_FIELDS:
+                target_shape = (trows, taction, *value.shape[2:])
+                if name in _ACTION_INDEX_FIELDS:
+                    buf = torch.full(target_shape, -1, dtype=value.dtype,
+                                     device=value.device)
+                else:
+                    buf = torch.zeros(target_shape, dtype=value.dtype,
+                                      device=value.device)
+                buf[:rows, :action].copy_(value)
+            elif name in _ROW_FIELDS:
+                target_shape = (trows, *value.shape[1:])
+                buf = torch.zeros(target_shape, dtype=value.dtype,
+                                  device=value.device)
+                buf[:rows].copy_(value)
+            elif name in _TEXT_FIELDS:
+                raise ValueError("rl6_static_batch_text_fields_not_graphable")
+            else:
+                raise ValueError(f"rl6_static_batch_unknown_field:{name}")
             allocated[name] = buf
+        if trows > rows:
+            for buf in allocated.values():
+                if buf is None:
+                    continue
+                buf[rows:].copy_(
+                    buf[0:1].expand(trows - rows, *buf.shape[1:]))
         return replace(source, **allocated)
 
+    @staticmethod
+    def _clear_padded_slots(target: Rl6GpuBatch, scene: int, action: int) -> None:
+        """Reset slots outside the live shape so a prior larger batch cannot leak.
+
+        The static buffer is reused across batches.  A previous batch with a
+        larger scene/action would otherwise leave ``scene_valid``/``action_valid``
+        true in the padding region and change attention for this batch.
+        """
+        if scene < target.scene_len:
+            for name in _SCENE_FIELDS:
+                value = getattr(target, name)
+                if value is None:
+                    continue
+                value[:, scene:] = (False if value.dtype is torch.bool else 0)
+        if action < target.action_len:
+            for name in _ACTION_FIELDS:
+                value = getattr(target, name)
+                if value is None:
+                    continue
+                if name in _ACTION_INDEX_FIELDS:
+                    value[:, action:] = -1
+                else:
+                    value[:, action:] = (
+                        False if value.dtype is torch.bool else 0)
+
     def _copy_batch(self, source: Rl6GpuBatch, target: Rl6GpuBatch) -> None:
-        rows = source.batch_size
+        scene, action = source.scene_len, source.action_len
+        self._clear_padded_slots(target, scene, action)
         for name, value in source.__dict__.items():
             destination = getattr(target, name)
             if value is None or destination is None:
                 if value is not destination:
                     raise ValueError(f"rl6_static_batch_field_mismatch:{name}")
                 continue
-            if destination.shape[1:] != value.shape[1:] or destination.shape[0] < rows:
+            if (destination.ndim != value.ndim
+                    or any(d < s for d, s in zip(
+                        destination.shape, value.shape, strict=True))):
                 raise ValueError(f"rl6_static_batch_shape_mismatch:{name}")
-            destination[:rows].copy_(value)
+            destination[tuple(slice(0, size) for size in value.shape)].copy_(value)
 
     def capture(self, batch: Rl6GpuBatch) -> tuple[int, int, int]:
         """Capture one static shape; raises when the batch is not graphable.
@@ -614,8 +823,7 @@ class CudaGraphBucketRunner:
             return key
         if len(self.graphs) >= self.max_graphs:
             raise RuntimeError("rl6_graph_budget_exhausted")
-        padded_rows = key[2]
-        static = self._allocate_static_batch(batch, padded_rows)
+        static = self._allocate_static_batch(batch, key)
         graph = torch.cuda.CUDAGraph()
         warmup_stream = torch.cuda.Stream(device=self.device)
         warmup_stream.wait_stream(torch.cuda.current_stream(self.device))
@@ -676,46 +884,64 @@ class CudaGraphBucketRunner:
         if value_config is not None:
             value_reason = self._eager_fallback_reason(batch, value_config=True)
             assert value_reason is not None
+            self._note_shape(batch, "other", None)
             self._note_eager_fallback(value_reason)
             return self._run_eager(batch, value_config=value_config,
                                    validate=validate, raw=True)
-        reason = self._eager_fallback_reason(batch)
+        reason = (self._eager_fallback_reason(batch)
+                  if self.compact_plan is None
+                  else self._batch_fallback_reason(batch))
         if reason is not None:
+            # Only a graphable-but-unbucketed shape is a useful plan miss;
+            # text/grad/CPU/value batches are not candidates for a CUDA graph.
+            self._note_shape(
+                batch, "miss" if reason == "ungraphable_shape" else "other",
+                None)
             self._note_eager_fallback(reason)
-            # A non-graphable batch (text_ids, unbucketed shape, training, a
-            # disabled runner or a compact-mode miss) stays on the raw/eager
-            # path so it never triggers an unbounded Inductor compile storm.
+            # A non-graphable batch stays on the raw/eager path so it never
+            # triggers an unbounded Inductor compile storm.
             return self._run_eager(batch, validate=validate, raw=True)
-        key = self._shape_key(batch)
+        canonical = self._shape_key(batch)
+        key = self._planned_key(batch)
+        if key is None:
+            self._note_shape(batch, "miss", canonical)
+            self._note_eager_fallback("not_in_graph_plan")
+            return self._run_eager(batch, validate=validate, raw=True)
         if key not in self.graphs:
             if self.compact_plan is not None:
                 # The plan was not fully captured (startup failure, or a compile
                 # fallback dropped the graphs).  Capture is deliberately not
                 # retried from the hot path/parity probe: serve eager and let an
                 # explicit startup/maintenance precapture restore the graphs.
+                self._note_shape(batch, "miss", key)
                 self._note_eager_fallback("graph_not_captured")
                 return self._run_eager(batch, validate=validate, raw=True)
             try:
                 self.capture(batch)
             except (RuntimeError, ValueError):
                 self.capture_failures += 1
+                self._note_shape(batch, "miss", key)
                 self._note_eager_fallback("capture_failed")
                 return self._run_eager(batch, validate=validate, raw=False)
         rows = batch.batch_size
+        action_len = batch.action_len
         self._copy_batch(batch, self._static_batches[key])
         self.graphs[key].replay()
         self.replays += 1
+        if key != canonical:
+            self.reuse_replays += 1
+        self._note_shape(batch, "hit", key)
         output = self._static_outputs[key]
-        if rows == key[2] and not clone:
+        if rows == key[2] and action_len == key[1] and not clone:
             return output
         if clone:
             return Rl6ForwardOutput(
-                scores=output.scores[:rows].clone(),
+                scores=output.scores[:rows, :action_len].clone(),
                 outcome_logits=output.outcome_logits[:rows].clone(),
                 hp=output.hp[:rows].clone(),
                 pooled=output.pooled[:rows].clone())
         return Rl6ForwardOutput(
-            scores=output.scores[:rows],
+            scores=output.scores[:rows, :action_len],
             outcome_logits=output.outcome_logits[:rows],
             hp=output.hp[:rows],
             pooled=output.pooled[:rows])
@@ -726,12 +952,14 @@ class CudaGraphBucketRunner:
         Purely descriptive: it does not capture, replay or mutate any graph.
         ``captured_keys`` exposes what actually exists, which is the honest
         input for a VRAM discussion; ``planned_graphs`` is unchanged when a
-        capture fails.  A caller that invokes this while another thread may
-        capture or replay must hold the runtime's model lock for a consistent
-        snapshot.
+        capture fails.  ``reuse_graph_shapes``/``reused_replays`` and
+        ``shape_tally`` appear only for an explicit opt-in, so the default
+        compact report schema stays unchanged.  A caller that invokes this
+        while another thread may capture or replay must hold the runtime's
+        model lock for a consistent snapshot.
         """
         plan = self.compact_plan
-        return {
+        report: dict[str, Any] = {
             "mode": "legacy" if plan is None else "compact",
             "planned_graphs": 0 if plan is None else plan.graph_count,
             "planned_keys": [] if plan is None else [list(key) for key in plan.keys],
@@ -743,6 +971,13 @@ class CudaGraphBucketRunner:
             "capture_refusals": self.capture_refusals,
             "capture_failures": self.capture_failures,
         }
+        if self.reuse_graph_shapes:
+            report["reuse_graph_shapes"] = True
+            report["max_reuse_ratio"] = self.max_reuse_ratio
+            report["reused_replays"] = self.reuse_replays
+        if self.shape_tally is not None:
+            report["shape_tally"] = self.shape_tally.report()
+        return report
 
     def run_many(self, batches: Sequence[Rl6GpuBatch], *,
                  value_config: Tensor | None = None, validate: bool = False,
