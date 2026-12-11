@@ -34,6 +34,7 @@ import re
 import shlex
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -688,11 +689,39 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                       else rl6.get("env_cores", 304))
     env_nodes = max(1, math.ceil(total_cores / cores_per_node))
     numa_nodes = max(1, int(rl6.get("numa_nodes", 2)))
+    # One CPU budget, not two: this planner used the generic
+    # `knobs.service_cores` while gpu.sh honoured `rl6.service_cores`.  Before
+    # this change a profile with `rl6.service_cores=32` requested 16 + 16 x 2
+    # = 48 cores but gpu.sh handed out 32 service + 16 learner (8/rank), whereas
+    # R15's dry plan and witness both show the intended 64.  Resolve the
+    # effective service share here and carry it into both the Slurm request and
+    # job-env.sh; gpu.sh then pins exactly rank_cores x ranks to the learner.
+    rank_cores = int(knobs.get("rank_cores", 16))
+    service_cores = int(rl6.get("service_cores", 0) or 0) or int(
+        knobs.get("service_cores", 16))
+    if service_cores <= 0 or rank_cores <= 0:
+        raise Rl6PlanError("rl6 service_cores and rank_cores must be positive")
     placement = layouts.place(RL6_LAYOUT, RL6_CARDS, card_type,
-                              service_cores=int(knobs.get("service_cores", 16)),
-                              rank_cores=int(knobs.get("rank_cores", 16)))
+                              service_cores=service_cores, rank_cores=rank_cores)
     service_card = placement.service_card
     train_cards = list(placement.train_cards)
+    ranks = len(train_cards)
+    # The learner role exports CUDA_VISIBLE_DEVICES=train_cards, so inside the
+    # process the first training card is cuda:0.  The generic layout field names
+    # the absolute job card (cuda:1 here), which is not what the command executes.
+    placement = replace(placement, learner_visible=tuple(train_cards),
+                        learner_device="cuda")
+    assert placement.gpu_cores == service_cores + rank_cores * ranks
+    cpu_plan = {
+        "service_cores": service_cores,
+        "rank_cores": rank_cores,
+        "ranks": ranks,
+        "learner_cores": rank_cores * ranks,
+        "gpu_cores": service_cores + rank_cores * ranks,
+        "learner_visible": list(train_cards),
+        "learner_device": "cuda",
+        "mps_scope": "service_card_only",
+    }
     extra = rl6.get("inference_per_learner_card", 0)
     if type(extra) is not int or not 0 <= extra <= 2:
         raise Rl6PlanError("inference_per_learner_card must be 0, 1, or 2")
@@ -966,7 +995,9 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "gpu_partition": gpu["partition"], "gpu_gres": gpu["gres"],
         "gpu_constraint": gpu.get("constraint", ""),
         "gpu_nodelist": gpu.get("nodelist"),
-        "gpu_cores": placement.gpu_cores,
+        "gpu_cores": cpu_plan["gpu_cores"],
+        "gpu_node_cores": gpu.get("node_cores"),
+        "cpu": cpu_plan,
         "job_mem_g": knobs.get("job_mem_g", {}).get(str(RL6_CARDS), 240),
         "env_partition": site.get("env_partition", ""),
         "env_machine_types": list(knobs.get("env_machine_types") or []),
@@ -1018,6 +1049,9 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "inference_reports": [str(item["report"]) for item in artifacts],
         "inference_workers": inference_workers,
         "ready_file": run / "rl6-inference-ready",
+        "gpu_csv": run / "gpu.csv",
+        "resource_samples": run / "rl6-resource-samples.jsonl",
+        "cpu_witness": run / "rl6-cpu-witness.json",
         "benchmark_dir": run / "rl6-benchmark"}.items()}
     plan["rl6"] = {**rl6, "transport": transport, "tcp_bind": tcp_bind,
                    "tcp_host": tcp_host, "tcp_port": tcp_port}
@@ -1111,8 +1145,23 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_CARDS": RL6_CARDS, "FC_SERVICE_CARD": plan["placement"]["service_card"],
         "FC_LEARNER_VISIBLE": ",".join(map(str, plan["placement"]["train_cards"])),
         "FC_RL6_WORKER_CARDS": ",".join(map(str, inference["worker_cards"])),
-        "FC_LEARNER_DEVICE": "cuda", "FC_RANKS": 2,
-        "FC_LEARNER_CORES": int(knobs.get("rank_cores", 16)) * 2,
+        "FC_LEARNER_DEVICE": plan["placement"]["learner_device"], "FC_RANKS": 2,
+        "FC_LEARNER_CORES": int(plan["cpu"]["learner_cores"]),
+        "FC_RL6_SERVICE_CORES": int(plan["cpu"]["service_cores"]),
+        "FC_RL6_RANK_CORES": int(plan["cpu"]["rank_cores"]),
+        "FC_RL6_LEARNER_CORES": int(plan["cpu"]["learner_cores"]),
+        "FC_RL6_CPU_PLAN": json.dumps(plan["cpu"], sort_keys=True,
+                                      separators=(",", ":")),
+        "FC_RL6_RESOURCE_SAMPLING": int(bool(rl6.get("resource_sampling", True))),
+        "FC_RL6_GPU_SAMPLE_SECONDS": float(
+            rl6.get("gpu_sample_seconds", RL6_GPU_SAMPLE_DEFAULT_INTERVAL_S)),
+        "FC_RL6_CPU_WITNESS_SECONDS": float(
+            rl6.get("cpu_witness_seconds", RL6_CPU_WITNESS_DEFAULT_SECONDS)),
+        "FC_RL6_RESOURCE_SAMPLES": str(
+            (plan.get("paths") or {}).get("resource_samples") or ""),
+        "FC_RL6_CPU_WITNESS": str(
+            (plan.get("paths") or {}).get("cpu_witness") or ""),
+        "FC_RL6_LEARNER_ALLOC_CONF": str(rl6.get("learner_alloc_conf") or ""),
         "FC_SHARED_CARD": 0, "FC_WALL": plan["wall_seconds"],
         "FC_SMOKE": 0, "FC_MIN_JOIN_S": 60,
         "FC_WAIT_N": max(1, plan["env_wait_seconds"] // 5),
@@ -1140,7 +1189,6 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_EPISODE_CHUNK_STEPS": int(rl6.get("episode_chunk_steps", 64)),
         "FC_RL6_MILESTONE_DIR": str(rl6.get("milestone_dir") or ""),
         "FC_RL6_EMA_WARMUP": int(bool(rl6.get("ema_warmup", False))),
-        "FC_RL6_SERVICE_CORES": int(rl6.get("service_cores", 0)),
         "FC_RL6_PUBLISH_DIR": plan["contract"]["publish_dir"],
         "FC_RL6_SOCKET": inference["readiness"].get(
             "endpoint", inference["readiness"].get("path", "")),
@@ -1229,6 +1277,11 @@ def job_env(plan: dict[str, Any]) -> str:
     }
     lines += [f"export {key}={shlex.quote(str(value))}"
               for key, value in derived.items()]
+    if "nccl_ib_disable" in rl6:
+        # Absent means "inherit the site/operator value"; only an explicit
+        # profile choice writes it, so the default network environment is
+        # unchanged (R15 exported it from the submit shell, not the launcher).
+        lines.append(f"export NCCL_IB_DISABLE={int(bool(rl6['nccl_ib_disable']))}")
     return "\n".join(lines) + "\n"
 
 
@@ -1280,6 +1333,64 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
         f"cards {inference.get('cards')}")
     add("learner.cards", learner.get("cards") == plan["placement"]["train_cards"],
         f"cards {learner.get('cards')}")
+    # One resource budget, checked as data before any shell runs.  On this
+    # HEAD a profile with rl6.service_cores=32 reached gpu.sh as 32 service +
+    # 16 learner (8/rank) while the planner had requested 48 and advertised
+    # rank_cores=16; the witness is the arbiter of the final OS affinity.
+    cpu = plan.get("cpu") or {}
+    service_cores = int(cpu.get("service_cores", 0) or 0)
+    rank_cores = int(cpu.get("rank_cores", 0) or 0)
+    ranks = int(cpu.get("ranks", 0) or 0)
+    learner_cores = int(cpu.get("learner_cores", 0) or 0)
+    gpu_cores = int(plan.get("gpu_cores", 0) or 0)
+    add("gpu.cpu-budget",
+        service_cores > 0 and rank_cores > 0 and ranks == plan["placement"]["ranks"]
+        and learner_cores == rank_cores * ranks
+        and gpu_cores == service_cores + learner_cores,
+        f"service {service_cores} + rank {rank_cores} x {ranks} ranks "
+        f"= {gpu_cores} cores")
+    node_cores = plan.get("gpu_node_cores")
+    cpu_fits = node_cores is None or gpu_cores <= int(node_cores)
+    add("gpu.cpu-fit", cpu_fits,
+        (f"{gpu_cores} {'<=' if cpu_fits else '>'} {int(node_cores)} cores of one "
+         f"{plan['card_type']} node" if node_cores is not None else
+         "site gpu_types has no node_cores: the request cannot be checked"),
+        warn=node_cores is None)
+    add("learner.rank-cores",
+        learner_cores > 0
+        and list(cpu.get("learner_visible") or []) == list(plan["placement"]["train_cards"])
+        and cpu.get("learner_device") == "cuda",
+        f"{rank_cores}/rank x {ranks} = {learner_cores}; device cuda; "
+        f"visible {cpu.get('learner_visible')}; final OS affinity is recorded in "
+        "rl6-cpu-witness.json (a site torchrun NUMA policy may differ)")
+    worker_cards = list(inference.get("worker_cards") or ())
+    service = plan["placement"]["service_card"]
+    service_workers = sum(1 for card in worker_cards if card == service)
+    shared_workers = len(worker_cards) - service_workers
+    valid_cards = all(type(card) is int and 0 <= card < plan["cards"]
+                      for card in worker_cards)
+    add("inference.worker-cards",
+        valid_cards and len(worker_cards) == plan["inference_workers"]
+        and service_workers >= 1,
+        f"{service_workers} worker(s) on service card {service}; "
+        f"{shared_workers} on learner cards")
+    rl6_plan = plan.get("rl6") or {}
+    extra = int(rl6_plan.get("inference_per_learner_card", 0) or 0)
+    allocator_cap = float(rl6_plan.get("cuda_memory_fraction", 0) or 0)
+    add("inference.mps-scope",
+        service_workers >= 1 and (shared_workers == 0 or (
+            extra > 0 and bool(rl6_plan.get("compact_graphs"))
+            and 0 < allocator_cap <= 0.125)),
+        f"MPS on service card {service} only; shared workers={shared_workers}; "
+        f"per-process CUDA cap={allocator_cap or 'unset'}")
+    add("learner.allocator", True,
+        "PYTORCH_CUDA_ALLOC_CONF=" + (
+            str(rl6_plan.get("learner_alloc_conf") or "")
+            or "<unset: PyTorch default>"))
+    add("learner.nccl", True,
+        "NCCL_IB_DISABLE=" + (
+            str(int(bool(rl6_plan["nccl_ib_disable"])))
+            if "nccl_ib_disable" in rl6_plan else "<unset: inherit site/operator>"))
     learner_command = learner.get("command") or []
     add("learner.torchrun",
         "--nproc_per_node=2" in learner_command
@@ -1410,6 +1521,8 @@ def plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
         "dry_run": plan["dry_run"], "name": plan["name"], "layout": plan["layout"],
         "cards": plan["cards"], "card_type": plan["card_type"],
         "placement": plan["placement"], "contract": plan["contract"],
+        "gpu_cores": plan.get("gpu_cores"), "gpu_node_cores": plan.get("gpu_node_cores"),
+        "job_mem_g": plan.get("job_mem_g"), "cpu": plan.get("cpu"),
         "transport": plan["transport"], "tcp": plan.get("tcp"),
         "inference_workers": plan.get("inference_workers", 1),
         "inference": plan.get("inference"),
@@ -1439,10 +1552,13 @@ def plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
 
 RL6_ENV_RESOURCE_SCHEMA = "spireagent/friday-fastchain-rl6-env-resources-1"
 RL6_NIC_SAMPLE_SCHEMA = "spireagent/friday-fastchain-rl6-nic-samples-1"
+RL6_CPU_WITNESS_SCHEMA = "spireagent/friday-fastchain-rl6-cpu-witness-1"
 RL6_WINDOW_START = "rl6-window-start"
 RL6_WINDOW_END = "rl6-window-end"
 RL6_ENV_RESOURCE_DEFAULT_INTERVAL_S = 0.5
 RL6_NIC_DEFAULT_INTERVAL_S = 1.0
+RL6_GPU_SAMPLE_DEFAULT_INTERVAL_S = 2.0
+RL6_CPU_WITNESS_DEFAULT_SECONDS = 2.0
 # Interfaces that are never the cluster data path.  Auto-detection still prefers
 # the default-route interface and, failing that, the busiest remaining one.
 VIRTUAL_NET_PREFIXES = ("lo", "docker", "veth", "virbr", "br-", "cni", "flannel",
@@ -1816,6 +1932,201 @@ def load_nic_samples(path: str | os.PathLike[str]) -> tuple[str | None, list[dic
         samples.append({"t": t, "rx_bytes": rx, "tx_bytes": tx})
     samples.sort(key=lambda item: item["t"])
     return interface, samples
+
+
+def classify_rl6_process(argv: list[str], env: dict[str, str]) -> dict[str, Any] | None:
+    """Classify one RL6 process from its argv/env for the CPU-affinity witness.
+
+    The R15 witness found three learner processes (torchrun launcher + two
+    ranks), not two.  Keep that distinction explicit: a launcher's idle CPU
+    request is an accounting fact, not a training rank.  Pure function so the
+    classifier is unit-tested without /proc or a GPU.
+    """
+    if not argv:
+        return None
+    modules = [argv[index + 1] for index, part in enumerate(argv)
+               if part == "-m" and index + 1 < len(argv)]
+    common = {"gpu": env.get("CUDA_VISIBLE_DEVICES", ""),
+              "mps": bool(env.get("CUDA_MPS_PIPE_DIRECTORY"))}
+    if "stpd.p1.inference_service" in modules and "rl6-dhr1" in argv:
+        prefix = argv[argv.index("--page-prefix") + 1] \
+            if "--page-prefix" in argv and argv.index("--page-prefix") + 1 < len(argv) \
+            else "rl6"
+        return {"kind": "inference", "role": f"inference-{prefix}", **common}
+    if "stpd.rl.rl6_runner" in modules:
+        launcher = (Path(argv[0]).name == "torchrun"
+                    or "torch.distributed.run" in modules)
+        if launcher:
+            return {"kind": "learner-launcher", "role": "learner-launcher", **common}
+        rank = env.get("LOCAL_RANK", "")
+        return {"kind": "learner-rank",
+                "role": f"learner-rank-{rank}" if rank else "learner-rank",
+                "local_rank": rank, **common}
+    if any(Path(part).name == "roles.py" for part in argv) and "rl6-learner" in argv:
+        return {"kind": "learner-wrapper", "role": "learner-wrapper", **common}
+    return None
+
+
+def _proc_text(path: str | os.PathLike[str]) -> str:
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def _proc_argv(proc: Path) -> list[str]:
+    raw = _proc_text(proc / "cmdline")
+    return [part for part in raw.split("\0") if part]
+
+
+def _proc_env(proc: Path) -> dict[str, str]:
+    raw = _proc_text(proc / "environ")
+    values: dict[str, str] = {}
+    for part in raw.split("\0"):
+        if "=" not in part:
+            continue
+        key, _, value = part.partition("=")
+        values[key] = value
+    return values
+
+
+def _proc_thread_ticks(proc: Path) -> dict[str, int]:
+    ticks: dict[str, int] = {}
+    try:
+        tasks = list((proc / "task").iterdir())
+    except OSError:
+        return ticks
+    for task in tasks:
+        value = parse_proc_stat_cpu(_proc_text(task / "stat"))
+        if value is not None:
+            ticks[task.name] = value
+    return ticks
+
+
+def _proc_rss_kb(proc: Path) -> int | None:
+    for line in _proc_text(proc / "status").splitlines():
+        if line.startswith("VmRSS:"):
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def _parse_cpu_list(text: str) -> list[int]:
+    """Expand a Linux `Cpus_allowed_list` ("0-3,8,10-11") into sorted ints."""
+    cpus: list[int] = []
+    for piece in text.strip().split(","):
+        if not piece:
+            continue
+        low, sep, high = piece.partition("-")
+        try:
+            first = int(low)
+            last = int(high) if sep else first
+        except ValueError:
+            continue
+        cpus.extend(range(first, last + 1))
+    return sorted(set(cpus))
+
+
+def _proc_allowed_cpus(proc: Path) -> list[int]:
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            return sorted(os.sched_getaffinity(int(proc.name)))
+        except OSError:
+            pass
+    for line in _proc_text(proc / "status").splitlines():
+        if line.startswith("Cpus_allowed_list:"):
+            return _parse_cpu_list(line.partition(":")[2])
+    return []
+
+
+def sample_rl6_cpu_witness(output: str | os.PathLike[str], *,
+                            seconds: float = RL6_CPU_WITNESS_DEFAULT_SECONDS,
+                            job: int = 0,
+                            proc_root: str | os.PathLike[str] = "/proc",
+                            uid: int | None = None,
+                            clock: Any = time.time,
+                            sleep: Any = time.sleep) -> dict[str, Any]:
+    """One short /proc sample of the RL6 GPU-job processes, atomically written.
+
+    It records the final OS affinity (the CPU list the scheduler granted), the
+    per-thread running core-equivalents, the visible CUDA card(s) and whether
+    MPS is in scope.  It never reads host names, file paths or credentials and
+    never fails the job: an empty target set is a recorded fact.
+    """
+    if not 0.1 <= float(seconds) <= 60.0:
+        raise ValueError("cpu witness interval must be in [0.1, 60] seconds")
+    root = Path(proc_root)
+    job = int(job or 0)
+    wanted_uid = os.getuid() if uid is None else int(uid)
+    job_cgroup = re.compile(rf"(?:^|/)job_{job}(?:/|$)", re.MULTILINE) if job else None
+    targets: list[dict[str, Any]] = []
+    for proc in sorted(root.iterdir(), key=lambda item: int(item.name)
+                       if item.name.isdecimal() else 0):
+        if not proc.name.isdecimal():
+            continue
+        try:
+            if proc.stat().st_uid != wanted_uid:
+                continue
+            if job_cgroup is not None and not job_cgroup.search(
+                    _proc_text(proc / "cgroup")):
+                continue
+        except OSError:
+            continue
+        info = classify_rl6_process(_proc_argv(proc), _proc_env(proc))
+        if info is None:
+            continue
+        targets.append({"pid": int(proc.name), **info,
+                        "threads": _proc_thread_ticks(proc),
+                        "rss_kb": _proc_rss_kb(proc),
+                        "allowed_cpus": _proc_allowed_cpus(proc)})
+    started = float(clock())
+    before = {item["role"]: item["threads"] for item in targets}
+    sleep(float(seconds))
+    ended = float(clock())
+    elapsed = max(1e-9, ended - started)
+    try:
+        tick_hz = float(os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError):
+        tick_hz = 100.0
+    observed = []
+    for item in targets:
+        role = item["role"]
+        after_threads = _proc_thread_ticks(root / str(item["pid"]))
+        before_threads = before.get(role) or {}
+        common = sorted(set(before_threads) & set(after_threads))
+        deltas = {thread: after_threads[thread] - before_threads[thread]
+                  for thread in common
+                  if after_threads[thread] >= before_threads[thread]}
+        observed.append({
+            "pid": item["pid"], "role": role, "kind": item["kind"],
+            "gpu": item["gpu"], "mps": item["mps"],
+            "local_rank": item.get("local_rank"),
+            "allowed_cpus": item["allowed_cpus"],
+            "allowed_count": len(item["allowed_cpus"]),
+            "threads": len(after_threads),
+            "rss_kb": item["rss_kb"],
+            "running_core_equivalents": round(
+                sum(deltas.values()) / tick_hz / elapsed, 3),
+            "peak_threads": [round(value / tick_hz / elapsed, 3) for value in
+                             sorted(deltas.values(), reverse=True)[:3]],
+        })
+    result = {
+        "schema": RL6_CPU_WITNESS_SCHEMA,
+        "kind": "cpu_affinity",
+        "interval_s": round(elapsed, 3),
+        "job": job,
+        "started_unix": started,
+        "ended_unix": ended,
+        "targets": observed,
+        "complete": bool(observed) and all(item["allowed_count"] > 0
+                                           for item in observed),
+    }
+    if not observed:
+        result["error"] = "no matching RL6 processes in this job allocation"
+    write_json_atomic(output, result)
+    return result
 
 
 def summarize_nic_window(samples: list[dict[str, Any]], start: float, end: float,

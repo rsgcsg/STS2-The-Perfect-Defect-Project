@@ -949,6 +949,17 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "cuda_memory_fraction": _num(0.001, 1.0),
     "dhr1_timing_every": _int(0, 4096),
     "gil_probe_hz": _num(0.0, 1000.0),
+    # Runtime resource evidence: per-card nvidia-smi samples and one short
+    # /proc affinity sample of the learner ranks.  Both are read-only, fail-soft
+    # and take no extra GPU memory; 0 seconds is not allowed so a witness cannot
+    # silently sample an empty interval.
+    "resource_sampling": _bool,
+    "gpu_sample_seconds": _num(0.5, 60.0),
+    "cpu_witness_seconds": _num(0.5, 60.0),
+    # Learner allocator/network overrides: empty/unset preserves the current
+    # deployment (PyTorch default allocator; inherit the site's NCCL env).
+    "learner_alloc_conf": _str_or_empty,
+    "nccl_ib_disable": _bool,
     "gpu_allocation_cap_minutes": _int(1),
     "inference_workers": _int(1, 8),
     "prefetch_workers": _int(0),
@@ -1074,6 +1085,10 @@ def _load_rl6_section(path: Path, overrides: list[str],
     current.setdefault("use_cuda_graph", True)
     current.setdefault("ready_timeout_s", 300.0)
     current.setdefault("health_grace_seconds", 180.0)
+    current.setdefault("resource_sampling", True)
+    current.setdefault("gpu_sample_seconds", 2.0)
+    current.setdefault("cpu_witness_seconds", 2.0)
+    current.setdefault("learner_alloc_conf", "")
     current.setdefault("benchmark_after_window", True)
     current.setdefault("benchmark_device", "cuda")
     current.setdefault("benchmark_rows", 32)

@@ -1,0 +1,30 @@
+# RL6 mixed-card serving profile (3 cards, 1i+2t): four inference workers on
+# the dedicated service card plus two on each learner card (4+2+2).  This is
+# the R15 W8/share2 dry-run combination, kept as a named profile so the next
+# three-card comparison does not need a long `--set` list.  For the 4+1+1
+# alternative use `--set rl6.inference_workers=6
+# --set rl6.inference_per_learner_card=1`.
+#
+# It does not change the default `rl6-100m.toml` or `rl6-stage3.toml`; the
+# learner still sees only cards 1-2 and the service card keeps MPS to itself.
+# The per-process CUDA cap is a ceiling, not a reservation; the shared learner
+# cards are the extra memory/competition this profile is meant to measure.
+schema = "spireagent/friday-fastchain-profile-1"
+base = "rl6-stage3.toml"
+
+[knobs]
+
+[rl6]
+# R15 measured 3,072 slots as 256 fast cores x 12 workers/core.
+env_cores = 256
+workers_per_core = 12
+service_cores = 32
+inference_workers = 8
+inference_per_learner_card = 2
+compact_graphs = true
+cuda_memory_fraction = 0.11
+# Keep the runtime evidence on by default; the values match the R15 witness
+# cadence (per-card memory every 2 s, one CPU-affinity sample per window).
+resource_sampling = true
+gpu_sample_seconds = 2.0
+cpu_witness_seconds = 2.0

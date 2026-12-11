@@ -41,6 +41,13 @@ min_batch_rows = 65536
 episode_chunk_steps = 32
 max_batch_rows = 512
 max_wait_ms = 8.0
+# R15 measured W4x8 / W8x4 with 32 service cores (8 or 4 CPU per inference
+# worker); the generic profile default is 16.  Make the measured R15 split
+# explicit so the planner's --cpus-per-task and gpu.sh's LCPU agree.
+service_cores = 32
+# R15's submit shell exported NCCL_IB_DISABLE=1 for every arm; keep that
+# measured network convention in the profile instead of the operator shell.
+nccl_ib_disable = true
 workers_per_core = 4
 env_cores = 416
 poll_seconds = 0.15

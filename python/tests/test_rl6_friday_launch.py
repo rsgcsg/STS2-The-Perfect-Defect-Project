@@ -87,6 +87,10 @@ def test_profile_default_ppo_and_distill_teacher_fails_closed(tmp_path):
     assert rl6["require_commit_ack"] is True
     assert rl6["workers_per_node"] >= 1
     assert rl6["transport"] == "unix"
+    assert rl6["resource_sampling"] is True
+    assert rl6["gpu_sample_seconds"] == 2.0
+    assert rl6["cpu_witness_seconds"] == 2.0
+    assert rl6["learner_alloc_conf"] == ""
 
     # The profile itself still loads for distillation; the planner is the gate.
     distill = run_profile.load_profile(PROFILE, ["rl6.entry=distill_5m"])
@@ -248,6 +252,127 @@ def test_tcp_transport_is_native_through_the_worker_endpoint(tmp_path):
     assert literal_checks["portability"]["ok"]
     with pytest.raises(rl6_launch.Rl6PlanError, match="tcp_bind"):
         rl6_plan(tmp_path, ["rl6.transport=tcp", "rl6.tcp_port=7000"])
+
+
+def test_plan_cpu_budget_uses_effective_rl6_service_cores(tmp_path):
+    """The plan and gpu.sh must agree on service/learner cores.
+
+    Before this change the generic `knobs.service_cores` stayed 16 while
+    `rl6.service_cores=32`; gpu.sh honoured the latter, so a 48-core request left
+    only 16 learner cores (8/rank) although the profile said 16/rank.
+    """
+    plan = rl6_plan(tmp_path, ["rl6.service_cores=32"])
+    assert plan["gpu_cores"] == 64
+    assert plan["cpu"] == {
+        "service_cores": 32, "rank_cores": 16, "ranks": 2, "learner_cores": 32,
+        "gpu_cores": 64, "learner_visible": [1, 2], "learner_device": "cuda",
+        "mps_scope": "service_card_only"}
+    assert "--cpus-per-task=64" in plan["commands"]["gpu"]
+    checks = {item["name"]: item for item in plan["checks"]}
+    assert checks["gpu.cpu-budget"]["ok"]
+    assert checks["gpu.cpu-fit"]["ok"]
+    assert checks["learner.rank-cores"]["ok"]
+    env = rl6_launch.job_env(plan)
+    assert "export FC_RL6_SERVICE_CORES=32" in env.splitlines()
+    assert "export FC_RL6_RANK_CORES=16" in env.splitlines()
+    assert "export FC_RL6_LEARNER_CORES=32" in env.splitlines()
+    assert "export FC_LEARNER_CORES=32" in env.splitlines()
+    assert "export FC_LEARNER_DEVICE=cuda" in env.splitlines()
+    assert "export FC_LEARNER_VISIBLE=1,2" in env.splitlines()
+
+
+def test_plan_refuses_a_gpu_cpu_request_above_one_node(tmp_path):
+    plan = rl6_plan(tmp_path, ["rl6.service_cores=48"])
+    assert plan["gpu_cores"] == 80
+    assert "--cpus-per-task=80" in plan["commands"]["gpu"]
+    checks = {item["name"]: item for item in plan["checks"]}
+    assert not checks["gpu.cpu-fit"]["ok"]
+    assert "80 > 64" in checks["gpu.cpu-fit"]["detail"]
+
+
+def test_plan_records_the_learner_visible_cards_and_allocator_contract(tmp_path):
+    plan = rl6_plan(tmp_path, ["rl6.service_cores=32",
+                               "rl6.learner_alloc_conf=expandable_segments:True"])
+    assert plan["placement"]["learner_visible"] == [1, 2]
+    assert plan["placement"]["learner_device"] == "cuda"
+    checks = {item["name"]: item for item in plan["checks"]}
+    assert checks["inference.mps-scope"]["ok"]
+    assert checks["learner.allocator"]["ok"]
+    assert "expandable_segments:True" in checks["learner.allocator"]["detail"]
+    env = rl6_launch.job_env(plan).splitlines()
+    assert "export FC_RL6_LEARNER_ALLOC_CONF=expandable_segments:True" in env
+    assert not any(line.startswith("export NCCL_IB_DISABLE=") for line in env)
+
+
+def test_plan_writes_an_explicit_nccl_override_only_when_set(tmp_path):
+    plan = rl6_plan(tmp_path, ["rl6.nccl_ib_disable=true"])
+    env = rl6_launch.job_env(plan).splitlines()
+    assert "export NCCL_IB_DISABLE=1" in env
+
+
+def test_mixed_profile_is_the_measured_four_plus_two_plus_two(tmp_path):
+    profile = run_profile.load_profile(FASTCHAIN / "rl6-mixed.toml")
+    assert profile["rl6"]["value"]["inference_workers"] == 8
+    assert profile["rl6"]["value"]["inference_per_learner_card"] == 2
+    site = site_dict(tmp_path)
+    plan = rl6_launch.build_rl6_launch_plan(
+        profile, site, Path(site["work_root"]) / "run-mixed", runtag="mixed",
+        card_type="A100-40", env_cores=256)
+    assert plan["env_workers"] == 3072 and plan["gpu_cores"] == 64
+    inference = role(plan, rl6_launch.RL6_ROLE_INFERENCE)
+    assert inference["worker_cards"] == [0, 0, 0, 0, 1, 1, 2, 2]
+    checks = {item["name"]: item for item in plan["checks"]}
+    assert checks["inference.worker-cards"]["ok"]
+    assert checks["inference.mps-scope"]["ok"]
+    assert checks["gpu.cpu-fit"]["ok"]
+    assert "export NCCL_IB_DISABLE=1" in rl6_launch.job_env(plan).splitlines()
+
+
+def test_cpu_witness_classifies_launcher_rank_and_inference_mps():
+    base = {"CUDA_VISIBLE_DEVICES": "1,2", "LOCAL_RANK": "1"}
+    rank = rl6_launch.classify_rl6_process(
+        ["/venv/bin/python", "-m", "stpd.rl.rl6_runner", "--mode", "ppo"], base)
+    assert rank == {"kind": "learner-rank", "role": "learner-rank-1",
+                    "local_rank": "1", "gpu": "1,2", "mps": False}
+    launcher = rl6_launch.classify_rl6_process(
+        ["/venv/bin/python", "-m", "torch.distributed.run", "--nproc_per_node=2",
+         "-m", "stpd.rl.rl6_runner"], base)
+    assert launcher["kind"] == "learner-launcher"
+    inference = rl6_launch.classify_rl6_process(
+        ["/venv/bin/python", "-m", "stpd.p1.inference_service", "rl6-dhr1",
+         "--page-prefix", "inf3"],
+        {"CUDA_VISIBLE_DEVICES": "0", "CUDA_MPS_PIPE_DIRECTORY": "/tmp/pipe"})
+    assert inference == {"kind": "inference", "role": "inference-inf3",
+                         "gpu": "0", "mps": True}
+    assert rl6_launch.classify_rl6_process(
+        ["/venv/bin/python", "roles.py", "rl6-direct-env", "run", "0", "0"], {}) is None
+
+
+def test_cpu_witness_samples_the_fake_proc_tree(tmp_path):
+    proc = tmp_path / "proc"
+    directory = proc / str(os.getpid())
+    directory.mkdir(parents=True)
+    (directory / "cmdline").write_bytes(
+        b"python\0-m\0stpd.rl.rl6_runner\0--mode\0ppo\0")
+    (directory / "environ").write_bytes(
+        b"LOCAL_RANK=0\0CUDA_VISIBLE_DEVICES=1,2\0")
+    (directory / "cgroup").write_text("0::/job_123/step\n")
+    (directory / "status").write_text(
+        "VmRSS:\t  1024 kB\nCpus_allowed_list:\t0-3\n")
+    (directory / "stat").write_text(_stat_line(os.getpid(), 100, 20))
+    task = directory / "task" / "100"
+    task.mkdir(parents=True)
+    (task / "stat").write_text(_stat_line(100, 50, 10))
+    output = tmp_path / "witness.json"
+    summary = rl6_launch.sample_rl6_cpu_witness(
+        output, seconds=0.1, job=123, proc_root=proc, uid=os.getuid(),
+        sleep=lambda _seconds: None)
+    assert summary["schema"] == rl6_launch.RL6_CPU_WITNESS_SCHEMA
+    assert summary["complete"] is True
+    assert [item["role"] for item in summary["targets"]] == ["learner-rank-0"]
+    assert summary["targets"][0]["gpu"] == "1,2"
+    assert summary["targets"][0]["allowed_count"] > 0
+    assert json.loads(output.read_text())["targets"] == summary["targets"]
 
 
 def test_resume_checkpoint_path_reaches_the_learner(tmp_path):
@@ -1437,6 +1562,8 @@ if role == "rl6-inference":
     while True:
         time.sleep(1)
 if role == "rl6-learner":
+    print(json.dumps({"allocator": os.environ.get("PYTORCH_CUDA_ALLOC_CONF")}),
+          flush=True)
     Path(os.environ["FC_RUN"], "learner-report.json").write_text(
         '{"failure": null}\n')
     raise SystemExit(0)
@@ -1450,6 +1577,7 @@ raise SystemExit(0)
 def _run_gpu_rl6_branch(tmp_path: Path, workers: int, *,
                         mps_works: bool,
                         pin: bool = False,
+                        pin_cpus: int = 16,
                         roles_stub: str = _GPU_ROLES_STUB,
                         extra_env: dict[str, str] | None = None,
                         env_nodes: int = 0,
@@ -1491,8 +1619,17 @@ def _run_gpu_rl6_branch(tmp_path: Path, workers: int, *,
     compute_mode = bin_dir / "nvidia-smi"
     compute_mode.write_text(
         '#!/bin/sh\n'
-        '[ "$1" = "-i" ] && [ "$2" != "2" ] || exit 1\n'
-        'printf "%s\\n" "${TEST_COMPUTE_MODE:-Default}"\n')
+        'case "$1" in\n'
+        '  -i) [ "$2" = "2" ] && exit 1; '
+        'printf "%s\\n" "${TEST_COMPUTE_MODE:-Default}"; exit 0;;\n'
+        '  --query-gpu=index,utilization.gpu,memory.used)\n'
+        '    [ -n "${TEST_GPU_SAMPLE:-}" ] && printf "%s\\n" "$TEST_GPU_SAMPLE"; '
+        'exit 0;;\n'
+        '  --query-gpu=index,name,memory.total) '
+        'printf "0, A100, 40960\\n1, A100, 40960\\n2, A100, 40960\\n"; '
+        'exit 0;;\n'
+        '  *) exit 1;;\n'
+        'esac\n')
     compute_mode.chmod(0o755)
     mps_log = tmp_path / "mps.log"
     mps = bin_dir / "nvidia-cuda-mps-control"
@@ -1503,6 +1640,9 @@ def _run_gpu_rl6_branch(tmp_path: Path, workers: int, *,
         '#!/bin/sh\n'
         'if [ "$1" = "+%s.%N" ]; then\n'
         '  exec /usr/bin/python3 -c \'import time; print("%.9f" % time.time())\'\n'
+        'fi\n'
+        'if [ "$1" = "+%s%3N" ]; then\n'
+        '  exec /usr/bin/python3 -c \'import time; print("%d" % (time.time() * 1000))\'\n'
         'fi\n'
         'if [ "$1" = "-Is" ]; then shift; exec /bin/date "+%Y-%m-%dT%H:%M:%S%z" '
         '"$@"; fi\n'
@@ -1528,7 +1668,7 @@ def _run_gpu_rl6_branch(tmp_path: Path, workers: int, *,
             '#!/bin/sh\n'
             'if [ "$1" = "-c" ]; then\n'
             '  case "$2" in *sched_getaffinity*)\n'
-            '    echo "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"; exit 0;; esac\n'
+            f'    echo "{" ".join(str(cpu) for cpu in range(pin_cpus))}"; exit 0;; esac\n'
             'fi\n'
             'exec /usr/bin/python3 "$@"\n')
         Path(python_path).chmod(0o755)
@@ -1622,6 +1762,63 @@ def test_gpu_sh_rl6_branch_runs_under_set_u_without_the_removed_ip(
         assert "stdin:quit" in mps_log
     else:
         assert "mps daemon" not in out.stdout
+
+
+def test_gpu_sh_writes_per_card_memory_samples_for_readout(tmp_path):
+    result = _run_gpu_rl6_branch(
+        tmp_path, 2, mps_works=True,
+        extra_env={"FC_RL6_GPU_SAMPLE_SECONDS": "0.05",
+                   "TEST_GPU_SAMPLE": "0, 70, 1000\n1, 60, 2000\n2, 50, 3000"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    cards = readout.gpu_cards(tmp_path / "run", None)
+    assert set(cards) == {"0", "1", "2"}
+    assert cards["0"]["mem_mib_max"] == 1000
+    assert cards["1"]["busy_pct"] == 60
+    assert cards["2"]["mem_mib_max"] == 3000
+
+
+def test_gpu_sh_enforces_the_exact_rank_cpu_budget(tmp_path):
+    result = _run_gpu_rl6_branch(
+        tmp_path, 2, mps_works=True, pin=True,
+        extra_env={"FC_RL6_SERVICE_CORES": "2", "FC_RL6_RANK_CORES": "2",
+                   "FC_RANKS": "2"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "rank_cores=2 ranks=2" in result.stdout
+    assert "request=6 allocated=16" in result.stdout
+    assert "service=[0,1]" in result.stdout
+    assert "learner=[2,3,4,5]" in result.stdout
+    assert "rl6 cpu witness:" in result.stdout
+
+
+def test_gpu_sh_sets_the_learner_allocator_only_when_configured(tmp_path):
+    result = _run_gpu_rl6_branch(
+        tmp_path, 2, mps_works=True,
+        extra_env={"FC_RL6_LEARNER_ALLOC_CONF": "expandable_segments:True"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    line = json.loads((tmp_path / "run/learner.log").read_text().splitlines()[-1])
+    assert line["allocator"] == "expandable_segments:True"
+
+
+def test_gpu_sh_pins_the_measured_r15_w4_w8_split(tmp_path):
+    result = _run_gpu_rl6_branch(
+        tmp_path, 8, mps_works=True, pin=True, pin_cpus=64,
+        extra_env={"FC_RL6_SERVICE_CORES": "32", "FC_RL6_RANK_CORES": "16",
+                   "FC_RANKS": "2"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected_service = ",".join(str(cpu) for cpu in range(32))
+    expected_learner = ",".join(str(cpu) for cpu in range(32, 64))
+    assert f"service=[{expected_service}]" in result.stdout
+    assert f"learner=[{expected_learner}]" in result.stdout
+    assert "request=64 allocated=64" in result.stdout
+
+
+def test_gpu_sh_refuses_a_rank_budget_above_the_allocation(tmp_path):
+    result = _run_gpu_rl6_branch(
+        tmp_path, 2, mps_works=True, pin=True,
+        extra_env={"FC_RL6_SERVICE_CORES": "8", "FC_RL6_RANK_CORES": "8",
+                   "FC_RANKS": "2"})
+    assert result.returncode == 8
+    assert "exceeds allocation" in (tmp_path / "run/STOP").read_text()
 
 
 @pytest.mark.parametrize("compute_mode", ["Default", "Exclusive_Process"])

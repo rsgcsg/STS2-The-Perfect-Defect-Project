@@ -1323,6 +1323,28 @@ def rl6_nic_sampler(output: Path, interface: str | None = None) -> int:
     return 0
 
 
+def rl6_cpu_witness(output: Path, seconds: float) -> int:
+    """One short /proc affinity/CPU sample for the GPU job's RL6 processes.
+
+    Runs beside the learner window, not before it: the OS affinity of the
+    torchrun launcher and both ranks is the fact this records.  A missing match
+    is written as an empty target set (it never stops the job).
+    """
+    rl6_launch = importlib.import_module("rl6_launch")
+    job = rl6_int("SLURM_JOB_ID", 0)
+    # torchrun spawns the two ranks just after the launcher; a witness taken in
+    # the same millisecond would report the launcher only.  One second is far
+    # below the steady window and makes the rank affinity observable.
+    time.sleep(1.0)
+    summary = rl6_launch.sample_rl6_cpu_witness(
+        output, seconds=seconds, job=job)
+    print(json.dumps({"rl6_cpu_witness": {
+        "job": job, "targets": len(summary.get("targets") or []),
+        "complete": summary.get("complete"), "interval_s": summary.get("interval_s"),
+        "error": summary.get("error")}}), flush=True)
+    return 0
+
+
 def rl6_benchmark() -> int:
     """Post-window Roofline report on the still-allocated cards."""
     # Imported by name (not a sibling-import statement): the RL5 harness copy
@@ -1430,6 +1452,10 @@ if __name__ == "__main__":
             raise SystemExit(f"{MODE} RUN OUTPUT [INTERFACE]")
         sys.exit(rl6_nic_sampler(Path(sys.argv[3]),
                                  sys.argv[4] if len(sys.argv) > 4 else None))
+    if MODE in ("rl6-cpu-witness", "rl6_cpu_witness"):
+        if len(sys.argv) < 5:
+            raise SystemExit(f"{MODE} RUN OUTPUT SECONDS")
+        sys.exit(rl6_cpu_witness(Path(sys.argv[3]), float(sys.argv[4])))
     if MODE == "learner":
         try:
             failed = learner()

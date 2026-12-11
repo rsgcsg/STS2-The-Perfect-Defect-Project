@@ -112,9 +112,37 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     fi
     if [ "$SC" -ge "${#CPUS[@]}" ]; then SC=$(( ${#CPUS[@]} / 2 )); fi
     SCPU=$(IFS=,; echo "${CPUS[*]:0:$SC}")
-    LCPU=$(IFS=,; echo "${CPUS[*]:$SC}")
+    RC=${FC_RL6_RANK_CORES:-0}
+    RANKS=${FC_RANKS:-2}
+    if [ "$RC" -gt 0 ] 2>/dev/null; then
+      LC=$(( RC * RANKS ))
+      if [ $(( SC + LC )) -gt "${#CPUS[@]}" ]; then
+        echo "rl6 cpu request service=$SC + rank=$RC x $RANKS = $(( SC + LC )) > ${#CPUS[@]} allocated" >&2
+        stop_once "service failure: rl6 cpu request exceeds allocation"
+        exit 8
+      fi
+      LCPU=$(IFS=,; echo "${CPUS[*]:$SC:$LC}")
+      echo "rl6 cpu plan: service=[$SCPU] rank_cores=$RC ranks=$RANKS learner=[$LCPU] request=$(( SC + LC )) allocated=${#CPUS[@]}"
+    else
+      LCPU=$(IFS=,; echo "${CPUS[*]:$SC}")
+    fi
     INF_DECODE_THREADS=$(( SC < 12 ? SC : 12 ))
     echo "rl6 cpu pinning: service=[$SCPU] (decode_threads=$INF_DECODE_THREADS) learner=[$LCPU]"
+  fi
+  # Per-card memory/utilization samples in the format readout.py already reads
+  # (`gpu.csv`: epoch-ms, card index, util %, MiB).  Fail-soft: a node without
+  # nvidia-smi must not stop the job, but on a GPU node the absence is visible
+  # in the sample log.  The learner's cards and the inference card are all
+  # covered by nvidia-smi's physical indices.
+  if [ "${FC_RL6_RESOURCE_SAMPLING:-1}" = 1 ] && command -v nvidia-smi >/dev/null 2>&1; then
+    GPU_SAMPLE_S=${FC_RL6_GPU_SAMPLE_SECONDS:-2.0}
+    ( while :; do
+        nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null \
+          | sed "s/^/$(date +%s%3N), /"
+        sleep "$GPU_SAMPLE_S"
+      done ) > "$RUN/gpu.csv" 2>/dev/null &
+    GS=$!; BG+=($GS)
+    echo "rl6 gpu samples: $RUN/gpu.csv interval=${GPU_SAMPLE_S}s"
   fi
   # A reaped-but-not-yet-waited child is a zombie: `kill -0` still succeeds.
   rl6_alive() { local st; st=$(ps -o stat= -p "$1" 2>/dev/null); [ -n "$st" ] && [[ "$st" != *Z* ]]; }
@@ -315,12 +343,22 @@ print(active)
 " "$RUN/env-n*/rl6-env-resources.json" 2>/dev/null || echo 0)
   case "$ACTIVE_ENV_NODES" in ''|*[!0-9]*) ACTIVE_ENV_NODES=0 ;; esac
   date +%s.%N > "$RUN/rl6-window-start"
+  ALLOC_ENV=()
+  if [ -n "${FC_RL6_LEARNER_ALLOC_CONF:-}" ]; then
+    ALLOC_ENV=(PYTORCH_CUDA_ALLOC_CONF=$FC_RL6_LEARNER_ALLOC_CONF)
+  fi
   if [ -n "$LCPU" ]; then
-    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG taskset -c "$LCPU" $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
+    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY ${ALLOC_ENV[@]+"${ALLOC_ENV[@]}"} OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG taskset -c "$LCPU" $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
   else
-    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
+    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY ${ALLOC_ENV[@]+"${ALLOC_ENV[@]}"} OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
   fi
   LP=$!; BG+=($LP)
+  if [ "${FC_RL6_RESOURCE_SAMPLING:-1}" = 1 ]; then
+    $PY -u $H/roles.py rl6-cpu-witness "$RUN" "$RUN/rl6-cpu-witness.json" \
+      "${FC_RL6_CPU_WITNESS_SECONDS:-2.0}" > "$RUN/rl6-cpu-witness.log" 2>&1 &
+    CW=$!; BG+=($CW)
+    echo "rl6 cpu witness: $RUN/rl6-cpu-witness.json interval=${FC_RL6_CPU_WITNESS_SECONDS:-2.0}s"
+  fi
   # An inference death mid-window must end the learner, not let it replay a stale buffer.
   ( while rl6_alive $LP; do
       DEAD=0; for pid in "${IPIDS[@]}"; do rl6_alive "$pid" || DEAD=1; done
