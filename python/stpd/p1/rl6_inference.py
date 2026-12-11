@@ -245,6 +245,7 @@ class _PendingRow:
     connection_id: int = 0
     lightweight: bool = False
     responder: Any = None
+    timing: Any = None
     enqueued_at: float = 0.0
 
 
@@ -718,6 +719,7 @@ class Rl6InferenceRuntime:
         self._warmup_report: dict[str, Any] | None = None
         self._protocol_loop: asyncio.AbstractEventLoop | None = None
         self._protocol_deliver: Any = None
+        self._protocol_timing_drop: Any = None
         self._stats_lock = threading.Lock()
         self._receipt_lock = threading.Lock()
         self._step_lock = threading.Lock()
@@ -1472,7 +1474,8 @@ class Rl6InferenceRuntime:
                connection_id: int = 0,
                timeout_s: float | None = None,
                lightweight: bool = False,
-               responder: Any = None) -> Future[Rl6Decision] | None:
+               responder: Any = None,
+               timing: Any = None) -> Future[Rl6Decision] | None:
         """Queue one frame and return a future resolved by the batch worker.
 
         In the default :attr:`require_commit_ack` mode the future resolves with
@@ -1532,7 +1535,7 @@ class Rl6InferenceRuntime:
         item = _PendingRow(raw, snapshot_id, control_token, episode, step,
                            terminal, float(reward), outcome_class, future,
                            connection_id=connection_id, lightweight=lightweight,
-                           responder=responder)
+                           responder=responder, timing=timing)
         wait_s = self.request_timeout_s if timeout_s is None else float(timeout_s)
         started = time.perf_counter()
         item.enqueued_at = started
@@ -1542,6 +1545,9 @@ class Rl6InferenceRuntime:
             raise Rl6InferenceError(
                 "queue_full", f"bounded queue ({self.queue_capacity}) is full",
                 fatal=True) from error
+        if timing is not None:
+            # The row is visibly in the queue only after ``put`` returns.
+            timing.enqueue_ns = time.perf_counter_ns()
         with self._stats_lock:
             self._stats["requests"] += 1
             self._stats["wire_bytes"] += len(raw)
@@ -1665,28 +1671,51 @@ class Rl6InferenceRuntime:
         self._protocol_loop = loop
         self._protocol_deliver = deliver
 
+    def dhr1_timing_drop(self, drop: Any) -> None:
+        """Attach the transport's timing ``drop`` sink (closed-loop timing only)."""
+        self._protocol_timing_drop = drop
+
+    def _drop_timing(self, sample: Any, reason: str) -> None:
+        """Schedule a timing-sample drop on the event-loop thread.
+
+        Refusals happen on the batch/finalize threads; the recorder's counters
+        stay single-threaded by running the drop as a loop callback.
+        """
+        drop = self._protocol_timing_drop
+        loop = self._protocol_loop
+        if drop is None or loop is None:
+            return
+        try:
+            if loop.is_closed():
+                return
+            loop.call_soon_threadsafe(drop, sample, reason)
+        except RuntimeError:
+            return
+
     def dhr1_fast_decide(self, frame: bytes, *, snapshot_id: int,
                          control_token: int, connection_id: int,
-                         responder: Any) -> None:
+                         responder: Any, timing: Any = None) -> None:
         """Queue one Decide from the zero-coroutine protocol connection."""
         try:
             self.submit(frame, snapshot_id=snapshot_id,
                         control_token=control_token,
                         connection_id=connection_id, timeout_s=0.0,
-                        lightweight=True, responder=responder)
+                        lightweight=True, responder=responder, timing=timing)
         except Rl6InferenceError as error:
+            self._drop_timing(timing, "submit_error")
             status = (DirectReceiptStatus.EnvCrash if error.fatal
                       else DirectReceiptStatus.NotStarted)
             self._protocol_loop.call_soon_threadsafe(
                 self._protocol_deliver,
                 [(responder, int(status), 0, 0,
-                  self._receipt_detail(error))])
+                  self._receipt_detail(error)), None])
         except Exception as error:  # noqa: BLE001 - fail closed per request
+            self._drop_timing(timing, "submit_error")
             self._protocol_loop.call_soon_threadsafe(
                 self._protocol_deliver,
                 [(responder, int(DirectReceiptStatus.EnvCrash), 0, 0,
                   f"inference_failed:{type(error).__name__}:"
-                  f"{str(error)[:_ERROR_DETAIL_CHARS]}")])
+                  f"{str(error)[:_ERROR_DETAIL_CHARS]}"), None])
 
     def dhr1_fast_commit(self, ack: CommitAckPayload | CommitAckView, *,
                          next_snapshot_id: int, control_token: int,
@@ -2573,6 +2602,7 @@ class Rl6InferenceRuntime:
     def _decode_batch(self, items: list[_PendingRow]
                       ) -> tuple[list[_PendingRow], Rl6GpuBatch] | None:
         started = time.perf_counter()
+        started_ns = time.perf_counter_ns()
         # Fast path: raw frames straight into the dense bridge.  A mixed batch
         # is retried per row so one corrupt frame cannot refuse its neighbours.
         try:
@@ -2599,6 +2629,11 @@ class Rl6InferenceRuntime:
                     self._refuse(item, "bridge_failed", str(batch_error)[:512],
                                  fatal=True)
                 return None
+        decode_end_ns = time.perf_counter_ns()
+        for item in accepted:
+            if item.timing is not None:
+                item.timing.decode_start_ns = started_ns
+                item.timing.decode_end_ns = decode_end_ns
         # Measure residence for rows accepted by the decoder. Hard rejects
         # are counted separately and never enter this denominator.
         queued_at = [item.enqueued_at for item in accepted if item.enqueued_at > 0]
@@ -2628,6 +2663,10 @@ class Rl6InferenceRuntime:
         lock_started = time.perf_counter()
         with self._model_lock:
             lock_wait_ms = (time.perf_counter() - lock_started) * 1000.0
+            forward_stage_start_ns = time.perf_counter_ns()
+            for item in retained:
+                if item.timing is not None:
+                    item.timing.forward_start_ns = forward_stage_start_ns
             runner = self.runner
             version = self.policy_version
             # The CPU decode thread overlaps this forward and graph capture.
@@ -2701,6 +2740,10 @@ class Rl6InferenceRuntime:
                 self._stats["compile_inference_error"] = runner.compile_error
                 self._stats["compile_fallback_reason"] = (
                     runner.compile_fallback_reason)
+        forward_stage_end_ns = time.perf_counter_ns()
+        for item in retained:
+            if item.timing is not None:
+                item.timing.forward_end_ns = forward_stage_end_ns
         return (retained, batch, raw_host, version, receipt_ids,
                 greedy_rows, forward_ms)
 
@@ -2709,6 +2752,10 @@ class Rl6InferenceRuntime:
                         receipt_ids: list[int], greedy_rows: list[bool],
                         forward_ms: float) -> None:
         """Build drafts, bind receipts and deliver replies off the GPU lock."""
+        finalize_start_ns = time.perf_counter_ns()
+        for item in retained:
+            if item.timing is not None:
+                item.timing.finalize_start_ns = finalize_start_ns
         classes = self.config.outcome_classes
         action_len = batch.action_len
         raw_np = raw_host.numpy()
@@ -2850,28 +2897,43 @@ class Rl6InferenceRuntime:
             for index, item in enumerate(retained):
                 item.draft = drafts[index]
             self._remember_pending_batch(receipt_ids, retained)
+            reply_ready_ns = time.perf_counter_ns()
+            for index, item in enumerate(retained):
+                if item.timing is not None:
+                    item.timing.arm = ("greedy" if greedy_rows[index]
+                                       else "control")
+                    item.timing.policy_version = version
+                    item.timing.reply_ready_ns = reply_ready_ns
             # The protocol fast path returns one whole forward batch with a
             # single cross-thread wakeup instead of one Future per row.
-            deliveries: list[tuple[Any, int, int, int, str]] = []
+            deliveries: list[tuple[Any, ...]] = []
             for index, item in enumerate(retained):
                 if item.responder is not None:
                     deliveries.append((item.responder,
                                        int(DirectReceiptStatus.Delivered),
                                        int(drafts[index]["action_index"]),
-                                       int(receipt_ids[index]), ""))
+                                       int(receipt_ids[index]), "",
+                                       item.timing))
                 elif item.future is not None and not item.future.done():
                     item.future.set_result(self._decision(item, drafts[index], None))
             if deliveries:
                 self._deliver_batch(deliveries)
             return
         emission = self._emit_page([item.frame for item in retained], drafts, version)
-        deliveries: list[tuple[Any, int, int, int, str]] = []
+        reply_ready_ns = time.perf_counter_ns()
+        for index, item in enumerate(retained):
+            if item.timing is not None:
+                item.timing.arm = ("greedy" if greedy_rows[index] else "control")
+                item.timing.policy_version = version
+                item.timing.reply_ready_ns = reply_ready_ns
+        deliveries: list[tuple[Any, ...]] = []
         for index, item in enumerate(retained):
             if item.responder is not None:
                 deliveries.append((item.responder,
                                    int(DirectReceiptStatus.Delivered),
                                    int(drafts[index]["action_index"]),
-                                   int(receipt_ids[index]), ""))
+                                   int(receipt_ids[index]), "",
+                                   item.timing))
             elif item.future is not None and not item.future.done():
                 item.future.set_result(self._decision(item, drafts[index], emission))
         if deliveries:
@@ -3209,6 +3271,8 @@ class Rl6InferenceRuntime:
     def _refuse(self, item: _PendingRow, code: str, detail: str = "", *,
                 fatal: bool = False) -> None:
         self._count_refusal(code)
+        if item.timing is not None:
+            self._drop_timing(item.timing, "refused")
         if item.responder is not None:
             loop = self._protocol_loop
             deliver = self._protocol_deliver
@@ -3220,7 +3284,8 @@ class Rl6InferenceRuntime:
                         return
                     loop.call_soon_threadsafe(
                         deliver,
-                        [(item.responder, int(status), 0, 0, detail[:4096])])
+                        [(item.responder, int(status), 0, 0, detail[:4096],
+                          None)])
                 except RuntimeError:
                     # ``asyncio.run`` closed the loop before the forward/batch
                     # thread drained its queue; a late refusal must never make

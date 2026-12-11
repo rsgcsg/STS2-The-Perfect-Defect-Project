@@ -43,12 +43,15 @@ import math
 import os
 import socket
 import struct
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
+
+from .timing import Dhr1TimingRecorder, Dhr1TimingSample
 
 MAGIC = b"DHR1"
 VERSION = 1
@@ -827,6 +830,17 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
         self._closed = False
         self._paused = False
         self._reject = False
+        # First-byte clock of the oldest byte currently buffered.  It is only
+        # read when closed-loop timing is enabled.
+        self._buffer_started_ns = 0
+        # Same-connection timeline state, updated only on the event-loop
+        # thread.  Zero means "not observed", never "zero latency".
+        self._dhr1_timing_decide_seq = 0
+        self._dhr1_timing_last_decide_write_ns = 0
+        self._dhr1_timing_last_decide_receipt = -1
+        self._dhr1_timing_last_commit_ack_ns = 0
+        self._dhr1_timing_last_commit_ack_receipt = -1
+        self._dhr1_timing_last_commit_ack_reply_ns = 0
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
@@ -846,9 +860,14 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
     def data_received(self, data: bytes) -> None:
         if self._closed:
             return
+        timing = self.server.timing
+        chunk_ns = time.perf_counter_ns() if timing.enabled else 0
+        prior_len = len(self._buffer)
+        if timing.enabled and prior_len == 0 and data:
+            self._buffer_started_ns = chunk_ns
         self._buffer += data
         if not self._paused:
-            self._parse()
+            self._parse(chunk_ns=chunk_ns, prior_len=prior_len)
 
     def _protocol_error(self, error: BaseException) -> None:
         if self._closed:
@@ -857,11 +876,13 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
         self._send(DirectReceiptStatus.EnvCrash, 0, 0, detail)
         self._close()
 
-    def _parse(self) -> None:
+    def _parse(self, *, chunk_ns: int = 0, prior_len: int = 0) -> None:
         buf = self._buffer
         offset = 0
+        timing = self.server.timing
         try:
             while len(buf) - offset >= REQUEST_HEADER_BYTES:
+                frame_start = offset
                 magic, version, flags, frame_len, snapshot_id, control_token, reserved = (
                     REQUEST_HEADER.unpack_from(buf, offset))
                 if magic != MAGIC:
@@ -896,12 +917,33 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
                         raise Dhr1ProtocolError(
                             "dhr1_pipeline", "only one in-flight Decide per connection")
                     self._decide_in_flight = True
+                    sample: Dhr1TimingSample | None = None
+                    if timing.enabled:
+                        # The frame's first byte is either in this received
+                        # chunk (frame_start >= prior_len) or in an older,
+                        # still-buffered chunk.
+                        if chunk_ns and frame_start >= prior_len:
+                            first_byte_ns = chunk_ns
+                        else:
+                            first_byte_ns = self._buffer_started_ns or chunk_ns
+                        frame_ns = time.perf_counter_ns()
+                        timing.observe_decide(self, frame_ns)
+                        sample = timing.begin_decide(
+                            self.connection_id, first_byte_ns, frame_ns)
                     try:
-                        self.server.handler.dhr1_fast_decide(
-                            frame, snapshot_id=int(snapshot_id),
-                            control_token=int(control_token),
-                            connection_id=self.connection_id, responder=self)
+                        if sample is None:
+                            self.server.handler.dhr1_fast_decide(
+                                frame, snapshot_id=int(snapshot_id),
+                                control_token=int(control_token),
+                                connection_id=self.connection_id, responder=self)
+                        else:
+                            self.server.handler.dhr1_fast_decide(
+                                frame, snapshot_id=int(snapshot_id),
+                                control_token=int(control_token),
+                                connection_id=self.connection_id, responder=self,
+                                timing=sample)
                     except Exception as error:  # noqa: BLE001 - fail closed
+                        timing.drop(sample, "handler_exception")
                         if hasattr(error, "fatal"):
                             self._decide_in_flight = False
                             status = (DirectReceiptStatus.EnvCrash
@@ -935,6 +977,9 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
                             f"commit_ack_failed:Dhr1ProtocolError:{str(error)[:512]}",
                             reply_to_decide=False)
                         continue
+                    if timing.enabled:
+                        timing.observe_commit(self, ack.receipt_id,
+                                              time.perf_counter_ns())
                     self._commit(ack, int(snapshot_id), int(control_token))
                 else:
                     raise Dhr1ProtocolError(
@@ -946,6 +991,12 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
             return
         if offset:
             del buf[:offset]
+            if not buf:
+                self._buffer_started_ns = 0
+            elif chunk_ns:
+                # Bytes after a completed frame in this chunk start in this
+                # chunk; the older first-byte clock no longer applies.
+                self._buffer_started_ns = chunk_ns
 
     def _commit(self, ack: CommitAckView, next_snapshot_id: int,
                 control_token: int) -> None:
@@ -968,7 +1019,9 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
                    reply_to_decide=False)
 
     def _send(self, status: DirectReceiptStatus | int, action_index: int,
-              receipt_id: int, detail: str, *, reply_to_decide: bool = True) -> None:
+              receipt_id: int, detail: str, *, reply_to_decide: bool = True,
+              timing: Dhr1TimingSample | None = None) -> None:
+        loop_ns = time.perf_counter_ns() if timing is not None else 0
         if reply_to_decide:
             # Only a Decide reply releases the one-in-flight-Decide guard; a
             # CommitAck reply must leave the next Decide blocked until its own
@@ -976,20 +1029,50 @@ class _Dhr1ProtocolConnection(asyncio.Protocol):
             self._decide_in_flight = False
         transport = self.transport
         if self._closed or transport is None or transport.is_closing():
+            self.server.timing.drop(timing, "no_transport")
             return
+        if timing is not None:
+            timing.loop_ns = loop_ns
         if (detail == "" and type(action_index) is int and 0 <= action_index < 1 << 16
                 and type(receipt_id) is int and 0 <= receipt_id < 1 << 64
                 and type(status) is int and 1 <= status <= 4):
             # The entire successful Decide/CommitAck reply path: no enum
             # construction, no UTF-8 detail encode and no range re-validation.
-            transport.write(RESPONSE_HEADER.pack(
-                MAGIC, VERSION, status, 0, action_index, 0, receipt_id, 0))
-            return
-        try:
-            payload = encode_response(status, action_index, receipt_id, detail)
-        except Dhr1ProtocolError:
-            payload = encode_response(status, 0, 0, "")
+            payload = RESPONSE_HEADER.pack(
+                MAGIC, VERSION, status, 0, action_index, 0, receipt_id, 0)
+        else:
+            try:
+                payload = encode_response(status, action_index, receipt_id, detail)
+            except Dhr1ProtocolError:
+                payload = encode_response(status, 0, 0, "")
+        if timing is not None:
+            timing.write_enter_ns = time.perf_counter_ns()
         transport.write(payload)
+        if not self.server.timing.enabled:
+            return
+        write_return_ns = time.perf_counter_ns()
+        get_buffer_size = getattr(transport, "get_write_buffer_size", None)
+        if get_buffer_size is None:
+            buffer_bytes = -1
+        else:
+            try:
+                buffer_bytes = int(get_buffer_size())
+            except (TypeError, ValueError, OSError):
+                buffer_bytes = -1
+        delivered = int(status) == int(DirectReceiptStatus.Delivered)
+        if timing is not None:
+            timing.write_return_ns = write_return_ns
+            timing.write_buffer_bytes = buffer_bytes
+        if delivered:
+            if reply_to_decide:
+                self.server.timing.note_decide_reply(
+                    self, receipt_id, write_return_ns)
+            else:
+                self.server.timing.note_commit_reply(
+                    self, receipt_id, write_return_ns)
+        self.server.timing.record_reply(
+            timing, receipt_id=receipt_id, write_ns=write_return_ns,
+            buffer_bytes=buffer_bytes, delivered=delivered)
 
     def _close(self) -> None:
         self._closed = True
@@ -1012,13 +1095,15 @@ class _Dhr1ProtocolServer:
 
     def __init__(self, handler: Any, stats: dict[str, int], *,
                  max_frame_bytes: int, max_connections: int,
-                 backlog: int = 128, reuse_port: bool = False) -> None:
+                 backlog: int = 128, reuse_port: bool = False,
+                 timing_sample_every: int = 0) -> None:
         self.handler = handler
         self.stats = stats
         self.max_frame_bytes = max_frame_bytes
         self.max_connections = max_connections
         self.backlog = backlog
         self.reuse_port = bool(reuse_port)
+        self.timing = Dhr1TimingRecorder(timing_sample_every)
         self._connections: set[_Dhr1ProtocolConnection] = set()
         self._server: asyncio.AbstractServer | None = None
         self._next_connection_id = 0
@@ -1027,6 +1112,10 @@ class _Dhr1ProtocolServer:
     async def open(self, host: str, port: int, **kwargs: Any) -> asyncio.AbstractServer:
         self._loop = asyncio.get_running_loop()
         self.handler.dhr1_fast_attach(self._loop, self._deliver)
+        if self.timing.enabled:
+            setter = getattr(self.handler, "dhr1_timing_drop", None)
+            if callable(setter):
+                setter(self.timing.drop)
         options: dict[str, Any] = {
             "backlog": max(int(self.backlog), min(int(self.max_connections), 4096))}
         if self.reuse_port:
@@ -1048,11 +1137,22 @@ class _Dhr1ProtocolServer:
         self.stats["connection_id_max"] = connection_id
         return connection
 
-    def _deliver(self, deliveries: list[tuple[Any, int, int, int, str]]) -> None:
-        for responder, status, action_index, receipt_id, detail in deliveries:
+    def timing_snapshot(self) -> dict[str, Any]:
+        """The final timing report for direct protocol-server users."""
+        return self.timing.snapshot()
+
+    def reset_timing(self) -> None:
+        """Drop warmup measurements (used by closed-loop benchmarks)."""
+        self.timing.reset()
+
+    def _deliver(self, deliveries: list[tuple[Any, ...]]) -> None:
+        for delivery in deliveries:
+            responder, status, action_index, receipt_id, detail = delivery[:5]
+            timing = delivery[5] if len(delivery) > 5 else None
             # ``status`` is already the wire integer produced by the runtime;
             # _send's detail-free path packs it without an Enum round-trip.
-            responder._send(status, action_index, receipt_id, detail)
+            responder._send(status, action_index, receipt_id, detail,
+                            timing=timing)
 
     async def close(self) -> dict[str, int]:
         server = self._server
@@ -1296,7 +1396,8 @@ class Dhr1TcpServer(_Dhr1StreamServer):
                  max_connections: int = 256, backlog: int = 128,
                  run_handler_in_thread: bool = True,
                  use_protocol: bool = True,
-                 reuse_port: bool = False) -> None:
+                 reuse_port: bool = False,
+                 timing_sample_every: int = 0) -> None:
         if handler is None and callable(port):
             handler = port  # Dhr1TcpServer("tcp://host:port", handler)
             port = 0
@@ -1325,6 +1426,15 @@ class Dhr1TcpServer(_Dhr1StreamServer):
         owner = getattr(handler, "__self__", None)
         self._fast_owner = (owner if hasattr(owner, "dhr1_fast_decide") else None)
         self._use_protocol = bool(use_protocol and self._fast_owner is not None)
+        if type(timing_sample_every) is not int or timing_sample_every < 0:
+            raise Dhr1ProtocolError(
+                "dhr1_timing_sample_every",
+                "timing_sample_every must be a non-negative integer")
+        if timing_sample_every and not self._use_protocol:
+            raise Dhr1ProtocolError(
+                "dhr1_timing_requires_protocol",
+                "closed-loop timing needs the asyncio.Protocol TCP hot path")
+        self.timing_sample_every = timing_sample_every
         self._protocol_impl: _Dhr1ProtocolServer | None = None
         self.reuse_port = bool(reuse_port)
 
@@ -1335,6 +1445,27 @@ class Dhr1TcpServer(_Dhr1StreamServer):
                             host=self.host,
                             port=int(self.bound_port or self.requested_port))
 
+    def timing_snapshot(self) -> dict[str, Any]:
+        """The final timing report; call before ``close`` clears the protocol."""
+        impl = self._protocol_impl
+        if impl is None:
+            return {"enabled": False,
+                    "reason": "not_started_or_stream_transport"}
+        return impl.timing.snapshot()
+
+    def timing_compact(self) -> dict[str, Any]:
+        """Cumulative timing counters for the two-second sample series."""
+        impl = self._protocol_impl
+        if impl is None:
+            return {"enabled": False}
+        return impl.timing.compact()
+
+    def reset_timing(self) -> None:
+        """Drop warmup measurements from the closed-loop timing window."""
+        impl = self._protocol_impl
+        if impl is not None:
+            impl.timing.reset()
+
     async def _open(self) -> asyncio.AbstractServer:
         if self._use_protocol and self._fast_owner is not None:
             self._protocol_impl = _Dhr1ProtocolServer(
@@ -1342,7 +1473,8 @@ class Dhr1TcpServer(_Dhr1StreamServer):
                 max_frame_bytes=self.max_frame_bytes,
                 max_connections=self.max_connections,
                 backlog=self.listen_backlog,
-                reuse_port=self.reuse_port)
+                reuse_port=self.reuse_port,
+                timing_sample_every=self.timing_sample_every)
             server = await self._protocol_impl.open(
                 self.host, self.requested_port)
             sockets = server.sockets or []

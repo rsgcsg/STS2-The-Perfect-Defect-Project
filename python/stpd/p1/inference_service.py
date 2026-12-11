@@ -46,6 +46,7 @@ from .data import digest, json_bytes
 from .local_inference import CentralInferencePool, tcp_nodelay
 from .sampling import ARM_TEMPERATURE_FLOOR, ARM_TEMPERATURE_MAX, ARM_UNIFORM_MIX_MAX, is_greedy
 from .text_cache import TextVectorCache
+from .v3.timing import GilProbe
 
 ROLE = "inference_service"
 
@@ -404,6 +405,13 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
                         help="optional path for the JSON close-out report")
     parser.add_argument("--sample-metrics", action="store_true",
                         help="include two-second runtime counter samples in the report")
+    parser.add_argument(
+        "--dhr1-timing-every", type=int, default=0,
+        help="closed-loop TCP timing: sample every N-th Decide (0=off; 1=all)")
+    parser.add_argument(
+        "--gil-probe-hz", type=float, default=0.0,
+        help="scheduled-wake lateness probe rate (0=off; 50 is low-overhead) "
+             "for GIL-contention evidence, not a direct GIL wait")
     return parser
 
 
@@ -497,6 +505,15 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         if not shard_dir:
             raise SystemExit("rl6-dhr1 needs --shard-dir unless --eval-only")
 
+    timing_every = int(getattr(arguments, "dhr1_timing_every", 0))
+    if timing_every < 0:
+        raise SystemExit("rl6-dhr1 --dhr1-timing-every must be non-negative")
+    if timing_every and not endpoint.is_tcp:
+        raise SystemExit("rl6-dhr1 timing needs the TCP protocol transport")
+    gil_probe_hz = float(getattr(arguments, "gil_probe_hz", 0.0))
+    if not math.isfinite(gil_probe_hz) or gil_probe_hz < 0:
+        raise SystemExit("rl6-dhr1 --gil-probe-hz must be non-negative")
+    probe = GilProbe(gil_probe_hz) if gil_probe_hz > 0 else None
     publish_dir = getattr(arguments, "publish_dir", None)
     interval_s = float(getattr(arguments, "poll_interval_s", 2.0))
     if not math.isfinite(interval_s) or interval_s <= 0:
@@ -536,6 +553,8 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     # Pre-capture every production tight-bucket graph once, before the listener
     # opens.  Later hot updates replay these graphs and never recapture.
     warmup_report = runtime.warmup_graphs()
+    if probe is not None:
+        probe.start()
     poll_stop = threading.Event()
     poll_report: dict[str, Any] = {
         "enabled": publish_dir is not None,
@@ -582,12 +601,13 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
                    "trained_commits_acked", "greedy_commits_acked",
                    "greedy_rows_forwarded")
 
-    async def run() -> dict[str, int]:
+    async def run() -> tuple[dict[str, int], dict[str, Any]]:
         if endpoint.is_tcp:
             server: Any = Dhr1TcpServer(
                 endpoint.host, endpoint.port, runtime.async_handle_request,
                 max_frame_bytes=arguments.max_frame_bytes,
-                max_connections=arguments.max_connections)
+                max_connections=arguments.max_connections,
+                timing_sample_every=timing_every)
         else:
             assert endpoint.path is not None
             server = Dhr1UnixServer(
@@ -603,22 +623,41 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
                 now = time.monotonic()
                 if sample_metrics and now >= sample_at:
                     stats = runtime.stats()
-                    samples.append({"t": time.time(), **{key: stats[key] for key in sample_keys}})
+                    sample = {"t": time.time(),
+                              **{key: stats[key] for key in sample_keys}}
+                    timing_compact = getattr(server, "timing_compact", None)
+                    if callable(timing_compact):
+                        sample["dhr1_timing"] = timing_compact()
+                    samples.append(sample)
                     sample_at = now + 2.0
                 await asyncio.sleep(0.2)
         finally:
+            timing_report = (server.timing_snapshot()
+                             if hasattr(server, "timing_snapshot")
+                             else {"enabled": False})
             report = await server.close()
             if ready_file:
                 with contextlib.suppress(OSError):
                     Path(ready_file).unlink()
-        return report
+        return report, timing_report
 
+    server_report: dict[str, Any] = {}
+    timing_report: dict[str, Any] = {"enabled": False}
+    probe_report: dict[str, Any] = {"enabled": False}
     try:
-        server_report = asyncio.run(run())
+        outcome = asyncio.run(run())
+        if isinstance(outcome, tuple) and len(outcome) == 2:
+            server_report, timing_report = outcome
+        else:  # non-blocking tests replace asyncio.run with a plain stub
+            server_report, timing_report = outcome, {"enabled": False}
     finally:
         poll_stop.set()
         if poll_thread is not None:
             poll_thread.join(timeout=60.0)
+        if probe is not None:
+            # Snapshot the serving window before close() joins the pipeline.
+            probe.stop()
+            probe_report = probe.snapshot()
         runtime_report = runtime.close()
     return {"schema": "stpd/p1-rl6-dhr1-service-1", "role": "rl6_dhr1_inference_service",
             "endpoint": endpoint.uri, "transport": endpoint.scheme,
@@ -626,6 +665,8 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
             "publication": poll_report,
             "initial_checkpoint": initial_checkpoint,
             "warmup": warmup_report,
+            "dhr1_timing": timing_report,
+            "gil_probe": probe_report,
             **({"samples": samples} if sample_metrics else {})}
 
 
