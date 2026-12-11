@@ -4981,6 +4981,11 @@ class Rl6LiveTrainer:
                             break
                     if kl_stopped:
                         break
+            # A speculative decode can still be waiting on storage at exit.
+            # Protect the last committed model before joining that read-only work.
+            checkpoint_started = time.monotonic()
+            final_full = self._ensure_final_full_checkpoint()
+            final_checkpoint_seconds = time.monotonic() - checkpoint_started
         finally:
             if prefetcher is not None:
                 prefetcher.close()
@@ -5001,9 +5006,8 @@ class Rl6LiveTrainer:
                     pending.batches = None
                     pending.dataset.close()
             source.clear_page_cache()
-        elapsed = time.monotonic() - began
+        elapsed = time.monotonic() - began - final_checkpoint_seconds
         produced = self.total_rows - start_rows
-        final_full = self._ensure_final_full_checkpoint()
         global_rows, global_successful = self._distributed_row_counts(
             produced, produced)
         summary = {

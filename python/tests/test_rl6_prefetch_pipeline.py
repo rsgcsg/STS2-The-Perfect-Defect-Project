@@ -28,6 +28,7 @@ from test_rl6_live_trainer import (
     write_fixture_run,
 )
 
+from stpd.rl.rl6_checkpoint import Rl6WeightPublisher
 from stpd.rl.rl6_runner import (
     Rl6LiveConfig,
     Rl6LiveShardSource,
@@ -159,6 +160,59 @@ def test_multi_epoch_lookahead_plan_matches_the_consuming_step(tmp_path):
     # The second chunk is a single one-round epoch; its lookahead was started
     # on the last epoch of the previous chunk, so it is consumed at step 3.
     assert lines[2]["prefetched_step"] is True
+
+
+def test_normal_stop_saves_checkpoint_before_joining_pending_decode(tmp_path, monkeypatch):
+    vocabulary = _frozen_vocabulary()
+    root = tmp_path / "shards"
+    root.mkdir()
+    _write_pages(root, vocabulary, pages=2, rows_per_page=2)
+    trainer = _trainer()
+    trainer.publisher = Rl6WeightPublisher(tmp_path / "published")
+    stop_event = threading.Event()
+    decode_started = threading.Event()
+    decode_release = threading.Event()
+    checkpoint_done = threading.Event()
+    errors = []
+    original_decode = trainer._decode_live_step
+    original_checkpoint = trainer._ensure_final_full_checkpoint
+
+    def wait_on_decode(*args, **kwargs):
+        decode_started.set()
+        assert decode_release.wait(15.0)
+        original_decode(*args, **kwargs)
+
+    def save():
+        result = original_checkpoint()
+        checkpoint_done.set()
+        return result
+
+    def stop_after_step(_update):
+        assert decode_started.wait(10.0)
+        stop_event.set()
+
+    def train():
+        try:
+            trainer.run_live(
+                shard_root=root, vocabulary=vocabulary, steps=3,
+                poll_seconds=.01, seed=7, fresh_only=True, no_wrap=True,
+                progress=stop_after_step, stop_event=stop_event)
+        except Exception as error:
+            errors.append(error)
+
+    monkeypatch.setattr(trainer, "_decode_live_step", wait_on_decode)
+    monkeypatch.setattr(trainer, "_ensure_final_full_checkpoint", save)
+    training = threading.Thread(target=train, daemon=True)
+    training.start()
+    try:
+        assert checkpoint_done.wait(10.0), errors
+        checkpoint = trainer.publisher.load_latest_full()
+        assert checkpoint is not None and checkpoint.optimizer_step == 1
+        assert not decode_release.is_set()
+    finally:
+        decode_release.set()
+        training.join(timeout=10.0)
+    assert not training.is_alive() and not errors
 
 
 def test_lookahead_decodes_next_step_during_current_update(tmp_path, monkeypatch):
