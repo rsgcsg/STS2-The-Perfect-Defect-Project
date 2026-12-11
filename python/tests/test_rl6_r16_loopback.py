@@ -171,12 +171,13 @@ def test_matrix_pairs_by_connection_and_requires_three_repeats(
     assert (tmp_path / "w4-uniform-staggered-r0.json").exists()
 
 
-def test_real_tcp_bench_counts_acks_and_row_visibility() -> None:
+@pytest.mark.parametrize("sidecar_format", ["json", "bin"])
+def test_real_tcp_bench_counts_acks_and_row_visibility(sidecar_format) -> None:
     report = loopback.bench_report(loopback.BenchConfig(
         processes=1, connections=2, profile="r15-w4", seconds=0.5,
         warmup_seconds=0.2, drain_seconds=3.0, max_batch_rows=64,
         max_wait_ms=4.0, episode_chunk_steps=8, timing_every=1,
-        scan_settle_ms=100.0, seed=1601))
+        scan_settle_ms=100.0, seed=1601, sidecar_format=sidecar_format))
     assert report["status"] == "ok", report["success"]
     counts = report["counts"]
     assert counts["decide_attempts"] > 0

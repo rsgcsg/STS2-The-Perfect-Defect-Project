@@ -12,7 +12,7 @@ report.  ``--self-check-gil`` validates the scheduled-wake probe.
 R16 subcommands:
 
 * ``bench``: production ``inference_service rl6-dhr1`` subprocesses, real
-  MFast CPU inference, a paced synthetic or native worker load, JSON sidecar
+  MFast CPU inference, a paced synthetic or native worker load, rollout sidecar
   row timeliness, and an optional real CPU PPO learner/reload loop.
 * ``matrix``: repeat short paired cases and report per-connection deltas.
 * ``simulate``: arithmetic projection from the R15 peer intervals.  It is
@@ -34,6 +34,7 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import signal
 import statistics
@@ -49,6 +50,14 @@ from typing import Any
 import torch
 
 from stpd.p1.rl6_inference import Rl6InferenceRuntime
+from stpd.p1.rl6_sidecar import (
+    _FLAG_COMBAT,
+    _FLAG_HAS_SNAPSHOT_PAIR,
+    _FLAG_TERMINAL,
+    decode_binary_sidecar,
+    is_binary_sidecar_bytes,
+)
+from stpd.p1.v3.batch import open_page
 from stpd.p1.v3.timing import GilProbe
 from stpd.p1.v3.transport import (
     AsyncDhr1TcpClient,
@@ -56,6 +65,7 @@ from stpd.p1.v3.transport import (
     Dhr1TcpServer,
     DirectReceiptStatus,
 )
+from stpd.rl.rl6_runner import _sidecar_for
 
 PY_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = PY_ROOT.parent
@@ -707,16 +717,46 @@ def _wait_ready(services: list[dict[str, Any]], timeout_s: float) -> None:
     raise RuntimeError(f"inference services were not ready in {timeout_s:.0f}s")
 
 
+def _read_benchmark_sidecar(path: Path) -> dict[str, Any]:
+    raw = path.read_bytes()
+    if not is_binary_sidecar_bytes(raw):
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError("rollout sidecar must be an object")
+        return value
+    header, cols = decode_binary_sidecar(raw)
+    rows = []
+    for index, flags in enumerate(cols["flags"]):
+        row = {
+            "step_index": int(cols["step"][index]),
+            "terminal": bool(int(flags) & _FLAG_TERMINAL),
+            "combat": bool(int(flags) & _FLAG_COMBAT),
+            "outcome_class": int(cols["outcome_class"][index]),
+            "ascension": int(cols["ascension"][index]),
+            "reward": float(cols["reward"][index]),
+            "hp": float(cols["hp_target"][index]),
+            "episode_id": header["trajectories"][int(cols["traj_idx"][index])],
+        }
+        if int(flags) & _FLAG_HAS_SNAPSHOT_PAIR:
+            row["snapshot_id"] = int(cols["snap_current"][index])
+            row["next_snapshot_id"] = int(cols["snap_successor"][index])
+            row["bootstrap_successor_snapshot_id"] = row["next_snapshot_id"]
+        rows.append(row)
+    return {**header, "rows": rows}
+
+
 class _SidecarScanner:
-    """Poll immutable JSON rollout sidecars and timestamp first visibility."""
+    """Poll committed pages and timestamp when the native page marker appears."""
 
     def __init__(self, shard_dir: Path, prefixes: set[str], *,
-                 interval_ms: float, settle_ms: float) -> None:
+                 interval_ms: float, settle_ms: float,
+                 row_identity: str = "receipt_id") -> None:
+        self.row_identity = row_identity
         self.shard_dir = shard_dir
         self.prefixes = prefixes
         self.interval_s = max(0.001, interval_ms / 1000.0)
         self.settle_s = max(0.0, settle_ms / 1000.0)
-        self.rows: dict[tuple[str, int], dict[str, Any]] = {}
+        self.rows: dict[tuple[str, int | tuple[int | str, int]], dict[str, Any]] = {}
         self.files: dict[str, dict[str, Any]] = {}
         self.parse_errors = 0
         self.duplicate_rows = 0
@@ -735,12 +775,19 @@ class _SidecarScanner:
 
     def scan_once(self) -> int:
         before = len(self.files)
-        for path in sorted(self.shard_dir.glob("*.rollout.json")):
+        for page in sorted(self.shard_dir.glob("*.p1v3page")):
+            path = _sidecar_for(page)
             if path.name in self.files:
                 continue
+            seen_ns = time.perf_counter_ns()
             try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError, json.JSONDecodeError):
+                value = _read_benchmark_sidecar(path)
+                with open_page(page, check_rows=False) as wire_page:
+                    if (value.get("page_id") != wire_page.page_id
+                            or value.get("page_sha256") != wire_page.page_sha256.hex()
+                            or len(value.get("rows") or ()) != wire_page.row_count):
+                        raise ValueError("benchmark page and sidecar disagree")
+            except (OSError, ValueError, KeyError, IndexError):
                 self.parse_errors += 1
                 continue
             page_id = str(value.get("page_id") or "")
@@ -748,14 +795,21 @@ class _SidecarScanner:
             if prefix not in self.prefixes:
                 continue
             self.files[path.name] = value
-            seen_ns = time.perf_counter_ns()
-            for row in value.get("rows") or ():
+            for index, row in enumerate(value.get("rows") or ()):
                 try:
-                    receipt_id = int(row["receipt_id"])
+                    if self.row_identity == "page_row":
+                        row_id = (page_id, index)
+                    elif self.row_identity == "episode_step":
+                        match = re.search(r"(?:^|-)ep([0-9a-f]{16})(?![0-9a-f])", row["episode_id"])
+                        if match is None:
+                            raise ValueError("binary trajectory lacks the benchmark episode id")
+                        row_id = (int(match[1], 16), int(row["step_index"]))
+                    else:
+                        row_id = int(row["receipt_id"])
                 except (KeyError, TypeError, ValueError):
                     self.parse_errors += 1
                     continue
-                key = (prefix, receipt_id)
+                key = (prefix, row_id)
                 if key in self.rows:
                     self.duplicate_rows += 1
                     continue
@@ -766,7 +820,7 @@ class _SidecarScanner:
                 }
         return len(self.files) - before
 
-    def finish(self) -> dict[tuple[str, int], dict[str, Any]]:
+    def finish(self) -> dict[tuple[str, int | tuple[int | str, int]], dict[str, Any]]:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=10.0)
@@ -1046,7 +1100,8 @@ def _build_expected(
 
 def _verify_rows(
     expected: dict[tuple[int, int], dict[str, Any]],
-    observed: dict[tuple[str, int], dict[str, Any]],
+    observed: dict[tuple[str, int | tuple[int | str, int]], dict[str, Any]], *,
+    episode_keys: bool = False,
 ) -> dict[str, Any]:
     mismatch_fields: dict[str, int] = {}
     matched = mismatched = missing = 0
@@ -1062,7 +1117,9 @@ def _verify_rows(
 
     for key, item in expected.items():
         process, receipt_id = key
-        found = observed.get((f"inf{process}", receipt_id))
+        observed_id = ((int(item["episode_id"]), int(item["step_index"]))
+                       if episode_keys else receipt_id)
+        found = observed.get((f"inf{process}", observed_id))
         if found is None:
             missing += 1
             continue
@@ -1076,8 +1133,9 @@ def _verify_rows(
                 fail(name)
                 row_mismatch = True
 
-        check("snapshot_id", int(row.get("snapshot_id", -1)),
-              int(item["snapshot_id"]))
+        if not episode_keys or "snapshot_id" in row:
+            check("snapshot_id", int(row.get("snapshot_id", -1)),
+                  int(item["snapshot_id"]))
         check("step_index", int(row.get("step_index", -1)),
               int(item["step_index"]))
         check("terminal", bool(row.get("terminal", False)),
@@ -1087,8 +1145,9 @@ def _verify_rows(
               int(item["outcome_class"]))
         check("ascension", int(row.get("ascension", -1)),
               int(item["ascension"]))
-        check("next_snapshot_id", int(row.get("next_snapshot_id", -1)),
-              int(item["next_snapshot_id"]))
+        if not episode_keys or "next_snapshot_id" in row:
+            check("next_snapshot_id", int(row.get("next_snapshot_id", -1)),
+                  int(item["next_snapshot_id"]))
         if abs(float(row.get("reward", math.nan))
                - float(item["reward"])) > 1e-9:
             fail("reward")
@@ -1102,7 +1161,7 @@ def _verify_rows(
             fail("episode_id")
             row_mismatch = True
         next_decide = item.get("next_decide_snapshot")
-        if next_decide is not None:
+        if next_decide is not None and (not episode_keys or "next_snapshot_id" in row):
             next_decide_checked += 1
             if int(row.get("next_snapshot_id", -1)) != int(next_decide):
                 fail("next_decide_snapshot")
@@ -1127,9 +1186,10 @@ def _verify_rows(
                 latencies.append(age_ns)
                 latencies_by_process.setdefault(process, []).append(age_ns)
 
-    unexpected = sum(1 for key in observed
-                     if key not in {(f"inf{p}", rid)
-                                    for p, rid in expected})
+    expected_keys = {(f"inf{p}", (int(item["episode_id"]), int(item["step_index"]))
+                      if episode_keys else rid)
+                     for (p, rid), item in expected.items()}
+    unexpected = sum(1 for key in observed if key not in expected_keys)
     return {
         "expected": len(expected), "matched": matched,
         "verified": verified, "mismatched": mismatched, "missing": missing,
@@ -1495,12 +1555,13 @@ def bench_report(config: BenchConfig) -> dict[str, Any]:
                     "metrics": metrics / "rl6-steps-rank0.jsonl",
                     "handle": learner_log,
                 }
-            if config.sidecar_format == "json":
-                scanner = _SidecarScanner(
-                    shard_dir, {f"inf{index}" for index in range(config.processes)},
-                    interval_ms=config.scan_interval_ms,
-                    settle_ms=config.scan_settle_ms)
-                scanner.start()
+            row_identity = ("page_row" if config.client_kind == "native" else
+                            "episode_step" if config.sidecar_format == "bin" else "receipt_id")
+            scanner = _SidecarScanner(
+                shard_dir, {f"inf{index}" for index in range(config.processes)},
+                interval_ms=config.scan_interval_ms, settle_ms=config.scan_settle_ms,
+                row_identity=row_identity)
+            scanner.start()
             ports = [int(service["port"]) for service in services]
             if config.client_kind == "synthetic":
                 results, actual_seconds = asyncio.run(_run_synthetic(
@@ -1545,7 +1606,7 @@ def _make_bench_report(
     learner: dict[str, Any] | None,
 ) -> dict[str, Any]:
     expected, expected_counts = _build_expected(results)
-    verify = _verify_rows(expected, observed)
+    verify = _verify_rows(expected, observed, episode_keys=config.sidecar_format == "bin")
     admitted = sum(int(item["runtime"].get("rows") or 0) for item in services)
     tail_dropped = sum(int(
         item["runtime"].get("unanchored_tail_rows_dropped") or 0)
@@ -1639,7 +1700,7 @@ def _make_bench_report(
                           zip(seen_times, seen_times[1:], strict=False)]
         row_timeliness = {
             "measured": False,
-            "definition": "JSON sidecar first-seen intervals only; the native "
+            "definition": "Committed page first-seen intervals only; the native "
                           "client ACK time is not available to this driver",
             "reason": "unmeasured_commit_to_page",
             "page_interval_ms": _summarize_ns(page_intervals),
@@ -1667,7 +1728,7 @@ def _make_bench_report(
             "ack_or_row_failures_zero": fail_zero,
         }
         if scanner is None:
-            checks["json_sidecars_present"] = False
+            checks["committed_pages_present"] = False
         if learner is not None:
             checks.update(_learner_checks(learner))
         passed = all(checks.values())
@@ -1708,6 +1769,8 @@ def _make_bench_report(
         }
         ack_correctness = {
             "per_row_verification": "measured",
+            "page_row_identity": ("episode and step" if config.sidecar_format == "bin"
+                                  else "receipt id"),
             "decide_replies_delivered": measure_delivered,
             "commit_ack_replies_delivered": measure_ack_delivered,
             "ack_receipt_mismatches": client_errors.get(
@@ -1725,7 +1788,7 @@ def _make_bench_report(
         row_timeliness = {
             "measured": bool(verify["commit_to_page_ns"]),
             "definition": "CommitAck reply received by the client -> matching "
-                          "row first visible in a JSON rollout sidecar; includes "
+                          "row first visible in a committed page; includes "
                           "successor wait, episode chunking "
                           f"({config.episode_chunk_steps} steps) and production "
                           "page packing (4,096 rows / 500 ms default)",
@@ -1794,7 +1857,7 @@ def _make_bench_report(
                 actual_seconds >= 0.9 * config.seconds),
         }
         if scanner is None:
-            checks["json_sidecars_present"] = False
+            checks["committed_pages_present"] = False
         if learner is not None:
             checks.update(_learner_checks(learner))
         passed = all(checks.values())
@@ -1990,8 +2053,7 @@ def _success_definition() -> list[str]:
         "every synthetic Decide has exactly one delivered CommitAck reply",
         "every CommitAck receipt matches its Decide receipt",
         "every admitted row is written and its labels match the sent ACK",
-        "the row's next_snapshot_id matches the real next Decide on the same "
-        "connection when that next Decide occurred",
+        "persisted next_snapshot_id matches the real next Decide when both are available",
         "no unexplained missing/unexpected rows; tail drops are reported",
         "no page write, protocol, handler or sidecar parse failures",
         "the measurement window covered at least 90% of the requested time",
