@@ -667,18 +667,18 @@ class _AsyncBatchStaging:
         buffer = self._buffers[slot]
         started = time.perf_counter()
         try:
-            buffer.fill(batch)
-            self.fill_ms += (time.perf_counter() - started) * 1000.0
-            if self._stream is None:
+            # fill() grows the slot's device storage as well as packing host
+            # fields. Allocate on the copy stream, so its first use is ordered
+            # even if the caching allocator returns a previously used block.
+            context = (contextlib.nullcontext() if self._stream is None
+                       else _copy_stream_context(self._stream))
+            with context:
+                buffer.fill(batch)
+                self.fill_ms += (time.perf_counter() - started) * 1000.0
                 device_batch = buffer.transfer()
-            else:
-                with _copy_stream_context(self._stream):
-                    device_batch = buffer.transfer()
-                    ready = self._ready[slot]
-                    if ready is not None:
-                        ready.record()
-                    else:  # pragma: no cover - stream implies events
-                        raise RuntimeError("rl6_async_staging_missing_ready_event")
+                ready = self._ready[slot]
+                if ready is not None:
+                    ready.record()
         except BaseException:
             # A partially filled slot may also have partially enqueued H2D.
             # Mark copy-stream completion before releasing it for reuse.
