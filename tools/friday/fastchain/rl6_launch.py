@@ -409,6 +409,8 @@ def effective_ready_timeout_s(rl6: dict[str, Any]) -> float:
 def inference_probe_flags(rl6: dict[str, Any]) -> list[str]:
     """Optional serving controls shared by dry-run and the started role."""
     flags = ["--compact-graphs"] if rl6.get("compact_graphs") else []
+    if rl6.get("shape_counters"):
+        flags.append("--shape-counters")
     if rl6.get("reuse_graph_shapes"):
         flags.append("--reuse-graph-shapes")
     if keys := rl6.get("compact_graph_extra_keys"):
@@ -633,9 +635,10 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
     rl6 = knobs.get("rl6")
     if not isinstance(rl6, dict):
         raise Rl6PlanError("profile has no [rl6] section: RL6 planning is opt-in")
-    if (rl6.get("reuse_graph_shapes") or rl6.get("compact_graph_extra_keys")) \
+    if any(rl6.get(key) for key in ("reuse_graph_shapes", "compact_graph_extra_keys",
+                                   "shape_counters")) \
             and not rl6.get("compact_graphs"):
-        raise Rl6PlanError("explicit graph keys and shape reuse require compact_graphs")
+        raise Rl6PlanError("graph keys, shape reuse, and shape counters require compact_graphs")
     if cards != RL6_CARDS:
         raise Rl6PlanError(f"rl6 layout {RL6_LAYOUT} needs exactly {RL6_CARDS} cards, "
                            f"got {cards}")
@@ -963,7 +966,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "cards": RL6_CARDS, "card_type": card_type,
         "name": f"{RL6_CARDS}卡 · 1推理+2训练 · {card_type}",
         "placement": {"cards": RL6_CARDS, "service_card": service_card,
-                      "train_cards": train_cards, "ranks": 2,
+                      "train_cards": train_cards, "ranks": ranks,
                       "learner_visible": list(placement.learner_visible),
                       "learner_device": placement.learner_device},
         "contract": dict(shared_contract), "roles": roles,
@@ -1154,7 +1157,8 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_CARDS": RL6_CARDS, "FC_SERVICE_CARD": plan["placement"]["service_card"],
         "FC_LEARNER_VISIBLE": ",".join(map(str, plan["placement"]["train_cards"])),
         "FC_RL6_WORKER_CARDS": ",".join(map(str, inference["worker_cards"])),
-        "FC_LEARNER_DEVICE": plan["placement"]["learner_device"], "FC_RANKS": 2,
+        "FC_LEARNER_DEVICE": plan["placement"]["learner_device"],
+        "FC_RANKS": plan["cpu"]["ranks"],
         "FC_LEARNER_CORES": int(plan["cpu"]["learner_cores"]),
         "FC_RL6_SERVICE_CORES": int(plan["cpu"]["service_cores"]),
         "FC_RL6_RANK_CORES": int(plan["cpu"]["rank_cores"]),

@@ -545,6 +545,7 @@ class Rl6InferenceRuntime:
                  compact_graphs: bool = False,
                  compact_graph_extra_keys: list[list[int]] | None = None,
                  reuse_graph_shapes: bool = False,
+                 shape_counters: bool = False,
                  require_commit_ack: bool = True,
                  commit_ttl_s: float = DEFAULT_COMMIT_TTL_S,
                  max_pending_commits: int = DEFAULT_MAX_PENDING_COMMITS,
@@ -674,9 +675,10 @@ class Rl6InferenceRuntime:
         self.buckets = buckets or BucketSpec.common()
         if not isinstance(self.buckets, BucketSpec):
             raise ValueError("rl6_buckets_must_be_a_BucketSpec")
-        if (compact_graph_extra_keys or reuse_graph_shapes) and not compact_graphs:
+        if (compact_graph_extra_keys or reuse_graph_shapes or shape_counters) and not compact_graphs:
             raise ValueError("rl6_graph_options_require_compact_graphs")
         self._reuse_graph_shapes = reuse_graph_shapes
+        self._shape_counters = shape_counters
         self._compact_plan = None
         if compact_graphs:
             keys = [
@@ -941,6 +943,7 @@ class Rl6InferenceRuntime:
             max_graphs=len(self._compact_plan.keys) if self._compact_plan else 128,
             compact_plan=self._compact_plan,
             reuse_graph_shapes=self._reuse_graph_shapes,
+            shape_counters=self._shape_counters,
             use_bf16=self.use_bf16,
             compile_inference=self.compile_inference)
 

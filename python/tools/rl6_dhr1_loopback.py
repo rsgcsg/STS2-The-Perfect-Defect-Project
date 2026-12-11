@@ -1732,8 +1732,11 @@ def _make_bench_report(
             "page_interval_ms": _summarize_ns(page_intervals),
             "rows_matched": 0,
         }
+        native_ack_matches_decisions = all(
+            item["server"]["decisions"] == item["server"]["commit_acks"]
+            for item in services)
         fail_zero = (
-            service_commit_failures == {} and service_refused == {}
+            native_ack_matches_decisions and service_commit_failures == {} and service_refused == {}
             and native_nonzero == 0 and native_timeouts == 0)
         checks = {
             "services_all_exit_zero": service_exit_nonzero == 0,
@@ -1743,6 +1746,7 @@ def _make_bench_report(
             "native_games_reached_terminal": (
                 terminals == len(native_workers) * config.native_episodes),
             "native_decisions_positive": decisions > 0,
+            "native_acks_match_decisions_per_service": native_ack_matches_decisions,
             "rows_admission_matches_service": append_mismatch == 0,
             "rows_written_matches_admitted_less_tails": missing_unexplained == unexpected_rows == 0,
             "rows_written_positive": written > 0,
@@ -1938,7 +1942,10 @@ def _make_bench_report(
                                if actual_seconds > 0 else 0.0),
         "rows_written_denominator": "measure-phase page rows only" if
         config.client_kind == "synthetic" else "native page rows",
-        "note": "rows_written is page supply, not learner-used TD rows",
+        "note": ("native rates use the entire worker lifetime and are diagnostic only; "
+                 "rows_written is page supply"
+                 if config.client_kind == "native" else
+                 "rows_written is page supply, not learner-used TD rows"),
     }
     latency = {
         "decide_rtt_ms": _summarize_ns(
@@ -2038,9 +2045,15 @@ def _make_bench_report(
         "config": config_subset,
         "config_digest": digest,
         "window": {
-            "requested_seconds": config.seconds,
+            "definition": ("native workers spawn to exit, including startup"
+                           if config.client_kind == "native" else
+                           "synthetic measurement after client warmup"),
+            "steady_state": config.client_kind == "synthetic",
+            "requested_seconds": (config.seconds if config.client_kind == "synthetic"
+                                  else None),
             "actual_seconds": actual_seconds,
-            "warmup_seconds": config.warmup_seconds,
+            "warmup_seconds": (config.warmup_seconds if config.client_kind == "synthetic"
+                               else None),
             "drain_seconds": config.drain_seconds,
         },
         "counts": counts,
