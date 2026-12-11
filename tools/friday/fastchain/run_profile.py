@@ -840,6 +840,17 @@ def _int_list(value: Any) -> str | None:
     return None if ok else "non-empty list of positive ints"
 
 
+def _sorted_int_list(value: Any) -> str | None:
+    """A graph-bucket list: non-empty, positive, sorted and unique."""
+    if not isinstance(value, list) or not value:
+        return "non-empty list of positive ints"
+    if any(type(item) is not int or item < 1 for item in value):
+        return "positive ints"
+    if sorted(set(value)) != value:
+        return "sorted unique positive ints"
+    return None
+
+
 def _flops_table(value: Any) -> str | None:
     if not isinstance(value, dict) or not value:
         return "table arch -> {fwd, fwd_bwd} GFLOP/row"
@@ -946,6 +957,15 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "compile_inference": _bool,
     "gpu_allocation_cap_minutes": _int(1),
     "inference_workers": _int(1, 8),
+    # R15 single-card budget: a refused cell may fall back to per-core 10 or
+    # W6; the plan records the request and the effective values separately.
+    "layout_fallback": _bool,
+    # Launcher -> inference-kernel graph-budget contract (env-only, no protocol
+    # change): cap the explicit CUDA-graph cache and the batch buckets.
+    "graph_max_graphs": _int(1, 128),
+    "graph_batch_buckets": _sorted_int_list,
+    "graph_scene_buckets": _sorted_int_list,
+    "graph_action_buckets": _sorted_int_list,
     "prefetch_workers": _int(0),
     "pin_memory": _bool,
     "freeze_text_encoder": _bool,

@@ -1,0 +1,49 @@
+# RL6 R15 short-window baseline (Defect A0, 1i+2t, single A100-40 node).
+#
+# R14 ran the measured 256 fast cores at 6 game processes/core, W=4, 8 ms
+# collect and a 240 s learner.  The checked-in stage-3 profile still says
+# 416 cores x 4/core (rl6-stage3.toml:44-45), so this overlay pins the
+# measured R14 shape instead of reusing those stale values.
+#
+# The R15 memory budget lives in r15.py.  A W6 request is a candidate (only the
+# R12 lower per-worker bound fits) and a W8 request is refused on one card;
+# layout_fallback=true lets a refused request fall to the first non-refused
+# cell (per-core 10, then W6, then 6/core), and every plan records both the
+# request and the effective values.  It never changes the recipe, seed, window
+# or training rows.
+#
+# Pre-play one cell (dry-run; no GPU, no site paths printed):
+#   launch.py plan r15-w4c6 --profile tools/friday/fastchain/rl6-r15-short.toml \
+#       --smoke --set smoke_wall_seconds=240 --dry-run
+#
+# W6 / per-core 10 candidate (graph contract request; needs --r15-candidate to
+# pass the static checks, still no real-machine evidence):
+#   launch.py plan r15-w6c10 --profile tools/friday/fastchain/rl6-r15-short.toml \
+#       --smoke --set smoke_wall_seconds=240 \
+#       --set rl6.inference_workers=6 --set rl6.workers_per_core=10 \
+#       --set rl6.graph_max_graphs=32 \
+#       --set 'rl6.graph_batch_buckets=[16,32,64,128,256]' \
+#       --r15-candidate --dry-run
+schema = "spireagent/friday-fastchain-profile-1"
+base = "rl6-stage3.toml"
+
+[knobs.env_node_mem_g]
+# R13 report line 7 kept the env group allocation at 48 GiB; the base default
+# is 96 GiB.  Pin the measured boundary so a 10/core projection is not admitted
+# against an unrealistically large allocation.
+value = 48
+default = 96
+why = "R15 short-window env group allocation; R13/R14 kept 48 GiB per 16-core group"
+measured = "R13 report line 7 (R12 4/core 19,206 MiB; 6/core ~28.2 GiB; 48 GiB allocation)"
+
+[rl6]
+# R14 measured shape: 16 env groups x 16 cores = 256 cores; 6 workers/core.
+env_cores = 256
+workers_per_core = 6
+inference_workers = 4
+max_wait_ms = 8.0
+# 18 minutes is the R14 short-window allocation hard cap (R14 report line 3).
+gpu_allocation_cap_minutes = 18
+# A refused (W, per-core) request falls to the first non-refused cell; the plan
+# still marks a candidate and requires --r15-candidate before submit.
+layout_fallback = true
