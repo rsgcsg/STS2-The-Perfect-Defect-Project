@@ -3031,6 +3031,7 @@ class Rl6InferenceRuntime:
                 if item.timing is not None:
                     item.timing.finalize_put_start_ns = entry.put_started_ns
                     item.timing.finalize_put_ns = entry.put_ns
+                    item.timing.finalize_take_ns = take_ns
             with self._stats_lock:
                 self._stats["finalize_queue_ms"] += (
                     (take_ns - entry.put_ns) / 1_000_000.0)
@@ -3165,10 +3166,14 @@ class Rl6InferenceRuntime:
             if item.timing is not None:
                 item.timing.decoded_put_ns = now_ns
                 item.timing.gpu_take_ns = now_ns
-                item.timing.finalize_put_start_ns = now_ns
-                item.timing.finalize_put_ns = now_ns
         prepared = self._forward_compute(retained, batch)
         if prepared is not None:
+            now_ns = time.perf_counter_ns()
+            for item in prepared[0]:
+                if item.timing is not None:
+                    item.timing.finalize_put_start_ns = now_ns
+                    item.timing.finalize_put_ns = now_ns
+                    item.timing.finalize_take_ns = now_ns
             self._finalize_batch(*prepared)
 
     def _record_gpu_stage_event(self, event: Any) -> bool:

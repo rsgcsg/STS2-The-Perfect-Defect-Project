@@ -103,7 +103,8 @@ class _Handler:
             timing.forward_end_ns = timing.forward_exec_end_ns + 500
             timing.finalize_put_start_ns = time.perf_counter_ns()
             timing.finalize_put_ns = timing.finalize_put_start_ns + 500
-            timing.finalize_start_ns = timing.finalize_put_ns + 500
+            timing.finalize_take_ns = timing.finalize_put_ns + 250
+            timing.finalize_start_ns = timing.finalize_take_ns + 250
             time.sleep(0.00005)
             timing.reply_ready_ns = time.perf_counter_ns()
             timing.arm = "control"

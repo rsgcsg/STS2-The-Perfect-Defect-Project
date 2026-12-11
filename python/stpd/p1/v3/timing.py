@@ -262,6 +262,7 @@ class Dhr1TimingSample:
         "forward_end_ns",
         "finalize_put_start_ns",
         "finalize_put_ns",
+        "finalize_take_ns",
         "finalize_start_ns",
         "reply_ready_ns",
         "schedule_ns",
@@ -296,6 +297,7 @@ class Dhr1TimingSample:
         self.forward_end_ns = 0
         self.finalize_put_start_ns = 0
         self.finalize_put_ns = 0
+        self.finalize_take_ns = 0
         self.finalize_start_ns = 0
         self.reply_ready_ns = 0
         self.schedule_ns = 0
@@ -458,7 +460,7 @@ class Dhr1TimingRecorder:
         self._add_span("finalize_put_wait", sample.finalize_put_start_ns,
                        sample.finalize_put_ns)
         self._add_span("finalize_put_to_take", sample.finalize_put_ns,
-                       sample.finalize_start_ns)
+                       sample.finalize_take_ns)
         self._add_span("finalize", sample.finalize_start_ns,
                        sample.reply_ready_ns)
         self._add_span("decode_to_reply", sample.decode_end_ns,
