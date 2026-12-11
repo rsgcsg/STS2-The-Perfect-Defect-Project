@@ -1098,6 +1098,13 @@ def _build_expected(
     return expected, counts
 
 
+def _observed_key(process: int, receipt: int, expected: dict[str, Any], *,
+                  episode_keys: bool) -> tuple[str, int | tuple[int, int]]:
+    identity = ((int(expected["episode_id"]), int(expected["step_index"]))
+                if episode_keys else receipt)
+    return f"inf{process}", identity
+
+
 def _verify_rows(
     expected: dict[tuple[int, int], dict[str, Any]],
     observed: dict[tuple[str, int | tuple[int | str, int]], dict[str, Any]], *,
@@ -1117,9 +1124,8 @@ def _verify_rows(
 
     for key, item in expected.items():
         process, receipt_id = key
-        observed_id = ((int(item["episode_id"]), int(item["step_index"]))
-                       if episode_keys else receipt_id)
-        found = observed.get((f"inf{process}", observed_id))
+        found = observed.get(_observed_key(process, receipt_id, item,
+                                           episode_keys=episode_keys))
         if found is None:
             missing += 1
             continue
@@ -1186,8 +1192,7 @@ def _verify_rows(
                 latencies.append(age_ns)
                 latencies_by_process.setdefault(process, []).append(age_ns)
 
-    expected_keys = {(f"inf{p}", (int(item["episode_id"]), int(item["step_index"]))
-                      if episode_keys else rid)
+    expected_keys = {_observed_key(p, rid, item, episode_keys=episode_keys)
                      for (p, rid), item in expected.items()}
     unexpected = sum(1 for key in observed if key not in expected_keys)
     return {
@@ -1404,9 +1409,24 @@ def _run_native_clients(
             _stop_process(worker["process"])
             worker["handle"].close()
     elapsed = time.perf_counter() - started
-    return [{key: value for key, value in worker.items()
-             if key not in ("process", "handle", "log")}
-            for worker in workers], elapsed
+    summaries = []
+    for worker in workers:
+        counts: dict[str, int] = {}
+        for line in worker["log"].read_text(errors="replace").splitlines():
+            if '"direct_exit"' not in line:
+                continue
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if value.get("type") == "direct_exit":
+                status = str(value.get("status", "unknown"))
+                counts[status] = counts.get(status, 0) + 1
+        summary = {key: value for key, value in worker.items()
+                   if key not in ("process", "handle", "log")}
+        summary["episode_outcomes"] = counts
+        summaries.append(summary)
+    return summaries, elapsed
 
 
 def _hash_file(path: Path) -> str:
@@ -1606,7 +1626,8 @@ def _make_bench_report(
     learner: dict[str, Any] | None,
 ) -> dict[str, Any]:
     expected, expected_counts = _build_expected(results)
-    verify = _verify_rows(expected, observed, episode_keys=config.sidecar_format == "bin")
+    binary = config.sidecar_format == "bin"
+    verify = _verify_rows(expected, observed, episode_keys=binary)
     admitted = sum(int(item["runtime"].get("rows") or 0) for item in services)
     tail_dropped = sum(int(
         item["runtime"].get("unanchored_tail_rows_dropped") or 0)
@@ -1616,8 +1637,11 @@ def _make_bench_report(
     measure_written = sum(
         1 for (process, receipt_id), item in expected.items()
         if item["phase"] == "measure"
-        and (f"inf{process}", receipt_id) in observed)
-    append_mismatch = admitted - len(expected)
+        and _observed_key(process, receipt_id, item, episode_keys=binary) in observed)
+    expected_admitted = (len(expected) if config.client_kind == "synthetic" else
+                         sum(int(x["runtime"].get("trained_commits_acked") or 0)
+                             for x in services))
+    append_mismatch = admitted - expected_admitted
     missing_unexplained = max(0, expected_written - written)
     unexpected_rows = max(0, written - expected_written)
     client_errors: dict[str, int] = {}
@@ -1664,6 +1688,7 @@ def _make_bench_report(
     if config.client_kind == "native":
         decisions = sum(item["server"]["decisions"] for item in services)
         ack_count = sum(item["server"]["commit_acks"] for item in services)
+        terminals = sum(w.get("episode_outcomes", {}).get("terminal", 0) for w in native_workers)
         counts = {
             "decide_attempts": decisions,
             "decide_delivered": decisions,
@@ -1676,6 +1701,7 @@ def _make_bench_report(
             "measure_decisions": decisions,
             "measure_commit_acks": ack_count,
             "native_workers": len(native_workers),
+            "native_natural_terminals": terminals,
             "rows_admitted_runtime": admitted,
             "rows_written_pages": written,
             "rows_expected_admitted": admitted,
@@ -1714,7 +1740,11 @@ def _make_bench_report(
             "service_reports_present": service_reports_missing == 0,
             "native_workers_all_exit_zero": native_nonzero == 0,
             "native_workers_no_timeout": native_timeouts == 0,
+            "native_games_reached_terminal": (
+                terminals == len(native_workers) * config.native_episodes),
             "native_decisions_positive": decisions > 0,
+            "rows_admission_matches_service": append_mismatch == 0,
+            "rows_written_matches_admitted_less_tails": missing_unexplained == unexpected_rows == 0,
             "rows_written_positive": written > 0,
             "service_commit_failures_zero": service_commit_failures == {},
             "service_refused_zero": service_refused == {},
@@ -1947,7 +1977,7 @@ def _make_bench_report(
     denominators = {
         "decide_attempts": measure_attempts,
         "commit_ack_attempts": measure_ack_attempts,
-        "rows_expected_admitted": len(expected) if results else admitted,
+        "rows_expected_admitted": expected_admitted,
         "rows_expected_written": expected_written,
         "native_workers": len(native_workers),
         "learner_steps": (learner["summary"].get("steps")
