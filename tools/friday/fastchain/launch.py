@@ -71,7 +71,7 @@ HARNESS = ("roles.py", "preflight.py", "run_profile.py", "layout.py", "readout.p
            "elu_preload.mjs", "tickets.mjs")  # every relative import is shipped (a test pins it)
 # Copied only for an RL6 plan: an RL5 run's frozen harness stays byte-for-byte
 # the same set (zero RL5 regression).
-RL6_HARNESS = ("rl6_launch.py", "r15.py", "rl6_benchmark.py", "rl6_stage1_probe.py")
+RL6_HARNESS = ("rl6_launch.py", "rl6_benchmark.py", "rl6_stage1_probe.py")
 CANDIDATE_DLL = "src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
 TAG = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 HEARTBEAT_SECONDS = 10.0  # launcher-alive; gpu.sh refuses past launcher_stale_seconds
@@ -1103,10 +1103,6 @@ def main(argv: list[str] | None = None) -> int:
                         help="RL6: Gate-0 shadow parity ON for the direct-host workers")
     parser.add_argument("--no-shadow-parity", action="store_true",
                         help="RL6: full-speed shadow parity OFF (the 80%% Roofline run)")
-    parser.add_argument("--r15-candidate", action="store_true",
-                        help="RL6: admit an R15 cell whose memory projection is a "
-                             "candidate (W6, or 10/12 per-core), not a measured fit; "
-                             "refused W8 cells still fail")
     parser.add_argument("--dry-run", action="store_true",
                         help="RL6: print the structured 1i+2t plan and run only the static "
                              "checks; no sinfo/sbatch/preflight submission. For an RL5 "
@@ -1157,8 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
                 long_run=args.long_run,
                 chain=(json.loads(args.chain_json.read_text())
                        if args.chain_json else None),
-                resume_checkpoint=args.resume_checkpoint, dry_run=args.dry_run,
-                allow_candidate=args.r15_candidate)
+                resume_checkpoint=args.resume_checkpoint, dry_run=args.dry_run)
             # The benchmark must read the exact profile this launcher froze, even
             # when the operator passed a profile outside the source checkout.
             plan["profile_path"] = str(args.profile.resolve())
@@ -1182,8 +1177,7 @@ def main(argv: list[str] | None = None) -> int:
             (run / "preflight.txt").write_text(
                 rl6_launch.report(plan["checks"]) + "\n")
             (run / "facts.json").write_text(json.dumps({
-                "rl6_contract": plan["contract"], "rl6_profile": plan["rl6"],
-                "rl6_r15": plan.get("r15")},
+                "rl6_contract": plan["contract"], "rl6_profile": plan["rl6"]},
                 indent=1, default=str))
             jobs = submit(run, plan, plan["commands"])
             print(json.dumps({"run": str(run), "name": plan["name"], "jobs": jobs},

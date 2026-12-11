@@ -357,7 +357,6 @@ def test_rl6_freeze_ships_only_the_extra_rl6_files(tmp_path):
     frozen = launch.freeze(plan, profile, launch.commands(plan))
     harness = {item.name for item in (frozen / "harness").iterdir()}
     assert set(launch.RL6_HARNESS) <= harness
-    assert "r15.py" in launch.RL6_HARNESS
     assert "rl6_launch.py" not in launch.HARNESS
     assert (frozen / "job-env.sh").read_text().count("FC_RL6=1") == 1
     assert (frozen / "plan.json").exists()

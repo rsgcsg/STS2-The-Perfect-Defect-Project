@@ -43,7 +43,6 @@ sys.path.insert(0, str(HERE))
 sys.path.append(str(REPO_ROOT / "python"))
 
 import layout as layouts
-import r15 as r15_budget
 import run_profile
 
 RL6_PLAN_SCHEMA = "spireagent/friday-fastchain-rl6-plan-1"
@@ -604,8 +603,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                           smoke: bool = False, long_run: bool = False,
                           chain: dict[str, Any] | None = None,
                           resume_checkpoint: str | None = None,
-                          dry_run: bool = True,
-                          allow_candidate: bool = False) -> dict[str, Any]:
+                          dry_run: bool = True) -> dict[str, Any]:
     """Build the portable `1i+2t` launch plan (nothing is submitted or run).
 
     Fails closed for a missing distillation teacher, a non-live transport or a
@@ -634,19 +632,6 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
     entry = str(rl6.get("entry", "ppo"))
     mode = learner_mode(entry)
     arch = model_arch(rl6)
-    try:
-        r15_info = r15_budget.resolve(
-            rl6, allow_fallback=bool(rl6.get("layout_fallback", False)))
-    except ValueError as error:
-        raise Rl6PlanError(f"R15 layout budget: {error}") from None
-    requested_workers = r15_info["requested"]["inference_workers"]
-    requested_per_core = r15_info["requested"]["workers_per_core"]
-    effective_workers = r15_info["effective"]["inference_workers"]
-    effective_per_core = r15_info["effective"]["workers_per_core"]
-    if (effective_workers, effective_per_core) != (requested_workers, requested_per_core):
-        rl6 = {**rl6, "inference_workers": effective_workers,
-               "workers_per_core": effective_per_core}
-    r15_info["allow_candidate"] = bool(allow_candidate)
     if not bool(rl6.get("require_commit_ack", True)):
         raise Rl6PlanError("rl6-dhr1 live serving requires rl6.require_commit_ack=true "
                            "(an un-acked row must never reach a training shard)")
@@ -974,7 +959,6 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "chain": chain,
         "resume_checkpoint": (str(paths["checkpoint"])
                               if paths.get("checkpoint") else None),
-        "r15": r15_info,
         "knobs": knobs, "site": dict(site),
     }
     recipe_keys = ("cooling", "entropy_normalization", "entropy_coef",
@@ -1187,13 +1171,6 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_USE_CUDA_GRAPH": int(plan["contract"]["use_cuda_graph"]),
         "FC_RL6_SIDECAR_FORMAT": str(rl6.get("sidecar_format") or "json"),
         "FC_RL6_TIGHT_BUCKETS": int(bool(rl6.get("tight_buckets", False))),
-        "FC_RL6_R15_REQUESTED": json.dumps(
-            (plan.get("r15") or {}).get("requested") or {},
-            sort_keys=True, separators=(",", ":")),
-        "FC_RL6_R15_EFFECTIVE": json.dumps(
-            (plan.get("r15") or {}).get("effective") or {},
-            sort_keys=True, separators=(",", ":")),
-        "FC_RL6_R15_STATUS": str((plan.get("r15") or {}).get("status", "")),
         "FC_RL6_WARMUP_STEPS": int(rl6.get("warmup_steps", 0)),
         "FC_RL6_DIRECT_TIMEOUT_MS": int(rl6.get("direct_timeout_ms", 60000)),
         "FC_RL6_SHADOW_PARITY": int(plan["contract"]["shadow_parity"]),
@@ -1225,20 +1202,6 @@ def job_env(plan: dict[str, Any]) -> str:
             Path(str(site.get("src_dir") or REPO_ROOT)) / "tools" / "friday"
             / "fastchain" / "rl6-100m.toml"),
     }
-    graph = (plan.get("r15") or {}).get("graph") or {}
-    if graph.get("configured"):
-        names = r15_budget.GRAPH_ENV
-        derived[names["contract"]] = str(graph.get("contract") or "")
-        derived[names["max_graphs"]] = int(
-            graph.get("max_graphs", r15_budget.GRAPH_DEFAULT_MAX))
-        derived[names["batch_buckets"]] = ",".join(
-            map(str, graph.get("batch_buckets") or ()))
-        if graph.get("scene_buckets"):
-            derived[names["scene_buckets"]] = ",".join(
-                map(str, graph["scene_buckets"]))
-        if graph.get("action_buckets"):
-            derived[names["action_buckets"]] = ",".join(
-                map(str, graph["action_buckets"]))
     lines += [f"export {key}={shlex.quote(str(value))}"
               for key, value in derived.items()]
     return "\n".join(lines) + "\n"
@@ -1374,50 +1337,6 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
     add("commit-ack", contract.get("require_commit_ack") is True,
         "require_commit_ack=true")
     add("bf16", contract.get("use_bf16") is True, "BF16 trunk / strict-FP32 head")
-    r15_info = plan.get("r15")
-    if isinstance(r15_info, dict):
-        status = str(r15_info.get("status", "admitted"))
-        allow_candidate = bool(r15_info.get("allow_candidate", False))
-        requested = r15_info.get("requested") or {}
-        effective = r15_info.get("effective") or {}
-        memory = r15_info.get("memory") or {}
-        gate_ok = status == "admitted" or (status == "candidate" and allow_candidate)
-        detail = (
-            f"{status}: requested W={requested.get('inference_workers')} "
-            f"{requested.get('workers_per_core')}/core -> effective "
-            f"W={effective.get('inference_workers')} "
-            f"{effective.get('workers_per_core')}/core; inference "
-            f"{memory.get('inference_projected_low_mib')}-"
-            f"{memory.get('inference_projected_high_mib')} MiB of "
-            f"{memory.get('card_mib')} MiB; env "
-            f"{memory.get('env_projected_mib')} of "
-            f"{memory.get('env_group_mib')} MiB/group")
-        if status == "candidate" and not allow_candidate:
-            detail += "; candidate needs --r15-candidate"
-        add("r15.memory", gate_ok, detail,
-            warn=status == "candidate" and allow_candidate)
-        graph = r15_info.get("graph") or {}
-        add("r15.graph-contract", bool(graph.get("contract")),
-            f"{graph.get('contract')}: max_graphs={graph.get('max_graphs')}, "
-            f"batch_buckets={graph.get('batch_buckets')}, "
-            f"active={graph.get('active')}; kernel side not measured",
-            warn=bool(graph.get("active")))
-        expected_workers = plan.get("env_cores", 0) * plan.get(
-            "env_workers_per_core", 1)
-        add("r15.counts", plan.get("env_workers") == expected_workers,
-            f"{plan.get('env_workers')} env workers = "
-            f"{plan.get('env_cores')} cores x "
-            f"{plan.get('env_workers_per_core', 1)}/core")
-        budget_g = r15_budget.ENV_GROUP_MIB // 1024
-        env_mem_g = plan.get("env_node_mem_g")
-        add("r15.env-allocation", True,
-            f"env --mem={env_mem_g}G/group vs measured boundary {budget_g}G/group",
-            warn=env_mem_g != budget_g)
-        fallback = r15_info.get("fallback") or {}
-        if fallback.get("used"):
-            add("r15.fallback", True,
-                f"{fallback.get('from')} -> {fallback.get('to')}: "
-                f"{fallback.get('reason')}", warn=True)
     portable = []
     tcp = plan.get("tcp") or {}
     allowed_values = {str(tcp.get(key)) for key in
@@ -1467,7 +1386,6 @@ def plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
         "transport": plan["transport"], "tcp": plan.get("tcp"),
         "inference_workers": plan.get("inference_workers", 1),
         "inference": plan.get("inference"),
-        "r15": plan.get("r15"),
         "teacher": plan["teacher"],
         "recipe": plan.get("recipe"), "paths": plan.get("paths"),
         "env_nodes": plan["env_nodes"],
