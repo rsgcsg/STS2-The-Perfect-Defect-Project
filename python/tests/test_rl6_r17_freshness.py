@@ -379,3 +379,46 @@ def test_gloo_kl_skip_consumes_oldest_eligible_page_first(tmp_path):
 
     _write_versioned_page(tmp_path, _frozen_vocabulary(), version=5)
     torch.multiprocessing.spawn(_lag_worker, args=(tmp_path,), nprocs=2)
+
+
+def test_completed_unconsumed_snapshot_closes_at_wall_limit(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from stpd.rl import rl6_runner
+
+    vocab = _frozen_vocabulary()
+    for version in (1, 2):
+        _write_versioned_page(tmp_path, vocab, version=version)
+    source = _source(tmp_path, vocab, max_batch_rows=4)
+    config = Rl6LiveConfig(
+        model_arch="mfast_192", device="cpu", seed=7, max_policy_lag=0,
+        train=Rl6TrainConfig(microbatch_rows=4, target_kl=0.0),
+        prefetch_workers=2, grad_accum_steps=1, ppo_epochs=1, async_publish=False)
+    trainer = Rl6LiveTrainer(config, vocabulary=vocab)
+    start = trainer._start_ingest_lookahead
+    snapshots = []
+    offset = 0
+    clock = SimpleNamespace(**vars(time))
+    clock.monotonic = lambda: time.monotonic() + offset
+    monkeypatch.setattr(rl6_runner, "time", clock)
+
+    def capture(*args, **kwargs):
+        ticket = start(*args, **kwargs)
+        snapshots.append(ticket.future.result(timeout=15).dataset)
+        return ticket
+
+    def expire(_metrics):
+        nonlocal offset
+        assert snapshots[0]._pages
+        offset = 90
+
+    monkeypatch.setattr(trainer, "_start_ingest_lookahead", capture)
+    summary = trainer.run_live(
+        shard_root=tmp_path, vocabulary=vocab, source=source, steps=2,
+        wall_seconds=60, progress=expire, fresh_only=True, no_wrap=True)
+    assert summary["steps"] == 1
+    assert source.pages_consumed == 1
+    assert not snapshots[0]._pages
+    assert source.dataset._pages
+    source.dataset.close()

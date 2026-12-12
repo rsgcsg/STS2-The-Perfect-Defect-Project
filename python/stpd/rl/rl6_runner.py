@@ -5081,7 +5081,6 @@ class Rl6LiveTrainer:
                 lookahead_h2d_step_ms = 0.0
                 ticket = lookahead
                 if ticket is not None:
-                    lookahead = None
                     lookahead_target = ticket.target_policy_version
                     lookahead_floor = ticket.min_policy_version
                     lookahead_select_step_ms = ticket.select_ms
@@ -5090,6 +5089,7 @@ class Rl6LiveTrainer:
                     lookahead_oldest_version = ticket.oldest_page_version
                     lookahead_newest_version = ticket.newest_page_version
                     if not ticket.started:
+                        lookahead = None
                         # No producer work was scheduled.  Report the concrete
                         # reason and any selection scan already paid for.
                         lookahead_reason = ticket.reason or "not_scheduled"
@@ -5119,6 +5119,9 @@ class Rl6LiveTrainer:
                             prepared = ticket.future.result()
                         except BaseException as error:  # noqa: BLE001
                             prepared = Rl6PreparedIngest(error=error)
+                        # Keep the ticket owned by the cleanup path until the
+                        # stop handshake passes and the future is collected.
+                        lookahead = None
                         lookahead_wait_step_ms = (
                             time.monotonic() - wait_started) * 1000.0
                         lookahead_prepare_step_ms = prepared.elapsed_ms
@@ -5721,11 +5724,10 @@ class Rl6LiveTrainer:
             lookahead_executor.shutdown(wait=True, cancel_futures=True)
             if self._h2d_prefetch is not None:
                 self._h2d_prefetch.close()
-            if lookahead is not None and lookahead.started:
-                try:
-                    pending = lookahead.result()
-                except BaseException:  # noqa: BLE001 - cancelled/failed task
-                    pending = None
+            if lookahead is not None and lookahead.future is not None:
+                future = lookahead.future
+                pending = (future.result() if not future.cancelled()
+                           and future.exception() is None else None)
                 if (pending is not None and pending.dataset is not None
                         and pending.dataset is not source.dataset):
                     pending.plan = None
