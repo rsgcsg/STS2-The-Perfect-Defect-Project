@@ -2654,11 +2654,51 @@ class Rl6PreparedIngest:
     h2d_issue_ms: float = 0.0
     h2d_prefetch_rows: int = 0
     h2d_prefetch_error: str | None = None
+    # Selection provenance.  The lookahead is selected for the *next successful*
+    # policy version, before this step's KL gate is known: ``target`` is that
+    # version and ``min_policy_version`` is the lag floor it implies.  These
+    # fields are diagnostics only; adoption still checks the observed version.
+    target_policy_version: int = 0
+    min_policy_version: int = 0
+    select_ms: float = 0.0
+    selected_paths: tuple[str, ...] = ()
+    selected_rows: int = 0
+    oldest_page_version: int = 0
+    newest_page_version: int = 0
+
+
+@dataclass
+class Rl6LookaheadTicket:
+    """One lookahead attempt: a running future, or why none was started.
+
+    A skipped ticket is kept until the next loop iteration so the step that
+    would have consumed it can report ``not_started`` and the time already
+    spent selecting it.  A ticket with a future is the only thing the loop
+    awaits; cancellation closes the produced snapshot in the run's ``finally``.
+    """
+
+    future: Future[Rl6PreparedIngest] | None = None
+    reason: str | None = None
+    select_ms: float = 0.0
+    target_policy_version: int = 0
+    min_policy_version: int = 0
+    selected_pages: int = 0
+    selected_rows: int = 0
+    oldest_page_version: int = 0
+    newest_page_version: int = 0
+
+    @property
+    def started(self) -> bool:
+        return self.future is not None
 
 
 def _prepare_ingest_task(source: Rl6LiveShardSource,
                          page_paths: Sequence[str], *,
-                         decode: Callable[[Rl6PreparedIngest], None] | None = None
+                         decode: Callable[[Rl6PreparedIngest], None] | None = None,
+                         target_policy_version: int = 0,
+                         min_policy_version: int = 0,
+                         select_ms: float = 0.0,
+                         selected_rows: int = 0
                          ) -> Rl6PreparedIngest:
     """Thread body: turn a prepare failure into data for the rank agreement.
 
@@ -2668,12 +2708,22 @@ def _prepare_ingest_task(source: Rl6LiveShardSource,
     the same object and fails the rank-agreement barrier instead of hanging.
     """
     started = time.perf_counter()
+    provenance = {
+        "target_policy_version": int(target_policy_version),
+        "min_policy_version": int(min_policy_version),
+        "select_ms": float(select_ms),
+        "selected_paths": tuple(str(path) for path in page_paths),
+        "selected_rows": int(selected_rows),
+    }
     try:
         prepared = source.prepare_ingest(page_paths, preselected=True)
     except BaseException as error:  # noqa: BLE001 - re-raised after agreement
         return Rl6PreparedIngest(error=error,
-                                 elapsed_ms=(time.perf_counter() - started) * 1000.0)
+                                 elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                                 **provenance)
     prepared.elapsed_ms = (time.perf_counter() - started) * 1000.0
+    for name, value in provenance.items():
+        setattr(prepared, name, value)
     if decode is not None and prepared.error is None and prepared.dataset is not None:
         decode_started = time.perf_counter()
         try:
@@ -2846,7 +2896,8 @@ class Rl6LiveShardSource:
                 self._page_ids.get(path, path.name))
 
     def _select_unconsumed_paths(
-            self, page_paths: Sequence[str | os.PathLike[str]]) -> list[Path]:
+            self, page_paths: Sequence[str | os.PathLike[str]], *,
+            min_policy_version: int = 0) -> list[Path]:
         """Filter, chronologically sort and cap the next ingest chunk.
 
         A single ``sorted(candidates)`` insert order put every ``inf0-*`` page
@@ -2856,6 +2907,13 @@ class Rl6LiveShardSource:
         all workers progressing.  The function is pure with respect to dataset
         construction, so rank 0 can broadcast exactly this list before either
         rank opens a page.
+
+        ``min_policy_version`` is a *selection* floor, never a consumption
+        rule: pages below it are omitted from this chunk but stay pending, so a
+        KL-skipped step (which does not advance the version) can still select
+        them under its unchanged, real window.  The lookahead passes the floor
+        implied by the next successful version; the synchronous fallback passes
+        the observed floor and separately retires genuinely stale pages.
         """
         unconsumed: list[Path] = []
         seen: set[Path] = set()
@@ -2868,6 +2926,14 @@ class Rl6LiveShardSource:
         if not unconsumed:
             return []
         self._ensure_page_meta(unconsumed)
+        if min_policy_version > 0:
+            # Keep below-floor pages pending: speculative selection must not
+            # consume or evict a page the observed version may still admit.
+            unconsumed = [
+                path for path in unconsumed
+                if self._page_policy_versions.get(path, 0) >= min_policy_version]
+            if not unconsumed:
+                return []
         unconsumed.sort(key=self._page_sort_key)
         if (self.min_new_rows > 1
                 and all(path in self._page_row_counts for path in unconsumed)
@@ -2897,17 +2963,28 @@ class Rl6LiveShardSource:
             unconsumed = selected
         return unconsumed
 
-    def select_next_paths(self) -> list[str]:
-        """Scan and return the exact ordered page chunk the learner will ingest."""
+    def select_next_paths(self, *, min_policy_version: int = 0) -> list[str]:
+        """Scan and return the exact ordered page chunk the learner will ingest.
+
+        The optional floor excludes already-too-old pages from this chunk only;
+        it does not mark them consumed.  See ``_select_unconsumed_paths``.
+        """
         self._scan()
         return [str(path) for path in self._select_unconsumed_paths(
-            list(self._pending_paths))]
+            list(self._pending_paths), min_policy_version=min_policy_version)]
 
-    def drop_stale_pages(self, min_policy_version: int) -> tuple[int, int]:
-        """Skip unconsumed pages whose policy_version is strictly older than threshold."""
+    def drop_stale_pages(self, min_policy_version: int, *,
+                         scan: bool = True) -> tuple[int, int]:
+        """Skip unconsumed pages whose policy_version is strictly older than threshold.
+
+        ``scan=False`` retires already-known pages after an adoption, when the
+        observed policy version makes the window final and a fresh directory
+        scan would duplicate the lookahead's selection scan.
+        """
         if min_policy_version <= 0:
             return 0, 0
-        self._scan()
+        if scan:
+            self._scan()
         skipped_pages = 0
         skipped_rows = 0
         for path, page_id in list(self._pending_paths.items()):
@@ -3246,7 +3323,8 @@ class Rl6LiveShardSource:
             new_page_ids=tuple(new_ids))
 
     def adopt_prepared(self, prepared: Rl6PreparedIngest, *,
-                       min_policy_version: int = 0
+                       min_policy_version: int = 0,
+                       diagnostics: dict[str, Any] | None = None
                        ) -> tuple[Rl6ShardDataset | None, list[int]]:
         """Publish a lookahead chunk after rechecking membership and freshness.
 
@@ -3255,10 +3333,30 @@ class Rl6LiveShardSource:
         was consumed elsewhere or is older than the current lag window, the
         whole prepared snapshot is dropped and the next poll re-selects; no
         partially-consumed snapshot can reach DDP.
+
+        ``diagnostics`` receives the observed outcome (``adopted``,
+        ``stale_window``, ``already_consumed``, ``empty_prepare`` or ``error``)
+        plus the oldest prepared version.  It never changes the decision.
         """
+        if diagnostics is not None:
+            diagnostics.clear()
+            diagnostics.update({
+                "status": "rejected", "reason": None,
+                "min_policy_version": int(min_policy_version),
+                "selected_pages": len(prepared.page_paths),
+                "oldest_page_version": (
+                    min((self._page_policy_versions.get(path, 0)
+                         for path in prepared.page_paths), default=0)),
+                "new_rows": 0,
+            })
         if prepared.error is not None:
+            if diagnostics is not None:
+                diagnostics.update(reason="prepare_error",
+                                   error=repr(prepared.error))
             raise prepared.error
         if prepared.dataset is None:
+            if diagnostics is not None:
+                diagnostics["reason"] = "empty_prepare"
             self._last_batch_paths = []
             return self.dataset, []
         if min_policy_version > 0:
@@ -3267,16 +3365,29 @@ class Rl6LiveShardSource:
                      < min_policy_version]
             if stale:
                 prepared.dataset.close()
-                self.drop_stale_pages(min_policy_version)
+                skipped_pages, skipped_rows = self.drop_stale_pages(
+                    min_policy_version)
+                if diagnostics is not None:
+                    diagnostics.update(
+                        reason="stale_window",
+                        stale_pages=len(stale),
+                        dropped_pages=skipped_pages,
+                        dropped_rows=skipped_rows)
                 self._last_batch_paths = []
                 return self.dataset, []
         if any(path in self._consumed_paths for path in prepared.page_paths):
             prepared.dataset.close()
+            if diagnostics is not None:
+                diagnostics["reason"] = "already_consumed"
             self._last_batch_paths = []
             return self.dataset, []
-        return self._commit_ingest(
+        dataset, new_indices = self._commit_ingest(
             prepared.dataset, prepared.page_paths, prepared.new_page_ids,
             prepared.new_indices)
+        if diagnostics is not None:
+            diagnostics.update(status="adopted", reason="adopted",
+                               new_rows=len(new_indices))
+        return dataset, new_indices
 
     def refresh(self) -> tuple[Rl6ShardDataset | None, list[int]]:
         """One scan; returns ``(dataset, new_row_indices)`` (``[]`` = nothing new)."""
@@ -4539,16 +4650,29 @@ class Rl6LiveTrainer:
             self, source: Rl6LiveShardSource, *,
             executor: ThreadPoolExecutor, distributed: bool,
             enabled: bool, step: int, epoch: int, seed: int,
-            fresh_only: bool, no_wrap: bool
-            ) -> Future[Rl6PreparedIngest] | None:
-        """Select the next page chunk (rank 0 only) and prepare it in one thread.
+            fresh_only: bool, no_wrap: bool,
+            next_policy_version: int
+            ) -> Rl6LookaheadTicket:
+        """Select the next page chunk for the next *successful* version.
 
         The rank-0 broadcast is unconditional under DDP so an empty selection
         can never leave a peer waiting.  Only rank 0 scans/sorts/caps paths;
         every rank then opens exactly that list in ``prepare_ingest``.  When
         batch prefetch is enabled the same thread also decodes the next step's
         round 0, so its CPU work overlaps the current GPU update.
+
+        The selection floor is ``next_policy_version - max_policy_lag``, not
+        the current version's floor: the current update is about to advance the
+        window by one, and a chunk whose oldest page is already at the old edge
+        would be dropped whole on adoption.  Selection only omits those pages;
+        it does not consume or evict them.  If this step is KL-skipped and the
+        version does not move, the pages remain pending for the unchanged real
+        window (and for the synchronous fallback when the lookahead is empty).
         """
+        target_version = max(0, int(next_policy_version))
+        max_lag = int(self.config.max_policy_lag)
+        min_version = (max(0, target_version - max_lag)
+                       if max_lag > 0 else 0)
         decode = None
         if self.config.prefetch_workers:
             decode = functools.partial(
@@ -4556,15 +4680,46 @@ class Rl6LiveTrainer:
                 fresh_only=fresh_only, no_wrap=no_wrap)
         if distributed:
             payload: dict[str, Any] = {
-                "enabled": False, "page_paths": [], "error": None}
+                "enabled": False, "page_paths": [], "error": None,
+                "reason": "disabled",
+                "target_policy_version": target_version,
+                "min_policy_version": min_version,
+                "select_ms": 0.0, "selected_rows": 0,
+                "oldest_page_version": 0, "newest_page_version": 0,
+            }
             if self.rank == 0 and enabled:
+                select_started = time.perf_counter()
                 try:
-                    paths = source.select_next_paths()
-                    payload = {"enabled": bool(paths), "page_paths": paths,
-                               "error": None}
+                    paths = source.select_next_paths(
+                        min_policy_version=min_version)
+                    select_ms = (time.perf_counter() - select_started) * 1000.0
+                    versions = [
+                        source._page_policy_versions.get(Path(path), 0)
+                        for path in paths]
+                    payload = {
+                        "enabled": bool(paths), "page_paths": paths,
+                        "error": None,
+                        "reason": None if paths else "empty_window",
+                        "target_policy_version": target_version,
+                        "min_policy_version": min_version,
+                        "select_ms": select_ms,
+                        "selected_rows": sum(
+                            source._page_row_counts.get(Path(path), 0)
+                            for path in paths),
+                        "oldest_page_version": min(versions, default=0),
+                        "newest_page_version": max(versions, default=0),
+                    }
                 except BaseException as error:  # noqa: BLE001
                     payload = {"enabled": False, "page_paths": [],
-                               "error": repr(error)}
+                               "error": repr(error),
+                               "reason": "rank_zero_error",
+                               "target_policy_version": target_version,
+                               "min_policy_version": min_version,
+                               "select_ms": (
+                                   time.perf_counter() - select_started) * 1000.0,
+                               "selected_rows": 0,
+                               "oldest_page_version": 0,
+                               "newest_page_version": 0}
             box: list[dict[str, Any]] = [payload]
             torch.distributed.broadcast_object_list(box, src=0)
             payload = box[0]
@@ -4572,16 +4727,48 @@ class Rl6LiveTrainer:
                 raise Rl6RunnerError("rl6_live_lookahead_rank_zero_failed",
                                      str(payload["error"]))
             if not payload["enabled"]:
-                return None
+                return Rl6LookaheadTicket(
+                    reason=payload.get("reason") or "empty_window",
+                    select_ms=float(payload.get("select_ms") or 0.0),
+                    target_policy_version=target_version,
+                    min_policy_version=min_version)
             paths = payload["page_paths"]
+            select_ms = float(payload.get("select_ms") or 0.0)
+            selected_rows = int(payload.get("selected_rows") or 0)
+            oldest_version = int(payload.get("oldest_page_version") or 0)
+            newest_version = int(payload.get("newest_page_version") or 0)
         else:
             if not enabled:
-                return None
-            paths = source.select_next_paths()
+                return Rl6LookaheadTicket(
+                    reason="disabled", target_policy_version=target_version,
+                    min_policy_version=min_version)
+            select_started = time.perf_counter()
+            paths = source.select_next_paths(min_policy_version=min_version)
+            select_ms = (time.perf_counter() - select_started) * 1000.0
             if not paths:
-                return None
-        return executor.submit(_prepare_ingest_task, source, paths,
-                               decode=decode)
+                return Rl6LookaheadTicket(
+                    reason="empty_window", select_ms=select_ms,
+                    target_policy_version=target_version,
+                    min_policy_version=min_version)
+            versions = [
+                source._page_policy_versions.get(Path(path), 0)
+                for path in paths]
+            selected_rows = sum(
+                source._page_row_counts.get(Path(path), 0) for path in paths)
+            oldest_version = min(versions, default=0)
+            newest_version = max(versions, default=0)
+        future = executor.submit(
+            _prepare_ingest_task, source, paths, decode=decode,
+            target_policy_version=target_version,
+            min_policy_version=min_version, select_ms=select_ms,
+            selected_rows=selected_rows)
+        return Rl6LookaheadTicket(
+            future=future, select_ms=select_ms,
+            target_policy_version=target_version,
+            min_policy_version=min_version,
+            selected_pages=len(paths), selected_rows=selected_rows,
+            oldest_page_version=oldest_version,
+            newest_page_version=newest_version)
 
     def _prefetcher(self, dataset: Rl6ShardDataset, *,
                     problem_replay_weight: float = 1.0
@@ -4818,7 +5005,7 @@ class Rl6LiveTrainer:
         dataset = source.dataset
         prefetcher: Rl6BatchPrefetcher | None = None
         prefetcher_dataset: Rl6ShardDataset | None = None
-        lookahead: Future[Rl6PreparedIngest] | None = None
+        lookahead: Rl6LookaheadTicket | None = None
         lookahead_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix=f"rl6-ingest-r{self.rank}")
         lookahead_ingests = 0
@@ -4826,6 +5013,27 @@ class Rl6LiveTrainer:
         lookahead_wait_ms = 0.0
         lookahead_prepare_ms = 0.0
         lookahead_batch_ms = 0.0
+        lookahead_attempts = 0
+        lookahead_selections = 0
+        lookahead_rejections = 0
+        lookahead_not_started = 0
+        lookahead_empty_windows = 0
+        lookahead_wasted_ms = 0.0
+        lookahead_reject_reasons: dict[str, int] = {}
+        lookahead_retry_ingests = 0
+        lookahead_retry_ingest_ms = 0.0
+        lookahead_plans_used = 0
+        lookahead_unused_plans = 0
+        # A rejected attempt is normally followed by the synchronous ingest in
+        # the same loop iteration, so its cost lands on that step.  If even the
+        # fallback finds no rows, keep both the rejection cost and that retry's
+        # ingest cost until the next emitted step instead of dropping them at
+        # the idle `continue`.
+        pending_lookahead_waste_ms = 0.0
+        pending_lookahead_retry_ingest_ms = 0.0
+        pending_lookahead_reject_count = 0
+        pending_lookahead_reasons: dict[str, int] = {}
+        retry_after_lookahead_reject = False
         metrics = ((Path(step_metrics_dir) / f"rl6-steps-rank{self.rank}.jsonl").open(
             "w", encoding="utf-8") if step_metrics_dir else None)
         try:
@@ -4838,6 +5046,7 @@ class Rl6LiveTrainer:
                 new_indices: list[int] = []
                 cache_paths: list[str] = []
                 adopted_lookahead = False
+                retry_after_lookahead_reject = False
                 lookahead_wait_step_ms = 0.0
                 lookahead_prepare_step_ms = 0.0
                 lookahead_batch_step_ms = 0.0
@@ -4847,107 +5056,202 @@ class Rl6LiveTrainer:
                 prefetched_h2d_issue_ms = 0.0
                 prefetched_h2d_rows = 0
                 prefetched_h2d_error: str | None = None
-                if lookahead is not None:
-                    # A prepared chunk may outlive the wall clock.  Decide
-                    # whether to consume it with one rank-0 stop handshake
-                    # first, so every peer either adopts it or none does.
-                    if distributed:
-                        stop_box: list[dict[str, Any]] = [{
-                            "stop": bool(self.rank == 0 and timed_out)}]
-                        torch.distributed.broadcast_object_list(stop_box, src=0)
-                        if stop_box[0]["stop"]:
-                            break
-                    elif timed_out:
-                        break
-                    wait_started = time.monotonic()
-                    try:
-                        prepared = lookahead.result()
-                    except BaseException as error:  # noqa: BLE001
-                        prepared = Rl6PreparedIngest(error=error)
+                lookahead_status = "not_started"
+                lookahead_reason: str | None = None
+                lookahead_target = 0
+                lookahead_floor = 0
+                lookahead_observed_floor = 0
+                lookahead_select_step_ms = 0.0
+                lookahead_selected_pages = 0
+                lookahead_selected_rows = 0
+                lookahead_oldest_version = 0
+                lookahead_newest_version = 0
+                # Cost paid by an attempt that ended on an idle `continue` is
+                # carried here, not dropped, and shown separately so a large
+                # step total is still attributable.
+                lookahead_wasted_step_ms = pending_lookahead_waste_ms
+                lookahead_carried_waste_ms = pending_lookahead_waste_ms
+                pending_lookahead_waste_ms = 0.0
+                lookahead_retry_ingest_step_ms = (
+                    pending_lookahead_retry_ingest_ms)
+                lookahead_carried_retry_ingest_ms = (
+                    pending_lookahead_retry_ingest_ms)
+                pending_lookahead_retry_ingest_ms = 0.0
+                lookahead_carried_rejections = pending_lookahead_reject_count
+                pending_lookahead_reject_count = 0
+                lookahead_carried_reasons = dict(pending_lookahead_reasons)
+                pending_lookahead_reasons.clear()
+                lookahead_adopted = False
+                lookahead_plan_used = False
+                lookahead_h2d_step_ms = 0.0
+                ticket = lookahead
+                if ticket is not None:
                     lookahead = None
-                    lookahead_wait_step_ms = (
-                        time.monotonic() - wait_started) * 1000.0
-                    lookahead_prepare_step_ms = prepared.elapsed_ms
-                    lookahead_batch_step_ms = prepared.batch_decode_ms
-                    ingest_error: str | None = None
-                    try:
-                        dataset, new_indices = source.adopt_prepared(
-                            prepared,
-                            min_policy_version=(max(0, self.policy_version - max_lag)
-                                                if max_lag > 0 else 0))
-                    except BaseException as error:  # noqa: BLE001
-                        ingest_error = repr(error)
-                        new_indices = []
-                        prepared.plan = None
-                        prepared.batches = None
-                        prepared.device_batches = None
-                        prepared.device_event = None
-                        if (prepared.dataset is not None
-                                and prepared.dataset is not source.dataset):
-                            prepared.dataset.close()
-                    if distributed:
-                        # Same agreement as the synchronous path: every rank
-                        # must have adopted the identical page list and count.
-                        self._agree_new_rows(ingest_error, len(new_indices))
-                        if self.rank == 0:
+                    lookahead_target = ticket.target_policy_version
+                    lookahead_floor = ticket.min_policy_version
+                    lookahead_select_step_ms = ticket.select_ms
+                    lookahead_selected_pages = ticket.selected_pages
+                    lookahead_selected_rows = ticket.selected_rows
+                    lookahead_oldest_version = ticket.oldest_page_version
+                    lookahead_newest_version = ticket.newest_page_version
+                    if not ticket.started:
+                        # No producer work was scheduled.  Report the concrete
+                        # reason and any selection scan already paid for.
+                        lookahead_reason = ticket.reason or "not_scheduled"
+                        lookahead_wasted_step_ms += ticket.select_ms
+                        lookahead_wasted_ms += ticket.select_ms
+                        lookahead_not_started += 1
+                        if ticket.reason in ("empty_window", "rank_zero_error"):
+                            lookahead_selections += 1
+                            lookahead_empty_windows += 1
+                    else:
+                        lookahead_attempts += 1
+                        lookahead_selections += 1
+                        # A prepared chunk may outlive the wall clock.  Decide
+                        # whether to consume it with one rank-0 stop handshake
+                        # first, so every peer either adopts it or none does.
+                        if distributed:
+                            stop_box: list[dict[str, Any]] = [{
+                                "stop": bool(self.rank == 0 and timed_out)}]
+                            torch.distributed.broadcast_object_list(
+                                stop_box, src=0)
+                            if stop_box[0]["stop"]:
+                                break
+                        elif timed_out:
+                            break
+                        wait_started = time.monotonic()
+                        try:
+                            prepared = ticket.future.result()
+                        except BaseException as error:  # noqa: BLE001
+                            prepared = Rl6PreparedIngest(error=error)
+                        lookahead_wait_step_ms = (
+                            time.monotonic() - wait_started) * 1000.0
+                        lookahead_prepare_step_ms = prepared.elapsed_ms
+                        lookahead_batch_step_ms = prepared.batch_decode_ms
+                        lookahead_h2d_step_ms = prepared.h2d_issue_ms
+                        diagnostics: dict[str, Any] = {}
+                        ingest_error: str | None = None
+                        observed_floor = (
+                            max(0, self.policy_version - max_lag)
+                            if max_lag > 0 else 0)
+                        lookahead_observed_floor = observed_floor
+                        try:
+                            dataset, new_indices = source.adopt_prepared(
+                                prepared, min_policy_version=observed_floor,
+                                diagnostics=diagnostics)
+                        except BaseException as error:  # noqa: BLE001
+                            ingest_error = repr(error)
+                            new_indices = []
+                            prepared.plan = None
+                            prepared.batches = None
+                            prepared.device_batches = None
+                            prepared.device_event = None
+                            if (prepared.dataset is not None
+                                    and prepared.dataset is not source.dataset):
+                                prepared.dataset.close()
+                        if distributed:
+                            # Same agreement as the synchronous path: every
+                            # rank must have adopted the identical page list
+                            # and count.
+                            self._agree_new_rows(
+                                ingest_error, len(new_indices))
+                        elif ingest_error is not None:
+                            raise Rl6RunnerError(
+                                "rl6_live_ingest_lookahead_failed", ingest_error)
+                        if ingest_error is not None:
+                            lookahead_status = "rejected"
+                            lookahead_reason = "prepare_error"
+                        elif diagnostics.get("status") == "adopted":
+                            if new_indices:
+                                lookahead_status = "adopted"
+                                lookahead_adopted = True
+                                lookahead_ingests += 1
+                                lookahead_rows += len(new_indices)
+                            else:
+                                lookahead_status = "rejected"
+                                lookahead_reason = "empty_adopt"
+                        else:
+                            lookahead_status = "rejected"
+                            lookahead_reason = (
+                                diagnostics.get("reason") or "rejected")
+                        if (lookahead_status == "adopted" and max_lag > 0
+                                and (not distributed or self.rank == 0)):
+                            # The observed version is now final: retire pages
+                            # below the real window without another scan.  A
+                            # KL-skipped step did not move the version, so the
+                            # old edge page is retained.
+                            source.drop_stale_pages(observed_floor, scan=False)
                             source.unlink_retired()
-                    elif ingest_error is not None:
-                        raise Rl6RunnerError(
-                            "rl6_live_ingest_lookahead_failed", ingest_error)
-                    if ingest_error is None and not new_indices:
-                        # Empty/stale adoption must not retain tensors decoded
-                        # from a snapshot that adopt_prepared just closed.
-                        prepared.plan = None
-                        prepared.batches = None
-                        prepared.device_batches = None
-                        prepared.device_event = None
-                    if (ingest_error is None and new_indices
-                            and prepared.plan is not None
-                            and prepared.batches is not None
-                            and dataset is prepared.dataset
-                            and (prepared.plan.step, prepared.plan.epoch)
-                            == (step, 0)):
-                        # The producer decoded round 0 of this exact snapshot.
-                        # Ownership moves to the main thread; a stale/empty
-                        # adoption above never reaches this branch.
-                        prefetched_plan = prepared.plan
-                        prefetched_batches = prepared.batches
-                        prefetched_h2d_issue_ms = prepared.h2d_issue_ms
-                        prefetched_h2d_rows = prepared.h2d_prefetch_rows
-                        prefetched_h2d_error = prepared.h2d_prefetch_error
-                        if (prepared.device_batches is not None
-                                and prepared.device_event is not None
-                                and self._h2d_prefetch is not None):
-                            try:
-                                # Only orders the consumer stream; the copies
-                                # were issued on the producer's side stream.
-                                self._h2d_prefetch.wait(
-                                    prepared.device_event, prepared.device_batches)
-                                prefetched_device_batches = prepared.device_batches
-                            except BaseException as error:  # noqa: BLE001
-                                # Fail closed to the host batches kept below.
-                                prefetched_h2d_error = repr(error)
-                                prefetched_device_batches = None
-                        prepared.plan = None
-                        prepared.batches = None
-                        prepared.device_batches = None
-                        prepared.device_event = None
-                    elif ingest_error is None and new_indices:
-                        # A multi-epoch chunk can advance the optimizer step
-                        # between the producer's selection and this adoption.
-                        # Keep the prepared pages, but never apply a plan built
-                        # for a different shuffle seed.
-                        prepared.plan = None
-                        prepared.batches = None
-                        prepared.device_batches = None
-                        prepared.device_event = None
-                    if ingest_error is None and new_indices:
-                        lookahead_ingests += 1
-                        lookahead_rows += len(new_indices)
-                    lookahead_wait_ms += lookahead_wait_step_ms
-                    lookahead_prepare_ms += lookahead_prepare_step_ms
-                    lookahead_batch_ms += lookahead_batch_step_ms
-                    adopted_lookahead = True
+                        if lookahead_status == "rejected":
+                            lookahead_rejections += 1
+                            retry_after_lookahead_reject = True
+                            # ``batch_decode_ms`` already contains the H2D
+                            # issue time, so it is not added twice here.
+                            rejected_ms = (
+                                ticket.select_ms + prepared.elapsed_ms
+                                + prepared.batch_decode_ms)
+                            lookahead_wasted_step_ms += rejected_ms
+                            lookahead_wasted_ms += rejected_ms
+                            lookahead_reject_reasons[lookahead_reason] = (
+                                lookahead_reject_reasons.get(lookahead_reason, 0)
+                                + 1)
+                        if ingest_error is None and not new_indices:
+                            # Empty/stale adoption must not retain tensors
+                            # decoded from a snapshot that adopt_prepared just
+                            # closed.
+                            prepared.plan = None
+                            prepared.batches = None
+                            prepared.device_batches = None
+                            prepared.device_event = None
+                        if (ingest_error is None and new_indices
+                                and prepared.plan is not None
+                                and prepared.batches is not None
+                                and dataset is prepared.dataset
+                                and (prepared.plan.step, prepared.plan.epoch)
+                                == (step, 0)):
+                            # The producer decoded round 0 of this exact
+                            # snapshot.  Ownership moves to the main thread; a
+                            # stale/empty adoption above never reaches this
+                            # branch.
+                            prefetched_plan = prepared.plan
+                            prefetched_batches = prepared.batches
+                            prefetched_h2d_issue_ms = prepared.h2d_issue_ms
+                            prefetched_h2d_rows = prepared.h2d_prefetch_rows
+                            prefetched_h2d_error = prepared.h2d_prefetch_error
+                            if (prepared.device_batches is not None
+                                    and prepared.device_event is not None
+                                    and self._h2d_prefetch is not None):
+                                try:
+                                    # Only orders the consumer stream; the
+                                    # copies were issued on the producer's side
+                                    # stream.
+                                    self._h2d_prefetch.wait(
+                                        prepared.device_event,
+                                        prepared.device_batches)
+                                    prefetched_device_batches = (
+                                        prepared.device_batches)
+                                except BaseException as error:  # noqa: BLE001
+                                    # Fail closed to the host batches kept below.
+                                    prefetched_h2d_error = repr(error)
+                                    prefetched_device_batches = None
+                            prepared.plan = None
+                            prepared.batches = None
+                            prepared.device_batches = None
+                            prepared.device_event = None
+                        elif ingest_error is None and new_indices:
+                            # A multi-epoch chunk can advance the optimizer step
+                            # between the producer's selection and this
+                            # adoption.  Keep the prepared pages, but never
+                            # apply a plan built for a different shuffle seed.
+                            prepared.plan = None
+                            prepared.batches = None
+                            prepared.device_batches = None
+                            prepared.device_event = None
+                        lookahead_wait_ms += lookahead_wait_step_ms
+                        lookahead_prepare_ms += lookahead_prepare_step_ms
+                        lookahead_batch_ms += lookahead_batch_step_ms
+                        adopted_lookahead = lookahead_adopted
+                fallback_started = time.monotonic()
                 if adopted_lookahead:
                     pass
                 elif distributed:
@@ -5010,8 +5314,27 @@ class Rl6LiveTrainer:
                         source.drop_stale_pages(self.policy_version - max_lag)
                     dataset, new_indices = source.refresh()
                     source.unlink_retired()
+                if retry_after_lookahead_reject and not adopted_lookahead:
+                    # The synchronous path paid this after a speculative
+                    # snapshot was rejected.  Expose it as retry cost instead
+                    # of only folding it into the generic ``ingest_ms``.
+                    lookahead_retry_ingest_step_ms = (
+                        time.monotonic() - fallback_started) * 1000.0
+                    lookahead_retry_ingests += 1
+                    lookahead_retry_ingest_ms += lookahead_retry_ingest_step_ms
                 if not new_indices or dataset is None:
                     idle_polls += 1
+                    # No step will emit this iteration's counters; carry both
+                    # the rejected lookahead and its retry ingest to the next
+                    # emitted step so neither disappears at the idle continue.
+                    pending_lookahead_waste_ms += lookahead_wasted_step_ms
+                    pending_lookahead_retry_ingest_ms += (
+                        lookahead_retry_ingest_step_ms)
+                    if lookahead_status == "rejected":
+                        pending_lookahead_reject_count += 1
+                        pending_lookahead_reasons[lookahead_reason or "rejected"] = (
+                            pending_lookahead_reasons.get(
+                                lookahead_reason or "rejected", 0) + 1)
                     if wall_seconds is None and idle_polls >= 1:
                         break
                     if wall_seconds is not None:
@@ -5077,6 +5400,9 @@ class Rl6LiveTrainer:
                     if use_prefetched:
                         plan = prefetched_plan
                         prefetched_plan = None
+                        if lookahead_adopted:
+                            lookahead_plan_used = True
+                            lookahead_plans_used += 1
                     else:
                         # A plan built for another optimizer step is not
                         # interchangeable: its shuffle/B2 seed would change.
@@ -5124,7 +5450,25 @@ class Rl6LiveTrainer:
                             source, executor=lookahead_executor,
                             distributed=distributed, enabled=not timed_out,
                             step=step + 1, epoch=0, seed=seed,
-                            fresh_only=fresh_only, no_wrap=no_wrap)
+                            fresh_only=fresh_only, no_wrap=no_wrap,
+                            next_policy_version=self.policy_version + 1)
+                    elif lookahead is None and epoch + 1 == ppo_epochs:
+                        # Explain the absence on the step that would have
+                        # consumed it; no selection or decode was paid for.
+                        # Earlier epochs deliberately leave the slot empty so
+                        # the last epoch can still start the real lookahead.
+                        if round_steps != 1:
+                            reason = "multi_round"
+                        elif step + 1 >= max_steps:
+                            reason = "last_step"
+                        else:
+                            reason = "not_scheduled"
+                        lookahead = Rl6LookaheadTicket(
+                            reason=reason,
+                            target_policy_version=self.policy_version + 1,
+                            min_policy_version=(
+                                max(0, self.policy_version + 1 - max_lag)
+                                if max_lag > 0 else 0))
                     kl_stopped = False
                     for local_step in range(round_steps):
                         step_started = time.monotonic()
@@ -5168,6 +5512,15 @@ class Rl6LiveTrainer:
                         # when the first round is done.
                         if local_step == 0:
                             del host_batches_for_step0
+                        if (local_step == 0 and lookahead_adopted
+                                and not lookahead_plan_used
+                                and lookahead_batch_step_ms > 0.0):
+                            # The snapshot was adopted but its prefetched plan
+                            # could not be applied (step/epoch or B2 mismatch).
+                            # The page is still live; only the decode is waste.
+                            lookahead_wasted_step_ms += lookahead_batch_step_ms
+                            lookahead_wasted_ms += lookahead_batch_step_ms
+                            lookahead_unused_plans += 1
                         # Persist the existing step_ppo timings plus the phases
                         # that run before them, so the ~1.4 s/step outside
                         # update_ms is split by evidence instead of guesswork.
@@ -5181,6 +5534,58 @@ class Rl6LiveTrainer:
                                                      if local_step == 0 else 0.0),
                             "lookahead_batch_ms": (lookahead_batch_step_ms
                                                    if local_step == 0 else 0.0),
+                            "lookahead_h2d_issue_ms": (
+                                lookahead_h2d_step_ms
+                                if local_step == 0 else 0.0),
+                            "lookahead_status": (lookahead_status
+                                                 if local_step == 0 else "none"),
+                            "lookahead_reason": (lookahead_reason
+                                                 if local_step == 0 else None),
+                            "lookahead_target_policy_version": (
+                                lookahead_target if local_step == 0 else 0),
+                            "lookahead_min_policy_version": (
+                                lookahead_floor if local_step == 0 else 0),
+                            "lookahead_observed_min_policy_version": (
+                                lookahead_observed_floor
+                                if local_step == 0 else 0),
+                            "lookahead_select_ms": (
+                                lookahead_select_step_ms
+                                if local_step == 0 else 0.0),
+                            "lookahead_selected_pages": (
+                                lookahead_selected_pages
+                                if local_step == 0 else 0),
+                            "lookahead_selected_rows": (
+                                lookahead_selected_rows
+                                if local_step == 0 else 0),
+                            "lookahead_oldest_page_version": (
+                                lookahead_oldest_version
+                                if local_step == 0 else 0),
+                            "lookahead_newest_page_version": (
+                                lookahead_newest_version
+                                if local_step == 0 else 0),
+                            "lookahead_wasted_ms": (
+                                lookahead_wasted_step_ms
+                                if local_step == 0 else 0.0),
+                            "lookahead_carried_waste_ms": (
+                                lookahead_carried_waste_ms
+                                if local_step == 0 else 0.0),
+                            "lookahead_carried_rejections": (
+                                lookahead_carried_rejections
+                                if local_step == 0 else 0),
+                            "lookahead_carried_reasons": (
+                                lookahead_carried_reasons
+                                if local_step == 0 else {}),
+                            "lookahead_retry_ingest_ms": (
+                                lookahead_retry_ingest_step_ms
+                                if local_step == 0 else 0.0),
+                            "lookahead_carried_retry_ingest_ms": (
+                                lookahead_carried_retry_ingest_ms
+                                if local_step == 0 else 0.0),
+                            "lookahead_plan_used": bool(
+                                lookahead_plan_used and local_step == 0),
+                            "lookahead_adopted_rows": (
+                                len(new_indices) if local_step == 0
+                                and lookahead_adopted else 0),
                             "prefetch_wait_ms": prefetch_wait_ms,
                             "prefetch_submit_ms": prefetch_submit_ms,
                             "batch_build_ms": batch_build_ms,
@@ -5226,6 +5631,44 @@ class Rl6LiveTrainer:
                                     "lookahead_prepare_ms", 0.0),
                                 "lookahead_batch_ms": telemetry.get(
                                     "lookahead_batch_ms", 0.0),
+                                "lookahead_h2d_issue_ms": telemetry.get(
+                                    "lookahead_h2d_issue_ms", 0.0),
+                                "lookahead_status": telemetry.get(
+                                    "lookahead_status", "none"),
+                                "lookahead_reason": telemetry.get(
+                                    "lookahead_reason"),
+                                "lookahead_target_policy_version": telemetry.get(
+                                    "lookahead_target_policy_version", 0),
+                                "lookahead_min_policy_version": telemetry.get(
+                                    "lookahead_min_policy_version", 0),
+                                "lookahead_observed_min_policy_version": telemetry.get(
+                                    "lookahead_observed_min_policy_version", 0),
+                                "lookahead_select_ms": telemetry.get(
+                                    "lookahead_select_ms", 0.0),
+                                "lookahead_selected_pages": telemetry.get(
+                                    "lookahead_selected_pages", 0),
+                                "lookahead_selected_rows": telemetry.get(
+                                    "lookahead_selected_rows", 0),
+                                "lookahead_oldest_page_version": telemetry.get(
+                                    "lookahead_oldest_page_version", 0),
+                                "lookahead_newest_page_version": telemetry.get(
+                                    "lookahead_newest_page_version", 0),
+                                "lookahead_wasted_ms": telemetry.get(
+                                    "lookahead_wasted_ms", 0.0),
+                                "lookahead_carried_waste_ms": telemetry.get(
+                                    "lookahead_carried_waste_ms", 0.0),
+                                "lookahead_carried_rejections": telemetry.get(
+                                    "lookahead_carried_rejections", 0),
+                                "lookahead_carried_reasons": telemetry.get(
+                                    "lookahead_carried_reasons", {}),
+                                "lookahead_retry_ingest_ms": telemetry.get(
+                                    "lookahead_retry_ingest_ms", 0.0),
+                                "lookahead_carried_retry_ingest_ms": telemetry.get(
+                                    "lookahead_carried_retry_ingest_ms", 0.0),
+                                "lookahead_plan_used": telemetry.get(
+                                    "lookahead_plan_used", False),
+                                "lookahead_adopted_rows": telemetry.get(
+                                    "lookahead_adopted_rows", 0),
                                 "prefetch_wait_ms": telemetry["prefetch_wait_ms"],
                                 "prefetch_submit_ms": telemetry["prefetch_submit_ms"],
                                 "batch_build_ms": telemetry["batch_build_ms"],
@@ -5283,7 +5726,7 @@ class Rl6LiveTrainer:
             lookahead_executor.shutdown(wait=True, cancel_futures=True)
             if self._h2d_prefetch is not None:
                 self._h2d_prefetch.close()
-            if lookahead is not None:
+            if lookahead is not None and lookahead.started:
                 try:
                     pending = lookahead.result()
                 except BaseException:  # noqa: BLE001 - cancelled/failed task
@@ -5355,6 +5798,23 @@ class Rl6LiveTrainer:
                 "lookahead_wait_ms": lookahead_wait_ms,
                 "lookahead_prepare_ms": lookahead_prepare_ms,
                 "lookahead_batch_ms": lookahead_batch_ms,
+                "lookahead_attempts": lookahead_attempts,
+                "lookahead_selections": lookahead_selections,
+                "lookahead_rejections": lookahead_rejections,
+                "lookahead_not_started": lookahead_not_started,
+                "lookahead_empty_windows": lookahead_empty_windows,
+                "lookahead_reject_reasons": dict(
+                    sorted(lookahead_reject_reasons.items())),
+                "lookahead_wasted_ms": lookahead_wasted_ms,
+                "lookahead_retry_ingests": lookahead_retry_ingests,
+                "lookahead_retry_ingest_ms": lookahead_retry_ingest_ms,
+                "lookahead_plans_used": lookahead_plans_used,
+                "lookahead_unused_plans": lookahead_unused_plans,
+                "lookahead_pending_waste_ms": pending_lookahead_waste_ms,
+                "lookahead_pending_rejections": (
+                    pending_lookahead_reject_count),
+                "lookahead_pending_reasons": dict(
+                    sorted(pending_lookahead_reasons.items())),
                 "pages_cached": source.pages_cached,
                 "rows_cached": source.rows_cached,
                 "cache_hit_pages": source.cache_hit_pages,
