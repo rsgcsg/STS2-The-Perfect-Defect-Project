@@ -257,6 +257,13 @@ _ROW_FIELDS = frozenset({
 })
 _TEXT_FIELDS = frozenset({"text_ids", "text_valid", "text_owner"})
 
+# Optional multi-tensor primitives.  ``vectorized_copies`` turns the per-field
+# Python copy/fill loops into one C++ dispatch per dtype; the bytes, field
+# order and destination views are unchanged.  Keeping the lookups optional lets
+# an older torch fall back to the original loop instead of failing at import.
+_FOREACH_COPY = getattr(torch, "_foreach_copy_", None)
+_FOREACH_ZERO = getattr(torch, "_foreach_zero_", None)
+
 
 @dataclass(frozen=True)
 class Rl6RowShape:
@@ -373,7 +380,8 @@ class CudaGraphBucketRunner:
                  shape_counters: bool = False,
                  reuse_graph_shapes: bool = False,
                  max_reuse_ratio: float = 2.0,
-                 shape_tally_max_keys: int = 4096) -> None:
+                 shape_tally_max_keys: int = 4096,
+                 vectorized_copies: bool = False) -> None:
         if not isinstance(model, Rl6MFast):
             raise TypeError("rl6_graph_runner_requires_mfast_model")
         if type(max_graphs) is not int or max_graphs <= 0:
@@ -393,6 +401,8 @@ class CudaGraphBucketRunner:
             raise ValueError("rl6_shape_tally_max_keys_must_be_positive")
         if type(shape_counters) is not bool:
             raise ValueError("rl6_shape_counters_must_be_boolean")
+        if type(vectorized_copies) is not bool:
+            raise ValueError("rl6_vectorized_copies_must_be_boolean")
         # ``model`` is the single raw Rl6MFast: state_dict()/named_parameters()
         # and every in-place weight copy target it.  ``_forward_model`` may be
         # the torch.compile wrapper; graph replay and eager fallback both call
@@ -425,6 +435,13 @@ class CudaGraphBucketRunner:
                             if shape_counters else None)
         self.reuse_graph_shapes = reuse_graph_shapes
         self.max_reuse_ratio = float(max_reuse_ratio)
+        # Opt-in: batch same-dtype field copies/fills into one C++ call.  The
+        # destination views are cached per (graph key, live shape); tensor
+        # bytes, shapes and replay pointers are unchanged.
+        self.vectorized_copies = vectorized_copies
+        self.copy_calls = 0
+        self.clear_calls = 0
+        self._copy_plans: dict[tuple[Any, ...], tuple[Rl6GpuBatch, dict[Any, list[Any]]]] = {}
         # Distinct-shape cache for the reuse search.  The key set is small in
         # serving; the cap only protects against an adversarial shape stream.
         self._reuse_cache: dict[tuple[int, int, int], tuple[int, int, int] | None] = {}
@@ -452,6 +469,9 @@ class CudaGraphBucketRunner:
         self.graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
         self._static_batches: dict[tuple[int, int, int], Rl6GpuBatch] = {}
         self._static_outputs: dict[tuple[int, int, int], Rl6ForwardOutput] = {}
+        # Identity index for the hot copy path: id(static) -> (static, key).
+        # The tuple keeps the target alive, so a recycled id cannot alias.
+        self._static_keys: dict[int, tuple[Rl6GpuBatch, tuple[int, int, int]]] = {}
         self.captures = 0
         self.replays = 0
         self.eager_fallbacks = 0
@@ -514,6 +534,10 @@ class CudaGraphBucketRunner:
         self._forward_model = self._raw_model
         self.graphs.clear()
         self._static_batches.clear()
+        self._static_keys.clear()
+        # Cached destination views keep their static batch alive; drop them so
+        # a fallback or reset actually frees the old graph memory.
+        self._copy_plans.clear()
         self._static_outputs.clear()
 
     def fallback_to_eager_graphs(self, reason: str | None = None) -> str:
@@ -765,20 +789,51 @@ class CudaGraphBucketRunner:
                     buf[0:1].expand(trows - rows, *buf.shape[1:]))
         return replace(source, **allocated)
 
-    @staticmethod
-    def _clear_padded_slots(target: Rl6GpuBatch, scene: int, action: int) -> None:
+    def _clear_padded_slots(self, target: Rl6GpuBatch, scene: int,
+                            action: int) -> None:
         """Reset slots outside the live shape so a prior larger batch cannot leak.
 
         The static buffer is reused across batches.  A previous batch with a
         larger scene/action would otherwise leave ``scene_valid``/``action_valid``
         true in the padding region and change attention for this batch.
+
+        ``vectorized_copies`` batches the same-dtype zero views into one
+        ``_foreach_zero_`` call; the two action index fields keep their exact
+        ``-1`` fill.  The default path is the historical per-field assignment.
         """
+        if scene >= target.scene_len and action >= target.action_len:
+            return
+        if self.vectorized_copies and _FOREACH_ZERO is not None:
+            zero_views: list[Tensor] = []
+            index_views: list[Tensor] = []
+            if scene < target.scene_len:
+                for name in _SCENE_FIELDS:
+                    value = getattr(target, name)
+                    if value is not None:
+                        zero_views.append(value[:, scene:])
+            if action < target.action_len:
+                for name in _ACTION_FIELDS:
+                    value = getattr(target, name)
+                    if value is None:
+                        continue
+                    if name in _ACTION_INDEX_FIELDS:
+                        index_views.append(value[:, action:])
+                    else:
+                        zero_views.append(value[:, action:])
+            if zero_views:
+                _FOREACH_ZERO(zero_views)
+                self.clear_calls += 1
+            for value in index_views:
+                value.fill_(-1)
+                self.clear_calls += 1
+            return
         if scene < target.scene_len:
             for name in _SCENE_FIELDS:
                 value = getattr(target, name)
                 if value is None:
                     continue
                 value[:, scene:] = (False if value.dtype is torch.bool else 0)
+                self.clear_calls += 1
         if action < target.action_len:
             for name in _ACTION_FIELDS:
                 value = getattr(target, name)
@@ -789,10 +844,64 @@ class CudaGraphBucketRunner:
                 else:
                     value[:, action:] = (
                         False if value.dtype is torch.bool else 0)
+                self.clear_calls += 1
+
+    def _graph_copy_plan(self, source: Rl6GpuBatch, target: Rl6GpuBatch,
+                         target_key: tuple[int, int, int]
+                         ) -> dict[Any, list[tuple[Tensor, str]]] | None:
+        """Cached same-dtype destination views for one live static shape.
+
+        Returns ``None`` when this target is not the registered static batch for
+        ``target_key`` (a direct/test call), so the caller keeps the original
+        per-field loop.  Cached views make a replay copy only the used prefix;
+        padding rows and slots are deliberately left untouched exactly like the
+        loop path.
+        """
+        plan_key = (target_key, source.batch_size, source.scene_len,
+                    source.action_len)
+        cached = self._copy_plans.get(plan_key)
+        if cached is not None and cached[0] is target:
+            return cached[1]
+        groups: dict[Any, list[tuple[Tensor, str]]] = {}
+        for name, value in source.__dict__.items():
+            destination = getattr(target, name)
+            if value is None or destination is None:
+                if value is not destination:
+                    raise ValueError(f"rl6_static_batch_field_mismatch:{name}")
+                continue
+            if (destination.ndim != value.ndim
+                    or any(d < s for d, s in zip(
+                        destination.shape, value.shape, strict=True))):
+                raise ValueError(f"rl6_static_batch_shape_mismatch:{name}")
+            view = destination[tuple(slice(0, size) for size in value.shape)]
+            groups.setdefault(value.dtype, []).append((view, name))
+        if len(self._copy_plans) >= 1024:
+            self._copy_plans.clear()
+        self._copy_plans[plan_key] = (target, groups)
+        return groups
 
     def _copy_batch(self, source: Rl6GpuBatch, target: Rl6GpuBatch) -> None:
         scene, action = source.scene_len, source.action_len
         self._clear_padded_slots(target, scene, action)
+        registered = self._static_keys.get(id(target))
+        target_key = (registered[1]
+                      if registered is not None and registered[0] is target
+                      else None)
+        if (self.vectorized_copies and _FOREACH_COPY is not None
+                and target_key is not None):
+            plan = self._graph_copy_plan(source, target, target_key)
+            if plan is not None:
+                for pairs in plan.values():
+                    sources: list[Tensor] = []
+                    for _view, name in pairs:
+                        value = getattr(source, name)
+                        if value is None:
+                            raise ValueError(
+                                f"rl6_static_batch_field_mismatch:{name}")
+                        sources.append(value)
+                    _FOREACH_COPY([view for view, _name in pairs], sources)
+                    self.copy_calls += 1
+                return
         for name, value in source.__dict__.items():
             destination = getattr(target, name)
             if value is None or destination is None:
@@ -804,6 +913,7 @@ class CudaGraphBucketRunner:
                         destination.shape, value.shape, strict=True))):
                 raise ValueError(f"rl6_static_batch_shape_mismatch:{name}")
             destination[tuple(slice(0, size) for size in value.shape)].copy_(value)
+            self.copy_calls += 1
 
     def capture(self, batch: Rl6GpuBatch) -> tuple[int, int, int]:
         """Capture one static shape; raises when the batch is not graphable.
@@ -845,6 +955,7 @@ class CudaGraphBucketRunner:
                 raise
         self.graphs[key] = graph
         self._static_batches[key] = static
+        self._static_keys[id(static)] = (static, key)
         self._static_outputs[key] = output
         self.captures += 1
         return key
@@ -979,6 +1090,10 @@ class CudaGraphBucketRunner:
             report["shape_tally"] = self.shape_tally.report()
             report["target_miss_counts"] = self.shape_tally.traffic_rows(
                 outcomes=("miss",))
+        if self.vectorized_copies:
+            report["vectorized_copies"] = True
+        report["copy_calls"] = self.copy_calls
+        report["clear_calls"] = self.clear_calls
         return report
 
     def run_many(self, batches: Sequence[Rl6GpuBatch], *,

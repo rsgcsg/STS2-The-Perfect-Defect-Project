@@ -179,6 +179,10 @@ _PACKED_VALUE_OFFSET = 1
 _PACKED_ACTION_OFFSET = 2
 _PACKED_LOGP_OFFSET = 3
 _PACKED_SCALARS = 4
+# Optional C++ multi-tensor copy used by the opt-in ``vectorized_copies`` path.
+# It keeps the exact per-field bytes/order while replacing N Python dispatches
+# per dtype with one; an older torch keeps the original loop.
+_FOREACH_COPY = getattr(torch, "_foreach_copy_", None)
 # SplitMix64 constants for the deterministic per-receipt sampling draw.  The
 # arithmetic is explicitly uint64-wrapping (see ``_uniforms_np``).
 _U64_MASK = (1 << 64) - 1
@@ -329,23 +333,37 @@ class _PinnedBatchStaging:
     previous one, so the steady-state hot path performs zero
     ``cudaHostAlloc``/``cudaFreeHost`` and zero ``torch.Tensor.pin_memory``
     calls.
+
+    ``vectorized_copies`` is an opt-in, byte-identical fast path: the packed
+    host destination views are cached per live row count and each dtype's
+    fields are copied by one ``torch._foreach_copy_`` dispatch instead of one
+    Python ``Tensor.copy_`` per field.  The H2D transfers and their order are
+    unchanged.
     """
 
     _TEXT_FIELDS = ("text_ids", "text_owner", "text_valid")
 
-    def __init__(self, *, max_rows: int, device: torch.device) -> None:
+    def __init__(self, *, max_rows: int, device: torch.device,
+                 vectorized_copies: bool = False) -> None:
         if max_rows <= 0:
             raise ValueError("rl6_pinned_staging_rows_must_be_positive")
+        if type(vectorized_copies) is not bool:
+            raise ValueError("rl6_vectorized_copies_must_be_boolean")
         self.max_rows = int(max_rows)
         self.device = torch.device(device)
+        self.vectorized_copies = vectorized_copies
         self._slots: dict[tuple[int, int], dict[str, Any]] = {}
         self._pending: tuple[Rl6GpuBatch, int, dict[str, Any],
+                             list[tuple[Any, list[tuple[Any, str]], int]],
                              dict[str, tuple[int, int]],
                              dict[str, Any]] | None = None
         self.allocations = 0
         self.batches = 0
         self.transfers = 0
         self.host_bytes = 0
+        # Python-level copy dispatches.  The opt-in path drops this from one
+        # per field to one per dtype, which is the observable hot-path saving.
+        self.copy_calls = 0
 
     @staticmethod
     def _text_shape(batch: Rl6GpuBatch) -> tuple[int, int] | None:
@@ -356,7 +374,7 @@ class _PinnedBatchStaging:
     def _new_slot(self, batch: Rl6GpuBatch,
                   rows: int) -> dict[str, Any]:
         slot: dict[str, Any] = {"rows": rows, "groups": {}, "layout": {},
-                                "text": None}
+                                "text": None, "plans": {}}
         grouped: dict[torch.dtype, list[tuple[str, tuple[int, ...], int]]] = {}
         for name, value in batch.__dict__.items():
             if value is None or name in self._TEXT_FIELDS:
@@ -427,74 +445,67 @@ class _PinnedBatchStaging:
                 raise ValueError(f"rl6_staging_field_missing:{name}")
         return slot, rows
 
-    def prepare(self, batch: Rl6GpuBatch) -> Rl6GpuBatch:
-        """Copy one CPU batch into staging and return the device view."""
-        slot, rows = self._ensure_slot(batch)
-        device_fields: dict[str, Any] = {}
-        batch_offsets: dict[str, tuple[int, int]] = {}
-        for group in slot["groups"].values():
-            host = group["host"]
+    def _host_plan(self, slot: dict[str, Any], batch: Rl6GpuBatch,
+                   rows: int) -> tuple[list[tuple[Any, list[tuple[Any, str]], int]],
+                                       dict[str, tuple[int, int]]]:
+        """Cached per-dtype host destination views for one live row count."""
+        plan = slot["plans"].get(rows)
+        if plan is not None:
+            return plan
+        groups: list[tuple[Any, list[tuple[Any, str]], int]] = []
+        offsets: dict[str, tuple[int, int]] = {}
+        for dtype, group in slot["groups"].items():
             offset = 0
+            pairs: list[tuple[Any, str]] = []
             for name in group["fields"]:
                 per_row = slot["layout"][name]
                 value = getattr(batch, name)
                 if value is None:
                     raise ValueError(f"rl6_staging_field_disappeared:{name}")
                 count = per_row * rows
-                host[offset:offset + count].copy_(value.reshape(-1))
-                batch_offsets[name] = (offset, count)
+                destination = group["host"][offset:offset + count].view(
+                    (rows, *value.shape[1:]))
+                pairs.append((destination, name))
+                offsets[name] = (offset, count)
                 offset += count
-            # One pinned H2D transfer covers every used field of this dtype.
-            group["device"][:offset].copy_(host[:offset], non_blocking=True)
-            self.transfers += 1
-        for name, (offset, count) in batch_offsets.items():
-            value = getattr(batch, name)
-            device_field = slot["groups"][value.dtype]["device"]
-            device_fields[name] = device_field[offset:offset + count].view(
-                (rows, *value.shape[1:]))
-        for name in self._TEXT_FIELDS:
-            value = getattr(batch, name)
-            if value is None:
-                device_fields[name] = None
-                continue
-            text = self._text_slot(slot, batch)
-            rows_n = int(value.shape[0])
-            if value.ndim == 2:
-                width_n = int(value.shape[1])
-                host_view = text["host"][name][:rows_n, :width_n]
-                device_view = text["device"][name][:rows_n, :width_n]
-            else:
-                host_view = text["host"][name][:rows_n]
-                device_view = text["device"][name][:rows_n]
-            host_view.copy_(value)
-            device_view.copy_(host_view, non_blocking=True)
-            self.transfers += 1
-            device_fields[name] = device_view
-        self.batches += 1
-        return replace(batch, **device_fields)
+            groups.append((dtype, pairs, offset))
+        plan = (groups, offsets)
+        slot["plans"][rows] = plan
+        return plan
 
-    def fill(self, batch: Rl6GpuBatch) -> None:
-        """Copy one CPU batch into the pinned host half of a staged transfer.
+    def _stage_host(self, batch: Rl6GpuBatch) -> tuple[
+            dict[str, Any], int,
+            list[tuple[Any, list[tuple[Any, str]], int]],
+            dict[str, tuple[int, int]], dict[str, Any]]:
+        """Pack one CPU batch into the pinned host blocks (no H2D).
 
-        ``transfer`` must follow.  Splitting the two halves lets the opt-in
-        double-buffer stager run the host copy for batch N+1 while batch N is
-        still on the GPU.  The synchronous ``prepare`` keeps the original
-        host-copy/H2D interleaving for the default path.
+        Returns the slot, live rows, per-dtype destination plan, dense field
+        offsets and the text-field host/device views for the following
+        transfer.
         """
         slot, rows = self._ensure_slot(batch)
-        batch_offsets: dict[str, tuple[int, int]] = {}
-        for group in slot["groups"].values():
-            host = group["host"]
-            offset = 0
-            for name in group["fields"]:
-                per_row = slot["layout"][name]
-                value = getattr(batch, name)
-                if value is None:
-                    raise ValueError(f"rl6_staging_field_disappeared:{name}")
-                count = per_row * rows
-                host[offset:offset + count].copy_(value.reshape(-1))
-                batch_offsets[name] = (offset, count)
-                offset += count
+        groups, batch_offsets = self._host_plan(slot, batch, rows)
+        use_foreach = self.vectorized_copies and _FOREACH_COPY is not None
+        for _dtype, pairs, _used in groups:
+            if use_foreach:
+                sources: list[Any] = []
+                for _destination, name in pairs:
+                    value = getattr(batch, name)
+                    if value is None:
+                        raise ValueError(
+                            f"rl6_staging_field_disappeared:{name}")
+                    sources.append(value)
+                _FOREACH_COPY([destination for destination, _name in pairs],
+                              sources)
+                self.copy_calls += 1
+            else:
+                for destination, name in pairs:
+                    value = getattr(batch, name)
+                    if value is None:
+                        raise ValueError(
+                            f"rl6_staging_field_disappeared:{name}")
+                    destination.copy_(value)
+                    self.copy_calls += 1
         text_fields: dict[str, Any] = {}
         for name in self._TEXT_FIELDS:
             value = getattr(batch, name)
@@ -511,25 +522,58 @@ class _PinnedBatchStaging:
                 host_view = text["host"][name][:rows_n]
                 device_view = text["device"][name][:rows_n]
             host_view.copy_(value)
+            self.copy_calls += 1
             text_fields[name] = (host_view, device_view)
-        self._pending = (batch, rows, slot, batch_offsets, text_fields)
+        return slot, rows, groups, batch_offsets, text_fields
+
+    def prepare(self, batch: Rl6GpuBatch) -> Rl6GpuBatch:
+        """Copy one CPU batch into staging and return the device view."""
+        slot, rows, groups, batch_offsets, text_fields = self._stage_host(batch)
+        device_fields: dict[str, Any] = {}
+        for dtype, _pairs, used in groups:
+            group = slot["groups"][dtype]
+            # One pinned H2D transfer covers every used field of this dtype.
+            group["device"][:used].copy_(group["host"][:used], non_blocking=True)
+            self.transfers += 1
+        for name, (offset, count) in batch_offsets.items():
+            value = getattr(batch, name)
+            device_field = slot["groups"][value.dtype]["device"]
+            device_fields[name] = device_field[offset:offset + count].view(
+                (rows, *value.shape[1:]))
+        for name, entry in text_fields.items():
+            if entry is None:
+                device_fields[name] = None
+                continue
+            _host_view, device_view = entry
+            device_view.copy_(_host_view, non_blocking=True)
+            self.transfers += 1
+            device_fields[name] = device_view
+        self.batches += 1
+        return replace(batch, **device_fields)
+
+    def fill(self, batch: Rl6GpuBatch) -> None:
+        """Copy one CPU batch into the pinned host half of a staged transfer.
+
+        ``transfer`` must follow.  Splitting the two halves lets the opt-in
+        double-buffer stager run the host copy for batch N+1 while batch N is
+        still on the GPU.  The synchronous ``prepare`` keeps the original
+        host-copy/H2D interleaving for the default path.
+        """
+        slot, rows, groups, batch_offsets, text_fields = self._stage_host(batch)
+        self._pending = (batch, rows, slot, groups, batch_offsets, text_fields)
 
     def transfer(self) -> Rl6GpuBatch:
         """Enqueue the H2D half prepared by :meth:`fill` on the current stream."""
         pending = self._pending
         if pending is None:
             raise RuntimeError("rl6_staging_transfer_without_fill")
-        batch, rows, slot, batch_offsets, text_fields = pending
+        batch, rows, slot, groups, batch_offsets, text_fields = pending
         try:
             device_fields: dict[str, Any] = {}
-            for group in slot["groups"].values():
-                host = group["host"]
-                used = 0
-                for name in group["fields"]:
-                    _offset, count = batch_offsets[name]
-                    used += count
+            for dtype, _pairs, used in groups:
+                group = slot["groups"][dtype]
                 # One pinned H2D transfer covers every used field of this dtype.
-                group["device"][:used].copy_(host[:used], non_blocking=True)
+                group["device"][:used].copy_(group["host"][:used], non_blocking=True)
                 self.transfers += 1
             for name, (offset, count) in batch_offsets.items():
                 value = getattr(batch, name)
@@ -597,13 +641,18 @@ class _AsyncBatchStaging:
 
     def __init__(self, *, max_rows: int, device: torch.device,
                  stream: Any | None = None,
-                 event_factory: Any | None = None) -> None:
+                 event_factory: Any | None = None,
+                 vectorized_copies: bool = False) -> None:
         if max_rows <= 0:
             raise ValueError("rl6_async_staging_rows_must_be_positive")
+        if type(vectorized_copies) is not bool:
+            raise ValueError("rl6_vectorized_copies_must_be_boolean")
         self.device = torch.device(device)
         self._stream = stream
+        self.vectorized_copies = vectorized_copies
         self._buffers = [
-            _PinnedBatchStaging(max_rows=max_rows, device=self.device)
+            _PinnedBatchStaging(max_rows=max_rows, device=self.device,
+                                vectorized_copies=vectorized_copies)
             for _ in range(self._BUFFERS)
         ]
         if stream is not None:
@@ -629,6 +678,10 @@ class _AsyncBatchStaging:
     @property
     def allocations(self) -> int:
         return sum(buffer.allocations for buffer in self._buffers)
+
+    @property
+    def copy_calls(self) -> int:
+        return sum(buffer.copy_calls for buffer in self._buffers)
 
     @property
     def batches(self) -> int:
@@ -770,6 +823,7 @@ class _AsyncBatchStaging:
             "async_staging_batches": self.batches,
             "async_staging_transfers": self.transfers,
             "async_staging_host_bytes": self.host_bytes,
+            "async_staging_copy_calls": self.copy_calls,
         }
 
     def debug_slots(self) -> tuple[bool, ...]:
@@ -893,7 +947,8 @@ class Rl6InferenceRuntime:
                  max_frame_bytes: int = MAX_FRAME_BYTES,
                  simulated_forward_ms: float | None = None,
                  simulated_forward_fixed_ms: float | None = None,
-                 start: bool = True) -> None:
+                 start: bool = True,
+                 vectorized_copies: bool = False) -> None:
         self.config = _model_config(model)
         if not self.config.strict_fp32_scores:
             raise ValueError("rl6_strict_fp32_action_scores_required")
@@ -905,6 +960,8 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_compile_inference_must_be_boolean")
         if type(async_staging) is not bool:
             raise ValueError("rl6_async_staging_must_be_boolean")
+        if type(vectorized_copies) is not bool:
+            raise ValueError("rl6_vectorized_copies_must_be_boolean")
         if type(compact_graphs) is not bool:
             raise ValueError("rl6_compact_graphs_must_be_boolean")
         if compact_graphs and (not compile_inference or not use_cuda_graph):
@@ -1054,6 +1111,7 @@ class Rl6InferenceRuntime:
         self.use_bf16 = use_bf16
         self.compile_inference = compile_inference
         self.async_staging = async_staging
+        self.vectorized_copies = vectorized_copies
         self.require_commit_ack = require_commit_ack
         self.commit_ttl_s = float(commit_ttl_s)
         self.max_pending_commits = max_pending_commits
@@ -1143,6 +1201,9 @@ class Rl6InferenceRuntime:
             maxsize=writer_queue_pages)
         self._writer_error: BaseException | None = None
         self._raw_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        # Python-level output-pack dispatches: 1 on the vectorized CUDA path,
+        # 3 on the default path.  Live runs compare this with batch counts.
+        self._raw_pack_calls = 0
         # Host-side [11, 53] float64 copy for the per-CommitAck ascension
         # correction: the ack path must never construct a torch tensor.
         self._reward_table_np = np.asarray(
@@ -1173,6 +1234,7 @@ class Rl6InferenceRuntime:
             "prefetch_ms": 0.0,
             "async_staging": bool(async_staging),
             "async_staging_active": False,
+            "vectorized_copies": bool(vectorized_copies),
             "async_staging_bad_batches": 0,
             "finalize_ms": 0.0,
             "finalize_backlog_ms": 0.0,
@@ -1200,6 +1262,8 @@ class Rl6InferenceRuntime:
             "warmup_graph_captures": 0,
             "pinned_staging_allocations": 0,
             "pinned_staging_batches": 0,
+            "pinned_staging_copy_calls": 0,
+            "raw_pack_calls": 0,
             "commits_acked": 0,
             "greedy_commits_acked": 0,
             "trained_commits_acked": 0,
@@ -1282,7 +1346,8 @@ class Rl6InferenceRuntime:
             reuse_graph_shapes=self._reuse_graph_shapes,
             shape_counters=self._shape_counters,
             use_bf16=self.use_bf16,
-            compile_inference=self.compile_inference)
+            compile_inference=self.compile_inference,
+            vectorized_copies=self.vectorized_copies)
 
     @property
     def strict_fp32_scores(self) -> bool:
@@ -3243,7 +3308,8 @@ class Rl6InferenceRuntime:
                     stager = _AsyncBatchStaging(
                         max_rows=self.max_batch_rows, device=self.device,
                         stream=(torch.cuda.Stream(device=self.device)
-                                if self.device.type == "cuda" else None))
+                                if self.device.type == "cuda" else None),
+                        vectorized_copies=self.vectorized_copies)
                     self._async_staging = stager
                     with self._stats_lock:
                         self._stats["async_staging_active"] = True
@@ -3258,7 +3324,8 @@ class Rl6InferenceRuntime:
             elif self.device.type == "cuda":
                 if self._pinned_staging is None:
                     self._pinned_staging = _PinnedBatchStaging(
-                        max_rows=self.max_batch_rows, device=self.device)
+                        max_rows=self.max_batch_rows, device=self.device,
+                        vectorized_copies=self.vectorized_copies)
                 device_batch = self._pinned_staging.prepare(batch)
             else:
                 device_batch = batch.to(self.device)
@@ -3536,10 +3603,15 @@ class Rl6InferenceRuntime:
                 self._stats["pinned_staging_allocations"] = (
                     self._pinned_staging.allocations)
                 self._stats["pinned_staging_batches"] = self._pinned_staging.batches
+                self._stats["pinned_staging_copy_calls"] = (
+                    self._pinned_staging.copy_calls)
             elif self._async_staging is not None:
                 self._stats["pinned_staging_allocations"] = (
                     self._async_staging.allocations)
                 self._stats["pinned_staging_batches"] = self._async_staging.batches
+                self._stats["pinned_staging_copy_calls"] = (
+                    self._async_staging.copy_calls)
+            self._stats["raw_pack_calls"] = self._raw_pack_calls
         if self.require_commit_ack:
             # Decide answers immediately.  The row stays in flight until its
             # native CommitAck arrives; no shard write is on the reply path.
@@ -3642,6 +3714,7 @@ class Rl6InferenceRuntime:
             packed[:, :action_len] = output.scores.float()
             packed[:, action_len:action_len + classes] = output.outcome_logits.float()
             packed[:, action_len + classes] = output.hp.float()
+            self._raw_pack_calls += 3
             return packed
         # Width-keyed pinned staging avoids repeated cudaHostAlloc/cudaFreeHost
         # whenever live batches alternate between action_len=16 and 32/64.
@@ -3656,9 +3729,21 @@ class Rl6InferenceRuntime:
         else:
             raw_host, raw_device = cached
         device = raw_device[:rows]
-        device[:, :action_len].copy_(output.scores)
-        device[:, action_len:action_len + classes].copy_(output.outcome_logits)
-        device[:, action_len + classes].copy_(output.hp)
+        score_view = device[:, :action_len]
+        outcome_view = device[:, action_len:action_len + classes]
+        hp_view = device[:, action_len + classes]
+        if self.vectorized_copies and _FOREACH_COPY is not None:
+            # Three same-dtype slices, one C++ dispatch; the packed layout and
+            # the single D2H below are byte-identical to the loop path.
+            _FOREACH_COPY(
+                [score_view, outcome_view, hp_view],
+                [output.scores, output.outcome_logits, output.hp])
+            self._raw_pack_calls += 1
+        else:
+            score_view.copy_(output.scores)
+            outcome_view.copy_(output.outcome_logits)
+            hp_view.copy_(output.hp)
+            self._raw_pack_calls += 3
         host = raw_host[:rows]
         host.copy_(device, non_blocking=True)
         if event is not None:
