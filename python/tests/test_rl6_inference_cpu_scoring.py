@@ -45,6 +45,7 @@ def _scorer(*, temperature: float = 0.7,
     runtime.device = torch.device("cpu")
     runtime.max_batch_rows = 256
     runtime._raw_host = None
+    runtime._raw_pack_calls = 0
     runtime._raw_device = None
     runtime._reward_table_np = np.asarray(
         outcome_reward_table(dtype=torch.float64), dtype=np.float64)
@@ -200,6 +201,7 @@ def test_cpu_scoring_matches_old_torch_formula(
     compatibility = runtime._score_and_fetch(
         batch, output, 0, receipt_ids, greedy_rows)
     assert torch.equal(compatibility, packed)
+    assert runtime._raw_pack_calls == 3
 
 
 def test_cpu_scoring_all_unreachable_outcome_classes_fall_back_uniform() -> None:
