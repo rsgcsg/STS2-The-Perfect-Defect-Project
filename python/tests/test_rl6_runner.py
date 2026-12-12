@@ -1060,3 +1060,21 @@ def test_select_next_paths_stops_before_overshooting_cap_when_min_met(
     ds2, idx2 = source.ingest(selected2, preselected=True)
     assert ds2 is not None and len(idx2) == 3
     ds2.close()
+
+
+def test_bulk_frame_verification_keeps_scalar_errors():
+    from stpd.p1.v3 import batch
+    from stpd.rl.rl6_runner import build_fixture_page
+
+    page, _ = build_fixture_page(40, page_id="bulk-headers")
+    data = bytearray(page.data)
+    row = page.row_offsets[37]
+    for offset in (0, 4, 6, 8, 10, 12, 19, 100, 104):
+        data[row + offset] ^= 1
+        with pytest.raises(batch.PageError) as expected:
+            batch._check_row_frame(memoryview(data)[row:page.row_offsets[38]])
+        with pytest.raises(batch.PageError) as actual:
+            batch._verify_row_frames(memoryview(data), page.row_offsets)
+        assert actual.value.code == expected.value.code
+        data[row + offset] ^= 1
+    batch._verify_row_frames(memoryview(data), page.row_offsets)

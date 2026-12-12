@@ -313,6 +313,40 @@ def _check_row_frame(raw: memoryview | bytes) -> int:
     return int(total_bytes)
 
 
+# Compare the same fixed fields as _check_row_frame, leaving flags, IDs,
+# digests and CRC to their existing validators. Rows need not be aligned.
+_ROW_PREFIX = struct.pack("<4sHHHB", schema.MAGIC, schema.FORMAT_VERSION,
+                          wire.HEADER_BYTES, len(schema.TABLES), schema.NUMERIC_FORMAT_ID)
+_ROW_FRAME_FIELDS = np.dtype({
+    "names": ["prefix", "schema", "payload", "total"],
+    "formats": [f"V{len(_ROW_PREFIX)}", "<u8", "<u4", "<u4"],
+    "offsets": [0, len(_ROW_PREFIX) + 1, wire.HEADER_FIXED - 12, wire.HEADER_FIXED - 8],
+    "itemsize": wire.HEADER_FIXED,
+})
+
+
+def _verify_row_frames(data: memoryview, offsets: Sequence[int]) -> None:
+    """Scan valid pages in bulk; preserve the first scalar diagnostic on error."""
+    # Below 32 rows the scalar scan costs less than building NumPy views.
+    if len(offsets) <= 32:
+        for start, end in zip(offsets[:-1], offsets[1:], strict=True):
+            _check_row_frame(data[int(start):int(end)])
+        return
+    starts = np.asarray(offsets, dtype=np.intp)
+    lengths = np.diff(starts)
+    if np.all(lengths >= wire.HEADER_BYTES):
+        # This is only a view. Advanced indexing gathers one header per row.
+        headers = np.ndarray((len(data) - wire.HEADER_FIXED + 1,), _ROW_FRAME_FIELDS,
+                             buffer=data, strides=(1,))[starts[:-1]]
+        if (np.all(headers["prefix"] == np.void(_ROW_PREFIX))
+                and np.all(headers["schema"] == schema.SCHEMA_HASH_U64)
+                and np.array_equal(headers["total"], lengths)
+                and np.array_equal(headers["payload"], lengths - wire.HEADER_BYTES)):
+            return
+    for start, end in zip(starts[:-1], starts[1:], strict=True):
+        _check_row_frame(data[start:end])
+
+
 _ROW_SHAPE_COUNT_OFFSETS = tuple(
     wire.COUNT_OFFSET + index * wire.COUNT_STRUCT.size
     for index, table in enumerate(schema.TABLES)
@@ -495,6 +529,9 @@ class ColumnarWirePage:
         data = self._data
         if (full or check_crc) and zlib.crc32(data) & 0xFFFFFFFF != self._data_crc32:
             raise PageError("page_crc", "page data CRC mismatch")
+        if not full:
+            _verify_row_frames(data, self.row_offsets)
+            return
         for index in range(self.row_count):
             view = self.row(index)
             length = _check_row_frame(view)
@@ -666,10 +703,7 @@ def open_page(path: str | os.PathLike[str], *, vocabulary: Any | None = None,
         if np.any(np.diff(offsets.astype(np.int64)) <= 0):
             raise PageError("page_index", "row offsets are not increasing")
         if check_rows:
-            for index in range(row_count):
-                start = int(offsets[index])
-                end = int(offsets[index + 1])
-                _check_row_frame(data[start:end])
+            _verify_row_frames(data, offsets)
         try:
             identifier = page_id.decode("utf-8")
         except UnicodeDecodeError as error:
