@@ -413,6 +413,8 @@ def inference_probe_flags(rl6: dict[str, Any]) -> list[str]:
         flags.append("--async-staging")
     if rl6.get("shape_counters"):
         flags.append("--shape-counters")
+    if rl6.get("vectorized_copies"):
+        flags.append("--vectorized-copies")
     if rl6.get("reuse_graph_shapes"):
         flags.append("--reuse-graph-shapes")
     if keys := rl6.get("compact_graph_extra_keys"):

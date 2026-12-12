@@ -1342,6 +1342,11 @@ class Rl6InferenceRuntime:
             model, self.buckets, device=self.device,
             enabled=self._use_cuda_graph and self.device.type == "cuda",
             max_graphs=len(self._compact_plan.keys) if self._compact_plan else 128,
+            # Explicit intermediate row tiers participate in both startup
+            # capture and live padding. Retain the original overflow tiers.
+            batch_buckets=tuple(sorted(
+                set(CudaGraphBucketRunner.DEFAULT_BATCH_BUCKETS)
+                | set(self._compact_plan.row_tiers if self._compact_plan else ()))),
             compact_plan=self._compact_plan,
             reuse_graph_shapes=self._reuse_graph_shapes,
             shape_counters=self._shape_counters,

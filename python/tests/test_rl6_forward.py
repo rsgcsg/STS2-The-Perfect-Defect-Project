@@ -833,3 +833,28 @@ def test_capture_passes_the_canonical_graph_key_to_static_allocation(
     assert runner.captures == 1
     static = runner._static_batches[key]
     assert (static.scene_len, static.action_len, static.batch_size) == (6, 4, 4)
+
+
+def test_explicit_intermediate_tiers_and_complete_shape_counts():
+    from stpd.p1.rl6_inference import Rl6InferenceRuntime
+
+    runtime = Rl6InferenceRuntime(
+        "mfast-192", device="cpu", require_commit_ack=False, start=False,
+        buckets=BucketSpec.tight(), compact_graphs=True, shape_counters=True,
+        compile_inference=True, use_cuda_graph=True,
+        compact_graph_extra_keys=[[64, 16, 96], [96, 16, 96]],
+        max_batch_rows=512, vectorized_copies=True)
+    try:
+        runner = runtime.runner
+        assert runner.vectorized_copies
+        assert [runner._padded_batch_size(n) for n in (64, 65, 96, 97)] == [
+            64, 96, 96, 128]
+        batch = _fake_cuda_batch(81, scene_len=96, action_len=16)
+        key = runner._planned_key(batch)
+        assert key == (96, 16, 96)
+        runner._note_shape(batch, "hit", key)
+        report = runner.graph_policy_report()
+        assert report["requested_counts"] == [[96, 16, 81, 1]]
+        assert report["target_counts"] == [[96, 16, 96, 1]]
+    finally:
+        runtime.close()

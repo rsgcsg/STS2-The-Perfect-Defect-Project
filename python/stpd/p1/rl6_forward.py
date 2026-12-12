@@ -1088,6 +1088,9 @@ class CudaGraphBucketRunner:
             report["reused_replays"] = self.reuse_replays
         if self.shape_tally is not None:
             report["shape_tally"] = self.shape_tally.report()
+            report["requested_counts"] = self.shape_tally.traffic_rows(
+                by="requested")
+            report["target_counts"] = self.shape_tally.traffic_rows()
             report["target_miss_counts"] = self.shape_tally.traffic_rows(
                 outcomes=("miss",))
         if self.vectorized_copies:

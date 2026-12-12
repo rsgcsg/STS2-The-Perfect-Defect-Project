@@ -955,6 +955,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "compile_inference": _bool,
     "compact_graphs": _bool,
     "compact_graph_extra_keys": _graph_keys,
+    "vectorized_copies": _bool,
     "reuse_graph_shapes": _bool,
     "shape_counters": _bool,
     "async_staging": _bool,
