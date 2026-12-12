@@ -5119,9 +5119,10 @@ class Rl6LiveTrainer:
                             prepared = ticket.future.result()
                         except BaseException as error:  # noqa: BLE001
                             prepared = Rl6PreparedIngest(error=error)
-                        # Keep the ticket owned by the cleanup path until the
-                        # stop handshake passes and the future is collected.
-                        lookahead = None
+                        else:
+                            # An interrupted wait leaves cleanup responsible for
+                            # the eventual result, even after the stop handshake.
+                            lookahead = None
                         lookahead_wait_step_ms = (
                             time.monotonic() - wait_started) * 1000.0
                         lookahead_prepare_step_ms = prepared.elapsed_ms

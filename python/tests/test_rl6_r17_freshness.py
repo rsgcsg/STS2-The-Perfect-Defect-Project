@@ -21,6 +21,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from test_rl6_live_trainer import _episode_row, _frozen_vocabulary
 
 from stpd.p1.v3.batch import write_page
@@ -381,7 +383,8 @@ def test_gloo_kl_skip_consumes_oldest_eligible_page_first(tmp_path):
     torch.multiprocessing.spawn(_lag_worker, args=(tmp_path,), nprocs=2)
 
 
-def test_completed_unconsumed_snapshot_closes_at_wall_limit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_completed_unconsumed_snapshot_closes_on_exit(tmp_path, monkeypatch, interrupt):
     import time
     from types import SimpleNamespace
 
@@ -405,19 +408,32 @@ def test_completed_unconsumed_snapshot_closes_at_wall_limit(tmp_path, monkeypatc
 
     def capture(*args, **kwargs):
         ticket = start(*args, **kwargs)
-        snapshots.append(ticket.future.result(timeout=15).dataset)
+        result = ticket.future.result
+        snapshots.append(result(timeout=15).dataset)
+        if interrupt:
+            def interrupted():
+                monkeypatch.setattr(ticket.future, "result", result)
+                raise KeyboardInterrupt
+
+            monkeypatch.setattr(ticket.future, "result", interrupted)
         return ticket
 
     def expire(_metrics):
         nonlocal offset
         assert snapshots[0]._pages
-        offset = 90
+        offset = 0 if interrupt else 90
 
     monkeypatch.setattr(trainer, "_start_ingest_lookahead", capture)
-    summary = trainer.run_live(
-        shard_root=tmp_path, vocabulary=vocab, source=source, steps=2,
-        wall_seconds=60, progress=expire, fresh_only=True, no_wrap=True)
-    assert summary["steps"] == 1
+    def run():
+        return trainer.run_live(
+            shard_root=tmp_path, vocabulary=vocab, source=source, steps=2,
+            wall_seconds=60, progress=expire, fresh_only=True, no_wrap=True)
+
+    if interrupt:
+        with pytest.raises(rl6_runner.Rl6RunnerError, match="KeyboardInterrupt"):
+            run()
+    else:
+        assert run()["steps"] == 1
     assert source.pages_consumed == 1
     assert not snapshots[0]._pages
     assert source.dataset._pages
