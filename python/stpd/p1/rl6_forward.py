@@ -804,13 +804,13 @@ class CudaGraphBucketRunner:
         if scene >= target.scene_len and action >= target.action_len:
             return
         if self.vectorized_copies and _FOREACH_ZERO is not None:
-            zero_views: list[Tensor] = []
+            zero_views: dict[torch.dtype, list[Tensor]] = {}
             index_views: list[Tensor] = []
             if scene < target.scene_len:
                 for name in _SCENE_FIELDS:
                     value = getattr(target, name)
                     if value is not None:
-                        zero_views.append(value[:, scene:])
+                        zero_views.setdefault(value.dtype, []).append(value[:, scene:])
             if action < target.action_len:
                 for name in _ACTION_FIELDS:
                     value = getattr(target, name)
@@ -819,9 +819,9 @@ class CudaGraphBucketRunner:
                     if name in _ACTION_INDEX_FIELDS:
                         index_views.append(value[:, action:])
                     else:
-                        zero_views.append(value[:, action:])
-            if zero_views:
-                _FOREACH_ZERO(zero_views)
+                        zero_views.setdefault(value.dtype, []).append(value[:, action:])
+            for group in zero_views.values():
+                _FOREACH_ZERO(group)
                 self.clear_calls += 1
             for value in index_views:
                 value.fill_(-1)

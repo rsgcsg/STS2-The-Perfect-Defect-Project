@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import torch
 from test_rl6_model_and_heads import tiny_batch, tiny_config
 
-from stpd.p1 import rl6_inference
+from stpd.p1 import rl6_forward, rl6_inference
 from stpd.p1.rl6_forward import BucketSpec, CudaGraphBucketRunner
 from stpd.p1.rl6_inference import (
     Rl6InferenceRuntime,
@@ -118,7 +118,16 @@ def test_vectorized_staging_reuses_plans_across_live_row_counts():
     assert sorted(vector._slots[(6, 4)]["plans"]) == [2, 24]
 
 
-def test_vectorized_graph_copy_matches_loop_after_larger_batch():
+def test_vectorized_graph_copy_matches_loop_after_larger_batch(monkeypatch):
+    cleared = []
+
+    def zero_group(values):
+        assert len({value.dtype for value in values}) == 1
+        cleared.append(values[0].dtype)
+        return torch._foreach_zero_(values)
+
+    monkeypatch.setattr(rl6_forward, "_FOREACH_ZERO", zero_group)
+
     config = tiny_config()
     model = Rl6MFast(config).eval()
     rows = 512
@@ -162,9 +171,10 @@ def test_vectorized_graph_copy_matches_loop_after_larger_batch():
     # 19 per-field copies versus 4 same-dtype dispatches on each replay.
     assert loop_runner.copy_calls == 2 * 19
     assert vector_runner.copy_calls == 2 * 4
-    # The vectorized runner cleared the whole padding with 3 dispatches.
+    # One clear per dtype plus the two index fields filled with -1.
     assert loop_runner.clear_calls == 15
-    assert vector_runner.clear_calls == 3
+    assert len(set(cleared)) == len(cleared) > 1
+    assert vector_runner.clear_calls == len(cleared) + 2
 
 
 def test_vectorized_fetch_raw_pack_matches_default_without_cuda(monkeypatch):
