@@ -92,6 +92,16 @@ def test_next_version_floor_selects_a_fresh_block_without_consuming(tmp_path):
     assert source.pages_consumed == 0
     assert pages[3].exists()
 
+    speculative = _prepare_ingest_task(
+        source, next_version, target_policy_version=6, min_policy_version=4)
+    outcome = {}
+    _, rows = source.adopt_prepared(
+        speculative, min_policy_version=3, diagnostics=outcome)
+    assert rows == [] and outcome["reason"] == "window_not_advanced"
+    assert source.pages_consumed == 0
+    assert _versions(source, source.select_next_paths(min_policy_version=3)) == [3]
+
+    # A manually chosen (non-speculative) fresh subset remains admissible.
     prepared = _prepare_ingest_task(source, next_version)
     diagnostics: dict[str, object] = {}
     dataset, new_indices = source.adopt_prepared(

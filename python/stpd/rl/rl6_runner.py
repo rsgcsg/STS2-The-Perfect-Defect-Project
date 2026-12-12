@@ -1435,9 +1435,8 @@ def _sidecar_for(page_path: Path) -> Path:
 class _SidecarRowStore:
     """Column-oriented access to one sidecar's rollout rows.
 
-    Binary sidecars already expose contiguous NumPy columns; converting each
-    scalar column once (instead of 53 floats per row) keeps episode assembly at
-    Python-list speed without materialising :class:`Rl6RolloutRow` objects.
+    Keep binary numeric columns in NumPy through concatenation. Only keys
+    used for Python grouping, sorting and optional metadata need Python values.
     JSON sidecars are wrapped in the same read-only interface.
     """
 
@@ -1445,7 +1444,7 @@ class _SidecarRowStore:
         "sidecar", "binary", "count", "trajectory_ids", "steps", "actions",
         "old_logp", "rewards", "values", "terminal", "combat",
         "outcome_class", "hp_target", "natural_problem", "problem", "weight",
-        "policy_version", "ascension", "bootstrap_value", "snapshot_pair",
+        "policy_version", "ascension", "bootstrap_value", "has_snapshot",
         "has_outcome", "outcome_probs", "boundary_probs", "boundary_slots",
     )
 
@@ -1461,15 +1460,15 @@ class _SidecarRowStore:
             self.trajectory_ids = [trajectories[int(value)]
                                    for value in trajectory_index]
             self.steps = columns["step"].tolist()
-            self.actions = columns["action"].tolist()
-            self.old_logp = columns["old_logp"].tolist()
-            self.rewards = columns["reward"].tolist()
-            self.values = columns["value"].tolist()
+            self.actions = columns["action"]
+            self.old_logp = columns["old_logp"]
+            self.rewards = columns["reward"]
+            self.values = columns["value"]
             flags = columns["flags"]
-            self.terminal = ((flags & _FLAG_TERMINAL) != 0).tolist()
-            self.combat = ((flags & _FLAG_COMBAT) != 0).tolist()
-            self.problem = ((flags & _FLAG_PROBLEM) != 0).tolist()
-            self.has_outcome = ((flags & _FLAG_HAS_OUTCOME_PROBS) != 0).tolist()
+            self.terminal = ((flags & _FLAG_TERMINAL) != 0)
+            self.combat = ((flags & _FLAG_COMBAT) != 0)
+            self.problem = ((flags & _FLAG_PROBLEM) != 0)
+            self.has_outcome = ((flags & _FLAG_HAS_OUTCOME_PROBS) != 0)
             natural_index = columns["natural_problem_idx"].tolist()
             has_natural = ((flags & _FLAG_HAS_NATURAL_PROBLEM) != 0).tolist()
             natural_problems = sidecar.natural_problems or []
@@ -1479,23 +1478,17 @@ class _SidecarRowStore:
                      and 0 <= int(natural_index[index]) < len(natural_problems))
                  else None)
                 for index in range(self.count)]
-            self.outcome_class = columns["outcome_class"].tolist()
-            self.hp_target = columns["hp_target"].tolist()
-            self.weight = columns["weight"].tolist()
-            self.policy_version = columns["policy_version"].tolist()
-            self.ascension = columns["ascension"].tolist()
+            self.outcome_class = columns["outcome_class"]
+            self.hp_target = columns["hp_target"]
+            self.weight = columns["weight"]
+            self.policy_version = columns["policy_version"]
+            self.ascension = columns["ascension"]
             has_bootstrap = ((flags & _FLAG_HAS_BOOTSTRAP_VALUE) != 0).tolist()
             bootstrap_values = columns["bootstrap_value"].tolist()
             self.bootstrap_value = [
                 (bootstrap_values[index] if has_bootstrap[index] else None)
                 for index in range(self.count)]
-            snapshots = columns["snap_current"].tolist()
-            successors = columns["snap_successor"].tolist()
-            has_snapshot = ((flags & _FLAG_HAS_SNAPSHOT_PAIR) != 0).tolist()
-            self.snapshot_pair = [
-                ((int(snapshots[index]), int(successors[index]))
-                 if has_snapshot[index] else None)
-                for index in range(self.count)]
+            self.has_snapshot = (flags & _FLAG_HAS_SNAPSHOT_PAIR) != 0
             self.outcome_probs = columns["outcome_probs"]
             self.boundary_probs = columns["boundary_probs"]
             self.boundary_slots = (sidecar.boundary_slots.tolist()
@@ -1519,7 +1512,7 @@ class _SidecarRowStore:
         self.policy_version = [row.policy_version for row in rows]
         self.ascension = [row.ascension for row in rows]
         self.bootstrap_value = [row.bootstrap_value for row in rows]
-        self.snapshot_pair = [row.bootstrap_snapshot_pair for row in rows]
+        self.has_snapshot = [row.bootstrap_snapshot_pair is not None for row in rows]
         self.has_outcome = [row.outcome_probs is not None for row in rows]
         self.outcome_probs = [row.outcome_probs for row in rows]
         self.boundary_probs = [row.boundary_probs for row in rows]
@@ -1640,7 +1633,6 @@ class Rl6ShardDataset:
         self._decoded: dict[tuple[int, int], schema.P1v3Row] = {}
         self._catalog: dict[int, tuple[int, str]] = {}
         self._vocabulary = vocabulary
-        self.rows: Sequence[Rl6DatasetRow] = []
         self.page_ids: list[str] = []
         self.page_bytes_per_row: list[float] = []
         self.sidecars: list[Rl6RolloutSidecar] = []
@@ -1778,43 +1770,42 @@ class Rl6ShardDataset:
         if total_rows == 0:
             raise Rl6RunnerError("rl6_empty_dataset")
 
-        all_trajectories: list[str] = []
-        all_steps: list[int] = []
-        all_actions: list[int] = []
-        all_old_logp: list[float] = []
-        all_rewards: list[float] = []
-        all_values: list[float] = []
-        all_terminal: list[bool] = []
-        all_combat: list[bool] = []
-        all_outcome_class: list[int] = []
-        all_hp_target: list[float] = []
-        all_natural: list[str | None] = []
-        all_problem: list[bool] = []
-        all_weight: list[float] = []
-        all_policy_version: list[int] = []
-        all_ascension: list[int] = []
-        all_bootstrap_value: list[float | None] = []
-        all_snapshot_pair: list[tuple[int, int] | None] = []
-        all_has_outcome: list[bool] = []
-        for store in stores:
-            all_trajectories.extend(store.trajectory_ids)
-            all_steps.extend(store.steps)
-            all_actions.extend(store.actions)
-            all_old_logp.extend(store.old_logp)
-            all_rewards.extend(store.rewards)
-            all_values.extend(store.values)
-            all_terminal.extend(store.terminal)
-            all_combat.extend(store.combat)
-            all_outcome_class.extend(store.outcome_class)
-            all_hp_target.extend(store.hp_target)
-            all_natural.extend(store.natural_problem)
-            all_problem.extend(store.problem)
-            all_weight.extend(store.weight)
-            all_policy_version.extend(store.policy_version)
-            all_ascension.extend(store.ascension)
-            all_bootstrap_value.extend(store.bootstrap_value)
-            all_snapshot_pair.extend(store.snapshot_pair)
-            all_has_outcome.extend(store.has_outcome)
+        all_trajectories = [value for store in stores
+                            for value in store.trajectory_ids]
+        all_steps = [value for store in stores
+                     for value in store.steps]
+        all_actions = np.concatenate(
+            [store.actions for store in stores])
+        all_old_logp = np.concatenate(
+            [store.old_logp for store in stores])
+        all_rewards = np.concatenate(
+            [store.rewards for store in stores])
+        all_values = np.concatenate(
+            [store.values for store in stores])
+        all_terminal = np.concatenate(
+            [store.terminal for store in stores])
+        all_combat = np.concatenate(
+            [store.combat for store in stores])
+        all_outcome_class = np.concatenate(
+            [store.outcome_class for store in stores])
+        all_hp_target = np.concatenate(
+            [store.hp_target for store in stores])
+        all_natural = [value for store in stores
+                       for value in store.natural_problem]
+        all_problem = np.concatenate(
+            [store.problem for store in stores])
+        all_weight = np.concatenate(
+            [store.weight for store in stores])
+        all_policy_version = np.concatenate(
+            [store.policy_version for store in stores])
+        all_ascension = np.concatenate(
+            [store.ascension for store in stores])
+        all_bootstrap_value = [value for store in stores
+                               for value in store.bootstrap_value]
+        all_has_snapshot = np.concatenate(
+            [store.has_snapshot for store in stores])
+        all_has_outcome = np.concatenate(
+            [store.has_outcome for store in stores])
         all_page_index = np.concatenate(
             [np.full(store.count, index, dtype=np.int64)
              for index, store in enumerate(stores)])
@@ -1886,7 +1877,7 @@ class Rl6ShardDataset:
                 all_combat=all_combat, all_outcome_class=all_outcome_class,
                 all_hp_target=all_hp_target, all_ascension=all_ascension,
                 all_bootstrap_value=all_bootstrap_value,
-                all_snapshot_pair=all_snapshot_pair,
+                all_has_snapshot=all_has_snapshot,
                 all_has_outcome=all_has_outcome,
                 outcome_matrix=outcome_matrix, boundary_matrix=boundary_matrix,
                 all_boundary_slots=all_boundary_slots, gather=gather,
@@ -1916,7 +1907,6 @@ class Rl6ShardDataset:
             self._arr_terminal = arr_terminal
             self._arr_combat = arr_combat
             self._arr_outcome_soft = arr_soft
-            self.rows = _Rl6DatasetRowView(self)
             return
 
         gae_lambda = float(self.advantage_config.gae_lambda)
@@ -1955,7 +1945,7 @@ class Rl6ShardDataset:
                     raise Rl6RunnerError(
                         "rl6_nonterminal_trajectory_requires_boundary", trajectory)
                 if (self.require_committed
-                        and all_snapshot_pair[last_index] is None
+                        and not all_has_snapshot[last_index]
                         and self._same_distribution(last_boundary, last_outcome)):
                     if count == 1 and float(all_rewards[last_index]) == 0.0:
                         raise Rl6RunnerError(
@@ -2099,17 +2089,16 @@ class Rl6ShardDataset:
         self._arr_terminal = arr_terminal
         self._arr_combat = arr_combat
         self._arr_outcome_soft = arr_soft
-        self.rows = _Rl6DatasetRowView(self)
     def _derive_binary_trajectories(
             self, stores: Sequence[_SidecarRowStore],
             grouped: dict[str, list[int]], total_rows: int, *,
-            all_steps: list[int], all_rewards: list[float],
-            all_values: list[float], all_terminal: list[bool],
-            all_combat: list[bool], all_outcome_class: list[int],
-            all_hp_target: list[float], all_ascension: list[int],
+            all_steps: list[int], all_rewards: np.ndarray,
+            all_values: np.ndarray, all_terminal: np.ndarray,
+            all_combat: np.ndarray, all_outcome_class: np.ndarray,
+            all_hp_target: np.ndarray, all_ascension: np.ndarray,
             all_bootstrap_value: list[float | None],
-            all_snapshot_pair: list[tuple[int, int] | None],
-            all_has_outcome: list[bool],
+            all_has_snapshot: np.ndarray,
+            all_has_outcome: np.ndarray,
             outcome_matrix: np.ndarray, boundary_matrix: np.ndarray,
             all_boundary_slots: np.ndarray, gather: np.ndarray,
             arr_blended: np.ndarray, arr_outcome_adv: np.ndarray,
@@ -2188,10 +2177,7 @@ class Rl6ShardDataset:
                 "rl6_nonterminal_trajectory_requires_boundary",
                 segment_names[int(missing_boundary[0])])
         if self.require_committed:
-            snapshot_missing = np.asarray(
-                [pair is None for pair in
-                 (all_snapshot_pair[index] for index in last_ids)],
-                dtype=bool)
+            snapshot_missing = ~all_has_snapshot[last_ids]
             candidates = np.flatnonzero(~terminal_tail & snapshot_missing)
             if candidates.size:
                 boundary = boundary_matrix[last_boundary_slots[candidates]]
@@ -2214,8 +2200,7 @@ class Rl6ShardDataset:
                         f"{all_steps[entries[-1]]} boundary equals its own "
                         "outcome distribution")
         # Bootstrap successor value of each trajectory tail.
-        segment_ascension = np.asarray(
-            [all_ascension[index] for index in last_ids], dtype=np.int64)
+        segment_ascension = all_ascension[last_ids].astype(np.int64, copy=False)
         reward_lookup_32 = np.stack([
             class_reward_values(ascension).numpy()
             for ascension in range(11)])
@@ -2241,11 +2226,7 @@ class Rl6ShardDataset:
         # Raw [N, 53] outcome distributions: one vectorised copy for the
         # common "row carries outcome_probs" case, one-hot only for a TD row's
         # terminal fallback.
-        raw_matrix = np.zeros((total_rows, OUTCOME_CLASSES), dtype=np.float32)
-        if bool(has_outcome.any()):
-            # ``outcome_matrix`` is stored in page/global order; gather it into
-            # the trajectory-grouped output order before the boolean copy.
-            raw_matrix[has_outcome] = outcome_matrix[gather][has_outcome]
+        raw_matrix = outcome_matrix[gather]
         no_outcome = ~has_outcome
         if bool((no_outcome & ~terminal).any()):
             bad = int(np.flatnonzero(no_outcome & ~terminal)[0])
@@ -2254,6 +2235,7 @@ class Rl6ShardDataset:
                 f"{segment_names[int(segment_of_row[bad])]}:{int(steps[bad])}")
         terminal_fallback = np.flatnonzero(no_outcome & terminal)
         if terminal_fallback.size:
+            raw_matrix[terminal_fallback] = 0.0
             raw_matrix[terminal_fallback,
                        outcome_class[terminal_fallback]] = 1.0
         masses = raw_matrix.sum(axis=1)
@@ -2277,10 +2259,8 @@ class Rl6ShardDataset:
             # Output rows are already grouped by trajectory in trajectory order;
             # ``positions`` addresses those local arrays, while ``last_ids``
             # above addresses the original per-page global arrays.
-            positions = np.stack([
-                np.arange(segment_offsets[segment],
-                          segment_offsets[segment] + length, dtype=np.int64)
-                for segment in segments])
+            positions = (segment_offsets[segment_array, None]
+                         + np.arange(length, dtype=np.int64))
             group_rewards = rewards_np[positions]
             group_values = values_np[positions]
             group_terminal = terminal[positions]
@@ -2356,8 +2336,14 @@ class Rl6ShardDataset:
 
 
     # -- read side ------------------------------------------------------
+    @property
+    def rows(self) -> Sequence[Rl6DatasetRow]:
+        # A cached view points back at this dataset, keeping all pages and
+        # supervision arrays alive until a cyclic GC pass between updates.
+        return _Rl6DatasetRowView(self)
+
     def __len__(self) -> int:
-        return len(self.rows)
+        return int(self._arr_actions.shape[0])
 
     @property
     def page_count(self) -> int:
@@ -2657,7 +2643,7 @@ class Rl6PreparedIngest:
     # Selection provenance.  The lookahead is selected for the *next successful*
     # policy version, before this step's KL gate is known: ``target`` is that
     # version and ``min_policy_version`` is the lag floor it implies.  These
-    # fields are diagnostics only; adoption still checks the observed version.
+    # floor is checked at adoption against the observed version.
     target_policy_version: int = 0
     min_policy_version: int = 0
     select_ms: float = 0.0
@@ -3358,6 +3344,15 @@ class Rl6LiveShardSource:
             if diagnostics is not None:
                 diagnostics["reason"] = "empty_prepare"
             self._last_batch_paths = []
+            return self.dataset, []
+        if prepared.min_policy_version > min_policy_version:
+            # A skipped optimizer step can leave an older page eligible. Both
+            # ranks must reselect from the observed window before consuming a
+            # single page, even when the speculative chunk is itself fresh.
+            prepared.dataset.close()
+            self._last_batch_paths = []
+            if diagnostics is not None:
+                diagnostics["reason"] = "window_not_advanced"
             return self.dataset, []
         if min_policy_version > 0:
             stale = [path for path in prepared.page_paths
