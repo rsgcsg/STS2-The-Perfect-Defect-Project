@@ -16,6 +16,7 @@ contract on CPU:
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -38,8 +39,8 @@ def _write_versioned_page(root: Path, vocabulary, *, version: int,
                           rows: int = 4) -> Path:
     name = f"v{version:03d}-{len(list(root.glob('page-*.p1v3'))):02d}"
     episode_rows = [
-        _episode_row(trajectory=f"{name}-t{index}", step=0,
-                     terminal=True, reward=1.0)
+        replace(_episode_row(trajectory=f"{name}-t{index}", step=0,
+                     terminal=True, reward=1.0), policy_version=version)
         for index in range(rows)
     ]
     page, _ = build_fixture_page(len(episode_rows), page_id=f"page-{name}",
@@ -326,3 +327,55 @@ def test_cpu_live_loop_reports_adoption_reason_and_zero_waste(tmp_path, monkeypa
     assert [line["lookahead_adopted_rows"] for line in lines] == [0, 2, 2]
     assert all(line["lookahead_wasted_ms"] == 0.0 for line in lines)
     assert all(line["lookahead_retry_ingest_ms"] == 0.0 for line in lines)
+
+
+def _lag_worker(rank, root):
+    import torch
+    import torch.distributed as dist
+    from datetime import timedelta
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=f"file://{root}/init",
+                            world_size=2, rank=rank, timeout=timedelta(seconds=30))
+    try:
+        vocab = _frozen_vocabulary()
+        config = Rl6LiveConfig(
+            model_arch="mfast_192",
+            train=Rl6TrainConfig(microbatch_rows=2, target_kl=1e-9),
+            world_size=2, rank=rank, backend="gloo", device="cpu", seed=7,
+            grad_accum_steps=1, ppo_epochs=1, prefetch_workers=2,
+            async_publish=False, max_policy_lag=2)
+        trainer = Rl6LiveTrainer(config, vocabulary=vocab)
+        trainer.policy_version = trainer.optimizer_step = 5
+        source = _source(root, vocab, max_batch_rows=4)
+        seen = []
+
+        def progress(metrics):
+            assert metrics["kl_gate_triggered"] and not metrics["stepped"]
+            seen.append(source.last_batch_paths[0])
+            if len(seen) == 1:
+                # Real arrivals after startup trimming. At step 2 prepare v4
+                # for a possible advance, then preserve both eligible v3 pages.
+                for version in (3, 3, 4):
+                    _write_versioned_page(root, vocab, version=version)
+
+        summary = trainer.run_live(
+            shard_root=root, vocabulary=vocab, steps=3, wall_seconds=20,
+            poll_seconds=0.01, seed=7, source=source, fresh_only=True,
+            no_wrap=True, progress=progress)
+        assert summary["steps"] == 3 and summary["policy_version"] == 5
+        assert summary["live_shards"]["lookahead_reject_reasons"] == {
+            "window_not_advanced": 1}
+        if rank == 0:
+            assert [Path(path).name[:9] for path in seen] == [
+                "page-v005", "page-v003", "page-v003"]
+            assert len(set(seen)) == 3
+    finally:
+        dist.destroy_process_group()
+
+
+def test_gloo_kl_skip_consumes_oldest_eligible_page_first(tmp_path):
+    import torch
+
+    _write_versioned_page(tmp_path, _frozen_vocabulary(), version=5)
+    torch.multiprocessing.spawn(_lag_worker, args=(tmp_path,), nprocs=2)
