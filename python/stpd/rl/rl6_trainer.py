@@ -409,13 +409,15 @@ def _policy_diagnostics(probability: Tensor, valid: Tensor, weights: Tensor,
     high = top_p > 0.99
     combat_rows = policy & ~noncombat
     noncombat_rows = policy & noncombat
+    combat_count = combat_rows.sum().float()
+    noncombat_count = noncombat_rows.sum().float()
     return {
         "combat_top_p_gt_99_num": (high & combat_rows).sum().float(),
-        "combat_top_p_gt_99_den": combat_rows.sum().float(),
+        "combat_top_p_gt_99_den": combat_count,
         "noncombat_top_p_gt_99_num": (high & noncombat_rows).sum().float(),
-        "noncombat_top_p_gt_99_den": noncombat_rows.sum().float(),
-        "combat_rows": combat_rows.sum().float(),
-        "noncombat_rows": noncombat_rows.sum().float(),
+        "noncombat_top_p_gt_99_den": noncombat_count,
+        "combat_rows": combat_count,
+        "noncombat_rows": noncombat_count,
         "top_p_sum": (top_p * policy).sum().float(),
         "catalog_size_sum": (valid.sum(-1).float() * policy).sum().float(),
         "policy_rows_sum": policy_rows.float(),
@@ -851,7 +853,7 @@ def rl6_ppo_step_accumulated(
         hp_total = hp_total + _term_denominator(
             targets.hp_mask_or_default(batch), weights)
     optimizer.zero_grad(set_to_none=True)
-    accumulation: dict[str, Tensor] = {}
+    diagnostic_sum: Tensor | None = None
     losses: list[Tensor] = []
     distributed = _distributed_world_size() > 1 and hasattr(model, "no_sync")
     for index, (batch, targets) in enumerate(items):
@@ -893,14 +895,15 @@ def rl6_ppo_step_accumulated(
             "terminal_rows": state.terminal_rows,
             "hp_rows": state.hp_rows,
         }
-        for name, value in terms.items():
-            previous = accumulation.get(name)
-            accumulation[name] = value.detach().clone() if previous is None \
-                else previous + value.detach()
-        for name, value in state.domain.items():
-            previous = accumulation.get(f"domain_{name}")
-            accumulation[f"domain_{name}"] = value.detach().clone() if previous is None \
-                else previous + value.detach()
+        # Keep the exact microbatch addition order used by the KL gate.
+        # A packed vector needs one add per microbatch instead of one launch
+        # per scalar. All terms are detached FP32 diagnostics.
+        terms.update((f"domain_{name}", value) for name, value in state.domain.items())
+        packed_terms = torch.stack(tuple(terms.values())).detach()
+        diagnostic_sum = (packed_terms if diagnostic_sum is None
+                          else diagnostic_sum + packed_terms)
+    assert diagnostic_sum is not None
+    accumulation = dict(zip(terms, diagnostic_sum.unbind(), strict=True))
     target_kl = float(config.target_kl)
     if target_kl > 0:
         approx_kl_value, global_policy_rows, gate = _synchronized_kl_gate(
