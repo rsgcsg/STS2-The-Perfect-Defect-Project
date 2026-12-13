@@ -133,6 +133,7 @@ class BenchConfig:
     sidecar_format: str = "json"
     timing_every: int = 1
     async_staging: bool = False
+    async_fetch: bool = False
     greedy_worker_fraction: float = 0.0
     seed: int = 1601
     scan_interval_ms: float = 10.0
@@ -688,6 +689,8 @@ def _service_command(*, port: int, ready: Path, report: Path, shard_dir: Path,
         command.append("--sample-metrics")
     if config.async_staging:
         command.append("--async-staging")
+    if config.async_fetch:
+        command.append("--async-fetch")
     if config.greedy_worker_fraction > 0:
         command += ["--greedy-worker-fraction",
                     str(config.greedy_worker_fraction)]
@@ -1256,7 +1259,8 @@ def _service_summary(report: dict[str, Any], index: int,
                 "page_write_failures", "flush_error", "policy_version",
                 "reloads", "avg_batch_size", "batches", "decide_queue_rows",
                 "decide_queue_ms", "forward_ms", "finalize_ms", "score_ms",
-                "async_staging_hits", "async_staging_misses", "async_staging_active")
+                "async_staging_hits", "async_staging_misses", "async_staging_active",
+                "async_fetch_active", "async_fetch_batches", "async_fetch_busy")
         },
         "commit_failures": dict(runtime.get("commit_failures") or {}),
         "refused": dict(runtime.get("refused") or {}),
@@ -2022,6 +2026,7 @@ def _make_bench_report(
         "episode_chunk_steps": config.episode_chunk_steps,
         "sidecar_format": config.sidecar_format, "seed": config.seed,
         "timing_every": config.timing_every, "async_staging": config.async_staging,
+        "async_fetch": config.async_fetch,
         "native_workers": config.native_workers if config.client_kind == "native" else None,
         "native_episodes": config.native_episodes if config.client_kind == "native" else None,
         "native_seed_prefix": config.native_seed_prefix if config.client_kind == "native" else None,
@@ -2210,6 +2215,7 @@ def _bench_parser() -> argparse.ArgumentParser:
                         default="json")
     parser.add_argument("--timing-every", type=int, default=1)
     parser.add_argument("--async-staging", action="store_true")
+    parser.add_argument("--async-fetch", action="store_true")
     parser.add_argument("--greedy-worker-fraction", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=1601)
     parser.add_argument("--scan-interval-ms", type=float, default=10.0)
@@ -2297,7 +2303,7 @@ def _bench_config_from_args(args: argparse.Namespace) -> BenchConfig:
         max_batch_rows=args.max_batch_rows, max_wait_ms=args.max_wait_ms,
         episode_chunk_steps=args.episode_chunk_steps,
         sidecar_format=args.sidecar_format, timing_every=args.timing_every,
-        async_staging=args.async_staging,
+        async_staging=args.async_staging, async_fetch=args.async_fetch,
         greedy_worker_fraction=args.greedy_worker_fraction, seed=args.seed,
         scan_interval_ms=args.scan_interval_ms,
         scan_settle_ms=args.scan_settle_ms, learner=args.learner,
