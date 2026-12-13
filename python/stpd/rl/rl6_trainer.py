@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, cast
 
@@ -437,20 +437,36 @@ def _scalar(value: Tensor | float | int) -> float:
     return float(value.detach()) if isinstance(value, Tensor) else float(value)
 
 
-def _pack_float_scalars(values: dict[str, Tensor]) -> dict[str, float]:
-    """One packed GPU->CPU copy for every diagnostic scalar.
+def _pack_float_scalars(values: Mapping[str, Tensor | float]) -> dict[str, float]:
+    """One packed GPU->CPU copy for every *device* diagnostic scalar.
 
-    Each value is widened to float64 before the stack (an exact widening from
-    float32), so the returned Python floats are bit-identical to the previous
-    individual ``float(tensor)`` calls while the step performs exactly one D2H
-    synchronization after ``optimizer.step()``.
+    Each tensor value is widened to float64 before the stack (an exact widening
+    from float32), so the returned Python floats are bit-identical to the
+    previous individual ``float(tensor)`` calls while the step performs exactly
+    one D2H synchronization after ``optimizer.step()``.
+
+    Already-host scalars (the KL gate value / its global row count) are copied
+    straight through.  The old code wrapped those two Python floats into fresh
+    CUDA tensors only to stack them back into this one host copy, which cost two
+    unnecessary device allocations and two H2D copies per step without changing
+    a single bit of the result.
     """
     if not values:
         return {}
-    names = list(values)
-    packed = torch.stack([value.detach().double().reshape(()) for value in values.values()])
-    scalars = packed.to("cpu").tolist()
-    return dict(zip(names, scalars, strict=True))
+    device_values = [(name, value) for name, value in values.items()
+                     if isinstance(value, Tensor)]
+    host_values = {name: float(value) for name, value in values.items()
+                   if not isinstance(value, Tensor)}
+    packed_scalars: dict[str, float] = {}
+    if device_values:
+        packed = torch.stack(
+            [value.detach().double().reshape(()) for _, value in device_values])
+        packed_scalars = dict(zip(
+            [name for name, _ in device_values],
+            packed.to("cpu").tolist(), strict=True))
+    # Preserve the caller's key order; the two sources are disjoint.
+    return {name: (packed_scalars[name] if name in packed_scalars
+                   else host_values[name]) for name in values}
 
 
 def _distributed_world_size() -> int:
@@ -780,10 +796,16 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
 
 
 def _ppo_diagnostics(state: _PpoLossState, *, global_policy_rows: float | None,
-                     approx_kl_value: float | None) -> dict[str, Tensor]:
-    """The float tensor diagnostics of one PPO step, packed by the caller."""
+                     approx_kl_value: float | None
+                     ) -> dict[str, Tensor | float]:
+    """The float diagnostics of one PPO step, packed by the caller.
+
+    ``approx_kl`` / ``policy_rows`` are already exact host scalars after the
+    synchronized KL gate; returning them as Python floats (instead of wrapping
+    them in fresh CUDA tensors) removes the pointless H2D round trip that the
+    packed D2H copy below would immediately read back.
+    """
     denom = state.policy_rows.double().clamp_min(1.0)
-    device = state.policy_rows.device
     domain = state.domain
     return {
         "loss": state.loss,
@@ -795,14 +817,12 @@ def _ppo_diagnostics(state: _PpoLossState, *, global_policy_rows: float | None,
         "entropy_nats": state.entropy_nats,
         "entropy_normalized": state.entropy_normalized,
         "approx_kl": (state.approx_kl.double() / denom if approx_kl_value is None
-                      else torch.tensor(approx_kl_value, dtype=torch.float64,
-                                        device=device)),
+                      else float(approx_kl_value)),
         "clip_low_fraction": state.clipped_low.double() / denom,
         "clip_high_fraction": state.clipped_high.double() / denom,
         "outcome_accuracy": (state.correct_labeled
                              / state.labeled_rows.clamp_min(1)),
-        "policy_rows": (torch.tensor(global_policy_rows, dtype=torch.float64,
-                                     device=device)
+        "policy_rows": (float(global_policy_rows)
                         if global_policy_rows is not None
                         else state.policy_rows.double()),
         "combat_top_p_gt_99": (domain["combat_top_p_gt_99_num"]

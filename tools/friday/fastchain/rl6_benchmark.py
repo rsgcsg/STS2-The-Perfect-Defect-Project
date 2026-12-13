@@ -50,11 +50,22 @@ block still refuses with ``HBM_COUNTERS_REQUIRED``.  The CLI exits non-zero
     python tools/friday/fastchain/rl6_benchmark.py --mode all --device cpu --rows 8
     python tools/friday/fastchain/rl6_benchmark.py --mode inference --device cuda
     torchrun --nproc_per_node=2 tools/friday/fastchain/rl6_benchmark.py --mode ddp
+
+R18+ calibration additions: ``--mode sdpa-probe`` reports the real dispatched
+SDPA backend per MFast shape (forward and forward+backward); ``--mode train
+--single-card-full-step`` measures one GPU running a complete 65,536-row
+optimizer step for both ``32 x 2048`` and ``16 x 4096`` at 96x16 and 31x16.
+Gate 2 always reports ``compiled_route_batches``/``rare_route_batches`` and
+fails ``compiled_route_verified`` loudly when a requested compile silently ran
+eager.  ``exact_matmul_flops_per_row`` is the independent TorchDispatchMode
+matrix-FLOP count (mm/addmm/bmm + SDPA QK/AV) beside the frozen analytical
+``computing_flops_per_row``.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -63,6 +74,7 @@ import statistics
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -115,6 +127,7 @@ from stpd.rl.rl6_runner import (
     write_fixture_run,
 )
 from torch import nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
 BENCHMARK_SCHEMA = "stpd/rl6-benchmark-1"
 PROFILE_SCHEMA = "spireagent/friday-fastchain-rl6-profile-1"
@@ -149,6 +162,120 @@ def _mean(values: list[float]) -> float:
 def _sync(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+
+
+class _MatmulFlopCounter(TorchDispatchMode):
+    """Count the exact matrix FLOPs of one forward (mm/addmm/bmm + SDPA).
+
+    ``estimate_flops_per_row`` is the frozen analytical roofline (norm/softmax
+    excluded, bucketed shape).  This counter is the independent diagnostic the
+    brief asks for: every dispatched ``mm``/``addmm``/``bmm`` plus the two
+    ``Lq x Lk x d`` products of each fused SDPA call, i.e. exactly the matrix
+    work PyTorch actually launched for the real ``(scene+1, action)`` lengths.
+    """
+
+    def __init__(self) -> None:
+        self.flops = 0
+        self.ops: dict[str, int] = {}
+        self.sdpa_ops: dict[str, int] = {}
+
+    def _add(self, name: str, flops: int) -> None:
+        if flops > 0:
+            self.flops += int(flops)
+            self.ops[name] = self.ops.get(name, 0) + int(flops)
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        name = str(func)
+        try:
+            if name == "aten.mm.default":
+                left, right = args[0], args[1]
+                self._add(name, 2 * left.shape[0] * left.shape[1] * right.shape[1])
+            elif name == "aten.addmm.default":
+                left, right = args[1], args[2]
+                self._add(name, 2 * left.shape[0] * left.shape[1] * right.shape[1])
+            elif name in ("aten.bmm.default", "aten.baddbmm.default"):
+                left = args[0] if name == "aten.bmm.default" else args[1]
+                right = args[1] if name == "aten.bmm.default" else args[2]
+                batch = left.shape[0]
+                self._add(name, 2 * batch * left.shape[1] * left.shape[2]
+                          * right.shape[2])
+            elif name.startswith("aten._scaled_dot_product"):
+                query, key = args[0], args[1]
+                # q/k are [B, H, L, D] for every fused backend (math included).
+                self._add(name, 4 * query.shape[0] * query.shape[1]
+                          * query.shape[2] * key.shape[2] * query.shape[3])
+                self.sdpa_ops[name] = self.sdpa_ops.get(name, 0) + 1
+        except (AttributeError, IndexError, TypeError):
+            pass
+        return func(*args, **(kwargs or {}))
+
+
+def _exact_matmul_batch(config: Rl6ModelConfig, scene_len: int,
+                        action_len: int) -> Rl6GpuBatch:
+    """One synthetic dense row at the exact ``(scene, action)`` bucket."""
+    rows = 1
+    return Rl6GpuBatch(
+        entity_kind=torch.zeros((rows, scene_len), dtype=torch.long),
+        entity_def=torch.ones((rows, scene_len), dtype=torch.long),
+        entity_zone=torch.zeros((rows, scene_len), dtype=torch.long),
+        entity_flags=torch.zeros((rows, scene_len), dtype=torch.long),
+        entity_nums=torch.zeros((rows, scene_len, config.num_numeric_features),
+                                dtype=torch.float32),
+        entity_num_mask=torch.ones((rows, scene_len, config.num_numeric_features),
+                                   dtype=torch.int8),
+        scene_valid=torch.ones((rows, scene_len), dtype=torch.bool),
+        global_nums=torch.zeros((rows, config.num_global_features),
+                                dtype=torch.float32),
+        global_mask=torch.ones((rows, config.num_global_features),
+                               dtype=torch.int8),
+        action_kind=torch.zeros((rows, action_len), dtype=torch.long),
+        action_src_idx=torch.zeros((rows, action_len), dtype=torch.long),
+        action_dst_idx=torch.zeros((rows, action_len), dtype=torch.long),
+        action_nums=torch.zeros((rows, action_len,
+                                 config.num_action_numeric_features),
+                                dtype=torch.float32),
+        action_num_mask=torch.ones((rows, action_len,
+                                    config.num_action_numeric_features),
+                                   dtype=torch.int8),
+        action_valid=torch.ones((rows, action_len), dtype=torch.bool),
+        entity_pos=torch.arange(scene_len, dtype=torch.long).unsqueeze(0),
+        pos_mask=torch.ones((rows, scene_len), dtype=torch.bool),
+        floor=torch.zeros(rows, dtype=torch.long),
+        bosses_cleared=torch.zeros(rows, dtype=torch.long),
+        ascension=torch.zeros(rows, dtype=torch.long),
+    )
+
+
+_EXACT_MATMUL_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def measure_exact_matmul_flops_per_row(model_arch: str, scene_len: int,
+                                        action_len: int) -> dict[str, Any]:
+    """Exact dispatched matrix FLOPs of a real MFast forward at one shape.
+
+    The count is computed once per ``(arch, scene, action)`` on a CPU model: it
+    is a structural fact (dtypes and shapes), not a hardware measurement, so it
+    is identical on every card and never perturbs the timed CUDA stream.
+    """
+    key = (str(model_arch), int(scene_len), int(action_len))
+    cached = _EXACT_MATMUL_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+    config = model_config_for_arch(model_arch)
+    model = Rl6MFast(config).eval()
+    batch = _exact_matmul_batch(config, int(scene_len), int(action_len))
+    counter = _MatmulFlopCounter()
+    with torch.no_grad(), counter:
+        model(batch, validate=False)
+    result = {
+        "exact_matmul_flops_per_row": int(counter.flops),
+        "exact_matmul_ops_per_row": dict(sorted(counter.ops.items())),
+        "exact_sdpa_ops_per_row": dict(sorted(counter.sdpa_ops.items())),
+        "exact_matmul_model_len": int(scene_len) + 1,
+        "exact_matmul_method": "torch_dispatch mm/addmm/bmm + SDPA QK&AV",
+    }
+    _EXACT_MATMUL_CACHE[key] = result
+    return dict(result)
 
 
 def _activation_bytes_per_row(config: Any, scene_len: int, action_len: int,
@@ -416,6 +543,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
                        use_compile: bool = False,
                        compile_inference: bool = False,
                        tight_buckets: bool = False,
+                       short_scenes: bool = False,
                        scene_len_override: int = 0,
                        action_len_override: int = 0,
                        hbm_bytes_per_second: float = A100_HBM_BYTES_PER_S,
@@ -434,14 +562,15 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     if device.type == "cuda" and not torch.cuda.is_available():
         raise Rl6RunnerError("rl6_benchmark_cuda_unavailable")
     config = model_config_for_arch(model_arch)
+    base_spec = (BucketSpec.tight(short_scenes=short_scenes)
+                 if tight_buckets else BucketSpec.common())
     if scene_len_override > 0 or action_len_override > 0:
-        base_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
         bucket_spec = BucketSpec(
             scene=(scene_len_override,) if scene_len_override > 0 else base_spec.scene,
             action=(action_len_override,) if action_len_override > 0 else base_spec.action,
         )
     else:
-        bucket_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
+        bucket_spec = base_spec
     rows = max(1, rows)
     microbatch = max(1, min(microbatch, rows))
     page, vocabulary = build_fixture_page(rows, page_id="rl6-bench-inference")
@@ -531,6 +660,8 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     materialized_bytes = _materialized_attention_bytes_per_row(
         config, scene_len, action_len)
     computing_flops = float(estimate_flops_per_row(config, scene_len, action_len))
+    exact_flops = measure_exact_matmul_flops_per_row(
+        model_arch, scene_len, action_len)
     compute_util = 100.0 * rows_per_second * computing_flops / (A100_BF16_TFLOPS * 1e12)
     evidence = _hbm_evidence(hbm_evidence, analytical_bytes_per_row=inference_bytes)
     admitted_bytes = (float(evidence["dram_bytes_per_row"]) if evidence["admitted"]
@@ -563,6 +694,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
         "inference_precision": "bf16" if device.type == "cuda" else "fp32",
         "model_arch": model_arch,
         "tight_buckets": bool(tight_buckets),
+        "short_scenes": bool(short_scenes),
         "rows": total_rows,
         "microbatch_rows": batch_rows,
         "batches": len(batches),
@@ -602,6 +734,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
         "hbm_evidence": evidence,
         "admitted_bytes_per_row": admitted_bytes,
         "computing_flops_per_row": computing_flops,
+        **exact_flops,
         "published_flops_per_row": rl6_flops_per_row(model_arch, forward_and_backward=False),
         "inference_bytes_per_row": inference_bytes,
         "materialized_attention_bytes_per_row": materialized_bytes,
@@ -647,6 +780,8 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
                       prefetch_workers: int = 0,
                       pin_memory: bool = False,
                       tight_buckets: bool = False,
+                      short_scenes: bool = False,
+                      compile_mode: str = "default",
                       scene_len_override: int = 0,
                       action_len_override: int = 0,
                       hbm_bytes_per_second: float = A100_HBM_BYTES_PER_S,
@@ -682,14 +817,15 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     # production shape.  The reuse factor is reported for audit.
     fixture_rows = max(rows, microbatch, 64)
     fixture = write_fixture_run(fixture_root, rows=fixture_rows, page_size=64)
+    base_spec = (BucketSpec.tight(short_scenes=short_scenes)
+                 if tight_buckets else BucketSpec.common())
     if scene_len_override > 0 or action_len_override > 0:
-        base_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
         bucket_spec = BucketSpec(
             scene=(scene_len_override,) if scene_len_override > 0 else base_spec.scene,
             action=(action_len_override,) if action_len_override > 0 else base_spec.action,
         )
     else:
-        bucket_spec = BucketSpec.tight() if tight_buckets else BucketSpec.common()
+        bucket_spec = base_spec
     dataset = fixture.dataset(bucket_spec=bucket_spec)
     config = Rl6LiveConfig(
         model_arch=model_arch,
@@ -701,6 +837,9 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         freeze_text_encoder=freeze_text_encoder,
         prefetch_workers=prefetch_workers,
         pin_memory=bool(pin_memory or device.type == "cuda"),
+        tight_buckets=tight_buckets,
+        short_scenes=short_scenes,
+        compile_mode=compile_mode,
         advantage=Rl6AdvantageConfig(norm="by_combat", combat_end_kappa=0.5))
     trainer = Rl6LiveTrainer(config, vocabulary=fixture.vocabulary)
     indices = dataset.rank_indices(rank, world_size)
@@ -709,15 +848,29 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     row_reuse_factor = consumed_rows / max(1, fixture_rows)
     history: list[dict[str, Any]] = []
     wall_ms: list[float] = []
-    prefetcher = (Rl6BatchPrefetcher(dataset, workers=prefetch_workers, maxsize=4,
-                                     pin_memory=config.pin_memory)
-                  if prefetch_workers else None)
 
     def groups_at(offset: int) -> list[list[int]]:
         return [_slice_indices(indices, (offset * grad_accum_steps + micro) * microbatch,
                                microbatch)
                 for micro in range(grad_accum_steps)]
 
+    # Warm the ACTUAL timed shape before the first measured step.  This is the
+    # R18 safeguard against a compiled router silently sending the real bucket
+    # to eager because the generic warm-up list never contained it.
+    warm_batch = dataset.batch(
+        groups_at(0)[0], pin_memory=config.pin_memory,
+        pinned_pool=trainer.pinned_pool)
+    warm_scene_len = warm_batch.batch.scene_len
+    warm_action_len = warm_batch.batch.action_len
+    if compile_model and device.type == "cuda":
+        trainer.warmup_compile(scene_buckets=(warm_scene_len,),
+                               action_buckets=(warm_action_len,))
+    if trainer.pinned_pool is not None:
+        trainer.pinned_pool.release(warm_batch, device=device)
+    prefetcher = (Rl6BatchPrefetcher(dataset, workers=prefetch_workers, maxsize=4,
+                                     pin_memory=config.pin_memory,
+                                     pinned_pool=trainer.pinned_pool)
+                  if prefetch_workers else None)
     pending: list[Any] = (prefetcher.submit_many(groups_at(0))
                           if prefetcher is not None else [])
     last_prepared = None
@@ -728,8 +881,10 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
                 batches = prefetcher.collect(pending) if prefetcher is not None else []
                 pending = []
             else:
-                batches = [dataset.batch(group, pin_memory=config.pin_memory)
-                           for group in groups_at(step)]
+                batches = [dataset.batch(
+                    group, pin_memory=config.pin_memory,
+                    pinned_pool=trainer.pinned_pool)
+                    for group in groups_at(step)]
             last_prepared = batches[-1]
             if prefetcher is not None and step + 1 <= measured_steps:
                 pending = prefetcher.submit_many(groups_at(step + 1))
@@ -792,6 +947,32 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         trainer.model_config, scene_len, action_len)
     computing_flops = shape_flops_per_row(
         model_arch, scene_len, action_len, forward_and_backward=True)
+    exact_flops = measure_exact_matmul_flops_per_row(
+        model_arch, scene_len, action_len)
+    compiled_route_batches = sum(
+        int(entry.get("compiled_route_batches", 0)) for entry in history)
+    rare_route_batches = sum(
+        int(entry.get("rare_route_batches", 0)) for entry in history)
+    rare_route_rows = sum(
+        int(entry.get("rare_route_rows", 0)) for entry in history)
+    compile_requested = bool(compile_model)
+    if not compile_requested:
+        compiled_route_verified = True
+        compiled_route_warning = None
+    elif not trainer.compiled:
+        compiled_route_verified = False
+        compiled_route_warning = (
+            "torch.compile was requested but is inactive on this device; the "
+            "timed step ran eager")
+    elif compiled_route_batches == 0:
+        compiled_route_verified = False
+        compiled_route_warning = (
+            "SILENT EAGER FALLBACK: torch.compile is active but every timed "
+            "microbatch took the rare/eager route (compiled_route_batches=0); "
+            "the reported throughput is NOT compiled throughput")
+    else:
+        compiled_route_verified = True
+        compiled_route_warning = None
     compute_util = mfu_percent_at_shape(
         model_arch, global_rows_per_second, world_size, scene_len, action_len)
     evidence = _hbm_evidence(hbm_evidence, analytical_bytes_per_row=training_bytes)
@@ -814,15 +995,25 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "async_publish_ms": async_publish_ms,
         "opt_ms": _mean([float(entry["opt_ms"]) for entry in history]),
         "update_ms": _mean([float(entry["update_ms"]) for entry in history]),
+        "pin_ms": _mean([float(entry.get("pin_ms", 0.0)) for entry in history]),
+        "h2d_issue_ms": _mean([
+            float(entry.get("h2d_issue_ms", 0.0)) for entry in history]),
+        "gc_pause_ms": _mean([
+            float(entry.get("gc_pause_ms", 0.0)) for entry in history]),
+        "producer_wait_ms": _mean([
+            float(entry.get("producer_wait_ms", 0.0)) for entry in history]),
         "wall_ms": _mean(wall_ms[1:]),
     }
     dataset.close()
+    trainer.close()
     return {
         "gate": "ddp" if world_size > 1 else "train",
         "device": device_name,
         "projected_hardware": "A100-PCIe-40GB-BF16 (dense)",
         "model_arch": model_arch,
         "tight_buckets": bool(tight_buckets),
+        "short_scenes": bool(short_scenes),
+        "compile_mode": str(compile_mode),
         "world_size": world_size,
         "rank": rank,
         "ddp_active": bool(trainer.ddp is not None),
@@ -839,6 +1030,12 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "grad_accum_steps": grad_accum_steps,
         "rows_per_optimizer_step": microbatch * grad_accum_steps,
         "compiled": bool(trainer.compiled),
+        "compiled_route_batches": int(compiled_route_batches),
+        "rare_route_batches": int(rare_route_batches),
+        "rare_route_rows": int(rare_route_rows),
+        "compiled_route_verified": bool(compiled_route_verified),
+        "compiled_route_warning": compiled_route_warning,
+        "compile_requested": bool(compile_requested),
         "freeze_text_encoder": bool(freeze_text_encoder),
         "prefetch_workers": int(prefetch_workers),
         "per_rank_rows_per_second": rows_per_second,
@@ -861,6 +1058,7 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "hbm_evidence": evidence,
         "admitted_bytes_per_row": admitted_bytes,
         "computing_flops_per_row": computing_flops,
+        **exact_flops,
         "optimizer_rows_per_step": rows_per_optimizer_step,
         "step_ms_median": statistics.median(float(entry["update_ms"]) for entry in history),
         "step_breakdown_ms": breakdown,
@@ -873,7 +1071,8 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "target_roofline_pct": target_pct,
         "gap_to_target_pct": target_pct - max(compute_util, hbm_util),
         "passed": bool(device.type == "cuda"
-                       and max(compute_util, hbm_util) >= target_pct),
+                       and max(compute_util, hbm_util) >= target_pct
+                       and compiled_route_verified),
         "fixture_root": str(fixture_root),
     }
 
@@ -1526,6 +1725,10 @@ def _render_markdown(report: dict[str, Any]) -> str:
              f"{gate2.get('compiled', False)} / "
              f"{gate2.get('freeze_text_encoder', False)} / "
              f"{gate2.get('prefetch_workers', 0)} |"),
+            (f"| compiled routes / rare routes | "
+             f"{gate2.get('compiled_route_batches', 0)} / "
+             f"{gate2.get('rare_route_batches', 0)} "
+             f"(verified: {gate2.get('compiled_route_verified', True)}) |"),
             f"| MFU | {gate2['mfu_pct']:.1f}% |",
             f"| HBM util | {gate2['hbm_util_pct']:.1f}% |",
             (f"| HBM evidence | {gate2['hbm_evidence']['kind']} "
@@ -1644,9 +1847,246 @@ def _write_report(report: dict[str, Any], output_dir: Path) -> tuple[Path, Path]
     return json_path, markdown_path
 
 
+def run_full_step_calibration(
+        *, model_arch: str, device_name: str, total_rows: int = 65536,
+        scene_lens: Sequence[int] = (96, 31), action_len: int = 16,
+        microbatch_styles: Sequence[tuple[int, int]] = ((2048, 32), (4096, 16)),
+        steps: int = 1, target_pct: float = DEFAULT_TARGET_ROOFLINE_PCT,
+        compile_model: bool = False, compile_mode: str = "default",
+        tight_buckets: bool = True, short_scenes: bool = False,
+        hbm_evidence: dict[str, Any] | None = None,
+        hbm_bytes_per_second: float = A100_HBM_BYTES_PER_S,
+        hbm_deliverable_bytes_per_second: float = A100_HBM_DELIVERABLE_BYTES_PER_S,
+) -> dict[str, Any]:
+    """One-card full-step physical-limit calibration.
+
+    Measures a complete 65,536-row optimizer step on a single GPU for both
+    microbatch layouts (``32 x 2048`` and ``16 x 4096``) at both the 96x16 and
+    31x16 shapes.  The per-step time and rows/h are directly comparable with the
+    two-card 151.44M TD/h R17 receipt; no DDP scaling is applied.
+    """
+    if type(total_rows) is not int or total_rows <= 0:
+        raise Rl6RunnerError("rl6_benchmark_invalid_full_step_rows", repr(total_rows))
+    if not scene_lens or action_len <= 0:
+        raise Rl6RunnerError("rl6_benchmark_invalid_full_step_shape")
+    reports: list[dict[str, Any]] = []
+    for microbatch, accumulation in microbatch_styles:
+        if type(microbatch) is not int or type(accumulation) is not int \
+                or microbatch <= 0 or accumulation <= 0:
+            raise Rl6RunnerError("rl6_benchmark_invalid_microbatch_style",
+                                 f"{microbatch}x{accumulation}")
+        for scene_len in scene_lens:
+            report = run_training_gate(
+                model_arch=model_arch, device_name=device_name,
+                rows=int(total_rows), microbatch=int(microbatch),
+                steps=max(1, int(steps)), world_size=1, rank=0,
+                target_pct=target_pct, ddp_requested=False,
+                optimizer_rows=int(total_rows),
+                hbm_evidence=hbm_evidence,
+                grad_accum_steps=int(accumulation),
+                compile_model=bool(compile_model),
+                compile_mode=str(compile_mode),
+                tight_buckets=bool(tight_buckets),
+                short_scenes=bool(short_scenes),
+                scene_len_override=int(scene_len),
+                action_len_override=int(action_len),
+                hbm_bytes_per_second=hbm_bytes_per_second,
+                hbm_deliverable_bytes_per_second=(
+                    hbm_deliverable_bytes_per_second),
+            )
+            reports.append({
+                "microbatch_rows": int(microbatch),
+                "grad_accum_steps": int(accumulation),
+                "scene_len": int(scene_len),
+                "action_len": int(action_len),
+                "rows_per_optimizer_step": int(
+                    report["rows_per_optimizer_step"]),
+                "full_step_rows": int(report["rows_per_optimizer_step"]),
+                "step_ms_median": float(report["step_ms_median"]),
+                "rows_per_hour": float(report["rows_per_hour"]),
+                "mfu_pct": float(report["mfu_pct"]),
+                "hbm_util_pct": float(report["hbm_util_pct"]),
+                "computing_flops_per_row": float(
+                    report["computing_flops_per_row"]),
+                "exact_matmul_flops_per_row": int(
+                    report["exact_matmul_flops_per_row"]),
+                "compiled": bool(report["compiled"]),
+                "compiled_route_batches": int(
+                    report["compiled_route_batches"]),
+                "compiled_route_verified": bool(
+                    report["compiled_route_verified"]),
+                "step_breakdown_ms": report["step_breakdown_ms"],
+                "passed": bool(report["passed"]),
+            })
+            # A 65k fixture is large; do not retain every gate report twice in
+            # the JSON (the compact entry above is the calibration evidence).
+            shutil.rmtree(report.get("fixture_root", ""), ignore_errors=True)
+    passed = bool(reports and all(entry["passed"] for entry in reports))
+    return {
+        "gate": "full_step_calibration",
+        "single_card": True,
+        "device": device_name,
+        "model_arch": model_arch,
+        "requested_total_rows": int(total_rows),
+        "microbatch_styles": [
+            {"microbatch_rows": int(mb), "grad_accum_steps": int(acc)}
+            for mb, acc in microbatch_styles],
+        "scene_lens": [int(value) for value in scene_lens],
+        "action_len": int(action_len),
+        "reports": reports,
+        "passed": passed,
+        "note": ("single-card 65,536-row optimizer steps; rows_per_hour is the "
+                 "physical single-card limit, never doubled for the 1i+2t layout"),
+    }
+
+
+_SDPA_PROBE_SHAPES: tuple[tuple[int, int], ...] = (
+    (31, 16), (48, 16), (64, 16), (96, 16), (128, 16), (96, 32))
+
+
+def _sdpa_backend_flags() -> dict[str, bool | None]:
+    """The process's enabled SDPA backend switches (CPU-safe)."""
+    import torch.backends.cuda as cuda_backends
+
+    flags: dict[str, bool | None] = {}
+    for name, getter in (
+            ("flash", getattr(cuda_backends, "flash_sdp_enabled", None)),
+            ("efficient", getattr(cuda_backends, "mem_efficient_sdp_enabled", None)),
+            ("cudnn", getattr(cuda_backends, "cudnn_sdp_enabled", None)),
+            ("math", getattr(cuda_backends, "math_sdp_enabled", None))):
+        try:
+            flags[name] = None if getter is None else bool(getter())
+        except (RuntimeError, AttributeError):
+            flags[name] = None
+    return flags
+
+
+def _sdpa_backend_for_op(operator: str) -> str:
+    name = operator.lower()
+    if "cudnn" in name:
+        return "cudnn"
+    if "efficient" in name:
+        return "efficient"
+    if "flash" in name:
+        return "flash"
+    if "math" in name:
+        return "math"
+    return operator
+
+
+def run_sdpa_probe(*, model_arch: str, device_name: str,
+                   shapes: Sequence[tuple[int, int]] = _SDPA_PROBE_SHAPES,
+                   rows: int = 1) -> dict[str, Any]:
+    """Probe which SDPA backend MFast actually dispatches per shape.
+
+    Runs a real forward and forward+backward BF16 (CUDA) or FP32 smoke (CPU) for
+    every requested ``(scene, action)`` shape at model length ``scene + 1`` and
+    records the dispatched ``aten._scaled_dot_product_*`` operator.  This is a
+    backend fact, not a Roofline measurement; on CPU it is an explicit smoke,
+    and no CUDA API is touched.
+    """
+    device = torch.device(device_name)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise Rl6RunnerError("rl6_benchmark_cuda_unavailable")
+    config = model_config_for_arch(model_arch)
+    use_bf16 = bool(device.type == "cuda")
+    rows = max(1, int(rows))
+    page, vocabulary = build_fixture_page(rows, page_id="rl6-sdpa-probe")
+    backends = _sdpa_backend_flags()
+    shape_reports: list[dict[str, Any]] = []
+    for scene_len, action_len in shapes:
+        spec = BucketSpec(scene=(int(scene_len),), action=(int(action_len),))
+        batch = wire_rows_to_gpu_batch(
+            [page.row(index) for index in range(rows)], spec,
+            vocabulary=vocabulary, device=device, verify_digests=False)
+        model = Rl6MFast(config).to(device)
+        context = (torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                   if use_bf16 else contextlib.nullcontext())
+        entry: dict[str, Any] = {
+            "scene_len": int(scene_len),
+            "action_len": int(action_len),
+            "model_len": int(scene_len) + 1,
+            "rows": int(rows),
+            "precision": "bf16" if use_bf16 else "fp32",
+            "eligible_backends": dict(backends),
+            "forward_dispatched_ops": {},
+            "backward_dispatched_ops": {},
+            "forward_backends": [],
+            "backward_backends": [],
+            "forward_ms": None,
+            "forward_backward_ms": None,
+            "error": None,
+        }
+        try:
+            model.eval()
+            counter = _MatmulFlopCounter()
+            with torch.no_grad(), context, counter:
+                model(batch, validate=False)  # warm-up selects the backend
+            if device.type == "cuda":
+                _sync(device)
+            started = time.perf_counter()
+            counter = _MatmulFlopCounter()
+            with torch.no_grad(), context, counter:
+                model(batch, validate=False)
+            if device.type == "cuda":
+                _sync(device)
+            entry["forward_ms"] = (time.perf_counter() - started) * 1000.0
+            entry["forward_dispatched_ops"] = dict(
+                sorted(counter.sdpa_ops.items()))
+            entry["forward_backends"] = sorted({
+                _sdpa_backend_for_op(op) for op in counter.sdpa_ops})
+            # Forward+backward gets a fresh model/grad path so the probe shows
+            # the backward SDPA backend selection too.
+            model.train()
+            model.zero_grad(set_to_none=True)
+            counter = _MatmulFlopCounter()
+            started = time.perf_counter()
+            with context, counter:
+                output = model(batch, validate=False)
+                loss = (output.scores.float().sum()
+                        + output.hp.float().sum()
+                        + output.outcome_logits.float().masked_fill(
+                            ~torch.isfinite(output.outcome_logits), 0.0).sum())
+                loss.backward()
+            if device.type == "cuda":
+                _sync(device)
+            entry["forward_backward_ms"] = (
+                time.perf_counter() - started) * 1000.0
+            entry["backward_dispatched_ops"] = dict(
+                sorted(counter.sdpa_ops.items()))
+            entry["backward_backends"] = sorted({
+                _sdpa_backend_for_op(op) for op in counter.sdpa_ops})
+        except BaseException as error:  # noqa: BLE001 - one shape must not kill the probe
+            entry["error"] = f"{type(error).__name__}: {error}"
+        shape_reports.append(entry)
+    dispatched = sorted({
+        backend for entry in shape_reports
+        for backend in (entry["forward_backends"] + entry["backward_backends"])})
+    return {
+        "schema": "stpd/rl6-sdpa-probe-1",
+        "generated_at": _now_iso(),
+        "device": device_name,
+        "cpu_smoke": bool(device.type != "cuda"),
+        "admitted_hardware_measurement": bool(device.type == "cuda"),
+        "model_arch": model_arch,
+        "torch_version": torch.__version__,
+        "backend_flags": backends,
+        "shapes": shape_reports,
+        "dispatched_backends": dispatched,
+        "all_shapes_dispatched_attention": all(
+            entry["forward_backends"] and entry["backward_backends"]
+            for entry in shape_reports),
+        "all_shapes_ok": all(entry["error"] is None for entry in shape_reports),
+        "note": ("CUDA reports the real dispatched Flash/Efficient/cuDNN/Math "
+                 "kernel for each shape in both forward and forward+backward; a "
+                 "CPU run is an explicit FP32 smoke, not a hardware claim"),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="RL6 Friday Roofline benchmark")
-    parser.add_argument("--mode", choices=("inference", "train", "ddp", "all"),
+    parser.add_argument("--mode",
+                        choices=("inference", "train", "ddp", "all", "sdpa-probe"),
                         default="all")
     parser.add_argument("--model", choices=("mfast_256", "mfast_192"), default=None)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
@@ -1672,6 +2112,23 @@ def build_parser() -> argparse.ArgumentParser:
                         help="pin Gate 2 microbatches for async H2D")
     parser.add_argument("--tight-buckets", action="store_true",
                         help="use tight (48..256)x(16..64) length buckets")
+    parser.add_argument("--short-scenes", action="store_true",
+                        help="add the 31x16 short-scene bucket (requires "
+                             "--tight-buckets)")
+    parser.add_argument("--compile-mode",
+                        choices=("default", "max-autotune-no-cudagraphs",
+                                 "reduce-overhead"),
+                        default="default",
+                        help="torch.compile mode forwarded to Rl6LiveConfig")
+    parser.add_argument("--single-card-full-step", action="store_true",
+                        help="measure a 65,536-row optimizer step on one GPU for "
+                             "both 32x2048 and 16x4096 layouts at 96x16 and 31x16")
+    parser.add_argument("--full-step-rows", type=int, default=65536,
+                        help="rows per full-step calibration (default 65,536)")
+    parser.add_argument("--full-step-microbatches", type=str,
+                        default="2048x32,4096x16",
+                        help="comma-separated MICROBATCHxACCUM styles for the "
+                             "single-card full-step calibration")
     parser.add_argument("--scene-len", type=int, default=0,
                         help="optional fixed scene bucket length (e.g. 96 for real STS2)")
     parser.add_argument("--action-len", type=int, default=0,
@@ -1873,7 +2330,33 @@ def main(argv: list[str] | None = None) -> int:
             or profile.get("primary_model", "mfast_256"))
         if model_arch not in RL6_ARCHITECTURE_FLOPS:
             raise Rl6RunnerError("rl6_benchmark_unknown_model", model_arch)
+        if args.mode == "sdpa-probe":
+            probe = run_sdpa_probe(
+                model_arch=model_arch, device_name=args.device, rows=1)
+            output_dir = Path(args.output_dir) if args.output_dir else (
+                Path.cwd() / "rl6-benchmark")
+            output_dir.mkdir(parents=True, exist_ok=True)
+            path = output_dir / "rl6-sdpa-probe.json"
+            path.write_bytes(json.dumps(probe, indent=2, sort_keys=True).encode())
+            print(json.dumps({
+                "schema": probe["schema"],
+                "json": str(path),
+                "device": args.device,
+                "cpu_smoke": probe["cpu_smoke"],
+                "dispatched_backends": probe["dispatched_backends"],
+                "all_shapes_ok": probe["all_shapes_ok"],
+                "all_shapes_dispatched_attention": probe[
+                    "all_shapes_dispatched_attention"],
+            }, indent=2, sort_keys=True))
+            return 0 if probe["all_shapes_ok"] else 1
+        if args.short_scenes and not args.tight_buckets:
+            raise Rl6RunnerError(
+                "rl6_benchmark_short_scenes_requires_tight_buckets")
         world, rank = _ddp_environment()
+        if args.single_card_full_step and world > 1:
+            raise Rl6RunnerError(
+                "rl6_benchmark_full_step_requires_one_card",
+                "single-card calibration cannot run under torchrun")
         if args.mode == "ddp" and world == 1 and args.device == "cuda":
             raise Rl6RunnerError(
                 "rl6_benchmark_ddp_requires_torchrun",
@@ -1937,6 +2420,8 @@ def main(argv: list[str] | None = None) -> int:
         hbm_deliverable = float(profile.get("a100_hbm_deliverable_bytes_per_second")
                                 or A100_HBM_DELIVERABLE_BYTES_PER_S)
         tight_buckets = bool(args.tight_buckets)
+        short_scenes = bool(args.short_scenes)
+        compile_mode = str(args.compile_mode)
         gates: dict[str, Any] = {}
         if args.mode in ("inference", "all") and rank == 0:
             gates["gate1_inference"] = run_inference_gate(
@@ -1949,11 +2434,12 @@ def main(argv: list[str] | None = None) -> int:
                     args.compile_inference
                     or (args.mode in ("inference", "all") and args.compile_model)),
                 tight_buckets=tight_buckets,
+                short_scenes=short_scenes,
                 scene_len_override=int(args.scene_len),
                 action_len_override=int(args.action_len),
                 hbm_bytes_per_second=hbm_peak,
                 hbm_deliverable_bytes_per_second=hbm_deliverable)
-        if args.mode in ("train", "ddp", "all"):
+        if args.mode in ("train", "ddp", "all") and not args.single_card_full_step:
             training = run_training_gate(
                 model_arch=model_arch, device_name=args.device, rows=args.rows,
                 microbatch=args.microbatch_rows, steps=args.train_steps,
@@ -1967,12 +2453,44 @@ def main(argv: list[str] | None = None) -> int:
                 prefetch_workers=args.prefetch_workers,
                 pin_memory=args.pin_memory,
                 tight_buckets=tight_buckets,
+                short_scenes=short_scenes,
+                compile_mode=compile_mode,
                 scene_len_override=int(args.scene_len),
                 action_len_override=int(args.action_len),
                 hbm_bytes_per_second=hbm_peak,
                 hbm_deliverable_bytes_per_second=hbm_deliverable)
             if rank == 0:
                 gates["gate2_training"] = training
+        if args.single_card_full_step and args.mode in ("train", "ddp", "all"):
+            styles: list[tuple[int, int]] = []
+            for item in str(args.full_step_microbatches).split(","):
+                token = item.strip().lower()
+                if not token:
+                    continue
+                left, _, right = token.partition("x")
+                try:
+                    styles.append((int(left), int(right)))
+                except ValueError:
+                    raise Rl6RunnerError(
+                        "rl6_benchmark_invalid_microbatch_style", item) from None
+            if not styles:
+                raise Rl6RunnerError("rl6_benchmark_invalid_microbatch_style",
+                                     str(args.full_step_microbatches))
+            if rank == 0:
+                gates["full_step_calibration"] = run_full_step_calibration(
+                    model_arch=model_arch, device_name=args.device,
+                    total_rows=int(args.full_step_rows),
+                    scene_lens=(96, 31), action_len=16,
+                    microbatch_styles=tuple(styles),
+                    steps=int(args.train_steps),
+                    target_pct=target,
+                    compile_model=bool(args.compile_model),
+                    compile_mode=compile_mode,
+                    tight_buckets=True,
+                    short_scenes=short_scenes,
+                    hbm_evidence=(ncu or {}).get("training"),
+                    hbm_bytes_per_second=hbm_peak,
+                    hbm_deliverable_bytes_per_second=hbm_deliverable)
         if rank != 0:
             return 0
         operator_floor = None
