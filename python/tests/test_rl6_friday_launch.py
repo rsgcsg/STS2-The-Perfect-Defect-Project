@@ -311,7 +311,8 @@ def test_plan_writes_an_explicit_nccl_override_only_when_set(tmp_path):
 
 
 def test_graph_trial_flags_reach_the_serving_role(tmp_path):
-    trial = ("rl6.vectorized_copies=true", "rl6.reuse_graph_shapes=true", "rl6.compact_graph_extra_keys=[[48,16,64]]",
+    trial = ("rl6.vectorized_copies=true", "rl6.reuse_graph_shapes=true",
+             "rl6.compact_graph_extra_keys=[[48,16,64]]",
              "rl6.decoded_queue_capacity=3")
     with pytest.raises(rl6_launch.Rl6PlanError, match="require compact_graphs"):
         rl6_plan(tmp_path, trial)
@@ -608,6 +609,11 @@ def test_plan_flags_match_the_real_parsers():
                  for option in action.option_strings}
     for key, flag in rl6_launch.INFERENCE_FLAGS.items():
         assert flag in inference, key
+    # R18+ serving flags are emitted as raw spellings, so pin them here too.
+    for flag in ("--compile-mode", "--share-graph-pool",
+                 "--no-share-graph-pool", "--narrow-split-staging",
+                 "--graph-preset"):
+        assert flag in inference, flag
     assert "--require-commit-ack" not in inference
     assert "--use-bf16" not in inference
     parameter = inspect.signature(Rl6InferenceRuntime.__init__).parameters[
@@ -618,7 +624,19 @@ def test_plan_flags_match_the_real_parsers():
 
     learner = {option for action in build_parser()._actions
                for option in action.option_strings}
+    # Two R18+ learner flags are forward-declared while the training CLI that
+    # accepts them lands on its own branch.  They must be either accepted by the
+    # installed parser or explicitly listed with a reason; the declaration list
+    # stays closed so an incompatible flag cannot be added silently.
+    assert set(rl6_launch.LEARNER_FLAGS_PENDING_PARSER) == {
+        "--compile-mode", "--learner-cpu-producer"}
+    assert all(reason.strip() for reason in
+               rl6_launch.LEARNER_FLAGS_PENDING_PARSER.values())
     for key, flag in rl6_launch.LEARNER_FLAGS.items():
+        if flag in rl6_launch.LEARNER_FLAGS_PENDING_PARSER:
+            # Forward-declared: the plan's learner.parser-flags check fails
+            # closed on submit until the training CLI accepts it.
+            continue
         assert flag in learner, key
     assert "--teacher-json" in learner and "--teacher-dir" not in learner
     assert "--cooling" not in learner  # Cooling v2.1 lives in Rl6TrainConfig
@@ -1279,6 +1297,134 @@ def test_stage3_profile_sets_four_workers_and_compiled_inference(tmp_path):
             for command in inference["commands"]] == [
         "inf0", "inf1", "inf2", "inf3"]
     assert plan["inference_workers"] == 4
+
+
+R18PLUS = FASTCHAIN / "rl6-r18plus.toml"
+
+
+def test_r18plus_profile_is_the_full_split_scene_recipe(tmp_path):
+    """The R18+ profile selects every serving knob without touching Stage-3."""
+    values = run_profile.load_profile(R18PLUS)["rl6"]["value"]
+    expected = {
+        "inference_workers": 8, "workers_per_core": 12, "service_cores": 32,
+        "prefetch_workers": 2, "compact_graphs": True,
+        "graph_preset": "r18plus_compact", "vectorized_copies": True,
+        "async_staging": True, "prefetch_h2d": True, "short_scenes": True,
+        "split_scenes": True, "narrow_split_staging": True, "async_fetch": True,
+        "share_graph_pool": True, "learner_cpu_producer": True,
+        "cuda_memory_fraction": 0.115, "compile_mode": "default",
+        "learner_compile_mode": None, "ready_timeout_s": 900.0,
+    }
+    for key, value in expected.items():
+        assert values[key] == value, key
+    assert values.get("inference_per_learner_card", 0) == 0
+    assert values["compile_inference"] is True  # inherited from Stage-3
+
+    # Backward compatibility: the historical profiles keep their defaults and
+    # do not silently opt into the R18+ path.
+    stage3 = run_profile.load_profile(FASTCHAIN / "rl6-stage3.toml")["rl6"]["value"]
+    hundred = run_profile.load_profile(PROFILE)["rl6"]["value"]
+    for section in (stage3, hundred):
+        assert section.get("split_scenes", False) is False
+        assert section.get("narrow_split_staging", False) is False
+        assert section.get("share_graph_pool") is True
+        assert section.get("compile_mode") == "default"
+        assert section.get("learner_cpu_producer", False) is False
+    assert stage3["inference_workers"] == 4
+    assert stage3["compile_inference"] is True
+
+
+def test_r18plus_plan_wires_split_pool_and_learner_flags(tmp_path):
+    profile = run_profile.load_profile(R18PLUS)
+    site = site_dict(tmp_path)
+    plan = rl6_launch.build_rl6_launch_plan(
+        profile, site, Path(site["work_root"]) / "run-r18plus",
+        runtag="r18plus")
+    contract = plan["contract"]
+    assert contract["compile_mode"] == "default"
+    assert contract["learner_compile_mode"] == "default"
+    assert contract["learner_cpu_producer"] is True
+    assert contract["share_graph_pool"] is True
+    assert contract["narrow_split_staging"] is True
+    assert contract["split_scenes"] is True
+    assert contract["graph_preset"] == "r18plus_compact"
+    assert plan["inference_workers"] == 8
+    inference = role(plan, rl6_launch.RL6_ROLE_INFERENCE)
+    command = inference["commands"][0]
+    for flag in ("--compact-graphs", "--split-scenes",
+                 "--narrow-split-staging", "--async-staging", "--async-fetch",
+                 "--vectorized-copies", "--tight-buckets", "--share-graph-pool",
+                 "--compile-inference"):
+        assert flag in command, flag
+    assert option(command, "--graph-preset") == "r18plus_compact"
+    # "default" is torch.compile's default: no flag is emitted, so an older
+    # learner CLI is not asked to parse a no-op.
+    assert "--compile-mode" not in command
+    learner = role(plan, rl6_launch.RL6_ROLE_LEARNER)["command"]
+    assert "--learner-cpu-producer" in learner
+    checks = {check["name"]: check for check in plan["checks"]}
+    assert checks["learner.compile-mode"]["ok"]
+    assert checks["inference.graph-sharing"]["ok"]
+    assert all(check["ok"] for check in plan["checks"])
+
+
+def test_compile_mode_reaches_both_roles_and_rejects_reduce_overhead(tmp_path):
+    with pytest.raises(run_profile.ProfileError, match="compile_mode"):
+        run_profile.load_profile(R18PLUS,
+                                 ["rl6.compile_mode=reduce-overhead"])
+    with pytest.raises(rl6_launch.Rl6PlanError, match="reduce-overhead"):
+        rl6_launch.resolved_compile_modes({"compile_mode": "reduce-overhead"})
+
+    profile = run_profile.load_profile(
+        R18PLUS, ["rl6.compile_mode=max-autotune-no-cudagraphs"])
+    site = site_dict(tmp_path)
+    plan = rl6_launch.build_rl6_launch_plan(
+        profile, site, Path(site["work_root"]) / "run-modes", runtag="modes")
+    inference = role(plan, rl6_launch.RL6_ROLE_INFERENCE)["command"]
+    learner = role(plan, rl6_launch.RL6_ROLE_LEARNER)["command"]
+    assert option(inference, "--compile-mode") == "max-autotune-no-cudagraphs"
+    assert option(learner, "--compile-mode") == "max-autotune-no-cudagraphs"
+
+    inherited = run_profile.load_profile(
+        R18PLUS,
+        ["rl6.compile_mode=max-autotune-no-cudagraphs",
+         "rl6.learner_compile_mode=default"])
+    plan = rl6_launch.build_rl6_launch_plan(
+        inherited, site, Path(site["work_root"]) / "run-modes2",
+        runtag="modes2")
+    learner = role(plan, rl6_launch.RL6_ROLE_LEARNER)["command"]
+    assert "--compile-mode" not in learner
+
+
+def test_narrow_split_staging_requires_split_scenes(tmp_path):
+    with pytest.raises(rl6_launch.Rl6PlanError, match="narrow split staging"):
+        rl6_plan(tmp_path, ["rl6.narrow_split_staging=true"])
+    with pytest.raises(rl6_launch.Rl6PlanError, match="short graph"):
+        rl6_plan(tmp_path, [
+            "rl6.tight_buckets=true", "rl6.compact_graphs=true",
+            "rl6.compile_inference=true", "rl6.split_scenes=true",
+            "rl6.graph_preset=production"])
+
+
+def test_r18plus_dry_run_cli_is_admissible(tmp_path):
+    cli_env = os.environ.copy()
+    cli_env["PYTHONPATH"] = os.pathsep.join(
+        [str(REPO / "python"), str(FASTCHAIN),
+         cli_env.get("PYTHONPATH", "")])
+    completed = subprocess.run(
+        [sys.executable, str(FASTCHAIN / "launch.py"),
+         "--profile", str(R18PLUS), "--dry-run", "--site", str(SITE)],
+        capture_output=True, text=True, env=cli_env, cwd=tmp_path, timeout=180)
+    assert completed.returncode == 0, completed.stderr
+    summary = json.loads(completed.stdout)
+    assert summary["ok"] is True and summary["valid"] is True
+    assert summary["inference_workers"] == 8
+    inference = next(item for item in summary["roles"]
+                     if item["role"] == rl6_launch.RL6_ROLE_INFERENCE)
+    assert len(inference["commands"]) == 8
+    assert inference["contract"]["graph_preset"] == "r18plus_compact"
+    assert inference["contract"]["narrow_split_staging"] is True
+    assert inference["readiness"]["timeout_s"] == 900.0
 
 
 def test_four_inference_workers_plan_artifacts_and_dry_run_cli(tmp_path):

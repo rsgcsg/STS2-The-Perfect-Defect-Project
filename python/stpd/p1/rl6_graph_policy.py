@@ -8,6 +8,15 @@ module describes an opt-in compact plan instead: a finite, explicit key set is
 captured before serving, and every other key takes the runner's existing raw
 eager path.  No dynamic capture and no extra Inductor compilation are involved.
 
+``CompactGraphPreset`` adds the R18+ shape policy on top of that key set.  The
+``r18plus_compact`` preset spends fine row tiers (16..256) only on the hot
+``(31, 16)``, ``(96, 16)`` and ``(96, 32)`` shapes and leaves every other pair
+on the coarse pre-R18 tiers, so a hot tier can never change a rare shape's
+padded batch size and turn its graph hit into an eager fallback.  The runner
+carries those overrides as ``per_shape_batch_buckets`` and shares one CUDA graph
+pool across all of a runner's captured graphs (replays are serialized under the
+runtime's model lock).
+
 The plan is pure host-side data (no ``torch`` import), so it can be validated
 and unit-tested without CUDA.  ``CudaGraphBucketRunner(compact_plan=...)``
 enforces it.  The constructor default is ``None``: the historical lazy-capture
@@ -43,7 +52,7 @@ a CUDA/Friday run compares it with the current default.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -59,6 +68,19 @@ PRODUCTION_SCENE_ACTION: tuple[tuple[int, int], ...] = ((64, 16), (96, 16))
 # captured ten, not twelve, graphs per process.
 PRODUCTION_ROW_TIERS: tuple[int, ...] = (16, 32, 64, 128, 256, 512)
 SERVING_ROW_CAP = 256
+
+# R18+ hot-shape split scene: 31 entities is the STS2 short-scene head (a
+# 32-token attention block including the global token), and 96 is the wide
+# production frame.  The finer row tiers below cut padded rows by ~8-9.7% on
+# the R17 traffic mix, but they are *per shape*: applying them to every scene
+# would silently change the padded batch size of rarer shapes like ``(48, 16)``
+# and turn graph hits into eager fallbacks.
+R18PLUS_HOT_SHAPES: tuple[tuple[int, int], ...] = ((31, 16), (96, 16), (96, 32))
+R18PLUS_HOT_ROW_TIERS: tuple[int, ...] = (
+    16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 256)
+# Every other graphable pair keeps the pre-R18 coarse tiers so its graph key is
+# exactly what it was before this preset existed.
+R18PLUS_BASE_ROW_TIERS: tuple[int, ...] = (16, 32, 64, 128, 256)
 
 # ``Rl6InferenceRuntime`` accepts ``max_batch_rows`` up to 4096.  A plan tier
 # above that can never be a production batch, so reject it at construction.
@@ -282,6 +304,163 @@ class CompactGraphPlan:
             "graph_count": self.graph_count,
             "cross_product": self._explicit_keys is None,
         }
+
+
+@dataclass(frozen=True)
+class CompactGraphPreset:
+    """A named, bounded key recipe for one serving shape mix.
+
+    A preset only *describes* host-side keys and row tiers; it never captures,
+    compiles or touches CUDA.  ``graphable`` is supplied by the caller because
+    the bucket set lives in :mod:`stpd.p1.rl6_forward` (importing it here would
+    be circular).  ``hot_shapes`` gets ``hot_row_tiers`` and every other pair
+    keeps ``base_row_tiers``; that asymmetry is the fix for the pre-R18 global
+    row-tier pollution bug.
+    """
+
+    name: str
+    scene_action: tuple[tuple[int, int], ...]
+    base_row_tiers: tuple[int, ...]
+    hot_shapes: tuple[tuple[int, int], ...] = ()
+    hot_row_tiers: tuple[int, ...] = ()
+    max_graphs: int = 128
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("rl6_compact_preset_needs_a_name")
+        if not self.scene_action:
+            raise ValueError("rl6_compact_preset_needs_scene_action_pairs")
+        for pair in (*self.scene_action, *self.hot_shapes):
+            if len(pair) != 2 or any(type(value) is not int or value <= 0
+                                     for value in pair):
+                raise ValueError("rl6_compact_preset_shapes_must_be_positive_pairs")
+        for tiers in (self.base_row_tiers, self.hot_row_tiers):
+            if any(type(value) is not int or value <= 0 for value in tiers):
+                raise ValueError("rl6_compact_preset_row_tiers_must_be_positive")
+            if tuple(sorted(set(tiers))) != tuple(tiers):
+                raise ValueError(
+                    "rl6_compact_preset_row_tiers_must_be_sorted_and_unique")
+        if self.hot_shapes and not self.hot_row_tiers:
+            raise ValueError("rl6_compact_preset_hot_shapes_need_hot_row_tiers")
+        if type(self.max_graphs) is not int or self.max_graphs <= 0:
+            raise ValueError("rl6_compact_preset_max_graphs_must_be_positive")
+
+    def _tiers_for(self, shape: tuple[int, int],
+                   max_batch_rows: int) -> tuple[int, ...]:
+        tiers = (self.hot_row_tiers if shape in self.hot_shapes
+                 else self.base_row_tiers)
+        limit = min(max_batch_rows, SERVING_ROW_CAP)
+        return tuple(rows for rows in tiers if rows <= limit)
+
+    def planned_keys(self, *,
+                     graphable: Callable[[int, int], bool],
+                     max_batch_rows: int,
+                     extra_keys: Iterable[Sequence[int]] = ()) -> tuple[GraphKey, ...]:
+        """Every key this preset would capture under ``graphable``/``max_batch_rows``.
+
+        Extra caller keys are appended verbatim (deduplicated by the plan).
+        Returns ``()`` when the bucket set supports none of the preset pairs;
+        the runtime turns that into its historical refusal.
+        """
+        keys: list[GraphKey] = []
+        for scene, action in self.scene_action:
+            if not graphable(scene, action):
+                continue
+            for rows in self._tiers_for((scene, action), max_batch_rows):
+                keys.append((scene, action, rows))
+        keys.extend(_normalize_graph_key(key) for key in extra_keys)
+        return tuple(keys)
+
+    def per_shape_buckets(self, *,
+                          graphable: Callable[[int, int], bool],
+                          max_batch_rows: int
+                          ) -> dict[tuple[int, int], tuple[int, ...]]:
+        """Per-shape padded row tiers; only hot shapes are overridden."""
+        return {
+            shape: self._tiers_for(shape, max_batch_rows)
+            for shape in self.hot_shapes
+            if graphable(*shape) and self._tiers_for(shape, max_batch_rows)
+        }
+
+    def plan(self, *, graphable: Callable[[int, int], bool],
+             max_batch_rows: int,
+             extra_keys: Iterable[Sequence[int]] = ()) -> CompactGraphPlan:
+        """Build the explicit plan (raises when no preset pair is graphable)."""
+        keys = self.planned_keys(graphable=graphable,
+                                 max_batch_rows=max_batch_rows,
+                                 extra_keys=extra_keys)
+        if not keys:
+            raise ValueError("rl6_compact_graphs_needs_supported_tight_buckets")
+        plan = CompactGraphPlan.explicit(keys)
+        if plan.graph_count > self.max_graphs:
+            raise ValueError("rl6_compact_preset_exceeds_its_graph_budget")
+        return plan
+
+    def describe(self) -> dict[str, Any]:
+        """A JSON-safe summary for a startup report or a Friday readout."""
+        return {
+            "name": self.name,
+            "scene_action": [list(pair) for pair in self.scene_action],
+            "base_row_tiers": list(self.base_row_tiers),
+            "hot_shapes": [list(pair) for pair in self.hot_shapes],
+            "hot_row_tiers": list(self.hot_row_tiers),
+            "max_graphs": self.max_graphs,
+        }
+
+
+def production_compact_preset() -> CompactGraphPreset:
+    """The R15/R17 production plan: two shapes, the coarse six row tiers."""
+    return CompactGraphPreset(
+        name="production",
+        scene_action=PRODUCTION_SCENE_ACTION,
+        base_row_tiers=PRODUCTION_ROW_TIERS,
+        max_graphs=128)
+
+
+def r18plus_compact_preset() -> CompactGraphPreset:
+    """R18+ split-scene preset: fine row tiers only on the three hot shapes.
+
+    ``(31, 16)`` / ``(96, 16)`` / ``(96, 32)`` x 11 tiers is 33 graphs, plus the
+    coarse ``(64, 16)`` tiers (5) for a 38-graph ceiling.  With
+    ``share_graph_pool=True`` one serialized runner keeps them in one CUDA
+    graph pool, so the extra *row tiers* cost a graph object and its static
+    input, not a second private memory pool.
+    """
+    return CompactGraphPreset(
+        name="r18plus_compact",
+        scene_action=(*PRODUCTION_SCENE_ACTION, (31, 16), (96, 32)),
+        base_row_tiers=R18PLUS_BASE_ROW_TIERS,
+        hot_shapes=R18PLUS_HOT_SHAPES,
+        hot_row_tiers=R18PLUS_HOT_ROW_TIERS,
+        max_graphs=64)
+
+
+_PRESET_FACTORIES: dict[str, Callable[[], CompactGraphPreset]] = {
+    "production": production_compact_preset,
+    "r18plus_compact": r18plus_compact_preset,
+}
+GRAPH_PRESET_NAMES: tuple[str, ...] = tuple(_PRESET_FACTORIES)
+
+
+def graph_preset(name: str) -> CompactGraphPreset:
+    """Resolve one named preset; unknown names fail closed."""
+    try:
+        factory = _PRESET_FACTORIES[name]
+    except KeyError:
+        raise ValueError(
+            "rl6_graph_preset_must_be_one_of:" + ",".join(GRAPH_PRESET_NAMES)
+        ) from None
+    return factory()
+
+
+def resolve_graph_preset(name: str = "auto", *,
+                         split_scenes: bool) -> CompactGraphPreset:
+    """``auto`` picks the split-scene preset exactly when split serving is on."""
+    if type(split_scenes) is not bool:
+        raise ValueError("rl6_split_scenes_must_be_boolean")
+    if name == "auto":
+        return r18plus_compact_preset() if split_scenes else production_compact_preset()
+    return graph_preset(name)
 
 
 _OUTCOME_INDEX = {"hit": 0, "miss": 1, "other": 2}

@@ -953,7 +953,16 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "grad_accum_steps": _int(1),
     "compile_model": _bool,
     "compile_inference": _bool,
+    # torch.compile mode for the inference forward and an optional independent
+    # learner override (default: inherit compile_mode).  "reduce-overhead" is
+    # refused by the rollout parsers because it owns a hidden CUDA graph pool.
+    "compile_mode": _choice("default", "max-autotune-no-cudagraphs"),
+    "learner_compile_mode": _choice("default", "max-autotune-no-cudagraphs"),
+    "learner_cpu_producer": _bool,
     "compact_graphs": _bool,
+    "graph_preset": _choice("auto", "production", "r18plus_compact"),
+    "share_graph_pool": _bool,
+    "narrow_split_staging": _bool,
     "compact_graph_extra_keys": _graph_keys,
     "short_scenes": _bool,
     "split_scenes": _bool,
@@ -1087,6 +1096,19 @@ def _load_rl6_section(path: Path, overrides: list[str],
     # vocabulary.  They are explicit in the returned section so the Friday roles
     # never guess a different value.
     current.setdefault("entry", "ppo")
+    current.setdefault("compile_mode", "default")
+    # None means "inherit compile_mode"; the launcher resolves it once so the
+    # inference and learner roles cannot disagree about the same torch.compile
+    # mode by accident.
+    current.setdefault("learner_compile_mode", None)
+    current.setdefault("learner_cpu_producer", False)
+    # ``share_graph_pool`` mirrors the runtime/runner default (one pool per
+    # runner), so a legacy profile gains the explicit flag but not a behavior
+    # change.  Narrow split staging only makes sense with split scenes, so it
+    # stays off unless the profile turns split serving on.
+    current.setdefault("share_graph_pool", True)
+    if "narrow_split_staging" not in current:
+        current["narrow_split_staging"] = bool(current.get("split_scenes", False))
     if "model" not in current:
         current["model"] = current.get("primary_model", "mfast_256")
     current.setdefault("vocab_path", RL6_DEFAULT_VOCAB)

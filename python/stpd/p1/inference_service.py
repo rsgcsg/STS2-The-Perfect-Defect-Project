@@ -399,6 +399,24 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
     parser.add_argument("--compile-inference", action="store_true",
                         help="torch.compile the eval forward (Triton operator fusion) "
                              "while CudaGraphBucketRunner keeps the explicit CUDA graphs")
+    parser.add_argument("--compile-mode", default="default",
+                        choices=("default", "max-autotune-no-cudagraphs"),
+                        help="torch.compile mode for the inference forward; "
+                             "reduce-overhead is refused because the runner owns "
+                             "the explicit CUDA graphs")
+    parser.add_argument("--share-graph-pool", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="capture every CUDA graph of one runner in one shared "
+                             "graph pool (default: on; --no-share-graph-pool keeps "
+                             "one private pool per graph)")
+    parser.add_argument("--narrow-split-staging",
+                        action=argparse.BooleanOptionalAction, default=None,
+                        help="stage only the 31 entity / 16 action columns of the "
+                             "short SceneSplit rows (default: on with --split-scenes)")
+    parser.add_argument("--graph-preset", default="auto",
+                        choices=("auto", "production", "r18plus_compact"),
+                        help="compact graph key preset (auto: r18plus_compact with "
+                             "--split-scenes, production otherwise)")
     parser.add_argument("--compact-graphs", action="store_true",
                         help="pre-capture the RL6 hot graph family and route other shapes eagerly")
     parser.add_argument("--compact-graph-extra-keys", type=json.loads, default=None,
@@ -437,6 +455,54 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
         help="scheduled-wake lateness probe rate (0=off) "
              "for GIL-contention evidence, not a direct GIL wait")
     return parser
+
+
+# The three ready -> schedule -> callback -> write spans of a sampled Decide.
+# ``timing_compact`` names the callback span ``schedule_to_loop`` and the write
+# span ``loop_to_write``; the service sample exposes them under names that match
+# the Friday readout ("6.28 ms in schedule_to_loop" is the callback dispatch,
+# not GPU or scoring time).
+SCHEDULE_BREAKDOWN_STAGES: tuple[tuple[str, str], ...] = (
+    ("ready_to_schedule_ms", "reply_ready_to_schedule"),
+    ("schedule_to_callback_ms", "schedule_to_loop"),
+    ("callback_to_write_ms", "loop_to_write"),
+)
+
+
+def schedule_breakdown(timing: Any) -> dict[str, Any]:
+    """Mean cumulative ms of the three transport delivery spans.
+
+    Accepts both ``Dhr1TimingRecorder.compact()`` (stage value ``[count,
+    sum_ns]``) and ``snapshot()`` (``{"count", "sum_ms"}``) so the live sample
+    series and the close-out report share one decomposition.  Missing stages
+    are explicit zeros with ``count=0``; they are never imputed.
+    """
+    result: dict[str, Any] = {"enabled": False}
+    if not isinstance(timing, dict) or not timing.get("enabled"):
+        for key, _stage in SCHEDULE_BREAKDOWN_STAGES:
+            result[key] = 0.0
+            result[f"{key}_count"] = 0
+        return result
+    stages = timing.get("stages")
+    if not isinstance(stages, dict):
+        stages = {}
+    result["enabled"] = True
+    for key, stage in SCHEDULE_BREAKDOWN_STAGES:
+        entry = stages.get(stage)
+        count = 0
+        total_ms = 0.0
+        if isinstance(entry, (list, tuple)) and len(entry) == 2:
+            count = int(entry[0])
+            total_ms = float(entry[1]) / 1_000_000.0
+        elif isinstance(entry, dict):
+            count = int(entry.get("count", 0) or 0)
+            total_ms = float(entry.get("sum_ms", 0.0) or 0.0)
+        result[key] = round(total_ms / count, 6) if count else 0.0
+        result[f"{key}_count"] = count
+    # The DHR1 stage is literally named ``schedule_to_loop``; keep that spelling
+    # discoverable next to the Friday-friendly ``schedule_to_callback_ms``.
+    result["schedule_to_loop_ms"] = result["schedule_to_callback_ms"]
+    return result
 
 
 def _rl6_dhr1_endpoint(arguments: argparse.Namespace) -> Any:
@@ -543,6 +609,10 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     if not math.isfinite(interval_s) or interval_s <= 0:
         raise ValueError("rl6_poll_interval_must_be_positive")
 
+    if bool(getattr(arguments, "narrow_split_staging", None)) \
+            and not bool(getattr(arguments, "split_scenes", False)):
+        raise SystemExit("rl6-dhr1 --narrow-split-staging needs --split-scenes")
+
     memory_fraction = getattr(arguments, "cuda_memory_fraction", None)
     if memory_fraction is not None:
         device = torch.device(arguments.device)
@@ -574,6 +644,10 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         reuse_graph_shapes=bool(getattr(arguments, "reuse_graph_shapes", False)),
         shape_counters=bool(getattr(arguments, "shape_counters", False)),
         async_staging=bool(getattr(arguments, "async_staging", False)),
+        compile_mode=str(getattr(arguments, "compile_mode", "default")),
+        share_graph_pool=bool(getattr(arguments, "share_graph_pool", True)),
+        narrow_split_staging=getattr(arguments, "narrow_split_staging", None),
+        graph_preset=str(getattr(arguments, "graph_preset", "auto")),
         buckets=(BucketSpec.tight() if getattr(arguments, "tight_buckets", False)
                  else BucketSpec.common()),
         sidecar_format=getattr(arguments, "sidecar_format", "json"),
@@ -649,7 +723,15 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
                    # instead of bounding a short window with all-run greedy
                    # totals.
                    "trained_commits_acked", "greedy_commits_acked",
-                   "greedy_rows_forwarded")
+                   "greedy_rows_forwarded",
+                   # R18+ split/scene and async-fetch backpressure series.
+                   "scene_split_batches", "scene_split_short_rows",
+                   "narrow_split_staging", "share_graph_pool",
+                   "async_fetch_waits", "async_fetch_wait_ms",
+                   "async_fetch_max_wait_ms", "async_fetch_by_width",
+                   "staging_release_event_errors",
+                   "staging_release_event_recoveries",
+                   "staging_quarantined_slots")
 
     async def run() -> tuple[dict[str, int], dict[str, Any]]:
         if endpoint.is_tcp:
@@ -679,7 +761,11 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
                               **{key: stats[key] for key in sample_keys}}
                     timing_compact = getattr(server, "timing_compact", None)
                     if callable(timing_compact):
-                        sample["dhr1_timing"] = timing_compact()
+                        compact = timing_compact()
+                        sample["dhr1_timing"] = compact
+                        # ready -> schedule -> callback -> write decomposition;
+                        # answers "where did the 6.28 ms go" without a rerun.
+                        sample["schedule_breakdown"] = schedule_breakdown(compact)
                     if probe is not None:
                         sample["gil_probe"] = probe.compact()
                     samples.append(sample)
@@ -722,6 +808,7 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
             "initial_checkpoint": initial_checkpoint,
             "warmup": warmup_report,
             "dhr1_timing": timing_report,
+            "schedule_breakdown": schedule_breakdown(timing_report),
             "gil_probe": probe_report,
             **({"samples": samples} if sample_metrics else {})}
 

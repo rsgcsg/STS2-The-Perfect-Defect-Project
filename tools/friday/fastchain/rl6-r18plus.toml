@@ -1,0 +1,72 @@
+# RL6 R18+ serving profile: split-scene narrow staging, one shared CUDA graph
+# pool and asynchronous H2D/D2H on the measured W=8 layout.
+#
+# Inherits the Stage-3 chassis (3xA100 PCIe 40GB, 1 inference + 2 training
+# cards, MFast-192, pure A0, Cooling v2.1) and turns on the R18+ serving path:
+#   - 8 inference workers on the service card under MPS, 4 CPU cores each
+#     (service_cores=32); each process is capped at 11.5% of the card
+#     (~4.6 GB of the 40 GB) so 8 processes stay inside the card budget
+#   - short_scenes + split_scenes: a mixed 96-wide batch runs as a (31, 16)
+#     short graph plus a (96, A) wide graph under one model lock/version
+#   - narrow_split_staging: only the 31 entity and 16 action columns the short
+#     graph reads are copied on the CPU and sent over PCIe for those rows
+#   - compact_graphs with the r18plus_compact preset: fine row tiers
+#     (16..256) only on the hot (31,16)/(96,16)/(96,32) shapes, so rare shapes
+#     keep their pre-R18 graph key and never fall back to eager
+#   - share_graph_pool: all captured graphs of one worker share a single CUDA
+#     graph memory pool (serialized replays), which is the W=8 VRAM fix
+#   - async_staging + prefetch_h2d + async_fetch: the next batch's H2D overlaps
+#     the current forward, and the finalize thread waits the packed D2H
+#   - learner_cpu_producer: one lookahead CPU producer thread in the learner
+#     (requires a training CLI that accepts --learner-cpu-producer; the dry-run
+#     reports a WARN until that flag is present in the installed parser)
+#
+# `rl6-stage3.toml` and `rl6-100m.toml` stay the historical, byte-compatible
+# recipes; this file is the R18+ production candidate only.
+#
+# One-command dry-run / submit:
+#   launch.py --profile tools/friday/fastchain/rl6-r18plus.toml --dry-run
+#   launch.py submit RUNTAG --profile tools/friday/fastchain/rl6-r18plus.toml \
+#       --site SITE.toml --cards 3 --card-type A100-40 --no-shadow-parity
+schema = "spireagent/friday-fastchain-profile-1"
+base = "rl6-stage3.toml"
+
+[knobs]
+
+[rl6]
+# --- measured W=8 layout ---------------------------------------------------
+inference_workers = 8
+service_cores = 32
+workers_per_core = 12
+# 256 fast cores x 12 workers/core = 3,072 env slots (the R15 W8 measurement).
+env_cores = 256
+prefetch_workers = 2
+cuda_memory_fraction = 0.115
+
+# --- R18+ graph and staging path ------------------------------------------
+compact_graphs = true
+graph_preset = "r18plus_compact"
+vectorized_copies = true
+async_staging = true
+prefetch_h2d = true
+short_scenes = true
+split_scenes = true
+narrow_split_staging = true
+async_fetch = true
+share_graph_pool = true
+
+# --- torch.compile plumbing ------------------------------------------------
+# The explicit CUDA graphs own the capture, so reduce-overhead is refused;
+# max-autotune-no-cudagraphs is the only aggressive alternative.
+compile_mode = "default"
+learner_cpu_producer = true
+# 38 planned static shapes x 8 workers compile at startup.  900 s is the
+# cold-start budget for that plan; the historical 480 s floor is sized for the
+# 10-key production plan and would be tight here.
+ready_timeout_s = 900
+
+# --- unchanged Stage-3 training recipe ------------------------------------
+# Every other [rl6] key (batch_rows=65536, microbatch_rows=2048,
+# grad_accum_steps=16, max_batch_rows=512, episode_chunk_steps=32, poll and
+# policy-lag settings, Cooling v2.1, pure A0, B2 weighting, checkpoint
+# retention) is inherited unchanged from rl6-stage3.toml.

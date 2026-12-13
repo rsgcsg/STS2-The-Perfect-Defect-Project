@@ -11,6 +11,16 @@ The runtime is deliberately independent of the RL5 JSON aggregator: a C#
 ``DirectHost`` worker can send a P1v3 row over a Unix socket and receive a
 ``DHR1`` action receipt without a JSON parse or re-encode.
 
+R18+ scene splitting serves a mixed 96-wide batch as a ``(31, 16)`` short graph
+plus a ``(96, A)`` wide graph under one model lock and one policy version.
+``narrow_split_staging`` (on by default with ``split_scenes``) stages only the
+31 entity and 16 action columns the short graph reads, so the ~85% short rows
+no longer pay a full-width CPU copy or PCIe transfer; one packed output buffer
+holds both graph results in short-then-long order and the stored inverse
+permutation restores the caller's row order before sampling and receipts.  The
+runner's CUDA graphs share one memory pool, and the short output is copied out
+before the wide graph replays so that sharing can never alias it.
+
 Live serving defaults to ``require_commit_ack=True``.  A Decide request is
 scored and answered immediately; the pending ``(frame, draft)`` waits in a
 bounded TTL map keyed by ``receipt_id``.  Only a native ``DHR1`` CommitAck
@@ -92,8 +102,18 @@ from stpd.p1.v3.transport import (
 from stpd.p1.v3.vocab import Vocabulary
 from stpd.rl.rl6_heads import NUM_PRESENT, outcome_reward_table
 
-from .rl6_forward import BucketSpec, CudaGraphBucketRunner, SceneSplit, precision_scope
-from .rl6_graph_policy import PRODUCTION_ROW_TIERS, PRODUCTION_SCENE_ACTION, CompactGraphPlan
+from .rl6_forward import (
+    BucketSpec,
+    CudaGraphBucketRunner,
+    SceneSplit,
+    precision_scope,
+    validate_inference_compile_mode,
+)
+from .rl6_graph_policy import (
+    CompactGraphPlan,
+    CompactGraphPreset,
+    resolve_graph_preset,
+)
 from .rl6_model import Rl6ForwardOutput, Rl6GpuBatch, Rl6MFast, Rl6ModelConfig
 from .rl6_sidecar import (
     RL6_SIDECAR_COMMIT_STATUS_FIELD,
@@ -527,6 +547,58 @@ class _PinnedBatchStaging:
             text_fields[name] = (host_view, device_view)
         return slot, rows, groups, batch_offsets, text_fields
 
+    @staticmethod
+    def _selected_shape_batch(batch: Rl6GpuBatch, *, rows: int,
+                              widths: Mapping[str, int]) -> Rl6GpuBatch:
+        """A meta-device shape template for one narrowed row/column selection.
+
+        ``torch.empty(..., device="meta")`` carries only dtype/shape, so the
+        narrow path never materialises a (31, 16) copy just to size the slot.
+        """
+        fields: dict[str, Any] = {}
+        for name, value in vars(batch).items():
+            if value is None:
+                fields[name] = None
+                continue
+            width = int(widths.get(name, value.shape[1] if value.ndim > 1 else 1))
+            tail = (width, *value.shape[2:]) if value.ndim > 1 else ()
+            fields[name] = torch.empty((rows, *tail), dtype=value.dtype,
+                                       device="meta")
+        return Rl6GpuBatch(**fields)
+
+    def fill_selected(self, batch: Rl6GpuBatch, *, index: torch.Tensor,
+                      widths: Mapping[str, int]) -> None:
+        """Gather selected rows/columns straight into the pinned host slot.
+
+        One ``torch.index_select(..., out=pinned_view)`` per dense field writes
+        the final staging bytes directly: there is no full-width reorder and no
+        intermediate narrow batch to copy again.  ``transfer`` must follow.
+        """
+        if batch.text_ids is not None:
+            raise ValueError("rl6_selected_staging_text_fields_not_supported")
+        rows = int(index.numel())
+        if rows <= 0:
+            raise ValueError("rl6_selected_staging_needs_rows")
+        shape_batch = self._selected_shape_batch(batch, rows=rows, widths=widths)
+        slot, rows = self._ensure_slot(shape_batch)
+        groups, batch_offsets = self._host_plan(slot, shape_batch, rows)
+        for _dtype, pairs, _used in groups:
+            for destination, name in pairs:
+                value = getattr(batch, name)
+                width = int(widths.get(
+                    name, value.shape[1] if value.ndim > 1 else 1))
+                narrowed = (value if value.ndim == 1 or width == value.shape[1]
+                            else value[:, :width])
+                torch.index_select(narrowed, 0, index, out=destination)
+                self.copy_calls += 1
+        self._pending = (shape_batch, rows, slot, groups, batch_offsets, {})
+
+    def prepare_selected(self, batch: Rl6GpuBatch, *, index: torch.Tensor,
+                         widths: Mapping[str, int]) -> Rl6GpuBatch:
+        """Gather one narrowed view into staging and return the device batch."""
+        self.fill_selected(batch, index=index, widths=widths)
+        return self.transfer()
+
     def prepare(self, batch: Rl6GpuBatch) -> Rl6GpuBatch:
         """Copy one CPU batch into staging and return the device view."""
         slot, rows, groups, batch_offsets, text_fields = self._stage_host(batch)
@@ -606,6 +678,15 @@ class _StagedBatch:
     prefetched: bool = False
     wait_ms: float = 0.0
     released: bool = False
+    release_failed: bool = False
+
+
+@dataclass(slots=True)
+class _StagedSplit:
+    """The two exclusive staging slots one narrow ``SceneSplit`` batch needs."""
+
+    short: _StagedBatch
+    long: _StagedBatch
 
 
 def _copy_stream_context(stream: Any) -> Any:
@@ -623,6 +704,21 @@ def _synchronize_compute(device: torch.device) -> None:
     torch.cuda.current_stream(device).synchronize()
 
 
+class _CurrentComputeStream:
+    """Adapter exposing the compute stream's synchronize to the release path.
+
+    ``torch.cuda.current_stream(device)`` is looked up lazily on every call so
+    the release-error fallback uses the stream that actually consumed the
+    staged inputs, and tests can replace ``_synchronize_compute`` wholesale.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = torch.device(device)
+
+    def synchronize(self) -> None:
+        _synchronize_compute(self.device)
+
+
 class _AsyncBatchStaging:
     """Two pinned/device buffer sets driven by a dedicated CUDA copy stream.
 
@@ -636,6 +732,14 @@ class _AsyncBatchStaging:
     path runs synchronously; it preserves results and lets shutdown/bad-batch
     tests exercise the lifecycle without a CUDA device.  No benefit is claimed
     on CPU.
+
+    ``buffers`` defaults to two.  A narrow ``SceneSplit`` consumes *two* slots
+    per batch (short + long), so the runtime constructs four buffers when
+    ``split_scenes`` and ``narrow_split_staging`` are both on: two carry the
+    current batch and two the prefetched next one.  A failed release-event
+    ``record`` quarantines the slot (``_busy`` stays true) unless a stream
+    synchronize proves the GPU no longer reads it; ``report`` exposes both
+    counters so the failure can never be silent.
     """
 
     _BUFFERS = 2
@@ -643,27 +747,31 @@ class _AsyncBatchStaging:
     def __init__(self, *, max_rows: int, device: torch.device,
                  stream: Any | None = None,
                  event_factory: Any | None = None,
-                 vectorized_copies: bool = False) -> None:
+                 vectorized_copies: bool = False,
+                 buffers: int = _BUFFERS) -> None:
         if max_rows <= 0:
             raise ValueError("rl6_async_staging_rows_must_be_positive")
         if type(vectorized_copies) is not bool:
             raise ValueError("rl6_vectorized_copies_must_be_boolean")
+        if type(buffers) is not int or not 2 <= buffers <= 8:
+            raise ValueError("rl6_async_staging_buffers_must_be_2_to_8")
         self.device = torch.device(device)
         self._stream = stream
         self.vectorized_copies = vectorized_copies
         self._buffers = [
             _PinnedBatchStaging(max_rows=max_rows, device=self.device,
                                 vectorized_copies=vectorized_copies)
-            for _ in range(self._BUFFERS)
+            for _ in range(buffers)
         ]
+        self.buffers = buffers
         if stream is not None:
             make_event = event_factory or (lambda: torch.cuda.Event())
-            self._ready = [make_event() for _ in range(self._BUFFERS)]
-            self._release = [make_event() for _ in range(self._BUFFERS)]
+            self._ready = [make_event() for _ in range(self.buffers)]
+            self._release = [make_event() for _ in range(self.buffers)]
         else:
-            self._ready = [None] * self._BUFFERS
-            self._release = [None] * self._BUFFERS
-        self._busy = [False] * self._BUFFERS
+            self._ready = [None] * self.buffers
+            self._release = [None] * self.buffers
+        self._busy = [False] * self.buffers
         self._current_slot: int | None = None
         self._next_slot = 0
         self.prefetches = 0
@@ -674,6 +782,14 @@ class _AsyncBatchStaging:
         self.slot_wait_ms = 0.0
         self.fill_ms = 0.0
         self.wait_ms = 0.0
+        # A release event that cannot be recorded leaves the GPU's read horizon
+        # unknown.  The slot is quarantined unless a stream synchronize proves
+        # the compute is complete; both outcomes are counted and reported.
+        self.release_event_errors = 0
+        self.release_event_recoveries = 0
+        self.release_sync_errors = 0
+        self.quarantined_slots: list[int] = []
+        self.last_release_error: str | None = None
         self.closed = False
 
     @property
@@ -699,8 +815,8 @@ class _AsyncBatchStaging:
     def _acquire_slot(self) -> int:
         if self.closed:
             raise RuntimeError("rl6_async_staging_closed")
-        for offset in range(self._BUFFERS):
-            slot = (self._next_slot + offset) % self._BUFFERS
+        for offset in range(self.buffers):
+            slot = (self._next_slot + offset) % self.buffers
             if slot == self._current_slot or self._busy[slot]:
                 continue
             event = self._release[slot]
@@ -712,11 +828,13 @@ class _AsyncBatchStaging:
                     self.slot_wait_ms += (
                         time.perf_counter() - started) * 1000.0
             self._busy[slot] = True
-            self._next_slot = (slot + 1) % self._BUFFERS
+            self._next_slot = (slot + 1) % self.buffers
             return slot
         raise RuntimeError("rl6_async_staging_no_free_slot")
 
-    def _stage(self, batch: Rl6GpuBatch, *, prefetched: bool) -> _StagedBatch:
+    def _stage(self, batch: Rl6GpuBatch, *, prefetched: bool,
+               count: bool = True,
+               fill: Any | None = None) -> _StagedBatch:
         slot = self._acquire_slot()
         buffer = self._buffers[slot]
         started = time.perf_counter()
@@ -727,7 +845,10 @@ class _AsyncBatchStaging:
             context = (contextlib.nullcontext() if self._stream is None
                        else _copy_stream_context(self._stream))
             with context:
-                buffer.fill(batch)
+                if fill is None:
+                    buffer.fill(batch)
+                else:
+                    fill(buffer)
                 self.fill_ms += (time.perf_counter() - started) * 1000.0
                 device_batch = buffer.transfer()
                 ready = self._ready[slot]
@@ -735,19 +856,36 @@ class _AsyncBatchStaging:
                     ready.record()
         except BaseException:
             # A partially filled slot may also have partially enqueued H2D.
-            # Mark copy-stream completion before releasing it for reuse.
+            # Mark copy-stream completion before releasing it for reuse.  If
+            # that record fails the read horizon is unknown: quarantine the
+            # slot (``_busy`` stays true) unless the copy stream synchronizes,
+            # so a later transfer can never overwrite bytes a copy still reads.
+            released = True
             if self._stream is not None:
-                with contextlib.suppress(Exception):
+                try:
                     self._release[slot].record(self._stream)
-            self._busy[slot] = False
+                except Exception as release_error:  # noqa: BLE001
+                    self.release_event_errors += 1
+                    self.last_release_error = (
+                        f"{type(release_error).__name__}:"
+                        f"{str(release_error)[:200]}")
+                    released = self._sync_stream_after_release_error(
+                        self._stream)
+            if released:
+                self._busy[slot] = False
+            else:
+                if slot not in self.quarantined_slots:
+                    self.quarantined_slots.append(slot)
+            # Always surface the original staging failure, not the release one.
             raise
         staged = _StagedBatch(batch=batch, device_batch=device_batch,
                               slot=slot, ready=self._ready[slot],
                               prefetched=prefetched)
-        if prefetched:
-            self.prefetches += 1
-        else:
-            self.misses += 1
+        if count:
+            if prefetched:
+                self.prefetches += 1
+            else:
+                self.misses += 1
         return staged
 
     def stage(self, batch: Rl6GpuBatch) -> _StagedBatch:
@@ -762,8 +900,102 @@ class _AsyncBatchStaging:
             self.prefetch_failures += 1
             raise
 
-    def wait(self, staged: _StagedBatch) -> Rl6GpuBatch:
-        """Enqueue compute's dependency and return the staged tensor view."""
+    def _sync_stream_after_release_error(self, stream: Any) -> bool:
+        """Establish a known read horizon after a failed event record.
+
+        Returns ``True`` when a synchronize completed (the slot is safe to
+        reuse) and ``False`` when even that failed (the slot stays quarantined).
+        """
+        try:
+            stream.synchronize()
+        except Exception as sync_error:  # noqa: BLE001 - quarantine is the fallback
+            self.release_sync_errors += 1
+            self.last_release_error = (
+                f"{self.last_release_error or 'record_failed'};"
+                f"sync:{type(sync_error).__name__}:{str(sync_error)[:160]}")
+            return False
+        self.release_event_recoveries += 1
+        return True
+
+    def _stage_pair(self, short: Rl6GpuBatch, long: Rl6GpuBatch, *,
+                    prefetched: bool) -> _StagedSplit:
+        """Stage both halves or release the first half when the second fails."""
+        first = self._stage(short, prefetched=prefetched, count=False)
+        try:
+            second = self._stage(long, prefetched=prefetched, count=False)
+        except BaseException:
+            # Never leak the already-acquired short slot when the long half
+            # cannot be staged (allocation failure, closed stager, ...).
+            self.abandon(first)
+            raise
+        return _StagedSplit(short=first, long=second)
+
+    def _stage_selected(self, batch: Rl6GpuBatch, *,
+                        index: torch.Tensor, widths: Mapping[str, int],
+                        prefetched: bool, count: bool = True) -> _StagedBatch:
+        return self._stage(
+            batch, prefetched=prefetched, count=count,
+            fill=lambda buffer: buffer.fill_selected(
+                batch, index=index, widths=widths))
+
+    def stage_split_selected(self, batch: Rl6GpuBatch, *,
+                             short_index: torch.Tensor,
+                             short_widths: Mapping[str, int],
+                             long_index: torch.Tensor,
+                             long_widths: Mapping[str, int],
+                             prefetched: bool = False) -> _StagedSplit:
+        """Gather both split halves straight into two exclusive slots."""
+        first = self._stage_selected(
+            batch, index=short_index, widths=short_widths,
+            prefetched=prefetched, count=False)
+        try:
+            second = self._stage_selected(
+                batch, index=long_index, widths=long_widths,
+                prefetched=prefetched, count=False)
+        except BaseException:
+            self.abandon(first)
+            raise
+        pair = _StagedSplit(short=first, long=second)
+        if prefetched:
+            self.prefetches += 1
+        else:
+            self.misses += 1
+        return pair
+
+    def prefetch_split_selected(self, batch: Rl6GpuBatch, *,
+                                short_index: torch.Tensor,
+                                short_widths: Mapping[str, int],
+                                long_index: torch.Tensor,
+                                long_widths: Mapping[str, int]) -> _StagedSplit:
+        """Prefetch both selected halves while the current batch is on the GPU."""
+        try:
+            return self.stage_split_selected(
+                batch, short_index=short_index, short_widths=short_widths,
+                long_index=long_index, long_widths=long_widths, prefetched=True)
+        except BaseException:
+            self.prefetch_failures += 1
+            raise
+
+    def stage_split(self, short: Rl6GpuBatch,
+                    long: Rl6GpuBatch) -> _StagedSplit:
+        """Stage a narrow ``SceneSplit`` batch into two exclusive slots."""
+        pair = self._stage_pair(short, long, prefetched=False)
+        # One logical batch owns two slots; report one miss/one batch.
+        self.misses += 1
+        return pair
+
+    def prefetch_split(self, short: Rl6GpuBatch,
+                       long: Rl6GpuBatch) -> _StagedSplit:
+        """Stage the next split batch while the current one is on the GPU."""
+        try:
+            pair = self._stage_pair(short, long, prefetched=True)
+        except BaseException:
+            self.prefetch_failures += 1
+            raise
+        self.prefetches += 1
+        return pair
+
+    def _wait_one(self, staged: _StagedBatch, *, count: bool) -> Rl6GpuBatch:
         if staged.released:
             raise RuntimeError("rl6_async_staging_wait_after_release")
         self._current_slot = staged.slot
@@ -772,24 +1004,70 @@ class _AsyncBatchStaging:
             _compute_waits_event(self.device, staged.ready)
         staged.wait_ms = (time.perf_counter() - started) * 1000.0
         self.wait_ms += staged.wait_ms
-        if staged.prefetched:
+        if count and staged.prefetched:
             self.hits += 1
         return staged.device_batch
 
-    def release(self, staged: _StagedBatch) -> None:
-        """Mark a consumed slot reusable once its compute work has been read."""
+    def wait(self, staged: _StagedBatch | _StagedSplit) -> Any:
+        """Enqueue compute's dependency and return the staged tensor view."""
+        if isinstance(staged, _StagedSplit):
+            return self.wait_split(staged)
+        return self._wait_one(staged, count=True)
+
+    def wait_split(self, staged: _StagedSplit
+                   ) -> tuple[Rl6GpuBatch, Rl6GpuBatch]:
+        """Wait both split slots; the tuple is ``(short, long)``."""
+        short = self._wait_one(staged.short, count=False)
+        long = self._wait_one(staged.long, count=False)
+        if staged.short.prefetched:
+            self.hits += 1
+        return short, long
+
+    def release(self, staged: _StagedBatch | _StagedSplit) -> bool:
+        """Mark a consumed slot reusable once its compute work has been read.
+
+        Returns ``False`` when a failed release-event record could not be
+        recovered by a synchronize; the slot then stays busy (quarantined) and
+        must never be handed to a new transfer again.
+        """
+        if isinstance(staged, _StagedSplit):
+            # Release both even if the first one fails quarantine: the second
+            # slot's reader may still be complete and its event recordable.
+            short_ok = self.release(staged.short)
+            long_ok = self.release(staged.long)
+            return short_ok and long_ok
         if staged.released:
-            return
+            return True
+        if staged.release_failed:
+            return False
         if self._stream is not None:
-            with contextlib.suppress(Exception):
+            try:
                 self._release[staged.slot].record()
+            except Exception as release_error:  # noqa: BLE001 - quarantine path
+                self.release_event_errors += 1
+                self.last_release_error = (
+                    f"{type(release_error).__name__}:"
+                    f"{str(release_error)[:200]}")
+                # Keep ``_busy`` true while the GPU's read horizon is unknown;
+                # only a completed synchronize proves the slot can be reused.
+                if not self._sync_stream_after_release_error(
+                        _CurrentComputeStream(self.device)):
+                    staged.release_failed = True
+                    if staged.slot not in self.quarantined_slots:
+                        self.quarantined_slots.append(staged.slot)
+                    return False
         staged.released = True
         self._busy[staged.slot] = False
         if self._current_slot == staged.slot:
             self._current_slot = None
+        return True
 
-    def abandon(self, staged: _StagedBatch) -> None:
+    def abandon(self, staged: _StagedBatch | _StagedSplit) -> None:
         """Release a slot after an error without leaving a reader in flight."""
+        if isinstance(staged, _StagedSplit):
+            self.abandon(staged.short)
+            self.abandon(staged.long)
+            return
         if staged.released:
             return
         if self._stream is not None:
@@ -801,6 +1079,8 @@ class _AsyncBatchStaging:
                     staged.ready.synchronize()
             with contextlib.suppress(Exception):
                 _synchronize_compute(self.device)
+        # A quarantined release returns False and deliberately leaves the slot
+        # busy; there is nothing safer to do after an error.
         self.release(staged)
 
     def close(self) -> None:
@@ -811,7 +1091,7 @@ class _AsyncBatchStaging:
 
     def report(self) -> dict[str, Any]:
         return {
-            "async_staging_buffers": self._BUFFERS,
+            "async_staging_buffers": self.buffers,
             "async_staging_prefetches": self.prefetches,
             "async_staging_prefetch_failures": self.prefetch_failures,
             "async_staging_hits": self.hits,
@@ -825,6 +1105,11 @@ class _AsyncBatchStaging:
             "async_staging_transfers": self.transfers,
             "async_staging_host_bytes": self.host_bytes,
             "async_staging_copy_calls": self.copy_calls,
+            "staging_release_event_errors": self.release_event_errors,
+            "staging_release_event_recoveries": self.release_event_recoveries,
+            "staging_release_sync_errors": self.release_sync_errors,
+            "staging_quarantined_slots": list(self.quarantined_slots),
+            "staging_last_release_error": self.last_release_error,
         }
 
     def debug_slots(self) -> tuple[bool, ...]:
@@ -1111,6 +1396,12 @@ class Rl6InferenceRuntime:
     batch can be submitted; the finalize thread waits that event before CPU
     scoring.  Two exclusive pinned slots per output width bound the memory.
     The default synchronous path and CPU numerics are unchanged.
+
+    ``split_scenes=True`` (with a compact graph plan) enables the R18+ mixed
+    short/wide split; ``narrow_split_staging`` defaults to ``True`` with it and
+    gathers only the columns each graph reads straight into staging.  The
+    runner shares one CUDA graph pool, and ``compile_mode`` is validated against
+    the explicit-capture contract (``reduce-overhead`` is refused).
     """
 
     def __init__(self, model: Rl6ModelConfig | str | None = None, *,
@@ -1139,6 +1430,10 @@ class Rl6InferenceRuntime:
                  async_staging: bool = False,
                  split_scenes: bool = False,
                  async_fetch: bool = False,
+                 compile_mode: str = "default",
+                 share_graph_pool: bool = True,
+                 narrow_split_staging: bool | None = None,
+                 graph_preset: str = "auto",
                  require_commit_ack: bool = True,
                  commit_ttl_s: float = DEFAULT_COMMIT_TTL_S,
                  max_pending_commits: int = DEFAULT_MAX_PENDING_COMMITS,
@@ -1183,6 +1478,12 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_compact_graphs_must_be_boolean")
         if compact_graphs and (not compile_inference or not use_cuda_graph):
             raise ValueError("rl6_compact_graphs_requires_compiled_cuda_graph")
+        compile_mode = validate_inference_compile_mode(compile_mode)
+        if type(share_graph_pool) is not bool:
+            raise ValueError("rl6_share_graph_pool_must_be_boolean")
+        if narrow_split_staging is not None \
+                and type(narrow_split_staging) is not bool:
+            raise ValueError("rl6_narrow_split_staging_must_be_boolean")
         if type(shard_fsync) is not bool:
             raise ValueError("rl6_shard_fsync_must_be_boolean")
         if sidecar_format not in ("json", "bin"):
@@ -1277,32 +1578,53 @@ class Rl6InferenceRuntime:
         if split_scenes and (not compact_graphs or buckets != BucketSpec.tight()
                              or reuse_graph_shapes):
             raise ValueError("rl6_split_scenes_requires_tight_compact_distinct_graphs")
+        if narrow_split_staging is None:
+            narrow_split_staging = bool(split_scenes)
+        if narrow_split_staging and not split_scenes:
+            raise ValueError("rl6_narrow_split_staging_requires_split_scenes")
+        self.narrow_split_staging = bool(narrow_split_staging)
         self.split_scenes = split_scenes
         self.buckets = (BucketSpec.tight(short_scenes=True) if split_scenes
                         else buckets or BucketSpec.common())
         if not isinstance(self.buckets, BucketSpec):
             raise ValueError("rl6_buckets_must_be_a_BucketSpec")
-        if (compact_graph_extra_keys or reuse_graph_shapes or shape_counters) and not compact_graphs:
+        if ((compact_graph_extra_keys or reuse_graph_shapes
+             or shape_counters) and not compact_graphs):
             raise ValueError("rl6_graph_options_require_compact_graphs")
         self._reuse_graph_shapes = reuse_graph_shapes
         self._shape_counters = shape_counters
+        # ``auto`` selects the R18+ hot-shape preset exactly when split serving
+        # is on; the pre-R18 production key set is unchanged otherwise.
+        self._graph_preset: CompactGraphPreset = resolve_graph_preset(
+            graph_preset, split_scenes=split_scenes)
         self._compact_plan = None
+        self._per_shape_batch_buckets: dict[tuple[int, int], tuple[int, ...]] | None = None
+        self._global_batch_buckets: tuple[int, ...] = tuple(sorted(
+            set(CudaGraphBucketRunner.DEFAULT_BATCH_BUCKETS)
+            | {key[2] for key in (compact_graph_extra_keys or ())
+               if len(key) == 3 and type(key[2]) is int and key[2] > 0}))
         if compact_graphs:
-            keys = [
-                (scene, action, rows)
-                for scene, action in PRODUCTION_SCENE_ACTION
-                if self.buckets.graphable(scene, action)
-                for rows in PRODUCTION_ROW_TIERS
-                if rows <= min(max_batch_rows, 256)
-            ]
+            keys = self._graph_preset.planned_keys(
+                graphable=self.buckets.graphable,
+                max_batch_rows=max_batch_rows,
+                extra_keys=compact_graph_extra_keys or ())
             if not keys:
                 raise ValueError("rl6_compact_graphs_needs_supported_tight_buckets")
-            self._compact_plan = CompactGraphPlan.explicit(
-                (*keys, *(compact_graph_extra_keys or ())))
-            if self._compact_plan.graph_count > 128:
-                raise ValueError("rl6_compact_graph_plan_exceeds_128_keys")
+            self._compact_plan = CompactGraphPlan.explicit(keys)
+            if self._compact_plan.graph_count > self._graph_preset.max_graphs:
+                raise ValueError("rl6_compact_graph_plan_exceeds_graph_budget")
             if any(rows > max_batch_rows for _, _, rows in self._compact_plan.keys):
                 raise ValueError("rl6_compact_graph_rows_exceed_max_batch_rows")
+            if split_scenes and not any(
+                    key[:2] == (31, 16) for key in self._compact_plan.keys):
+                # A split-scene profile that selected a preset without the
+                # (31, 16) short graph would silently serve every 96-wide batch
+                # unsplit.  Fail at construction, not in the logs.
+                raise ValueError("rl6_split_scenes_needs_a_short_scene_graph")
+            self._per_shape_batch_buckets = (
+                self._graph_preset.per_shape_buckets(
+                    graphable=self.buckets.graphable,
+                    max_batch_rows=max_batch_rows) or None)
         self.max_batch_rows = max_batch_rows
         self.max_wait_s = float(max_wait_ms) / 1000.0
         self.batch_aggregation = batch_aggregation
@@ -1334,10 +1656,18 @@ class Rl6InferenceRuntime:
         self._use_cuda_graph = bool(use_cuda_graph)
         self.use_bf16 = use_bf16
         self.compile_inference = compile_inference
+        self.compile_mode = compile_mode
+        self.share_graph_pool = share_graph_pool
         self.async_staging = async_staging
         if async_fetch and self.device.type == "cuda" and not async_staging:
             raise ValueError("rl6_async_fetch_requires_async_staging_on_cuda")
         self.async_fetch = async_fetch
+        # A narrow split batch owns two exclusive staging slots (short + long);
+        # four buffers keep one split batch and its prefetch in flight.  Fixed
+        # at construction so the buffer count never depends on which batch
+        # happens to be the first split one.
+        self._async_staging_buffers = (
+            4 if (split_scenes and self.narrow_split_staging) else 2)
         self.vectorized_copies = vectorized_copies
         self.require_commit_ack = require_commit_ack
         self.commit_ttl_s = float(commit_ttl_s)
@@ -1393,9 +1723,10 @@ class Rl6InferenceRuntime:
         self._async_fetch_pools: dict[int, _AsyncRawFetchPool] = {}
         self._async_fetch_pools_lock = threading.Lock()
         # ``(decoded entry, staged handle)`` prefetched by the forward thread.
-        # A ``(None, None)`` pair carries the decoded-queue stop sentinel.
+        # A split batch stages two slots, hence ``_StagedSplit``.  A
+        # ``(None, None)`` pair carries the decoded-queue stop sentinel.
         self._staged_next: tuple[_DecodedBatch | None,
-                                 _StagedBatch | None] | None = None
+                                 _StagedBatch | _StagedSplit | None] | None = None
         self._warmup_report: dict[str, Any] | None = None
         self._protocol_loop: asyncio.AbstractEventLoop | None = None
         self._protocol_deliver: Any = None
@@ -1467,9 +1798,25 @@ class Rl6InferenceRuntime:
             "async_staging_active": False,
             "async_fetch": bool(async_fetch),
             "async_fetch_active": False,
+            # Always present so a stats snapshot can distinguish "zero" from
+            # "field not collected" even before the first async D2H.
+            "async_fetch_waits": 0,
+            "async_fetch_wait_ms": 0.0,
+            "async_fetch_max_wait_ms": 0.0,
+            "async_fetch_widths": [],
+            "async_fetch_by_width": {},
+            "staging_release_event_errors": 0,
+            "staging_release_event_recoveries": 0,
+            "staging_release_sync_errors": 0,
+            "staging_quarantined_slots": [],
+            "staging_last_release_error": None,
             "split_scenes": split_scenes,
+            "narrow_split_staging": bool(narrow_split_staging),
             "scene_split_batches": 0,
             "scene_split_short_rows": 0,
+            "share_graph_pool": bool(share_graph_pool),
+            "compile_mode": compile_mode,
+            "graph_preset": self._graph_preset.name,
             "vectorized_copies": bool(vectorized_copies),
             "async_staging_bad_batches": 0,
             "finalize_ms": 0.0,
@@ -1578,16 +1925,18 @@ class Rl6InferenceRuntime:
             model, self.buckets, device=self.device,
             enabled=self._use_cuda_graph and self.device.type == "cuda",
             max_graphs=len(self._compact_plan.keys) if self._compact_plan else 128,
-            # Explicit intermediate row tiers participate in both startup
-            # capture and live padding. Retain the original overflow tiers.
-            batch_buckets=tuple(sorted(
-                set(CudaGraphBucketRunner.DEFAULT_BATCH_BUCKETS)
-                | set(self._compact_plan.row_tiers if self._compact_plan else ()))),
+            # The global list keeps the historical overflow tiers.  Fine R18+
+            # row tiers live in ``per_shape_batch_buckets`` so a hot shape
+            # cannot change a rarer shape's padded batch size/graph key.
+            batch_buckets=self._global_batch_buckets,
+            per_shape_batch_buckets=self._per_shape_batch_buckets,
             compact_plan=self._compact_plan,
             reuse_graph_shapes=self._reuse_graph_shapes,
             shape_counters=self._shape_counters,
             use_bf16=self.use_bf16,
             compile_inference=self.compile_inference,
+            compile_mode=self.compile_mode,
+            share_graph_pool=self.share_graph_pool,
             vectorized_copies=self.vectorized_copies)
 
     @property
@@ -1867,6 +2216,14 @@ class Rl6InferenceRuntime:
         A compile failure during the first capture disables ``compile_inference``
         once, records ``compile_fallback_reason`` and retries eagerly, so a
         broken Inductor kernel cannot wedge startup or later hot updates.
+
+        With a compact plan the exact planned keys are captured (not the
+        cross product of shapes and the global row tiers), which is what lets
+        ``per_shape_batch_buckets`` add fine hot-shape tiers without warming
+        them on every shape.  On CUDA the report carries per-graph
+        ``allocated_mib``/``reserved_mib`` deltas, ``capture_ms`` and the
+        ``share_graph_pool``/``graph_pool_active`` state so a W=8 VRAM
+        regression is attributable to one shape instead of guessed.
         """
         if shapes is None and self._compact_plan is not None:
             shapes = sorted({key[:2] for key in self._compact_plan.keys})
@@ -1895,14 +2252,44 @@ class Rl6InferenceRuntime:
         report: dict[str, Any] = {
             "enabled": bool(self._use_cuda_graph and self.device.type == "cuda"),
             "compile_inference": bool(self.compile_inference),
+            "compile_mode": self.compile_mode,
             "compiled": bool(self.runner.compiled),
             "compile_error": self.runner.compile_error,
             "compile_fallback_reason": self.runner.compile_fallback_reason,
             "requested": requested,
             "skipped": [shape for shape in requested if shape not in supported],
             "captured": [], "replayed": [], "failed": [],
+            "share_graph_pool": bool(self.runner.share_graph_pool),
+            "graph_pool_active": self.runner._graph_pool is not None,
+            "graph_pool_error": self.runner.graph_pool_error,
+            "graph_preset": self._graph_preset.name,
+            "per_shape_batch_buckets": (
+                {f"{scene},{action}": list(tiers)
+                 for (scene, action), tiers
+                 in sorted((self._per_shape_batch_buckets or {}).items())}),
+            # Per-graph VRAM telemetry (CUDA only): one record per attempt so a
+            # W=8 VRAM regression can be attributed to a shape, not guessed.
+            "graph_vram": [],
+            "graph_vram_net_mib": None,
+            "graph_vram_peak_mib": None,
             "cuda_graph_captures": 0, "cuda_graph_replays": 0,
         }
+        targets: list[tuple[int, int, int]] = []
+        seen: set[tuple[int, int, int]] = set()
+        for scene_len, action_len in supported:
+            if self._compact_plan is not None:
+                candidates = [key for key in self._compact_plan.keys
+                              if key[0] == scene_len and key[1] == action_len
+                              and key[2] <= self.max_batch_rows]
+            else:
+                candidates = [(scene_len, action_len, rows)
+                              for rows in self.runner.row_tiers_for(
+                                  (scene_len, action_len))
+                              if rows <= self.max_batch_rows]
+            for key in candidates:
+                if key not in seen:
+                    targets.append(key)
+                    seen.add(key)
         if not report["enabled"]:
             self._warmup_report = report
             return report
@@ -1915,58 +2302,80 @@ class Rl6InferenceRuntime:
             runner = self.runner
             captures_before = runner.captures
             replays_before = runner.replays
-            batch_buckets = getattr(runner, "batch_buckets", None) or (16, 32, 64,
-                                                                      128, 256, 512)
-            for scene_len, action_len in supported:
-                for rows in batch_buckets:
-                    if rows > self.max_batch_rows:
-                        continue
-                    key = (scene_len, action_len, rows)
-                    if self._compact_plan is not None and key not in self._compact_plan:
-                        continue
-                    before = runner.captures
-                    try:
-                        batch = self._synthetic_batch(rows, scene_len, action_len)
-                        if self._pinned_staging is not None:
-                            self._pinned_staging.prepare(batch)
-                        runner.capture(batch)
-                    except BaseException as error:  # noqa: BLE001 - warmup is best effort
-                        if self._compact_plan is not None:
-                            raise
-                        if runner.compile_active and not report.get(
-                                "compile_fallback_reason"):
-                            report["compile_fallback_reason"] = (
-                                self._force_compile_fallback(
-                                    f"warmup_capture:{type(error).__name__}:"
-                                    f"{str(error)[:200]}"))
-                            try:
-                                batch = self._synthetic_batch(
-                                    rows, scene_len, action_len)
-                                if self._pinned_staging is not None:
-                                    self._pinned_staging.prepare(batch)
-                                runner.capture(batch)
-                            except BaseException as retry_error:  # noqa: BLE001
-                                report["failed"].append(
-                                    [scene_len, action_len, rows,
-                                     f"{type(retry_error).__name__}:"
-                                     f"{str(retry_error)[:160]}"])
-                                continue
-                        else:
-                            report["failed"].append(
-                                [scene_len, action_len, rows,
-                                 f"{type(error).__name__}:{str(error)[:160]}"])
-                            continue
-                    if self._compact_plan is not None and self._probe is None:
-                        # Use a captured shape at reload. A real request may
-                        # first arrive in the intentionally eager tail.
-                        probe = batch.to("cpu")
-                        probe.action_valid[:, :2] = True
-                        probe.action_kind[:, 1] = 1
-                        self._probe = probe
-                    if runner.captures > before:
-                        report["captured"].append(list(key))
+            memory_start = self._cuda_memory_mib()
+            peak_allocated = memory_start[0] if memory_start is not None else None
+            peak_reserved = memory_start[1] if memory_start is not None else None
+            for scene_len, action_len, rows in targets:
+                key = (scene_len, action_len, rows)
+                before = runner.captures
+                memory_before = self._cuda_memory_mib()
+                capture_started = time.perf_counter()
+                failure: str | None = None
+                try:
+                    batch = self._synthetic_batch(rows, scene_len, action_len)
+                    if self._pinned_staging is not None:
+                        self._pinned_staging.prepare(batch)
+                    runner.capture(batch)
+                except BaseException as error:  # noqa: BLE001 - warmup is best effort
+                    if self._compact_plan is not None:
+                        raise
+                    if runner.compile_active and not report.get(
+                            "compile_fallback_reason"):
+                        report["compile_fallback_reason"] = (
+                            self._force_compile_fallback(
+                                f"warmup_capture:{type(error).__name__}:"
+                                f"{str(error)[:200]}"))
+                        try:
+                            batch = self._synthetic_batch(
+                                rows, scene_len, action_len)
+                            if self._pinned_staging is not None:
+                                self._pinned_staging.prepare(batch)
+                            runner.capture(batch)
+                        except BaseException as retry_error:  # noqa: BLE001
+                            failure = (f"{type(retry_error).__name__}:"
+                                       f"{str(retry_error)[:160]}")
                     else:
-                        report["replayed"].append(list(key))
+                        failure = f"{type(error).__name__}:{str(error)[:160]}"
+                    if failure is not None:
+                        report["failed"].append([scene_len, action_len, rows,
+                                                 failure])
+                        memory_after = self._cuda_memory_mib()
+                        report["graph_vram"].append(
+                            self._graph_vram_record(
+                                key, memory_before, memory_after,
+                                time.perf_counter() - capture_started,
+                                captured=False, error=failure))
+                        continue
+                memory_after = self._cuda_memory_mib()
+                if memory_after is not None:
+                    peak_allocated = max(peak_allocated or 0.0, memory_after[0])
+                    peak_reserved = max(peak_reserved or 0.0, memory_after[1])
+                report["graph_vram"].append(
+                    self._graph_vram_record(
+                        key, memory_before, memory_after,
+                        time.perf_counter() - capture_started,
+                        captured=runner.captures > before, error=None))
+                captured_now = runner.captures > before
+                if self._compact_plan is not None and captured_now \
+                        and self._probe is None:
+                    # Use a captured shape at reload. A real request may
+                    # first arrive in the intentionally eager tail.
+                    probe = batch.to("cpu")
+                    probe.action_valid[:, :2] = True
+                    probe.action_kind[:, 1] = 1
+                    self._probe = probe
+                if captured_now:
+                    report["captured"].append(list(key))
+                else:
+                    report["replayed"].append(list(key))
+            memory_end = self._cuda_memory_mib()
+            if memory_start is not None and memory_end is not None:
+                report["graph_vram_net_mib"] = {
+                    "allocated": round(memory_end[0] - memory_start[0], 3),
+                    "reserved": round(memory_end[1] - memory_start[1], 3)}
+                report["graph_vram_peak_mib"] = {
+                    "allocated": round((peak_allocated or 0.0) - memory_start[0], 3),
+                    "reserved": round((peak_reserved or 0.0) - memory_start[1], 3)}
             report["cuda_graph_captures"] = runner.captures - captures_before
             report["cuda_graph_replays"] = runner.replays - replays_before
             report["total_captures"] = runner.captures
@@ -1975,13 +2384,48 @@ class Rl6InferenceRuntime:
             report["compile_fallback_reason"] = (
                 report.get("compile_fallback_reason")
                 or runner.compile_fallback_reason)
+            report["share_graph_pool"] = bool(runner.share_graph_pool)
+            report["graph_pool_active"] = runner._graph_pool is not None
+            report["graph_pool_error"] = runner.graph_pool_error
         self._warmup_report = report
         with self._stats_lock:
             self._stats["warmup_graph_captures"] += report["cuda_graph_captures"]
             self._stats["compile_inference_active"] = bool(runner.compiled)
             self._stats["compile_inference_error"] = runner.compile_error
             self._stats["compile_fallback_reason"] = runner.compile_fallback_reason
+            self._stats["share_graph_pool"] = bool(runner.share_graph_pool)
         return report
+
+    def _cuda_memory_mib(self) -> tuple[float, float] | None:
+        """``(allocated_mib, reserved_mib)`` for this process's device, or None."""
+        if self.device.type != "cuda":
+            return None
+        try:
+            return (torch.cuda.memory_allocated(self.device) / (1024.0 * 1024.0),
+                    torch.cuda.memory_reserved(self.device) / (1024.0 * 1024.0))
+        except Exception:  # noqa: BLE001 - telemetry must never fail warmup
+            return None
+
+    @staticmethod
+    def _graph_vram_record(key: tuple[int, int, int],
+                           before: tuple[float, float] | None,
+                           after: tuple[float, float] | None,
+                           seconds: float, *, captured: bool,
+                           error: str | None) -> dict[str, Any]:
+        """One JSON-safe per-graph capture + VRAM sample (CUDA only has the MiB)."""
+        record: dict[str, Any] = {
+            "key": list(key),
+            "captured": bool(captured),
+            "capture_ms": round(seconds * 1000.0, 3),
+            "allocated_mib": None,
+            "reserved_mib": None,
+        }
+        if before is not None and after is not None:
+            record["allocated_mib"] = round(after[0] - before[0], 3)
+            record["reserved_mib"] = round(after[1] - before[1], 3)
+        if error is not None:
+            record["error"] = error
+        return record
 
     def reload_weights(self, state_dict: Mapping[str, Any],
                        policy_version: int) -> dict[str, Any]:
@@ -3266,8 +3710,18 @@ class Rl6InferenceRuntime:
             return
         self._note_decoded_take(entry, time.perf_counter_ns())
         started = time.perf_counter()
+        split = entry.retained[0].scene_split
         try:
-            staged = stager.prefetch(entry.batch)
+            if split is not None and self.narrow_split_staging:
+                (short_index, short_widths), (long_index, long_widths) = (
+                    split.select_specs())
+                staged: _StagedBatch | _StagedSplit = (
+                    stager.prefetch_split_selected(
+                        entry.batch, short_index=short_index,
+                        short_widths=short_widths, long_index=long_index,
+                        long_widths=long_widths))
+            else:
+                staged = stager.prefetch(entry.batch)
         except BaseException as error:  # noqa: BLE001 - one bad batch, not the runtime
             with self._stats_lock:
                 self._stats["async_staging_bad_batches"] += 1
@@ -3283,7 +3737,7 @@ class Rl6InferenceRuntime:
     def _forward_loop(self) -> None:
         """Dedicated GPU forward thread; Python finalization runs separately."""
         while True:
-            staged: _StagedBatch | None = None
+            staged: _StagedBatch | _StagedSplit | None = None
             prefetched = self._staged_next
             if prefetched is not None:
                 # A prefetched entry was already taken and stamped by
@@ -3458,8 +3912,14 @@ class Rl6InferenceRuntime:
             self._stats["decide_queue_ms"] += queue_residence_ms
         self._remember_probe([item.frame for item in accepted])
         if self.split_scenes and self.simulated_forward_ms is None:
+            # Per-shape padded tiers: the short graph and the wide graph may
+            # carry different row buckets without either changing the other.
             plan, batch = SceneSplit.plan(
-                batch, self.runner.batch_buckets, self._compact_plan.keys)
+                batch,
+                self.runner.row_tiers_for((31, 16)),
+                self._compact_plan.keys,
+                long_tiers=self.runner.row_tiers_for((96, batch.action_len)),
+                narrow_staging=self.narrow_split_staging)
             if plan is not None:
                 accepted[0].scene_split = plan
                 with self._stats_lock:
@@ -3501,7 +3961,7 @@ class Rl6InferenceRuntime:
 
     def _forward_compute(self, retained: list[_PendingRow],
                          batch: Rl6GpuBatch, *,
-                         staged: _StagedBatch | None = None,
+                         staged: _StagedBatch | _StagedSplit | None = None,
                          prefetch: bool = False) -> tuple[Any, ...] | None:
         """Forward + one raw fetch; release the model lock before CPU scoring.
 
@@ -3551,25 +4011,61 @@ class Rl6InferenceRuntime:
             # same lock that owns forward/reload/capture.  The hot path never
             # calls ``Tensor.pin_memory`` and never calls cudaHostAlloc again.
             staging_started = time.perf_counter()
+            split = retained[0].scene_split
+            use_narrow_split = split is not None and self.narrow_split_staging
+            device_split: tuple[Rl6GpuBatch, Rl6GpuBatch] | None = None
             if self.async_staging:
                 stager = self._async_staging
                 if stager is None:
+                    # A narrow split stages two exclusive slots per batch, so
+                    # four buffers keep one split batch + one prefetch in
+                    # flight; two remain the byte-identical default.
                     stager = _AsyncBatchStaging(
                         max_rows=self.max_batch_rows, device=self.device,
                         stream=(torch.cuda.Stream(device=self.device)
                                 if self.device.type == "cuda" else None),
-                        vectorized_copies=self.vectorized_copies)
+                        vectorized_copies=self.vectorized_copies,
+                        buffers=self._async_staging_buffers)
                     self._async_staging = stager
                     with self._stats_lock:
                         self._stats["async_staging_active"] = True
                 try:
                     if staged is None:
-                        staged = stager.stage(batch)
-                    device_batch = stager.wait(staged)
+                        if use_narrow_split:
+                            (short_index, short_widths), (long_index,
+                                                          long_widths) = (
+                                split.select_specs())
+                            staged = stager.stage_split_selected(
+                                batch, short_index=short_index,
+                                short_widths=short_widths,
+                                long_index=long_index,
+                                long_widths=long_widths)
+                        else:
+                            staged = stager.stage(batch)
+                    if isinstance(staged, _StagedSplit):
+                        device_split = stager.wait_split(staged)
+                    else:
+                        device_batch = stager.wait(staged)
                 except BaseException:
                     if staged is not None:
                         stager.abandon(staged)
                     raise
+            elif use_narrow_split:
+                (short_index, short_widths), (long_index, long_widths) = (
+                    split.select_specs())
+                if self.device.type == "cuda":
+                    if self._pinned_staging is None:
+                        self._pinned_staging = _PinnedBatchStaging(
+                            max_rows=self.max_batch_rows, device=self.device,
+                            vectorized_copies=self.vectorized_copies)
+                    device_split = (
+                        self._pinned_staging.prepare_selected(
+                            batch, index=short_index, widths=short_widths),
+                        self._pinned_staging.prepare_selected(
+                            batch, index=long_index, widths=long_widths))
+                else:
+                    short, long = split.narrow_batches(batch)
+                    device_split = (short.to(self.device), long.to(self.device))
             elif self.device.type == "cuda":
                 if self._pinned_staging is None:
                     self._pinned_staging = _PinnedBatchStaging(
@@ -3581,7 +4077,11 @@ class Rl6InferenceRuntime:
             staging_ms = (time.perf_counter() - staging_started) * 1000.0
             if staged is not None:
                 with self._stats_lock:
-                    self._stats["staging_wait_enqueue_ms"] += staged.wait_ms
+                    if isinstance(staged, _StagedSplit):
+                        self._stats["staging_wait_enqueue_ms"] += (
+                            staged.short.wait_ms + staged.long.wait_ms)
+                    else:
+                        self._stats["staging_wait_enqueue_ms"] += staged.wait_ms
             if self._protocol_timing_enabled:
                 staging_end_ns = time.perf_counter_ns()
                 for item in retained:
@@ -3629,10 +4129,13 @@ class Rl6InferenceRuntime:
                             scaled_ms += self.simulated_forward_fixed_ms or 0.0
                             time.sleep(scaled_ms / 1000.0)
                         output = self._simulated_output(device_batch)
+                    elif device_split is not None:
+                        # Short graph -> copy into the shared pack -> long graph.
+                        output = split.run_staged(runner, *device_split)
+                    elif split is not None:
+                        output = split.run(runner, device_batch)
                     else:
-                        split = retained[0].scene_split
-                        output = (split.run(runner, device_batch) if split is not None
-                                  else runner.run(device_batch, validate=False, clone=False))
+                        output = runner.run(device_batch, validate=False, clone=False)
                     if gpu_events is not None and not self._record_gpu_stage_event(
                             gpu_events[2]):
                         gpu_events = None
@@ -3692,7 +4195,34 @@ class Rl6InferenceRuntime:
                     runner.compile_fallback_reason)
         if staged is not None and self._async_staging is not None:
             # Reuse must wait for the stream event even when D2H is deferred.
-            self._async_staging.release(staged)
+            # ``release`` returns False when a failed release-event record could
+            # not be recovered by a synchronize: the slot stays quarantined and
+            # the batch is refused fatally rather than risking a stale read.
+            stager = self._async_staging
+            if not stager.release(staged):
+                if isinstance(raw_host, _PendingRawFetch):
+                    # The D2H was already submitted; its finalize handle will
+                    # never be consumed because this batch is refused, so do
+                    # not leave the pinned slot busy until shutdown.
+                    raw_host.pool.abandon(raw_host.slot)
+                with self._stats_lock:
+                    self._stats["staging_release_event_errors"] = (
+                        stager.release_event_errors)
+                    self._stats["staging_release_event_recoveries"] = (
+                        stager.release_event_recoveries)
+                    self._stats["staging_release_sync_errors"] = (
+                        stager.release_sync_errors)
+                    self._stats["staging_quarantined_slots"] = list(
+                        stager.quarantined_slots)
+                    self._stats["staging_last_release_error"] = (
+                        stager.last_release_error)
+                for item in retained:
+                    self._refuse(
+                        item, "staging_release_event",
+                        "staging slot quarantined after a failed release "
+                        f"event and synchronize: {stager.last_release_error}",
+                        fatal=True)
+                return None
         if self._protocol_timing_enabled:
             forward_stage_end_ns = time.perf_counter_ns()
             for item in retained:
@@ -4642,6 +5172,27 @@ class Rl6InferenceRuntime:
                 float(report["async_fetch_wait_ms"]) for report in reports)
             snapshot["async_fetch_widths"] = sorted(
                 int(report["async_fetch_width"]) for report in reports)
+            # Per-width backpressure attribution: a 32-action pool is four times
+            # the pinned bytes of a 16-action one, so a single total cannot tell
+            # which width blocked the finalize thread.
+            by_width: dict[str, dict[str, Any]] = {}
+            max_wait = 0.0
+            for pool_report in reports:
+                width = str(int(pool_report["async_fetch_width"]))
+                by_width[width] = {
+                    "buffers": int(pool_report["async_fetch_buffers"]),
+                    "busy": int(pool_report["async_fetch_busy"]),
+                    "batches": int(pool_report["async_fetch_batches"]),
+                    "waits": int(pool_report["async_fetch_waits"]),
+                    "wait_ms": round(float(pool_report["async_fetch_wait_ms"]), 6),
+                    "host_bytes": int(pool_report["async_fetch_host_bytes"]),
+                }
+                waits = int(pool_report["async_fetch_waits"])
+                if waits:
+                    max_wait = max(max_wait,
+                                   float(pool_report["async_fetch_wait_ms"]) / waits)
+            snapshot["async_fetch_by_width"] = by_width
+            snapshot["async_fetch_max_wait_ms"] = round(max_wait, 6)
         if self._compact_plan is not None:
             with self._model_lock:
                 snapshot["graph_policy"] = self.runner.graph_policy_report()

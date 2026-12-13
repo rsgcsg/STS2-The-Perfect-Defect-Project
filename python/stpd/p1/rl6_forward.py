@@ -16,16 +16,25 @@ same-weight gate over the full valid action set.
 :class:`~stpd.p1.rl6_graph_policy.CompactGraphPlan`.  A compact runner captures
 only the explicitly planned static keys; every unplanned or not-yet-captured key
 takes the raw eager path with an attributed reason.  It never captures from
-``run`` (so parity probes and hot weight updates cannot grow the graph set), and
-it keeps one static output per key instead of sharing a graph pool.  The default
-construction (``compact_plan=None``) preserves the historical lazy-capture
-behaviour exactly.
+``run`` (so parity probes and hot weight updates cannot grow the graph set).
+Captured graphs and their static outputs stay one entry per key, but all graphs
+of one runner may share **one** CUDA graph memory pool
+(``share_graph_pool=True``): every replay is serialized under the runtime's
+model lock, so a single pool is safe and R18+'s extra row tiers no longer each
+allocate a private pool.  The consequence is explicit -- a replay of key B may
+reuse key A's in-pool intermediate/output allocations, so a caller reading a
+``clone=False`` output must copy it before the next replay.  ``run(clone=True)``
+is the default and :class:`SceneSplit` copies the short graph out first.  The
+default construction (``compact_plan=None``) preserves the historical
+lazy-capture behaviour exactly.
 
 Compact opt-ins add observation and reuse without changing that default:
 ``shape_counters`` counts one requested key per batch for plan selection, and
 ``reuse_graph_shapes`` lets a planned larger key serve a smaller batch by padding
 rows, scene tokens and actions with already-masked slots.  The plan itself is
 finite and explicit; neither option captures from ``run``.
+``per_shape_batch_buckets`` keeps finer row tiers on hot shapes from changing
+the padded batch size (and therefore the graph key) of a rarer shape.
 """
 from __future__ import annotations
 
@@ -123,6 +132,26 @@ def enable_torch_compile(model: nn.Module, *, enabled: bool = False,
     return True
 
 
+#: Compile modes an inference runner may request.  ``reduce-overhead`` is
+#: deliberately absent: it installs torch's own CUDA graph pool and replays
+#: hidden graphs, which conflicts with the explicit ``CudaGraphBucketRunner``
+#: capture (and with the shared graph pool it owns).  ``max-autotune-no-cudagraphs``
+#: is the only aggressive mode that keeps the explicit capture authoritative.
+INFERENCE_COMPILE_MODES: tuple[str, ...] = (
+    "default", "max-autotune-no-cudagraphs")
+
+
+def validate_inference_compile_mode(mode: object) -> str:
+    """Return ``mode`` when it is safe under explicit CUDA-graph capture."""
+    if isinstance(mode, str) and mode == "reduce-overhead":
+        raise ValueError(
+            "rl6_compile_mode_reduce_overhead_conflicts_with_explicit_cuda_graphs")
+    if not isinstance(mode, str) or mode not in INFERENCE_COMPILE_MODES:
+        raise ValueError(
+            "rl6_compile_mode_must_be_default_or_max_autotune_no_cudagraphs")
+    return mode
+
+
 def compile_inference_callable(model: nn.Module, *, enabled: bool = False,
                                device: torch.device | str | None = None,
                                mode: str = "default",
@@ -142,6 +171,7 @@ def compile_inference_callable(model: nn.Module, *, enabled: bool = False,
     graph pool and conflicts with the explicit :class:`CudaGraphBucketRunner`
     capture.  ``dynamic=False`` keeps every bucket a static shape.
     """
+    mode = validate_inference_compile_mode(mode)
     if not enabled:
         return None, "not_requested"
     target = torch.device(device) if device is not None else None
@@ -378,6 +408,10 @@ class CudaGraphBucketRunner:
                  max_graphs: int = 64, use_bf16: bool = True,
                  batch_buckets: tuple[int, ...] | None = DEFAULT_BATCH_BUCKETS,
                  compile_inference: bool = False,
+                 compile_mode: str = "default",
+                 share_graph_pool: bool = True,
+                 per_shape_batch_buckets: Mapping[
+                     tuple[int, int], Sequence[int]] | None = None,
                  compact_plan: CompactGraphPlan | None = None,
                  compiler: Callable[..., Any] | None = None,
                  shape_counters: bool = False,
@@ -393,6 +427,11 @@ class CudaGraphBucketRunner:
             raise ValueError("rl6_use_bf16_must_be_boolean")
         if type(compile_inference) is not bool:
             raise ValueError("rl6_compile_inference_must_be_boolean")
+        # ``reduce-overhead`` is rejected for every runner, even one that does
+        # not compile today: the flag may be toggled by a later fallback retry.
+        self.compile_mode = validate_inference_compile_mode(compile_mode)
+        if type(share_graph_pool) is not bool:
+            raise ValueError("rl6_share_graph_pool_must_be_boolean")
         if type(reuse_graph_shapes) is not bool:
             raise ValueError("rl6_reuse_graph_shapes_must_be_boolean")
         if (type(max_reuse_ratio) not in (int, float)
@@ -423,6 +462,20 @@ class CudaGraphBucketRunner:
         self.use_bf16 = use_bf16
         self.batch_buckets = (tuple(sorted(set(batch_buckets)))
                               if batch_buckets else None)
+        # Per-``(scene, action)`` padded row tiers.  A finer tier list on a hot
+        # shape must never change the padded batch size of a rarer shape: that
+        # turns a graph hit into an eager fallback.  ``None`` keeps the single
+        # global list, exactly as before.
+        self.per_shape_batch_buckets = self._normalize_per_shape_buckets(
+            per_shape_batch_buckets)
+        # Shared CUDA graph pool.  Every replay in one runner is serialized by
+        # the owning runtime's model lock, so one pool is safe and keeps the
+        # extra R18+ row tiers from each allocating a private pool.
+        self.share_graph_pool = share_graph_pool
+        self.graph_pool_error: str | None = None
+        self._graph_pool: Any | None = None
+        if self.share_graph_pool:
+            self._graph_pool = self._create_graph_pool()
         self.compile_requested = bool(compile_inference)
         # Optional bounded graph set.  ``None`` keeps the legacy lazy capture
         # policy; a plan caps the graph count and makes every other key eager.
@@ -465,7 +518,8 @@ class CudaGraphBucketRunner:
         self._forward_model: Callable[..., Rl6ForwardOutput] = model
         if compile_inference:
             callable_, self.compile_error = compile_inference_callable(
-                model, enabled=True, device=self.device, compiler=compiler)
+                model, enabled=True, device=self.device,
+                mode=self.compile_mode, compiler=compiler)
             if callable_ is not None:
                 self._forward_model = callable_
                 self.compiled = True
@@ -496,26 +550,91 @@ class CudaGraphBucketRunner:
             self.eager_fallback_reasons["not_in_graph_plan"] = 0
             self.eager_fallback_reasons["graph_not_captured"] = 0
 
+    @staticmethod
+    def _normalize_per_shape_buckets(
+            buckets: Mapping[tuple[int, int], Sequence[int]] | None
+    ) -> dict[tuple[int, int], tuple[int, ...]] | None:
+        """Validate and freeze per-shape row tiers; ``None``/empty stays global."""
+        if buckets is None:
+            return None
+        if not isinstance(buckets, Mapping):
+            raise TypeError("rl6_per_shape_batch_buckets_must_be_a_mapping")
+        normalized: dict[tuple[int, int], tuple[int, ...]] = {}
+        for shape, tiers in buckets.items():
+            if (not isinstance(shape, tuple) or len(shape) != 2
+                    or any(type(value) is not int or value <= 0 for value in shape)):
+                raise ValueError(
+                    "rl6_per_shape_batch_buckets_keys_must_be_positive_pairs")
+            if isinstance(tiers, (str, bytes)):
+                raise ValueError("rl6_per_shape_batch_buckets_values_must_be_sequences")
+            values = tuple(tiers)
+            if not values or any(type(value) is not int or value <= 0
+                                 for value in values):
+                raise ValueError(
+                    "rl6_per_shape_batch_buckets_values_must_be_positive")
+            if tuple(sorted(set(values))) != values:
+                raise ValueError(
+                    "rl6_per_shape_batch_buckets_must_be_sorted_and_unique")
+            normalized[shape] = values
+        return normalized or None
+
+    def _create_graph_pool(self) -> Any | None:
+        """One shared CUDA graph pool token, or ``None`` off CUDA/older torch.
+
+        ``graph_pool_handle()`` is a CUDA-only API: calling it on a CPU-only
+        build raises even when the runner's logical device says ``cuda`` (the
+        CPU tests use exactly that combination), so availability is checked
+        first.  A failure is recorded and the runner falls back to per-graph
+        private pools instead of failing construction; the fallback is visible
+        in ``graph_policy_report``/the warmup report, never silent.
+        """
+        if self.device.type != "cuda":
+            return None
+        graphs = getattr(torch.cuda, "graphs", None)
+        handle = getattr(graphs, "graph_pool_handle", None)
+        if handle is None or not torch.cuda.is_available():
+            return None
+        try:
+            return handle()
+        except Exception as error:  # noqa: BLE001 - visible fallback, not silence
+            self.graph_pool_error = f"{type(error).__name__}:{str(error)[:200]}"
+            return None
+
+    def _ensure_graph_pool(self) -> Any | None:
+        """The pool for the *next* capture; recreated after a compile fallback."""
+        if not self.share_graph_pool or self._graph_pool is not None:
+            return self._graph_pool
+        self._graph_pool = self._create_graph_pool()
+        return self._graph_pool
+
+    def row_tiers_for(self, shape: tuple[int, int]) -> tuple[int, ...]:
+        """The padded row tiers that apply to one ``(scene, action)`` shape."""
+        if self.per_shape_batch_buckets is not None:
+            override = self.per_shape_batch_buckets.get(shape)
+            if override is not None:
+                return override
+        return tuple(self.batch_buckets or ())
+
     def _validate_compact_plan(self, plan: CompactGraphPlan) -> None:
         """Reject a plan the runner could never capture or hit.
 
         Every planned scene/action pair must be one of the configured buckets,
-        every row tier must be reachable under the padding rule (a configured
-        batch bucket or an exact-length overflow above the last bucket), and the
-        graph budget must cover the whole plan.  Failing at construction is
-        cheaper than silently serving every batch eagerly after a typo.
+        every row tier must be reachable under the padding rule for *that
+        shape* (a configured batch bucket or an exact-length overflow above the
+        last bucket), and the graph budget must cover the whole plan.  Failing
+        at construction is cheaper than silently serving every batch eagerly
+        after a typo.
         """
         if plan.graph_count > self.max_graphs:
             raise ValueError("rl6_compact_plan_exceeds_max_graphs")
         for scene, action in plan.scene_action:
             if not self.buckets.graphable(scene, action):
                 raise ValueError("rl6_compact_plan_shape_not_graphable")
-        if self.batch_buckets is not None:
-            last_bucket = self.batch_buckets[-1]
-            for rows in plan.row_tiers:
-                if rows in self.batch_buckets or rows > last_bucket:
-                    continue
-                raise ValueError("rl6_compact_plan_row_not_reachable")
+        for scene, action, rows in plan.keys:
+            tiers = self.row_tiers_for((scene, action))
+            if not tiers or rows in tiers or rows > tiers[-1]:
+                continue
+            raise ValueError("rl6_compact_plan_row_not_reachable")
 
     @property
     def compile_active(self) -> bool:
@@ -536,6 +655,10 @@ class CudaGraphBucketRunner:
         self.compile_error = self.compile_fallback_reason
         self._forward_model = self._raw_model
         self.graphs.clear()
+        # The shared pool token belonged to the graphs just dropped.  It is
+        # re-created lazily by ``_ensure_graph_pool`` only on an explicit
+        # re-capture, so a fallback never keeps a stale pool alive.
+        self._graph_pool = None
         self._static_batches.clear()
         self._static_keys.clear()
         # Cached destination views keep their static batch alive; drop them so
@@ -612,7 +735,8 @@ class CudaGraphBucketRunner:
     def _shape_key(self, batch: Rl6GpuBatch) -> tuple[int, int, int]:
         """The canonical static key this batch maps to after row padding."""
         return (batch.scene_len, batch.action_len,
-                self._padded_batch_size(batch.batch_size))
+                self._padded_batch_size(
+                    batch.batch_size, (batch.scene_len, batch.action_len)))
 
     def _reuse_key(self, batch: Rl6GpuBatch, canonical: tuple[int, int, int]
                    ) -> tuple[int, int, int] | None:
@@ -695,17 +819,20 @@ class CudaGraphBucketRunner:
         self.eager_fallbacks += 1
         self.eager_fallback_reasons[reason] += 1
 
-    def _padded_batch_size(self, rows: int) -> int:
-        if not self.batch_buckets:
+    def _padded_batch_size(self, rows: int,
+                           shape: tuple[int, int] | None = None) -> int:
+        buckets = (self.row_tiers_for(shape) if shape is not None
+                   else tuple(self.batch_buckets or ()))
+        if not buckets:
             return rows
-        if rows < self.batch_buckets[0]:
+        if rows < buckets[0]:
             # A compiled runner pads a 1..15-row straggler up to the already
             # warmed first bucket and replays its graph.  Without compile_active
             # the exact row count is retained: BF16 kernels below the smallest
             # bucket can choose a different accumulation path after padding,
             # which would break score parity with the eager probe.
-            return self.batch_buckets[0] if self.compile_active else rows
-        for bucket in self.batch_buckets:
+            return buckets[0] if self.compile_active else rows
+        for bucket in buckets:
             if rows <= bucket:
                 return bucket
         return rows
@@ -948,8 +1075,18 @@ class CudaGraphBucketRunner:
             with torch.no_grad(), torch.cuda.stream(warmup_stream):
                 self._forward(static, validate=False)
             torch.cuda.current_stream(self.device).wait_stream(warmup_stream)
+            # One pool per runner (not per graph): every replay is serialized
+            # under the owning runtime's model lock.  The static inputs/outputs
+            # are allocated *outside* this pool; only in-capture intermediates
+            # share it, so a replay of key B may reuse key A's intermediate
+            # blocks.  Callers that read a graph output must therefore copy or
+            # clone it before the next replay (``SceneSplit`` does exactly that,
+            # and ``run(clone=True)`` is the default).
+            pool = self._ensure_graph_pool()
+            graph_scope = (torch.cuda.graph(graph, pool=pool) if pool is not None
+                           else torch.cuda.graph(graph))
             try:
-                with torch.no_grad(), torch.cuda.graph(graph):
+                with torch.no_grad(), graph_scope:
                     output = self._forward_model(static, validate=False)
             except Exception as error:  # noqa: BLE001 - compile fallback is the contract
                 if not self.compiled:
@@ -989,11 +1126,12 @@ class CudaGraphBucketRunner:
 
         A compact runner never captures here.  Every planned graph must already
         exist from an explicit warmup; a missing one is served eagerly and
-        counted as ``graph_not_captured``.  Graphs and static outputs stay
-        per-key (no shared pool), so a replay of key B cannot overwrite key A's
-        buffers.  ``clone=True`` (the default) copies the sliced output; the
-        live hot path passes ``clone=False`` and copies the packed tensors to
-        pinned host memory under the same model lock before the next replay.
+        counted as ``graph_not_captured``.  Static inputs/outputs stay per-key,
+        but a shared graph pool means a replay of key B can reuse key A's
+        *in-capture* intermediates and output storage.  ``clone=True`` (the
+        default) copies the sliced output immediately; the live hot path passes
+        ``clone=False`` and copies the packed tensors to pinned host memory
+        under the same model lock before the next replay.
         """
         if value_config is not None:
             value_reason = self._eager_fallback_reason(batch, value_config=True)
@@ -1084,7 +1222,17 @@ class CudaGraphBucketRunner:
             "replays": self.replays,
             "capture_refusals": self.capture_refusals,
             "capture_failures": self.capture_failures,
+            "compile_mode": self.compile_mode,
+            "share_graph_pool": self.share_graph_pool,
+            "graph_pool_active": self._graph_pool is not None,
+            "per_shape_batch_buckets": (
+                {f"{scene},{action}": list(tiers)
+                 for (scene, action), tiers
+                 in sorted(self.per_shape_batch_buckets.items())}
+                if self.per_shape_batch_buckets else {}),
         }
+        if self.graph_pool_error is not None:
+            report["graph_pool_error"] = self.graph_pool_error
         if self.reuse_graph_shapes:
             report["reuse_graph_shapes"] = True
             report["max_reuse_ratio"] = self.max_reuse_ratio
@@ -1163,21 +1311,53 @@ def check_zero_lag_logp_parity(model_a: nn.Module, model_b: nn.Module,
 
 @dataclass(slots=True)
 class SceneSplit:
-    """Partition an admitted CPU batch without changing its logical row order.
+    """Partition an admitted batch into a narrow short graph and a wide long one.
 
-    One lock and one packed output transfer cover both distinct graph keys.
-    The original CPU metadata and inverse map restore the input order before
-    sampling, recording receipts or writing any drafts.
+    One lock, one policy version and one packed output transfer cover both
+    graph keys.  Two staging strategies exist:
+
+    ``narrow_staging=False`` (the historical path)
+        the caller reorders the whole CPU batch with one full-width
+        ``index_select`` and stages every 96-wide column over PCIe; ``run``
+        then slices the short rows/columns on the device.
+    ``narrow_staging=True`` (R18+)
+        ``plan`` returns the *original* batch untouched; the caller asks
+        :meth:`narrow_batches` for a ``(31, 16)`` short view and a
+        ``(96, A)`` long view and stages them into two dedicated pinned
+        buffers.  Only 31 entity columns and 16 action columns cross H2D for
+        the ~85% short rows.
+
+    Both paths return one packed output in short-then-long order; the stored
+    inverse permutation restores the caller's row order before sampling,
+    receipts or drafts.  The short output is copied into the packed buffer
+    **before** the long graph replays, so a shared CUDA graph pool can never
+    overwrite it (see ``CudaGraphBucketRunner(share_graph_pool=True)``).
     """
 
     original: Rl6GpuBatch
     restore: np.ndarray
     short: int
+    short_index: torch.Tensor | None = None
+    long_index: torch.Tensor | None = None
+    narrow: bool = False
+    # Per-field used widths, computed once at plan time (narrow path only).
+    short_widths: dict[str, int] | None = None
+    long_widths: dict[str, int] | None = None
 
     @staticmethod
     def plan(
-        batch: Rl6GpuBatch, tiers: Sequence[int], keys: Sequence[tuple[int, int, int]]
+        batch: Rl6GpuBatch, tiers: Sequence[int], keys: Sequence[tuple[int, int, int]],
+        *,
+        long_tiers: Sequence[int] | None = None,
+        narrow_staging: bool = False,
     ) -> tuple[SceneSplit | None, Rl6GpuBatch]:
+        """Plan a split, or return ``(None, batch)`` when it is not profitable.
+
+        ``tiers`` are the short-shape padded row tiers and ``long_tiers`` the
+        wide shape's (defaults to ``tiers``).  With ``narrow_staging=True`` the
+        returned batch is the unchanged input: the split is applied while
+        staging, so no full-width CPU reorder/H2D ever happens.
+        """
         if (
             batch.scene_len != 96
             or batch.action_len not in (16, 32)
@@ -1195,17 +1375,31 @@ class SceneSplit:
         if not 0 < count < len(small):
             return None, batch
 
-        def bucket(n):
-            return next((t for t in tiers if t >= n), n)
+        def bucket(n: int, choices: Sequence[int]) -> int:
+            return next((tier for tier in choices if tier >= n), n)
 
-        left, right = bucket(count), bucket(len(small) - count)
+        wide_tiers = tiers if long_tiers is None else long_tiers
+        left = bucket(count, tiers)
+        right = bucket(len(small) - count, wide_tiers)
         if (
             (31, 16, left) not in keys
             or (96, batch.action_len, right) not in keys
-            or 32 * left + 97 * right > 0.8 * 97 * bucket(len(small))
+            or 32 * left + 97 * right > 0.8 * 97 * bucket(len(small), wide_tiers)
         ):
             return None, batch
         order = np.concatenate((np.flatnonzero(small), np.flatnonzero(~small)))
+        restore = np.argsort(order)
+        if narrow_staging:
+            # No full-width ``index_select`` and no reordered copy: the split
+            # is materialised while staging, straight into the pinned slot.
+            return SceneSplit(
+                batch, restore, count,
+                short_index=torch.from_numpy(np.flatnonzero(small)),
+                long_index=torch.from_numpy(np.flatnonzero(~small)),
+                narrow=True,
+                short_widths=SceneSplit.widths_for(
+                    batch, scene_width=31, action_width=16),
+                long_widths=SceneSplit.widths_for(batch)), batch
         index = torch.from_numpy(order)
         sorted_batch = Rl6GpuBatch(
             **{
@@ -1213,28 +1407,152 @@ class SceneSplit:
                 for name, x in vars(batch).items()
             }
         )
-        return SceneSplit(batch, np.argsort(order), count), sorted_batch
+        return SceneSplit(batch, restore, count), sorted_batch
+
+    @staticmethod
+    def widths_for(batch: Rl6GpuBatch, *, scene_width: int | None = None,
+                   action_width: int | None = None) -> dict[str, int]:
+        """The used per-field width of one split half.
+
+        ``scene_width``/``action_width`` cut the entity and action columns; a
+        ``None`` width keeps that column family at its live width.  The mapping
+        is what lets ``_PinnedBatchStaging.fill_selected`` gather rows straight
+        into the pinned buffer without a materialised intermediate batch.
+        """
+        widths: dict[str, int] = {}
+        for name, value in vars(batch).items():
+            if value is None:
+                continue
+            if value.ndim == 1:
+                widths[name] = 1
+            elif scene_width is not None and name in _SCENE_FIELDS:
+                widths[name] = int(scene_width)
+            elif action_width is not None and name in _ACTION_FIELDS:
+                widths[name] = int(action_width)
+            else:
+                widths[name] = int(value.shape[1])
+        return widths
+
+    def select_specs(self) -> tuple[
+            tuple[torch.Tensor, dict[str, int]],
+            tuple[torch.Tensor, dict[str, int]]]:
+        """``((short_index, short_widths), (long_index, long_widths))``."""
+        if (not self.narrow or self.short_index is None or self.long_index is None
+                or self.short_widths is None or self.long_widths is None):
+            raise RuntimeError("rl6_scene_split_plan_has_no_selection_specs")
+        return ((self.short_index, self.short_widths),
+                (self.long_index, self.long_widths))
+
+    @staticmethod
+    def _narrow_fields(source: Rl6GpuBatch, index: torch.Tensor, *,
+                       scene_width: int | None,
+                       action_width: int | None) -> Rl6GpuBatch:
+        """Select rows and slice the used entity/action columns only.
+
+        Slice-before-select keeps the CPU read to the columns the short graph
+        consumes.  The long view passes ``scene_width=None``/``action_width=None``
+        and is a pure row selection.
+        """
+        selected: dict[str, Any] = {}
+        for name, value in vars(source).items():
+            if value is None:
+                selected[name] = None
+                continue
+            if name in _TEXT_FIELDS:
+                raise ValueError("rl6_scene_split_text_fields_not_graphable")
+            narrowed = value
+            if scene_width is not None and name in _SCENE_FIELDS:
+                narrowed = value[:, :scene_width]
+            elif action_width is not None and name in _ACTION_FIELDS:
+                narrowed = value[:, :action_width]
+            selected[name] = narrowed.index_select(0, index)
+        return Rl6GpuBatch(**selected)
+
+    def narrow_batches(self, batch: Rl6GpuBatch) -> tuple[Rl6GpuBatch, Rl6GpuBatch]:
+        """Return the ``(31, 16)`` short and ``(96, A)`` long CPU views.
+
+        Only valid for a plan built with ``narrow_staging=True``; the views are
+        row-selected copies of just the columns each graph consumes, never a
+        full-width reorder.
+        """
+        if not self.narrow or self.short_index is None or self.long_index is None:
+            raise RuntimeError("rl6_scene_split_plan_has_no_narrow_views")
+        return (
+            self._narrow_fields(batch, self.short_index,
+                                scene_width=31, action_width=16),
+            self._narrow_fields(batch, self.long_index,
+                                scene_width=None, action_width=None),
+        )
+
+    def _sorted_views(self, batch: Rl6GpuBatch
+                      ) -> tuple[Rl6GpuBatch, Rl6GpuBatch]:
+        """Split an already-reordered (short rows first) batch into graph views."""
+        short_fields: dict[str, Any] = {}
+        long_fields: dict[str, Any] = {}
+        for name, value in vars(batch).items():
+            if value is None:
+                short_fields[name] = long_fields[name] = None
+                continue
+            if name in _TEXT_FIELDS:
+                raise ValueError("rl6_scene_split_text_fields_not_graphable")
+            long_fields[name] = value[self.short:]
+            head = value[: self.short]
+            if name in _SCENE_FIELDS:
+                head = head[:, :31]
+            elif name in _ACTION_FIELDS:
+                head = head[:, :16]
+            short_fields[name] = head
+        return Rl6GpuBatch(**short_fields), Rl6GpuBatch(**long_fields)
+
+    @staticmethod
+    def _allocate_pack(short: Rl6ForwardOutput, *, rows: int, short_rows: int,
+                       action_len: int) -> Rl6ForwardOutput:
+        """Allocate the packed output and fill the short rows immediately.
+
+        Called before the long graph replays: with a shared CUDA graph pool the
+        long graph may reuse the short graph's allocations, so every short byte
+        must already live in this pack.
+        """
+        device = short.scores.device
+        scores = torch.full((rows, action_len), -torch.inf,
+                            dtype=short.scores.dtype, device=device)
+        outcome = torch.empty((rows, int(short.outcome_logits.shape[1])),
+                              dtype=short.outcome_logits.dtype, device=device)
+        hp = torch.empty(rows, dtype=short.hp.dtype, device=device)
+        pooled = torch.empty((rows, *short.pooled.shape[1:]),
+                             dtype=short.pooled.dtype, device=device)
+        scores[:short_rows, : short.scores.shape[1]].copy_(short.scores)
+        outcome[:short_rows].copy_(short.outcome_logits)
+        hp[:short_rows].copy_(short.hp)
+        pooled[:short_rows].copy_(short.pooled)
+        return Rl6ForwardOutput(scores, outcome, hp, pooled)
+
+    @staticmethod
+    def _fill_long(pack: Rl6ForwardOutput, long: Rl6ForwardOutput,
+                   *, short_rows: int) -> Rl6ForwardOutput:
+        """Copy the long graph's rows into the already allocated pack."""
+        pack.scores[short_rows:].copy_(long.scores)
+        pack.outcome_logits[short_rows:].copy_(long.outcome_logits)
+        pack.hp[short_rows:].copy_(long.hp)
+        pack.pooled[short_rows:].copy_(long.pooled)
+        return pack
+
+    def run_staged(self, runner: CudaGraphBucketRunner,
+                   short_batch: Rl6GpuBatch,
+                   long_batch: Rl6GpuBatch) -> Rl6ForwardOutput:
+        """Replay the short graph, copy it out, then replay the long graph."""
+        short_out = runner.run(short_batch, validate=False, clone=False)
+        rows = int(short_batch.batch_size + long_batch.batch_size)
+        # Copy before the long replay: with a shared graph pool the long graph
+        # may reuse the short graph's intermediate/output allocations.
+        pack = self._allocate_pack(short_out, rows=rows,
+                                   short_rows=int(short_batch.batch_size),
+                                   action_len=int(long_batch.action_len))
+        long_out = runner.run(long_batch, validate=False, clone=False)
+        return self._fill_long(pack, long_out,
+                               short_rows=int(short_batch.batch_size))
 
     def run(self, runner: CudaGraphBucketRunner, batch: Rl6GpuBatch) -> Rl6ForwardOutput:
-        first = {}
-        rest = {}
-        for name, x in vars(batch).items():
-            if x is None:
-                first[name] = rest[name] = None
-                continue
-            rest[name] = x[self.short :]
-            y = x[: self.short]
-            if name in _SCENE_FIELDS:
-                y = y[:, :31]
-            elif name in _ACTION_FIELDS:
-                y = y[:, :16]
-            first[name] = y
-        a = runner.run(Rl6GpuBatch(**first), validate=False, clone=False)
-        b = runner.run(Rl6GpuBatch(**rest), validate=False, clone=False)
-        scores = torch.nn.functional.pad(a.scores, (0, batch.action_len - 16), value=-torch.inf)
-        return Rl6ForwardOutput(
-            torch.cat((scores, b.scores)),
-            torch.cat((a.outcome_logits, b.outcome_logits)),
-            torch.cat((a.hp, b.hp)),
-            torch.cat((a.pooled, b.pooled)),
-        )
+        """Legacy entry point: ``batch`` is already reordered short-rows-first."""
+        short_batch, long_batch = self._sorted_views(batch)
+        return self.run_staged(runner, short_batch, long_batch)

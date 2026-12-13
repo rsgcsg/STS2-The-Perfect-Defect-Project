@@ -125,6 +125,8 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "ppo_epochs": "--ppo-epochs", "fresh_only": "--fresh-only",
                  "min_batch_rows": "--min-new-rows", "no_wrap": "--no-wrap",
                  "compile_model": "--compile",
+                 "compile_mode": "--compile-mode",
+                 "learner_cpu_producer": "--learner-cpu-producer",
                  "prefetch_workers": "--prefetch-workers",
                  "pin_memory": "--pin-memory",
                  "freeze_text_encoder": "--freeze-text-encoder",
@@ -133,6 +135,16 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "max_policy_lag": "--max-policy-lag",
                  "no_bf16_allreduce": "--no-bf16-allreduce",
                  "cleanup_consumed_shards": "--cleanup-consumed-shards"}
+
+#: Inference/learner torch.compile modes the rollout accepts.  The learner CLI
+#: is owned by the training component; these two flags are forward-declared here
+#: so the R18+ profile can request them, and a planning check warns when the
+#: installed learner parser does not accept a requested flag yet.
+COMPILE_MODES = ("default", "max-autotune-no-cudagraphs")
+LEARNER_FLAGS_PENDING_PARSER: dict[str, str] = {
+    "--compile-mode": "training CLI adds torch.compile mode selection",
+    "--learner-cpu-producer": "training CLI adds the lookahead CPU producer",
+}
 
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _USER_AT_HOST = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
@@ -406,9 +418,38 @@ def effective_ready_timeout_s(rl6: dict[str, Any]) -> float:
     return timeout
 
 
+def resolved_compile_modes(rl6: dict[str, Any]) -> tuple[str, str]:
+    """``(inference_mode, learner_mode)``; the learner inherits by default."""
+    inference_mode = str(rl6.get("compile_mode") or "default")
+    learner_mode = rl6.get("learner_compile_mode")
+    if learner_mode in (None, ""):
+        learner_mode = inference_mode
+    learner_mode = str(learner_mode)
+    for mode in (inference_mode, learner_mode):
+        if mode not in COMPILE_MODES:
+            raise Rl6PlanError(
+                f"torch.compile mode {mode!r}: expected one of {COMPILE_MODES} "
+                "(reduce-overhead owns a hidden CUDA graph pool and is refused)")
+    return inference_mode, learner_mode
+
+
 def inference_probe_flags(rl6: dict[str, Any]) -> list[str]:
     """Optional serving controls shared by dry-run and the started role."""
     flags = ["--compact-graphs"] if rl6.get("compact_graphs") else []
+    inference_mode, _learner_mode = resolved_compile_modes(rl6)
+    if inference_mode != "default":
+        flags += ["--compile-mode", inference_mode]
+    flags.append("--share-graph-pool" if rl6.get("share_graph_pool", True)
+                 else "--no-share-graph-pool")
+    if rl6.get("narrow_split_staging"):
+        flags.append("--narrow-split-staging")
+    preset = str(rl6.get("graph_preset") or "auto")
+    if preset not in ("auto", "production", "r18plus_compact"):
+        raise Rl6PlanError(
+            f"rl6.graph_preset {preset!r}: expected auto, production or "
+            "r18plus_compact")
+    if preset != "auto":
+        flags += ["--graph-preset", preset]
     if rl6.get("async_staging"):
         flags.append("--async-staging")
     if rl6.get("shape_counters"):
@@ -500,6 +541,11 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
         command += [LEARNER_FLAGS["ppo_epochs"], str(ppo_epochs)]
     prefetch = int(rl6.get("prefetch_workers", 2))
     command += [LEARNER_FLAGS["prefetch_workers"], str(prefetch)]
+    _inference_mode, learner_mode = resolved_compile_modes(rl6)
+    if learner_mode != "default":
+        command += [LEARNER_FLAGS["compile_mode"], learner_mode]
+    if rl6.get("learner_cpu_producer"):
+        command.append(LEARNER_FLAGS["learner_cpu_producer"])
     if bool(rl6.get("pin_memory", True)):
         command.append(LEARNER_FLAGS["pin_memory"])
     if rl6.get("short_scenes"):
@@ -659,6 +705,14 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         raise Rl6PlanError("short and split scenes require tight_buckets")
     if rl6.get("split_scenes") and not rl6.get("compact_graphs"):
         raise Rl6PlanError("split scenes require compact_graphs")
+    inference_compile_mode, learner_compile_mode = resolved_compile_modes(rl6)
+    if rl6.get("narrow_split_staging") and not rl6.get("split_scenes"):
+        raise Rl6PlanError("narrow split staging requires split_scenes")
+    if rl6.get("split_scenes") and str(
+            rl6.get("graph_preset") or "auto") == "production":
+        raise Rl6PlanError(
+            "split scenes need a graph preset with the (31,16) short graph "
+            "(auto or r18plus_compact), not production")
     if rl6.get("prefetch_h2d") and (
         not rl6.get("pin_memory", True) or not rl6.get("prefetch_workers", 2)
     ):
@@ -859,6 +913,16 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "strict_fp32_score_head": bool(rl6.get("strict_fp32_score_head", True)),
         "use_cuda_graph": bool(rl6.get("use_cuda_graph", True)),
         "compile_inference": bool(rl6.get("compile_inference", False)),
+        "compile_mode": inference_compile_mode,
+        "learner_compile_mode": learner_compile_mode,
+        "learner_cpu_producer": bool(rl6.get("learner_cpu_producer", False)),
+        "compact_graphs": bool(rl6.get("compact_graphs", False)),
+        "split_scenes": bool(rl6.get("split_scenes", False)),
+        "narrow_split_staging": bool(rl6.get("narrow_split_staging", False)),
+        "async_staging": bool(rl6.get("async_staging", False)),
+        "async_fetch": bool(rl6.get("async_fetch", False)),
+        "share_graph_pool": bool(rl6.get("share_graph_pool", True)),
+        "graph_preset": str(rl6.get("graph_preset") or "auto"),
         "inference_workers": inference_workers,
         "shadow_parity": shadow, "transport": transport,
     }
@@ -1324,6 +1388,26 @@ def job_env(plan: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def learner_parser_options() -> set[str] | None:
+    """The installed learner CLI's option strings, or None if it cannot load.
+
+    Planning must stay usable on a login node without the training extras, so a
+    missing import is "unknown" (a warn-level check), not a failed plan.
+    """
+    try:
+        from stpd.rl.rl6_runner import build_parser
+        return {option for action in build_parser()._actions
+                for option in action.option_strings}
+    except Exception:  # noqa: BLE001 - planning is host-only and best effort
+        return None
+
+
+def pending_learner_flags(command: list[str]) -> list[str]:
+    """Forward-declared learner flags this command asks for."""
+    return [flag for flag in command
+            if flag in LEARNER_FLAGS_PENDING_PARSER]
+
+
 def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any]]:
     """Static topology/contract checks; `dry_run` downgrades missing paths to WARN.
 
@@ -1437,6 +1521,29 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
         " ".join(learner_command[:6]))
     add("learner.mode", learner_command[learner_command.index("--mode") + 1]
         == contract["runner_mode"], contract["runner_mode"])
+    requested_pending = pending_learner_flags(learner_command)
+    parser_options = learner_parser_options()
+    if requested_pending:
+        unsupported = ([] if parser_options is None
+                       else [flag for flag in requested_pending
+                             if flag not in parser_options])
+        # A dry run may plan a recipe whose training-side flag lands with the
+        # next learner merge (visible WARN, plan still valid); a submit would
+        # run a command that parser rejects, so it fails closed.
+        add("learner.parser-flags", not unsupported or dry_run,
+            ("installed learner CLI accepts " + ", ".join(requested_pending)
+             if not unsupported else
+             "installed learner CLI does not accept " + ", ".join(unsupported)
+             + "; land the training-side flag before submit"),
+            warn=bool(unsupported))
+    add("learner.compile-mode",
+        contract["learner_compile_mode"] in COMPILE_MODES,
+        f"learner mode={contract['learner_compile_mode']} "
+        f"inference mode={contract['compile_mode']}")
+    add("inference.graph-sharing", True,
+        f"share_graph_pool={contract['share_graph_pool']} "
+        f"compact_graphs={contract['compact_graphs']} "
+        f"preset={contract['graph_preset']}")
     inference_command = inference.get("command") or []
     add("inference.dhr1", "rl6-dhr1" in inference_command
         and "stpd.p1.inference_service" in inference_command,

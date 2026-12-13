@@ -23,6 +23,10 @@
 #   launch.py --profile tools/friday/fastchain/rl6-stage3.toml --dry-run
 #   launch.py submit RUNTAG --profile tools/friday/fastchain/rl6-stage3.toml \
 #       --site SITE.toml --cards 3 --card-type A100-40 --no-shadow-parity
+#
+# This file stays the historical Stage-3 recipe and its knobs are unchanged.
+# The R18+ split-scene/shared-pool/async-fetch production candidate lives in
+# rl6-r18plus.toml (which inherits this file).
 schema = "spireagent/friday-fastchain-profile-1"
 base = "rl6-100m.toml"
 
