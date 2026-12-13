@@ -52,6 +52,27 @@ _LIBRARY_PATH: Path | None = None
 
 _ERROR_FALLBACK = "__fast_fallback__"
 
+# R19: below this many rows the native decoder keeps the whole batch in one
+# GIL-free C call.  R18+ split every batch >= 32 rows into 4-12 Python thread
+# pool slices; a 92-128 row realtime batch then paid 4x pointer construction
+# and GIL wakeups for no decode win, because one slice is already a single
+# contiguous C loop.  Large learner pages (2048 rows) still parallelise.
+_DEFAULT_MIN_PARALLEL_ROWS = 160
+
+
+def _parallel_min_rows() -> int:
+    raw = os.environ.get("RL6_FAST_DECODE_MIN_PARALLEL_ROWS")
+    if raw is None:
+        return _DEFAULT_MIN_PARALLEL_ROWS
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_MIN_PARALLEL_ROWS
+    return value if value > 0 else _DEFAULT_MIN_PARALLEL_ROWS
+
+
+_MIN_PARALLEL_ROWS = _parallel_min_rows()
+
 
 class FastBridgeUnavailable(RuntimeError):
     """The native decoder is not built or cannot be loaded."""
@@ -214,6 +235,41 @@ def _configure(library: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
         ctypes.c_int32]
     library.p1v3_decode_batch_to_dense.restype = ctypes.c_int32
+    library.p1v3_decode_batch_split_to_dense.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),            # frames
+        ctypes.POINTER(ctypes.c_size_t),            # lengths
+        ctypes.c_int32,                             # batch
+        ctypes.c_uint64,                            # expected_schema_hash
+        ctypes.c_uint64,                            # expected_vocab_version
+        ctypes.c_int32,                             # have_vocab
+        ctypes.c_int32,                             # verify_crc
+        ctypes.c_int32,                             # verify_digests
+        ctypes.POINTER(ctypes.c_int32),             # namespace_sizes
+        ctypes.POINTER(ctypes.c_char_p),            # field_paths
+        ctypes.c_int32,                             # field_path_count
+        ctypes.c_int32,                             # short_scene_len
+        ctypes.c_int32,                             # short_action_len
+        ctypes.c_int32,                             # long_scene_len
+        ctypes.c_int32,                             # long_action_len
+        ctypes.c_int32,                             # num_kinds
+        ctypes.c_int32,                             # num_zones
+        ctypes.c_int32,                             # num_flag_bits
+        ctypes.c_int32,                             # vocab_size
+        ctypes.c_int32,                             # num_action_kinds
+        ctypes.c_int32,                             # max_text_tokens
+        ctypes.c_int32,                             # text_capacity
+        ctypes.c_int32,                             # short_rows
+        ctypes.c_int32,                             # long_rows
+        ctypes.POINTER(ctypes.c_int32),             # row_slots
+        ctypes.POINTER(ctypes.c_uint8),             # row_is_short
+        ctypes.POINTER(_Buffers),                   # short_out
+        ctypes.POINTER(_Buffers),                   # long_out
+        ctypes.POINTER(ctypes.c_int32),             # out_short_text_count
+        ctypes.POINTER(ctypes.c_int32),             # out_long_text_count
+        ctypes.POINTER(ctypes.c_int32),             # shared_text_count
+        ctypes.POINTER(ctypes.c_int32),             # out_error_row
+    ]
+    library.p1v3_decode_batch_split_to_dense.restype = ctypes.c_int32
     library.p1v3_error_code.argtypes = [ctypes.c_int32]
     library.p1v3_error_code.restype = ctypes.c_char_p
 
@@ -500,7 +556,7 @@ def decode_frames_to_numpy(
         # Python thread pool already gives true parallel decode.  Run it for
         # every batch that has enough rows, including batches with unknown-text
         # rows; chunks reserve text slots through one shared atomic cursor.
-        use_parallel = batch >= 32 and _DECODE_WORKERS > 1
+        use_parallel = batch >= _MIN_PARALLEL_ROWS and _DECODE_WORKERS > 1
         if use_parallel:
             chunks = min(_DECODE_WORKERS, max(1, batch // 16))
             bounds: list[tuple[int, int]] = []
@@ -659,6 +715,231 @@ def decode_frames_to_numpy(
         }
 
 
+def scan_frames(frames: Sequence[Any]) -> tuple[np.ndarray, np.ndarray, int] | None:
+    """Pass-1 scan of raw wire frames: ``(entity_counts, action_counts, capacity)``.
+
+    ``capacity`` is the native upper bound on unknown-definition text rows; it
+    sizes the split decoder's shared text pool.  An actual text row is detected
+    on pass 2 and makes the split decode fall back, because the capacity is only
+    an upper bound (a known-flag miss can emit no text at all).  Returns ``None``
+    when the native library is unavailable or the frame list is empty; native
+    rejections raise :class:`_FastDecodeError` so the caller can fall back to its
+    normal full decode, which owns public error mapping.
+    """
+    library = _ensure_loaded()
+    if library is None:
+        return None
+    from . import schema
+
+    if schema.SCHEMA_HASH != _EXPECTED_SCHEMA_HASH:
+        return None
+    batch = len(frames)
+    if batch == 0:
+        return None
+    with _frame_buffers(frames) as (addresses, lengths):
+        return _scan(addresses, lengths, batch, int(schema.SCHEMA_HASH_U64))
+
+
+def _split_dense_arrays(batch: int, scene_len: int,
+                        action_len: int) -> dict[str, np.ndarray]:
+    """Zero-initialised dense halves with the exact reference dtype defaults."""
+    return {
+        "entity_kind": np.zeros((batch, scene_len), dtype=np.int64),
+        "entity_def": np.zeros((batch, scene_len), dtype=np.int64),
+        "entity_zone": np.zeros((batch, scene_len), dtype=np.int64),
+        "entity_flags": np.zeros((batch, scene_len), dtype=np.int64),
+        "entity_nums": np.zeros((batch, scene_len, 28), dtype=np.float32),
+        "entity_num_mask": np.zeros((batch, scene_len, 28), dtype=np.int8),
+        "scene_valid": np.zeros((batch, scene_len), dtype=np.bool_),
+        "entity_pos": np.zeros((batch, scene_len), dtype=np.int64),
+        "pos_mask": np.zeros((batch, scene_len), dtype=np.bool_),
+        "global_nums": np.zeros((batch, 14), dtype=np.float32),
+        "global_mask": np.zeros((batch, 14), dtype=np.int8),
+        "action_kind": np.zeros((batch, action_len), dtype=np.int64),
+        "action_src": np.full((batch, action_len), -1, dtype=np.int64),
+        "action_dst": np.full((batch, action_len), -1, dtype=np.int64),
+        "action_nums": np.zeros((batch, action_len, 15), dtype=np.float32),
+        "action_num_mask": np.zeros((batch, action_len, 15), dtype=np.int8),
+        "action_valid": np.zeros((batch, action_len), dtype=np.bool_),
+        "floor": np.zeros(batch, dtype=np.int64),
+        "bosses": np.zeros(batch, dtype=np.int64),
+        "ascension": np.zeros(batch, dtype=np.int64),
+        "has_unknown_text": np.zeros(batch, dtype=np.uint8),
+        "needs_fallback": np.zeros(batch, dtype=np.uint8),
+    }
+
+
+def _split_buffers(arrays: dict[str, np.ndarray],
+                   text: tuple[np.ndarray | None, np.ndarray | None,
+                               np.ndarray | None] = (None, None, None)) -> _Buffers:
+    text_ids, text_counts, text_owners = text
+    return _Buffers(
+        entity_kind=_pointer(arrays["entity_kind"]),
+        entity_def=_pointer(arrays["entity_def"]),
+        entity_zone=_pointer(arrays["entity_zone"]),
+        entity_flags=_pointer(arrays["entity_flags"]),
+        entity_nums=_pointer(arrays["entity_nums"]),
+        entity_num_mask=_pointer(arrays["entity_num_mask"]),
+        scene_valid=_pointer(arrays["scene_valid"]),
+        entity_pos=_pointer(arrays["entity_pos"]),
+        pos_mask=_pointer(arrays["pos_mask"]),
+        global_nums=_pointer(arrays["global_nums"]),
+        global_mask=_pointer(arrays["global_mask"]),
+        action_kind=_pointer(arrays["action_kind"]),
+        action_src=_pointer(arrays["action_src"]),
+        action_dst=_pointer(arrays["action_dst"]),
+        action_nums=_pointer(arrays["action_nums"]),
+        action_num_mask=_pointer(arrays["action_num_mask"]),
+        action_valid=_pointer(arrays["action_valid"]),
+        floor=_pointer(arrays["floor"]),
+        bosses=_pointer(arrays["bosses"]),
+        ascension=_pointer(arrays["ascension"]),
+        text_ids=_pointer(text_ids), text_counts=_pointer(text_counts),
+        text_owners=_pointer(text_owners),
+        has_unknown_text=_pointer(arrays["has_unknown_text"]),
+        needs_python_fallback=_pointer(arrays["needs_fallback"]))
+
+
+def decode_frames_to_split_batches(
+        frames: Sequence[Any], *, short_index: Any, long_index: Any,
+        short_scene_len: int, long_scene_len: int, long_action_len: int,
+        config: Any, vocabulary: Any | None = None,
+        verify_digests: bool = True, max_text_tokens: int = 512,
+        text_capacity: int = 0,
+        verify_crc: bool = True) -> tuple[Any, Any] | None:
+    """R19 one-pass split decode: short rows never touch the wide tensor.
+
+    ``short_index``/``long_index`` partition ``range(len(frames))`` in the
+    caller's chosen buckets.  Each native row is fully validated (schema, CRC,
+    digests, vocabulary, ranges) and then written into the narrow short half or
+    the wide long half in the same GIL-free C loop; the two returned CPU
+    :class:`Rl6GpuBatch` objects are byte-identical to slicing the reference
+    full-width decode with those indices.
+
+    ``text_capacity`` is the scan's upper bound on unknown-definition text rows;
+    both halves share one text pool (as the parallel full decoder does).  Any
+    text actually emitted makes this return ``None``: the split path only ever
+    serves frames with no unknown text, and the caller's full decode then owns
+    the dynamic-text representation.  Returns ``None`` for every other fallback
+    condition too; native rejections raise :class:`_FastDecodeError`.
+    """
+    library = _ensure_loaded()
+    if library is None:
+        return None
+    from . import schema
+
+    if schema.SCHEMA_HASH != _EXPECTED_SCHEMA_HASH:
+        return None
+    batch = len(frames)
+    if batch == 0 or short_scene_len <= 0 or long_scene_len <= 0 \
+            or long_action_len <= 0 or text_capacity < 0:
+        return None
+    if text_capacity > 0 and text_capacity * int(max_text_tokens) > 64_000_000:
+        return None
+    short_index = np.asarray(short_index, dtype=np.int64).reshape(-1)
+    long_index = np.asarray(long_index, dtype=np.int64).reshape(-1)
+    short_rows = int(short_index.size)
+    long_rows = int(long_index.size)
+    if short_rows <= 0 or long_rows <= 0 or short_rows + long_rows != batch:
+        return None
+    if (short_index.min() < 0 or long_index.min() < 0
+            or short_index.max() >= batch or long_index.max() >= batch):
+        return None
+    seen = np.zeros(batch, dtype=np.uint8)
+    seen[short_index] = 1
+    seen[long_index] = 2
+    if bool((seen == 0).any() or (seen == 3).any()):
+        return None
+    row_slots = np.empty(batch, dtype=np.int32)
+    row_slots[short_index] = np.arange(short_rows, dtype=np.int32)
+    row_slots[long_index] = np.arange(long_rows, dtype=np.int32)
+    row_is_short = np.zeros(batch, dtype=np.uint8)
+    row_is_short[short_index] = 1
+    short_arrays = _split_dense_arrays(short_rows, short_scene_len, 16)
+    long_arrays = _split_dense_arrays(long_rows, long_scene_len, long_action_len)
+    cap_i = int(text_capacity)
+    text_ids: np.ndarray | None = None
+    text_counts: np.ndarray | None = None
+    text_owners: np.ndarray | None = None
+    if cap_i > 0:
+        text_ids = np.zeros((cap_i, int(max_text_tokens)), dtype=np.int64)
+        text_counts = np.zeros(cap_i, dtype=np.int32)
+        text_owners = np.zeros(cap_i, dtype=np.int64)
+    shared_text = ctypes.c_int32(0)
+    short_buffers = _split_buffers(
+        short_arrays, (text_ids, text_counts, text_owners))
+    long_buffers = _split_buffers(
+        long_arrays, (text_ids, text_counts, text_owners))
+    if vocabulary is not None:
+        namespace_sizes, field_paths = _namespace_sizes(vocabulary)
+        have_vocab = 1
+        expected_vocab = int(vocabulary.version_token)
+    else:
+        namespace_sizes = (ctypes.c_int32 * 16)()
+        field_paths = (ctypes.c_char_p * 1)()
+        have_vocab = 0
+        expected_vocab = 0
+    short_text = ctypes.c_int32(0)
+    long_text = ctypes.c_int32(0)
+    error_row = ctypes.c_int32(-1)
+    with _frame_buffers(frames) as (addresses, lengths):
+        code = library.p1v3_decode_batch_split_to_dense(
+            addresses, lengths, batch, int(schema.SCHEMA_HASH_U64),
+            expected_vocab, have_vocab, 1 if verify_crc else 0,
+            1 if verify_digests else 0,
+            ctypes.cast(namespace_sizes, ctypes.POINTER(ctypes.c_int32)),
+            ctypes.cast(field_paths, ctypes.POINTER(ctypes.c_char_p)),
+            len(field_paths), int(short_scene_len), 16, int(long_scene_len),
+            int(long_action_len), int(config.num_kinds), int(config.num_zones),
+            int(config.num_flag_bits), int(config.vocab_size),
+            int(config.num_action_kinds), int(max_text_tokens), cap_i,
+            short_rows, long_rows,
+            row_slots.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            row_is_short.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(short_buffers), ctypes.byref(long_buffers),
+            ctypes.byref(short_text), ctypes.byref(long_text),
+            ctypes.byref(shared_text), ctypes.byref(error_row))
+    if code != 0:
+        detail = library.p1v3_error_code(code).decode()
+        raise _FastDecodeError(int(error_row.value), int(code), detail)
+    if (bool(short_arrays["needs_fallback"].any())
+            or bool(long_arrays["needs_fallback"].any())):
+        return None
+    if (bool(short_arrays["has_unknown_text"].any())
+            or bool(long_arrays["has_unknown_text"].any())
+            or int(short_text.value) or int(long_text.value)
+            or int(shared_text.value)):
+        # Dynamic text belongs to the full decode's text representation; never
+        # serve a split batch that grew one.
+        return None
+    short_batch = _to_batch(
+        _split_parts(short_arrays), config=config, device="cpu",
+        pin_memory=False)
+    long_batch = _to_batch(
+        _split_parts(long_arrays), config=config, device="cpu",
+        pin_memory=False)
+    return short_batch, long_batch
+
+
+def _split_parts(arrays: dict[str, np.ndarray]) -> dict[str, Any]:
+    """The public dense names consumed by :func:`_to_batch`."""
+    parts: dict[str, Any] = {
+        name: arrays[name]
+        for name in ("entity_kind", "entity_def", "entity_zone", "entity_flags",
+                     "entity_nums", "entity_num_mask", "scene_valid",
+                     "entity_pos", "pos_mask", "global_nums", "global_mask",
+                     "action_kind", "action_nums", "action_num_mask",
+                     "action_valid", "floor", "ascension")
+    }
+    parts["action_src_idx"] = arrays["action_src"]
+    parts["action_dst_idx"] = arrays["action_dst"]
+    parts["bosses_cleared"] = arrays["bosses"]
+    parts["text_ids"] = None
+    parts["text_valid"] = None
+    parts["text_owner"] = None
+    return parts
+
+
 def _to_batch(parts: dict[str, Any], *, config: Any, device: str,
               pin_memory: bool, validate_host: bool = False) -> Any:
     import torch
@@ -717,6 +998,11 @@ def _frames_of(rows: Any) -> list[Any] | None:
             rows, (str, bytes, bytearray, memoryview)):
         return list(rows)
     return None
+
+
+def frames_of(rows: Any) -> list[Any] | None:
+    """Public frame view used by the scanner/split entry points."""
+    return _frames_of(rows)
 
 
 def wire_bytes_to_gpu_batch(
@@ -784,9 +1070,12 @@ def wire_bytes_to_gpu_batch(
 __all__ = [
     "FastBridgeUnavailable",
     "decode_frames_to_numpy",
+    "decode_frames_to_split_batches",
     "fast_bridge_available",
     "fast_bridge_error",
     "fast_bridge_library_path",
     "fast_bridge_source_sha256",
+    "frames_of",
+    "scan_frames",
     "wire_bytes_to_gpu_batch",
 ]

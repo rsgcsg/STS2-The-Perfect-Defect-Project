@@ -2720,6 +2720,50 @@ int32_t p1v3_scan_batch(const uint8_t *const *frames, const size_t *lengths, int
     return P1V3_OK;
 }
 
+/* Validate one wire row up to the point where its dense projection can start.
+ *
+ * Pass 2 of both the full-width and the split decoder share this exact gate, so
+ * moving a row into a narrow bucket can never skip a schema, CRC, digest,
+ * vocabulary or range check. */
+static int32_t p1v3_prepare_row(
+        const uint8_t *frame, size_t length, uint64_t expected_schema_hash,
+        uint64_t expected_vocab_version, int32_t have_vocab, int32_t verify_crc,
+        int32_t verify_digests, const int32_t *namespace_sizes, int32_t vocab_size,
+        P1v3Header *header, P1v3Layout *layout) {
+    int32_t code;
+    if (frame == NULL) return P1V3_ERR_INTERNAL;
+    code = p1v3_parse_header(frame, length, expected_schema_hash, header);
+    if (code != P1V3_OK) return code;
+    if (have_vocab && header->vocab_version != expected_vocab_version) {
+        return P1V3_ERR_VOCABULARY;
+    }
+    code = p1v3_build_layout(header, layout);
+    if (code != P1V3_OK) return code;
+    if (verify_crc) {
+        uint32_t crc = p1v3_crc32(frame + P1V3_HEADER_BYTES,
+                                  (size_t)header->payload_bytes);
+        if (crc != header->checksum) return P1V3_ERR_CRC;
+    }
+    if (verify_digests) {
+        P1v3Sha256 sha;
+        uint8_t digest[32];
+        const uint8_t *payload = frame + P1V3_HEADER_BYTES;
+        p1v3_sha256_init(&sha);
+        p1v3_sha256_update(&sha, payload, (size_t)layout->actions_offset);
+        p1v3_sha256_update(&sha, payload + layout->catalog_end,
+                           (size_t)(layout->payload_bytes - layout->catalog_end));
+        p1v3_sha256_final(&sha, digest);
+        if (memcmp(digest, header->observation, 32) != 0) return P1V3_ERR_DIGEST;
+        p1v3_sha256_init(&sha);
+        p1v3_sha256_update(&sha, payload + layout->actions_offset,
+                           (size_t)(layout->catalog_end - layout->actions_offset));
+        p1v3_sha256_final(&sha, digest);
+        if (memcmp(digest, header->catalog, 32) != 0) return P1V3_ERR_DIGEST;
+    }
+    return p1v3_validate_row(frame, header, layout, namespace_sizes, have_vocab,
+                             vocab_size);
+}
+
 /* Pass 2: validate and fill every dense tensor in one C pass. */
 int32_t p1v3_decode_batch_to_dense(
         const uint8_t *const *frames, const size_t *lengths, int32_t batch,
@@ -2744,42 +2788,10 @@ int32_t p1v3_decode_batch_to_dense(
         P1v3Header header;
         P1v3Layout layout;
         int32_t code;
-        if (frames[row] == NULL) { *out_error_row = row; return P1V3_ERR_INTERNAL; }
-        code = p1v3_parse_header(frames[row], lengths[row], expected_schema_hash, &header);
-        if (code != P1V3_OK) { *out_error_row = row; return code; }
-        if (have_vocab && header.vocab_version != expected_vocab_version) {
-            *out_error_row = row;
-            return P1V3_ERR_VOCABULARY;
-        }
-        code = p1v3_build_layout(&header, &layout);
-        if (code != P1V3_OK) { *out_error_row = row; return code; }
-        if (verify_crc) {
-            uint32_t crc = p1v3_crc32(frames[row] + P1V3_HEADER_BYTES,
-                                      (size_t)header.payload_bytes);
-            if (crc != header.checksum) { *out_error_row = row; return P1V3_ERR_CRC; }
-        }
-        if (verify_digests) {
-            P1v3Sha256 sha;
-            uint8_t digest[32];
-            const uint8_t *payload = frames[row] + P1V3_HEADER_BYTES;
-            p1v3_sha256_init(&sha);
-            p1v3_sha256_update(&sha, payload, (size_t)layout.actions_offset);
-            p1v3_sha256_update(&sha, payload + layout.catalog_end,
-                               (size_t)(layout.payload_bytes - layout.catalog_end));
-            p1v3_sha256_final(&sha, digest);
-            if (memcmp(digest, header.observation, 32) != 0) {
-                *out_error_row = row; return P1V3_ERR_DIGEST;
-            }
-            p1v3_sha256_init(&sha);
-            p1v3_sha256_update(&sha, payload + layout.actions_offset,
-                               (size_t)(layout.catalog_end - layout.actions_offset));
-            p1v3_sha256_final(&sha, digest);
-            if (memcmp(digest, header.catalog, 32) != 0) {
-                *out_error_row = row; return P1V3_ERR_DIGEST;
-            }
-        }
-        code = p1v3_validate_row(frames[row], &header, &layout, namespace_sizes,
-                                 have_vocab, vocab_size);
+        code = p1v3_prepare_row(frames[row], lengths[row], expected_schema_hash,
+                                expected_vocab_version, have_vocab, verify_crc,
+                                verify_digests, namespace_sizes, vocab_size,
+                                &header, &layout);
         if (code != P1V3_OK) { *out_error_row = row; return code; }
         out_entity_counts[row] = (int32_t)layout.count[0];
         out_action_counts[row] = (int32_t)layout.count[24];
@@ -2791,5 +2803,81 @@ int32_t p1v3_decode_batch_to_dense(
         if (code != P1V3_OK) { *out_error_row = row; return code; }
     }
     *out_text_count = text_count;
+    return P1V3_OK;
+}
+
+/* R19 Pass 2: one validated row loop that writes each row straight into the
+ * narrow bucket it will be staged and replayed from.
+ *
+ * ``row_slots[row]`` is the destination row inside ``short_out`` when
+ * ``row_is_short[row]`` is non-zero and inside ``long_out`` otherwise.  Both
+ * halves share one scan-sized text pool; any text row actually emitted makes
+ * the bridge discard this decode and serve the full reference path, so a text
+ * frame never reaches a narrow graph.
+ *
+ * Splitting here is what removes the R18+ post-decode ``index_select`` gather:
+ * a short row is never materialised in the 96-wide tensor at all, and the
+ * downstream stager sees two already-dense narrow batches.
+ */
+int32_t p1v3_decode_batch_split_to_dense(
+        const uint8_t *const *frames, const size_t *lengths, int32_t batch,
+        uint64_t expected_schema_hash, uint64_t expected_vocab_version, int32_t have_vocab,
+        int32_t verify_crc, int32_t verify_digests, const int32_t *namespace_sizes,
+        const char *const *field_paths, int32_t field_path_count,
+        int32_t short_scene_len, int32_t short_action_len,
+        int32_t long_scene_len, int32_t long_action_len,
+        int32_t num_kinds, int32_t num_zones, int32_t num_flag_bits,
+        int32_t vocab_size, int32_t num_action_kinds, int32_t max_text_tokens,
+        int32_t text_capacity, int32_t short_rows, int32_t long_rows,
+        const int32_t *row_slots, const uint8_t *row_is_short,
+        P1v3FastBuffers *short_out, P1v3FastBuffers *long_out,
+        int32_t *out_short_text_count, int32_t *out_long_text_count,
+        int32_t *shared_text_count, int32_t *out_error_row) {
+    int32_t row;
+    int32_t short_text_count = 0;
+    int32_t long_text_count = 0;
+    if (frames == NULL || lengths == NULL || batch < 0 || row_slots == NULL ||
+        row_is_short == NULL || short_out == NULL || long_out == NULL ||
+        out_short_text_count == NULL || out_long_text_count == NULL ||
+        out_error_row == NULL || short_rows < 0 || long_rows < 0 ||
+        short_scene_len <= 0 || short_action_len <= 0 || long_scene_len <= 0 ||
+        long_action_len <= 0 || text_capacity < 0) {
+        return P1V3_ERR_INTERNAL;
+    }
+    *out_error_row = -1;
+    *out_short_text_count = 0;
+    *out_long_text_count = 0;
+    for (row = 0; row < batch; row++) {
+        P1v3Header header;
+        P1v3Layout layout;
+        int32_t code;
+        int32_t slot = row_slots[row];
+        int32_t is_short = row_is_short[row] != 0;
+        int32_t row_text_count = 0;
+        P1v3FastBuffers *out = is_short ? short_out : long_out;
+        int32_t scene_len = is_short ? short_scene_len : long_scene_len;
+        int32_t action_len = is_short ? short_action_len : long_action_len;
+        int32_t row_limit = is_short ? short_rows : long_rows;
+        if (slot < 0 || slot >= row_limit) { *out_error_row = row; return P1V3_ERR_INTERNAL; }
+        code = p1v3_prepare_row(frames[row], lengths[row], expected_schema_hash,
+                                expected_vocab_version, have_vocab, verify_crc,
+                                verify_digests, namespace_sizes, vocab_size,
+                                &header, &layout);
+        if (code != P1V3_OK) { *out_error_row = row; return code; }
+        if (layout.count[0] > scene_len || layout.count[24] > action_len) {
+            *out_error_row = row;
+            return P1V3_ERR_BOUNDS;
+        }
+        code = p1v3_fill_row(frames[row], &header, &layout, slot, scene_len, action_len,
+                             num_kinds, num_zones, num_flag_bits, vocab_size,
+                             num_action_kinds, max_text_tokens, text_capacity,
+                             namespace_sizes, field_paths, field_path_count, out,
+                             &row_text_count, shared_text_count, 0);
+        if (code != P1V3_OK) { *out_error_row = row; return code; }
+        if (is_short) short_text_count += row_text_count;
+        else long_text_count += row_text_count;
+    }
+    *out_short_text_count = short_text_count;
+    *out_long_text_count = long_text_count;
     return P1V3_OK;
 }

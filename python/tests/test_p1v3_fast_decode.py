@@ -174,7 +174,7 @@ def test_untracked_slice_never_reads_frames_after_pool_submit_fails(monkeypatch)
 
     with pytest.raises(RuntimeError, match="worker start failed"):
         _fast_bridge.decode_frames_to_numpy(
-            frames * 8, bucket_spec=BucketSpec.tight(),
+            frames * 24, bucket_spec=BucketSpec.tight(),
             config=Rl6ModelConfig(), vocabulary=vocabulary)
 
     # A real ThreadPoolExecutor can enqueue the slice before trying to start a

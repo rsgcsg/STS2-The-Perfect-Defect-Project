@@ -314,7 +314,7 @@ def test_close_refuses_prefetched_rows_and_releases_the_slot(
         prefetched_row = _row(frame, snapshot_id=1, responder=object())
         runtime._decoded_queue.put(
             _DecodedBatch([prefetched_row], runtime._build_batch([frame]), 0))
-        runtime._prefetch_next_locked()
+        runtime._prefetch_next()
         assert runtime._staged_next is not None
         assert any(stager.debug_slots())
     finally:

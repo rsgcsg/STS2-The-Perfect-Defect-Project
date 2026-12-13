@@ -373,7 +373,7 @@ def test_prefetch_split_uses_direct_selected_staging(
         entry = _DecodedBatch(retained=retained, batch=decoded,
                               put_started_ns=0, put_ns=10**12)
         runtime._decoded_queue.put(entry)
-        runtime._prefetch_next_locked()
+        runtime._prefetch_next()
         prefetched = runtime._staged_next
         assert prefetched is not None and prefetched[0] is entry
         staged = prefetched[1]

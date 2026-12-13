@@ -1667,6 +1667,71 @@ def _fast_rows_candidate(rows: object) -> bool:
     return False
 
 
+def scan_wire_frames(
+        rows: object) -> tuple[np.ndarray, np.ndarray, int] | None:
+    """Native pass-1 scan of raw wire frames for the R19 split planner.
+
+    Returns ``(entity_counts, action_counts, text_capacity)`` or ``None`` when
+    the native decoder is disabled/unavailable or rejects a frame.  A rejection
+    is not an error here: the caller falls back to the normal decode, which owns
+    the public WireError/BridgeError mapping.
+    """
+    if (os.environ.get("RL6_DISABLE_FAST_DECODE") == "1"
+            or not _fast_rows_candidate(rows)):
+        return None
+    from . import _fast_bridge
+
+    if not _fast_bridge.fast_bridge_available():
+        return None
+    frames = _fast_bridge.frames_of(rows)
+    if frames is None:
+        return None
+    try:
+        return _fast_bridge.scan_frames(frames)
+    except (_fast_bridge._FastDecodeError, BufferError):
+        return None
+
+
+def wire_rows_to_split_batches(
+        rows: object, *, short_index: Any, long_index: Any,
+        short_scene_len: int, long_scene_len: int, long_action_len: int,
+        config: Rl6ModelConfig | None = None, vocabulary: Any | None = None,
+        verify_digests: bool = True, max_text_tokens: int = 512,
+        text_capacity: int = 0) -> tuple[Rl6GpuBatch, Rl6GpuBatch] | None:
+    """R19 native split decode into the two narrow CPU halves.
+
+    ``short_index``/``long_index`` are the planner's row partition; the native
+    decoder writes short rows directly into a ``(n_short, short_scene_len, 16)``
+    buffer and long rows into ``(n_long, long_scene_len, long_action_len)`` in
+    one GIL-free pass.  Returns ``None`` for every fallback condition (disabled
+    bridge, unavailable native library, native rejection, reference-only row) so
+    the caller can use the existing full decode plus :class:`SceneSplit`.
+    """
+    model_config = config or Rl6ModelConfig()
+    if not isinstance(model_config, Rl6ModelConfig):
+        raise TypeError("config must be an Rl6ModelConfig")
+    if (os.environ.get("RL6_DISABLE_FAST_DECODE") == "1"
+            or not _fast_rows_candidate(rows)):
+        return None
+    from . import _fast_bridge
+
+    if not _fast_bridge.fast_bridge_available():
+        return None
+    frames = _fast_bridge.frames_of(rows)
+    if frames is None:
+        return None
+    try:
+        return _fast_bridge.decode_frames_to_split_batches(
+            frames, short_index=short_index, long_index=long_index,
+            short_scene_len=short_scene_len,
+            long_scene_len=long_scene_len, long_action_len=long_action_len,
+            config=model_config, vocabulary=vocabulary,
+            verify_digests=verify_digests, max_text_tokens=max_text_tokens,
+            text_capacity=text_capacity)
+    except (_fast_bridge._FastDecodeError, BufferError):
+        return None
+
+
 def wire_rows_to_gpu_batch(
         rows: object, bucket_spec: BucketSpec | None = None, device: str = "cpu", *,
         config: Rl6ModelConfig | None = None, vocabulary: Any | None = None,
@@ -1729,6 +1794,8 @@ __all__ = [
     "PageError",
     "TEXT_SEPARATOR_ID",
     "open_page",
+    "scan_wire_frames",
     "wire_rows_to_gpu_batch",
+    "wire_rows_to_split_batches",
     "write_page",
 ]

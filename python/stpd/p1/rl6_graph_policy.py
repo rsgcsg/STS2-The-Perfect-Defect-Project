@@ -82,6 +82,17 @@ R18PLUS_HOT_ROW_TIERS: tuple[int, ...] = (
 # exactly what it was before this preset existed.
 R18PLUS_BASE_ROW_TIERS: tuple[int, ...] = (16, 32, 64, 128, 256)
 
+# R19 fixes the dominant R18+ eager-fallback key: the ``(48, 16)`` scene bucket
+# (33..48 live entities) had no graph at all in ``r18plus_compact``, so every
+# such batch padded to the coarse global tiers and missed (4,432 of 5,269
+# ``not_in_graph_plan`` batches in the R18+ W0 tally).  It gets the eight tiers
+# below; ``(31, 32)`` gets the coarse tiers because a 31-scene/32-action batch
+# cannot reuse ``(96, 32, r)``: 128/63 = 2.03x exceeds the 2.0x reuse bound.
+R19_EXTRA_ROW_TIERS: tuple[int, ...] = (16, 32, 48, 64, 96, 128, 192, 256)
+R19_SHAPE_ROW_TIERS: tuple[tuple[tuple[int, int], tuple[int, ...]], ...] = (
+    ((48, 16), R19_EXTRA_ROW_TIERS),
+)
+
 # ``Rl6InferenceRuntime`` accepts ``max_batch_rows`` up to 4096.  A plan tier
 # above that can never be a production batch, so reject it at construction.
 MAX_ROW_TIER = 4096
@@ -324,6 +335,9 @@ class CompactGraphPreset:
     hot_shapes: tuple[tuple[int, int], ...] = ()
     hot_row_tiers: tuple[int, ...] = ()
     max_graphs: int = 128
+    # R19: per-shape tiers for a shape that is neither "hot" (which needs the
+    # same fine list on every hot shape) nor on the coarse base list.
+    shape_row_tiers: tuple[tuple[tuple[int, int], tuple[int, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -342,13 +356,36 @@ class CompactGraphPreset:
                     "rl6_compact_preset_row_tiers_must_be_sorted_and_unique")
         if self.hot_shapes and not self.hot_row_tiers:
             raise ValueError("rl6_compact_preset_hot_shapes_need_hot_row_tiers")
+        seen_shapes: set[tuple[int, int]] = set()
+        for shape, tiers in self.shape_row_tiers:
+            if len(shape) != 2 or any(type(value) is not int or value <= 0
+                                      for value in shape):
+                raise ValueError(
+                    "rl6_compact_preset_shape_row_tiers_must_be_positive_pairs")
+            if shape in seen_shapes:
+                raise ValueError(
+                    "rl6_compact_preset_shape_row_tiers_must_be_unique")
+            seen_shapes.add(shape)
+            if shape in self.hot_shapes:
+                raise ValueError(
+                    "rl6_compact_preset_shape_row_tiers_must_not_overlap_hot")
+            if shape not in self.scene_action:
+                raise ValueError(
+                    "rl6_compact_preset_shape_row_tiers_must_be_in_scene_action")
+            if not tiers or any(type(value) is not int or value <= 0 for value in tiers):
+                raise ValueError("rl6_compact_preset_row_tiers_must_be_positive")
+            if tuple(sorted(set(tiers))) != tuple(tiers):
+                raise ValueError(
+                    "rl6_compact_preset_row_tiers_must_be_sorted_and_unique")
         if type(self.max_graphs) is not int or self.max_graphs <= 0:
             raise ValueError("rl6_compact_preset_max_graphs_must_be_positive")
 
     def _tiers_for(self, shape: tuple[int, int],
                    max_batch_rows: int) -> tuple[int, ...]:
-        tiers = (self.hot_row_tiers if shape in self.hot_shapes
-                 else self.base_row_tiers)
+        per_shape = dict(self.shape_row_tiers)
+        tiers = (per_shape.get(shape)
+                 or (self.hot_row_tiers if shape in self.hot_shapes
+                     else self.base_row_tiers))
         limit = min(max_batch_rows, SERVING_ROW_CAP)
         return tuple(rows for rows in tiers if rows <= limit)
 
@@ -375,10 +412,12 @@ class CompactGraphPreset:
                           graphable: Callable[[int, int], bool],
                           max_batch_rows: int
                           ) -> dict[tuple[int, int], tuple[int, ...]]:
-        """Per-shape padded row tiers; only hot shapes are overridden."""
+        """Per-shape padded row tiers; only explicitly tiered shapes appear."""
+        shapes = [*self.hot_shapes, *(shape for shape, _tiers
+                                      in self.shape_row_tiers)]
         return {
             shape: self._tiers_for(shape, max_batch_rows)
-            for shape in self.hot_shapes
+            for shape in shapes
             if graphable(*shape) and self._tiers_for(shape, max_batch_rows)
         }
 
@@ -404,6 +443,8 @@ class CompactGraphPreset:
             "base_row_tiers": list(self.base_row_tiers),
             "hot_shapes": [list(pair) for pair in self.hot_shapes],
             "hot_row_tiers": list(self.hot_row_tiers),
+            "shape_row_tiers": [[list(shape), list(tiers)]
+                                for shape, tiers in self.shape_row_tiers],
             "max_graphs": self.max_graphs,
         }
 
@@ -435,9 +476,32 @@ def r18plus_compact_preset() -> CompactGraphPreset:
         max_graphs=64)
 
 
+def r19_compact_preset() -> CompactGraphPreset:
+    """R19 preset: R18+ hot tiers plus the missing ``(48, 16)`` bucket.
+
+    ``(31, 16)`` / ``(96, 16)`` / ``(96, 32)`` keep the eleven R18+ tiers,
+    ``(64, 16)`` keeps the five coarse tiers, and ``(48, 16)`` gets eight tiers
+    (16..256, no 80/112/160) so the 33..48-entity bucket stops falling back
+    eagerly.  ``(31, 32)`` is added with the coarse tiers because masked reuse
+    cannot cover it (see ``R19_EXTRA_ROW_TIERS``).  The total is 51 graphs, under
+    the 64-graph budget; they share one CUDA graph pool exactly like R18+.
+    """
+    return CompactGraphPreset(
+        name="r19_compact",
+        scene_action=(*PRODUCTION_SCENE_ACTION, (31, 16), (96, 32), (48, 16),
+                      (31, 32)),
+        base_row_tiers=R18PLUS_BASE_ROW_TIERS,
+        hot_shapes=R18PLUS_HOT_SHAPES,
+        hot_row_tiers=R18PLUS_HOT_ROW_TIERS,
+        max_graphs=64,
+        shape_row_tiers=R19_SHAPE_ROW_TIERS,
+    )
+
+
 _PRESET_FACTORIES: dict[str, Callable[[], CompactGraphPreset]] = {
     "production": production_compact_preset,
     "r18plus_compact": r18plus_compact_preset,
+    "r19_compact": r19_compact_preset,
 }
 GRAPH_PRESET_NAMES: tuple[str, ...] = tuple(_PRESET_FACTORIES)
 

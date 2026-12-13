@@ -1334,7 +1334,7 @@ class SceneSplit:
     overwrite it (see ``CudaGraphBucketRunner(share_graph_pool=True)``).
     """
 
-    original: Rl6GpuBatch
+    original: Rl6GpuBatch | None
     restore: np.ndarray
     short: int
     short_index: torch.Tensor | None = None
@@ -1343,6 +1343,17 @@ class SceneSplit:
     # Per-field used widths, computed once at plan time (narrow path only).
     short_widths: dict[str, int] | None = None
     long_widths: dict[str, int] | None = None
+    # R19 split_short_entities: 31 (the historical short head) or 48.  It sets
+    # both the row classifier and the short graph's scene width.
+    short_entities: int = 31
+    # R19 native split decode: the two already-narrow CPU halves.  When present
+    # the caller stages them directly (4 vectorized copies per half) and never
+    # runs ``fill_selected``'s per-field ``index_select`` gather.
+    short_batch: Rl6GpuBatch | None = None
+    long_batch: Rl6GpuBatch | None = None
+    short_scene_len: int | None = None
+    long_scene_len: int | None = None
+    long_action_len: int | None = None
 
     @staticmethod
     def plan(
@@ -1350,6 +1361,7 @@ class SceneSplit:
         *,
         long_tiers: Sequence[int] | None = None,
         narrow_staging: bool = False,
+        short_entities: int = 31,
     ) -> tuple[SceneSplit | None, Rl6GpuBatch]:
         """Plan a split, or return ``(None, batch)`` when it is not profitable.
 
@@ -1358,6 +1370,9 @@ class SceneSplit:
         returned batch is the unchanged input: the split is applied while
         staging, so no full-width CPU reorder/H2D ever happens.
         """
+        if type(short_entities) is not int or short_entities <= 0 \
+                or short_entities >= 96:
+            raise ValueError("rl6_scene_split_short_entities_out_of_range")
         if (
             batch.scene_len != 96
             or batch.action_len not in (16, 32)
@@ -1366,11 +1381,11 @@ class SceneSplit:
         ):
             return None, batch
         valid = batch.scene_valid.numpy()
-        small = ~valid[:, 31:].any(1)
+        small = ~valid[:, short_entities:].any(1)
         if batch.action_len > 16:
             small &= ~batch.action_valid.numpy()[:, 16:].any(1)
         for field in (batch.action_src_idx, batch.action_dst_idx):
-            small &= (field.numpy()[:, :16] < 31).all(1)
+            small &= (field.numpy()[:, :16] < short_entities).all(1)
         count = int(small.sum())
         if not 0 < count < len(small):
             return None, batch
@@ -1382,9 +1397,10 @@ class SceneSplit:
         left = bucket(count, tiers)
         right = bucket(len(small) - count, wide_tiers)
         if (
-            (31, 16, left) not in keys
+            (short_entities, 16, left) not in keys
             or (96, batch.action_len, right) not in keys
-            or 32 * left + 97 * right > 0.8 * 97 * bucket(len(small), wide_tiers)
+            or (short_entities + 1) * left + 97 * right
+            > 0.8 * 97 * bucket(len(small), wide_tiers)
         ):
             return None, batch
         order = np.concatenate((np.flatnonzero(small), np.flatnonzero(~small)))
@@ -1398,8 +1414,12 @@ class SceneSplit:
                 long_index=torch.from_numpy(np.flatnonzero(~small)),
                 narrow=True,
                 short_widths=SceneSplit.widths_for(
-                    batch, scene_width=31, action_width=16),
-                long_widths=SceneSplit.widths_for(batch)), batch
+                    batch, scene_width=short_entities, action_width=16),
+                long_widths=SceneSplit.widths_for(batch),
+                short_entities=short_entities,
+                short_scene_len=short_entities,
+                long_scene_len=int(batch.scene_len),
+                long_action_len=int(batch.action_len)), batch
         index = torch.from_numpy(order)
         sorted_batch = Rl6GpuBatch(
             **{
@@ -1407,7 +1427,99 @@ class SceneSplit:
                 for name, x in vars(batch).items()
             }
         )
-        return SceneSplit(batch, restore, count), sorted_batch
+        return SceneSplit(
+            batch, restore, count, short_entities=short_entities,
+            short_scene_len=short_entities,
+            long_scene_len=int(batch.scene_len),
+            long_action_len=int(batch.action_len)), sorted_batch
+
+    @staticmethod
+    def plan_counts(
+        *, rows: int, scene_len: int, action_len: int,
+        entity_counts: Any, action_counts: Any,
+        short_entities: int, tiers: Sequence[int],
+        long_tiers: Sequence[int] | None,
+        keys: Sequence[tuple[int, int, int]],
+    ) -> SceneSplit | None:
+        """R19 count-based planner for a native one-pass split decode.
+
+        This is the same profitability contract as :meth:`plan` (96-wide input,
+        16/32 actions, >=48 rows, both target graph keys planned, >=20% scene
+        token reduction) but it runs on the pass-1 entity/action counts instead
+        of a decoded full-width batch, so the caller can skip that decode
+        entirely.  Short rows are exactly those with ``entity <=
+        short_entities`` and ``action <= 16``; on a validated frame that is
+        equivalent to :meth:`plan`'s scene/action/operand mask scan.
+
+        Returns a split carrying the row partition and bucket widths but no
+        batches; :meth:`attach_cpu_halves` publishes the decoded narrow halves.
+        Unknown-definition text is not a planner input here: the native split
+        decoder verifies the actual text count on pass 2 and refuses the batch
+        when any text row appears, so a text frame can never reach a graph.
+        """
+        if type(short_entities) is not int or short_entities <= 0 \
+                or short_entities >= 96:
+            raise ValueError("rl6_scene_split_short_entities_out_of_range")
+        if scene_len != 96 or action_len not in (16, 32) or rows < 48:
+            return None
+        entities = np.asarray(entity_counts, dtype=np.int64).reshape(-1)
+        actions = np.asarray(action_counts, dtype=np.int64).reshape(-1)
+        if entities.size != rows or actions.size != rows:
+            return None
+        small = (entities <= short_entities) & (actions <= 16)
+        count = int(small.sum())
+        if not 0 < count < rows:
+            return None
+
+        def bucket(n: int, choices: Sequence[int]) -> int:
+            return next((tier for tier in choices if tier >= n), n)
+
+        wide_tiers = tiers if long_tiers is None else long_tiers
+        left = bucket(count, tiers)
+        right = bucket(rows - count, wide_tiers)
+        if (
+            (short_entities, 16, left) not in keys
+            or (scene_len, action_len, right) not in keys
+            or (short_entities + 1) * left + (scene_len + 1) * right
+            > 0.8 * (scene_len + 1) * bucket(rows, wide_tiers)
+        ):
+            return None
+        short_rows = np.flatnonzero(small)
+        long_rows = np.flatnonzero(~small)
+        order = np.concatenate((short_rows, long_rows))
+        return SceneSplit(
+            None, np.argsort(order), count,
+            short_index=torch.from_numpy(short_rows),
+            long_index=torch.from_numpy(long_rows),
+            narrow=True, short_entities=short_entities,
+            short_scene_len=short_entities,
+            long_scene_len=scene_len, long_action_len=action_len)
+
+    def has_cpu_halves(self) -> bool:
+        """True when a native split decode already produced both CPU halves."""
+        return self.short_batch is not None and self.long_batch is not None
+
+    def cpu_halves(self) -> tuple[Rl6GpuBatch, Rl6GpuBatch]:
+        """The predecoded ``(short, long)`` CPU batches for direct staging."""
+        if not self.has_cpu_halves():
+            raise RuntimeError("rl6_scene_split_has_no_cpu_halves")
+        return self.short_batch, self.long_batch  # type: ignore[return-value]
+
+    def attach_cpu_halves(self, short: Rl6GpuBatch, long: Rl6GpuBatch,
+                          original: Rl6GpuBatch) -> None:
+        """Publish the native halves and the logical batch used for scoring.
+
+        The logical batch may be a lightweight metadata view (see
+        ``Rl6InferenceRuntime._split_score_batch``): after a native split no
+        full-width dense batch exists, and finalize only reads the row count,
+        full-width ``action_valid``, ``ascension`` and the global family fields.
+        """
+        if int(short.batch_size) != int(self.short) \
+                or int(long.batch_size) != int(original.batch_size - self.short):
+            raise ValueError("rl6_scene_split_halves_row_mismatch")
+        self.short_batch = short
+        self.long_batch = long
+        self.original = original
 
     @staticmethod
     def widths_for(batch: Rl6GpuBatch, *, scene_width: int | None = None,
@@ -1479,7 +1591,8 @@ class SceneSplit:
             raise RuntimeError("rl6_scene_split_plan_has_no_narrow_views")
         return (
             self._narrow_fields(batch, self.short_index,
-                                scene_width=31, action_width=16),
+                                scene_width=self.short_entities,
+                                action_width=16),
             self._narrow_fields(batch, self.long_index,
                                 scene_width=None, action_width=None),
         )
@@ -1498,7 +1611,7 @@ class SceneSplit:
             long_fields[name] = value[self.short:]
             head = value[: self.short]
             if name in _SCENE_FIELDS:
-                head = head[:, :31]
+                head = head[:, :self.short_entities]
             elif name in _ACTION_FIELDS:
                 head = head[:, :16]
             short_fields[name] = head
