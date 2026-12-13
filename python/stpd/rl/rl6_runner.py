@@ -2406,13 +2406,27 @@ class Rl6ShardDataset:
         page_rows = offsets[self._arr_page_index[selected]] + self._arr_page_row[selected]
         counts = np.maximum(counts[page_rows], 1)
         keys = []
-        for width, buckets in zip(counts.T, (self.bucket_spec.scene, self.bucket_spec.action),
-                                  strict=True):
+        # Preserve the original global ordering and dropped tail. The extra
+        # scene tier only takes effect inside an already assigned local step.
+        spec = self.bucket_spec
+        if spec == BucketSpec.tight(short_scenes=True):
+            spec = BucketSpec.tight()
+        for width, buckets in zip(counts.T, (spec.scene, spec.action), strict=True):
             bounds = np.asarray(buckets)
             slots = np.searchsorted(bounds, width).clip(max=len(bounds) - 1)
             # When a count exceeds the last bucket, BucketSpec uses its exact size.
             keys.append(np.maximum(width, bounds[slots]))
         return selected[np.lexsort((keys[1], keys[0]))].tolist()
+
+    def group_short_scenes(self, local: list[int], rows_per_step: int) -> list[int]:
+        """Stable partition inside each full step, never across steps or ranks."""
+        indices = np.asarray(local, dtype=np.int64).reshape(-1, rows_per_step)
+        offsets = np.cumsum([0, *(page.row_count for page in self._pages[:-1])])
+        counts = np.concatenate([page.row_shape_counts() for page in self._pages])
+        rows = offsets[self._arr_page_index[indices]] + self._arr_page_row[indices]
+        short = (counts[rows, 0] <= 31) & (counts[rows, 1] <= 16)
+        order = np.argsort(~short, axis=1, kind="stable")
+        return np.take_along_axis(indices, order, axis=1).ravel().tolist()
 
     def decoded_row(self, page_index: int, page_row: int) -> schema.P1v3Row:
         key = (page_index, page_row)
@@ -3404,7 +3418,7 @@ class Rl6LiveShardSource:
 # live trainer
 
 
-def rl6_warmup_shapes() -> list[tuple[int, int]]:
+def rl6_warmup_shapes(*, short_scenes: bool = False) -> list[tuple[int, int]]:
     """The bounded hot-shape set compiled before the live timer starts.
 
     Ten shapes, not the 18-shape Cartesian product: the six R11 shapes, the
@@ -3420,7 +3434,7 @@ def rl6_warmup_shapes() -> list[tuple[int, int]]:
         (96, 32), (128, 32),
         (48, 32), (64, 64),
         (64, 32), (96, 64),
-    ]
+    ] + ([(31, 16)] if short_scenes else [])
 
 
 class _CompiledShapeRouter:
@@ -3524,6 +3538,7 @@ class Rl6LiveConfig:
     # the current update runs.  CUDA-only; a CPU run, a missing pin, or a
     # stream/OOM failure falls back to the normal ``step_ppo`` copy path.
     prefetch_h2d: bool = False
+    short_scenes: bool = False
 
     def __post_init__(self) -> None:
         if self.model_arch not in RL6_MODEL_ARCHES:
@@ -3558,7 +3573,7 @@ class Rl6LiveConfig:
             raise Rl6RunnerError("rl6_invalid_max_policy_lag",
                                  repr(self.max_policy_lag))
         for name in ("compile_model", "freeze_text_encoder", "async_publish",
-                     "pin_memory", "prefetch_h2d", "tight_buckets",
+                     "pin_memory", "prefetch_h2d", "tight_buckets", "short_scenes",
                      "bf16_allreduce", "cleanup_consumed_shards"):
             if not isinstance(getattr(self, name), bool):
                 raise Rl6RunnerError(f"rl6_invalid_{name}", repr(getattr(self, name)))
@@ -3729,7 +3744,8 @@ class Rl6LiveTrainer:
         compiled_call = self.module._compiled_call_impl
         if compiled_call is None:
             return False
-        shapes = (rl6_warmup_shapes() if self.config.tight_buckets
+        shapes = (rl6_warmup_shapes(short_scenes=self.config.short_scenes)
+                  if self.config.tight_buckets
                   else [(128, 32)])
         self.shape_router = _CompiledShapeRouter(
             compiled_call, eager_call, shapes,
@@ -4389,7 +4405,7 @@ class Rl6LiveTrainer:
             # R11's three ~23 s live stalls were new 48x32 and 64x64 guards (plus
             # the action-32/64 mask axis) that the old 6-shape warmup omitted.
             # Bound the warmup to those two observed misses; see the helper.
-            shapes = rl6_warmup_shapes()
+            shapes = rl6_warmup_shapes(short_scenes=self.config.short_scenes)
         else:
             shapes = [(128, 32)]
         if self.shape_router is not None:
@@ -4541,6 +4557,8 @@ class Rl6LiveTrainer:
             # never recompiles on varying 982/1009/977 chunk sizes.
             local_static = local[:static_full_rounds * rows_per_step]
             dropped_tail_rows = len(local) - len(local_static)
+            if self.config.short_scenes and dataset.bucket_spec.scene[0] == 31:
+                local_static = dataset.group_short_scenes(local_static, rows_per_step)
             rounds = static_full_rounds
             groups_at = functools.partial(
                 _live_microbatch_groups, local_static,
@@ -4937,7 +4955,8 @@ class Rl6LiveTrainer:
                            (self.world_size > 1 and self.train_config.microbatch_rows < 2)):
             raise Rl6RunnerError("rl6_fresh_only_requires_single_epoch_and_balanced_microbatches")
         if source is None:
-            bucket_spec = (BucketSpec.tight() if self.config.tight_buckets
+            bucket_spec = (BucketSpec.tight(short_scenes=self.config.short_scenes)
+                           if self.config.tight_buckets
                            else BucketSpec.common())
             source = Rl6LiveShardSource(
                 shard_root, vocabulary=vocabulary,
@@ -6409,6 +6428,8 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         prefetch_workers=int(rl6.get("prefetch_workers", 0)),
         pin_memory=bool(rl6.get("pin_memory", False)),
         prefetch_h2d=bool(rl6.get("prefetch_h2d", False)),
+        short_scenes=bool(rl6.get("short_scenes", False)),
+        tight_buckets=bool(rl6.get("short_scenes", False)),
         bf16_allreduce=bool(rl6.get("bf16_allreduce", True)),
         cleanup_consumed_shards=bool(rl6.get("cleanup_consumed_shards", False)),
     )
@@ -6589,6 +6610,7 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         pin_memory=bool(args.pin_memory and args.device == "cuda"),
         prefetch_h2d=args.prefetch_h2d,
         tight_buckets=bool(args.tight_buckets),
+        short_scenes=getattr(args, "short_scenes", False),
         max_policy_lag=int(args.max_policy_lag),
         bf16_allreduce=not bool(args.no_bf16_allreduce),
         cleanup_consumed_shards=bool(args.cleanup_consumed_shards),
@@ -6721,6 +6743,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--freeze-text-encoder", action="store_true",
                         help="closed vocabulary: freeze the text encoder and run DDP "
                              "with find_unused_parameters=False, static_graph=True")
+    parser.add_argument("--short-scenes", action="store_true",
+                        help="pack short scenes within each fixed rank step")
     parser.add_argument("--tight-buckets", action="store_true",
                         help="use finer (48/64/96/128 x 16/32/64) scene/action buckets "
                              "and length-grouped microbatches")

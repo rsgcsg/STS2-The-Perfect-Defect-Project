@@ -413,6 +413,10 @@ def inference_probe_flags(rl6: dict[str, Any]) -> list[str]:
         flags.append("--async-staging")
     if rl6.get("shape_counters"):
         flags.append("--shape-counters")
+    if rl6.get("split_scenes"):
+        flags.append("--split-scenes")
+    if rl6.get("async_fetch"):
+        flags.append("--async-fetch")
     if rl6.get("vectorized_copies"):
         flags.append("--vectorized-copies")
     if rl6.get("reuse_graph_shapes"):
@@ -498,6 +502,8 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
     command += [LEARNER_FLAGS["prefetch_workers"], str(prefetch)]
     if bool(rl6.get("pin_memory", True)):
         command.append(LEARNER_FLAGS["pin_memory"])
+    if rl6.get("short_scenes"):
+        command.append("--short-scenes")
     if rl6.get("prefetch_h2d"):
         command.append("--prefetch-h2d")
     if bool(rl6.get("freeze_text_encoder", True)):
@@ -645,6 +651,10 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                                    "shape_counters")) \
             and not rl6.get("compact_graphs"):
         raise Rl6PlanError("graph keys, shape reuse, and shape counters require compact_graphs")
+    if (rl6.get("short_scenes") or rl6.get("split_scenes")) and not rl6.get("tight_buckets"):
+        raise Rl6PlanError("short and split scenes require tight_buckets")
+    if rl6.get("split_scenes") and not rl6.get("compact_graphs"):
+        raise Rl6PlanError("split scenes require compact_graphs")
     if rl6.get("prefetch_h2d") and (
         not rl6.get("pin_memory", True) or not rl6.get("prefetch_workers", 2)
     ):

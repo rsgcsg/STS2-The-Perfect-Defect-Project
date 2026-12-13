@@ -185,9 +185,11 @@ class BucketSpec:
         return cls()
 
     @classmethod
-    def tight(cls) -> BucketSpec:
+    def tight(cls, *, short_scenes: bool = False) -> BucketSpec:
         """Finer scene/action buckets eliminating ~40-60% padding waste on real STS2 frames."""
-        return cls(scene=(48, 64, 96, 128, 192, 256), action=(16, 32, 64))
+        scene = (48, 64, 96, 128, 192, 256)
+        # 31 entities plus the global token make a 32-token attention block.
+        return cls(scene=((31,) + scene if short_scenes else scene), action=(16, 32, 64))
 
     def scene_bucket(self, length: int) -> int:
         """Smallest common bucket >= length; exact length beyond the last bucket."""
