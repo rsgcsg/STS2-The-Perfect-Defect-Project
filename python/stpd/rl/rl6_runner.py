@@ -3932,7 +3932,7 @@ def rl6_warmup_shapes(*, short_scenes: bool = False) -> list[tuple[int, int]]:
         (96, 32), (128, 32),
         (48, 32), (64, 64),
         (64, 32), (96, 64),
-    ] + ([(31, 16)] if short_scenes else [])
+    ] + ([(31, 16), (31, 32)] if short_scenes else [])
 
 
 class _CompiledShapeRouter:

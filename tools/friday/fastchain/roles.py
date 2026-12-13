@@ -948,7 +948,12 @@ def rl6_learner() -> int:
         argv += ["--milestone-dir", milestone_dir]
     if rl6_int("FC_RL6_EMA_WARMUP", int(bool(config.get("ema_warmup", False)))):
         argv.append("--ema-warmup")
-    argv += learner_execution_flags(config, mode)
+    learner_config_effective = dict(config)
+    if os.environ.get("FC_RL6_TIGHT_BUCKETS") not in (None, ""):
+        learner_config_effective["tight_buckets"] = bool(
+            rl6_int("FC_RL6_TIGHT_BUCKETS",
+                    int(bool(config.get("tight_buckets", False)))))
+    argv += learner_execution_flags(learner_config_effective, mode)
     if os.environ.get("FC_RL6_SAMPLE_METRICS") == "1":
         argv += ["--step-metrics-dir", str(RUN)]
     steps = rl6_int("FC_RL6_STEPS", 0)

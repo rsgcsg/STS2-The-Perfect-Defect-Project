@@ -38,8 +38,9 @@ base = "rl6-stage3.toml"
 inference_workers = 8
 service_cores = 32
 workers_per_core = 12
-# 256 fast cores x 12 workers/core = 3,072 env slots (the R15 W8 measurement).
-env_cores = 256
+# 416 fast cores x 12 workers/core = 4,992 env slots (R17 measured 37% CPU busy
+# at 151.4M TD/h -> 61% at 250M TD/h; 256 cores would saturate at 99% at 250M).
+env_cores = 416
 prefetch_workers = 2
 cuda_memory_fraction = 0.115
 
