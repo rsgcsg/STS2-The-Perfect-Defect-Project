@@ -195,7 +195,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   $PY -u $H/roles.py rl6-nic-sampler "$RUN" "$RUN/rl6-nic-samples.jsonl" ${NIC_IF:+"$NIC_IF"} > $RUN/rl6-nic-sampler.log 2>&1 &
   NS=$!; BG+=($NS)
   IW=${FC_RL6_INFERENCE_WORKERS:-1}
-  [ "$IW" -ge 1 ] 2>/dev/null && [ "$IW" -le 8 ] || { echo "bad FC_RL6_INFERENCE_WORKERS=$IW"; exit 4; }
+  [ "$IW" -ge 1 ] 2>/dev/null && [ "$IW" -le 16 ] || { echo "bad FC_RL6_INFERENCE_WORKERS=$IW"; exit 4; }
   read -ra LISTENINGS <<< "${FC_RL6_LISTENING_FILES:-${FC_RL6_LISTENING_FILE:-$RUN/rl6-inference-listening}}"
   read -ra REPORTS <<< "${FC_RL6_INFERENCE_REPORT_FILES:-$RUN/rl6-inference-report.json}"
   read -ra EPISODES <<< "${FC_RL6_INFERENCE_EPISODE_FILES:-${FC_RL6_EPISODE_LOG:--}}"

@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -620,6 +621,9 @@ class _PendingWeights:
     contract: Rl6Contract
     created_unix: float
     cuda_event: Any | None = None
+    # True when ``model_state`` came from the reusable pinned staging pool and
+    # may be recycled after its CUDA copy event has been synchronised.
+    pinned: bool = False
 
 
 class Rl6WeightPublisher:
@@ -638,7 +642,10 @@ class Rl6WeightPublisher:
 
     def __init__(self, root: str | os.PathLike[str], *, keep_recent: int = 5,
                  milestone_every: int = 0, fsync: bool = True,
-                 expected_contract: Rl6Contract | None = None) -> None:
+                 expected_contract: Rl6Contract | None = None,
+                 pinned_staging: bool | None = None,
+                 pin_allocator: Callable[[tuple[int, ...], torch.dtype], Tensor]
+                 | None = None) -> None:
         if type(keep_recent) is not int or keep_recent < 1:
             raise Rl6CheckpointError("rl6_invalid_keep_recent", repr(keep_recent))
         if type(milestone_every) is not int or milestone_every < 0:
@@ -666,6 +673,21 @@ class Rl6WeightPublisher:
         self._async_error: BaseException | None = None
         self._async_closed = False
         self._async_last_version: int | None = None
+        # Reusable pinned host staging for the hot weight handoff.  Every live
+        # step used to allocate one pinned tensor per parameter (~100+
+        # ``cudaHostAlloc`` calls), which is real time inside ``step_wall_ms``.
+        # Buffers are keyed by (dtype, shape) and return here only after their
+        # CUDA copy event has been synchronised, so a slot can never be
+        # overwritten while the GPU is still reading it.
+        self._pinned_staging = (torch.cuda.is_available()
+                                if pinned_staging is None
+                                else bool(pinned_staging))
+        self._pin_allocator = pin_allocator
+        self._pinned_lock = threading.Lock()
+        self._pinned_free: dict[tuple[torch.dtype, tuple[int, ...]],
+                                list[Tensor]] = {}
+        self.pinned_allocations = 0
+        self.pinned_reuses = 0
 
     @property
     def latest_path(self) -> Path:
@@ -786,10 +808,14 @@ class Rl6WeightPublisher:
                 "rl6_async_publish_failed", f"{type(error).__name__}: {error}"
             ) from error
 
-    @staticmethod
-    def _copy_inference_weights(model_state: dict[str, Tensor]
-                                ) -> tuple[dict[str, Tensor], Any | None]:
-        """Copy only the policy tensors; optionally GPU->pinned non-blocking."""
+    def _copy_inference_weights(self, model_state: dict[str, Tensor]
+                                ) -> tuple[dict[str, Tensor], Any | None, bool]:
+        """Copy only the policy tensors into reusable pinned staging.
+
+        Returns ``(copied, cuda_event, pinned)``.  ``pinned`` tells the caller
+        whether the buffers may return to the pool after the event is drained;
+        a CPU-only caller gets plain clones, exactly the old behaviour.
+        """
         if not isinstance(model_state, dict) or not model_state:
             raise Rl6CheckpointError("rl6_missing_model_state")
         for name, tensor in model_state.items():
@@ -797,26 +823,55 @@ class Rl6WeightPublisher:
                 raise Rl6CheckpointError("rl6_invalid_state_key", repr(name))
             if not isinstance(tensor, Tensor) or tensor.layout != torch.strided:
                 raise Rl6CheckpointError("rl6_invalid_state_tensor", name)
-        use_cuda = torch.cuda.is_available() and any(
-            tensor.is_cuda for tensor in model_state.values())
-        if not use_cuda:
+        use_pinned = self._pinned_staging and (
+            self._pin_allocator is not None
+            or any(tensor.is_cuda for tensor in model_state.values()))
+        if not use_pinned:
             return ({name: tensor.detach().to("cpu").clone()
-                     for name, tensor in model_state.items()}, None)
+                     for name, tensor in model_state.items()}, None, False)
         copied: dict[str, Tensor] = {}
         try:
             event = torch.cuda.Event()
             for name, tensor in model_state.items():
-                destination = torch.empty(tensor.shape, dtype=tensor.dtype,
-                                          device="cpu", pin_memory=True)
+                destination = self._acquire_pinned(tensor)
                 destination.copy_(tensor.detach(), non_blocking=True)
                 copied[name] = destination
             event.record()
-            return copied, event
+            return copied, event, True
         except (RuntimeError, NotImplementedError):
             # Pinned staging can be unavailable in a constrained worker; fall
             # back to a blocking CPU copy rather than publishing torn weights.
+            # The partially-filled pinned buffers are deliberately dropped: a
+            # failed event record leaves their CUDA read horizon unknown.
             return ({name: tensor.detach().to("cpu").clone()
-                     for name, tensor in model_state.items()}, None)
+                     for name, tensor in model_state.items()}, None, False)
+
+    def _acquire_pinned(self, tensor: Tensor) -> Tensor:
+        """Take a free pinned buffer for this (dtype, shape), or allocate one."""
+        key = (tensor.dtype, tuple(int(value) for value in tensor.shape))
+        with self._pinned_lock:
+            free = self._pinned_free.get(key)
+            if free:
+                self.pinned_reuses += 1
+                return free.pop()
+        if self._pin_allocator is not None:
+            destination = self._pin_allocator(key[1], key[0])
+        else:
+            destination = torch.empty(key[1], dtype=key[0], device="cpu",
+                                      pin_memory=True)
+        with self._pinned_lock:
+            self.pinned_allocations += 1
+        return destination
+
+    def _recycle_weights(self, job: _PendingWeights) -> None:
+        """Return a published job's pinned buffers after its copy completed."""
+        if not job.pinned:
+            return
+        with self._pinned_lock:
+            for tensor in job.model_state.values():
+                key = (tensor.dtype, tuple(int(value) for value in tensor.shape))
+                self._pinned_free.setdefault(key, []).append(tensor)
+        job.pinned = False
 
     def publish_weights_async(
             self, *, policy_version: int, optimizer_step: int, total_rows: int,
@@ -862,7 +917,7 @@ class Rl6WeightPublisher:
         if self.version_directory(policy_version).exists():
             raise Rl6CheckpointError("rl6_version_already_published",
                                      str(policy_version))
-        copied, event = self._copy_inference_weights(model_state)
+        copied, event, pinned = self._copy_inference_weights(model_state)
         job = _PendingWeights(
             policy_version=policy_version,
             optimizer_step=optimizer_step,
@@ -872,36 +927,58 @@ class Rl6WeightPublisher:
             contract=chosen,
             created_unix=time.time(),
             cuda_event=event,
+            pinned=pinned,
         )
-        with self._async_cv:
-            if self._async_closed:
-                raise Rl6CheckpointError("rl6_publisher_closed")
-            if self._async_error is not None:
-                error = self._async_error
-            else:
-                error = None
-                if self._async_last_version is not None and \
-                        policy_version <= self._async_last_version:
-                    raise Rl6CheckpointError(
-                        "rl6_policy_version_regressed",
-                        f"{policy_version} < {self._async_last_version}")
-                if self._async_pending is not None and \
-                        self._async_pending.cuda_event is not None:
-                    # Keep the superseded job (including its pinned CPU buffers)
-                    # alive until its non-blocking GPU copy event is drained.
-                    self._async_retired.append(self._async_pending)
-                self._async_pending = job
-                self._async_last_version = policy_version
-                if self._async_writer is None or not self._async_writer.is_alive():
-                    self._async_writer = threading.Thread(
-                        target=self._async_writer_loop,
-                        name="rl6-weight-writer", daemon=True)
-                    self._async_writer.start()
-                self._async_cv.notify_all()
+        try:
+            with self._async_cv:
+                if self._async_closed:
+                    raise Rl6CheckpointError("rl6_publisher_closed")
+                if self._async_error is not None:
+                    error = self._async_error
+                else:
+                    error = None
+                    if self._async_last_version is not None and \
+                            policy_version <= self._async_last_version:
+                        raise Rl6CheckpointError(
+                            "rl6_policy_version_regressed",
+                            f"{policy_version} < {self._async_last_version}")
+                    if self._async_pending is not None and \
+                            self._async_pending.cuda_event is not None:
+                        # Keep the superseded job (including its pinned CPU
+                        # buffers) alive until its non-blocking GPU copy event
+                        # is drained.
+                        self._async_retired.append(self._async_pending)
+                    self._async_pending = job
+                    self._async_last_version = policy_version
+                    if self._async_writer is None or not self._async_writer.is_alive():
+                        self._async_writer = threading.Thread(
+                            target=self._async_writer_loop,
+                            name="rl6-weight-writer", daemon=True)
+                        self._async_writer.start()
+                    self._async_cv.notify_all()
+        except BaseException:
+            # Registration failed after the GPU->host copy was queued.  Confirm
+            # the copy before returning the buffers; on an unknown horizon drop
+            # the references instead of risking a torn publication later.
+            self._discard_weights(job)
+            raise
         if error is not None:
+            self._discard_weights(job)
             raise Rl6CheckpointError(
                 "rl6_async_publish_failed",
                 f"{type(error).__name__}: {error}") from error
+
+    def _discard_weights(self, job: _PendingWeights) -> None:
+        """Release a never-queued job's buffers only after its copy is done."""
+        if not job.pinned:
+            return
+        try:
+            if job.cuda_event is not None:
+                job.cuda_event.synchronize()
+            job.cuda_event = None
+        except BaseException:  # noqa: BLE001 - unknown read horizon
+            return
+        self._recycle_weights(job)
 
     def _drain_retired(self) -> None:
         """Synchronize copies belonging to superseded jobs (background only)."""
@@ -911,6 +988,8 @@ class Rl6WeightPublisher:
         for old in retired:
             if old.cuda_event is not None:
                 old.cuda_event.synchronize()
+                old.cuda_event = None
+            self._recycle_weights(old)
 
     def _async_writer_loop(self) -> None:
         while True:
@@ -932,17 +1011,23 @@ class Rl6WeightPublisher:
                 self._async_pending = None
                 self._async_busy = True
             assert job is not None
+            synced = job.cuda_event is None
             try:
                 if job.cuda_event is not None:
                     job.cuda_event.synchronize()
+                    job.cuda_event = None
+                    synced = True
                 self._publish_weights_job(job)
             except BaseException as error:  # noqa: BLE001 - surfaced to caller
+                if synced:
+                    self._recycle_weights(job)
                 with self._async_cv:
                     self._async_error = error
                     self._async_pending = None
                     self._async_busy = False
                     self._async_cv.notify_all()
                 return
+            self._recycle_weights(job)
             with self._async_cv:
                 self._async_busy = False
                 self._async_cv.notify_all()
@@ -1037,6 +1122,7 @@ class Rl6WeightPublisher:
             self._raise_async_error()
             if drain_error is not None:
                 raise drain_error
+            self._clear_pinned_pool()
             return
         failure: BaseException | None = None
         try:
@@ -1057,6 +1143,11 @@ class Rl6WeightPublisher:
         if failure is not None:
             raise failure
         self._raise_async_error()
+        self._clear_pinned_pool()
+
+    def _clear_pinned_pool(self) -> None:
+        with self._pinned_lock:
+            self._pinned_free.clear()
 
     def __enter__(self) -> Rl6WeightPublisher:
         return self

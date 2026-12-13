@@ -1275,8 +1275,11 @@ def test_worker_routing_is_exactly_balanced_and_deterministic():
     counts = [routed.count(worker) for worker in range(workers)]
     assert max(counts) - min(counts) <= 1
     assert sum(counts) == nodes * per_node
+    # R19 raised the service-card worker ceiling from 8 to 16; W=1..8 is
+    # unchanged and 17 still fails closed.
+    assert rl6_launch.inference_worker_count({"inference_workers": 16}) == 16
     with pytest.raises(rl6_launch.Rl6PlanError):
-        rl6_launch.inference_worker_count({"inference_workers": 9})
+        rl6_launch.inference_worker_count({"inference_workers": 17})
     with pytest.raises(rl6_launch.Rl6PlanError):
         rl6_launch.inference_worker_count({"inference_workers": True})
 

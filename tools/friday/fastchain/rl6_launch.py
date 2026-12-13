@@ -65,7 +65,17 @@ RL6_DIRECT_MAX_EPISODES = 0
 RL6_DIRECT_MAX_STEPS_PER_EPISODE = 4096
 RL6_WORKER_RESTART_MAX = 12
 RL6_WORKER_RESTART_BACKOFF_S = 1.0
-RL6_MAX_INFERENCE_WORKERS = 8
+RL6_MAX_INFERENCE_WORKERS = 16
+# R19 inference knobs the learner/serving merge owns.  The launcher validates
+# and forwards them as plain data (``FC_RL6_CONFIG``); it must never import a
+# serving symbol that may not exist on this HEAD, so a plan stays buildable
+# before and after the inference writer lands.
+RL6_R19_CONFIG_KEYS: tuple[tuple[str, type], ...] = (
+    ("reuse_graph_shapes", bool),
+    ("split_short_entities", int),
+    ("c99_split_decode", bool),
+    ("env_spread_job", bool),
+)
 # Linux sockaddr_un.sun_path is 108 bytes including the trailing NUL.
 UNIX_PATH_MAX = 107
 # The service/learner parsers' accepted spellings for the one contract.  A test
@@ -298,13 +308,36 @@ def _tcp_uri(host: str, port: int) -> str:
 
 
 def inference_worker_count(rl6: dict[str, Any]) -> int:
-    """Validated ``rl6.inference_workers`` in 1..8 (default 1)."""
+    """Validated ``rl6.inference_workers`` in 1..16 (default 1)."""
     value = rl6.get("inference_workers", 1)
     if type(value) is not int or not 1 <= value <= RL6_MAX_INFERENCE_WORKERS:
         raise Rl6PlanError(
             "rl6.inference_workers must be an integer in 1.."
             f"{RL6_MAX_INFERENCE_WORKERS}, got {value!r}")
     return value
+
+
+def r19_inference_config(rl6: dict[str, Any]) -> dict[str, Any]:
+    """Validate and forward optional R19 serving knobs as plain config data.
+
+    The keys are part of ``FC_RL6_CONFIG`` (the full ``[rl6]`` table), so this
+    does not need the serving module.  Absent keys stay absent, keeping every
+    pre-R19 profile byte-identical.
+    """
+    forwarded: dict[str, Any] = {}
+    for key, kind in RL6_R19_CONFIG_KEYS:
+        if key not in rl6:
+            continue
+        value = rl6[key]
+        if kind is bool:
+            if type(value) is not bool:
+                raise Rl6PlanError(f"rl6.{key} must be a boolean, got {value!r}")
+        else:
+            if type(value) is not int or value < 0:
+                raise Rl6PlanError(
+                    f"rl6.{key} must be a non-negative integer, got {value!r}")
+        forwarded[key] = value
+    return forwarded
 
 
 def inference_worker_endpoint(base: str, worker: int, *,
@@ -770,6 +803,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                                    "rl6.tcp_host (the address env nodes dial)")
             tcp_host = tcp_bind
     inference_workers = inference_worker_count(rl6)
+    r19_config = r19_inference_config(rl6)
     if transport == "tcp" and tcp_port + inference_workers - 1 >= 1 << 16:
         raise Rl6PlanError(
             f"rl6.tcp_port={tcp_port} + inference_workers={inference_workers} "
@@ -1075,7 +1109,10 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                            for key, value in artifact.items()}
                           for artifact in artifacts],
                       "compile_inference": bool(
-                          rl6.get("compile_inference", False))},
+                          rl6.get("compile_inference", False)),
+                      # Optional R19 knobs, forwarded as data only.
+                      "r19": r19_config},
+        "r19": r19_config,
         "env_nodes": env_nodes, "env_cores_per_node": cores_per_node,
         "env_workers_per_core": workers_per_core,
         "env_workers_per_node": spawned_workers_per_node,
@@ -1213,6 +1250,10 @@ def commands(plan: dict[str, Any]) -> dict[str, list[str]]:
            "--nodes=1", f"--cpus-per-task={env_cpus}",
            f"--mem={plan['env_node_mem_g']}G",
            f"--time={_time(plan['env_minutes'])}", "--no-requeue",
+           # R19: spread array tasks over hosts instead of packing them, so a
+           # large pool does not open every DHR1 connection from one node.
+           *(["--spread-job"]
+             if bool((plan.get("r19") or {}).get("env_spread_job")) else []),
            "--signal=B:USR1@120", f"--output={run}/slurm-env-%A_%a.out",
            f"{export},FC_NODEIDX_BASE=0", f"{harness}/env.sh"]
     return {"gpu": gpu, "env": env}
@@ -1575,6 +1616,12 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
         and len(worker_commands) == worker_count and len(artifacts) == worker_count,
         f"{worker_count} worker(s), {len(worker_commands)} command(s), "
         f"{len(artifacts)} artifact set(s)")
+    r19_config = dict((plan.get("inference") or {}).get("r19") or {})
+    add("inference.r19-config", True,
+        "forwarded=" + (json.dumps(r19_config, sort_keys=True)
+                        if r19_config else "<none>")
+        + "; env_sbatch_spread_job="
+        + str(bool(r19_config.get("env_spread_job"))))
     add("inference.worker-artifacts",
         len({str(item.get("endpoint")) for item in artifacts}) == len(artifacts)
         and len({str(item.get("listening_file")) for item in artifacts}) == len(artifacts)
