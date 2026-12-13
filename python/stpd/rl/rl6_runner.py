@@ -36,10 +36,13 @@ The CLI is the operator entry point::
     python -m stpd.rl.rl6_runner --mode bench --device cuda --model mfast_256
 
 R18+ learner controls: ``--compile-mode`` selects the torch.compile mode and
-``--learner-cpu-producer`` moves page open/derive/pack into one spawned
-CUDA-free process (shared-memory ring, zero pickled tensors).  The pinned
-staging pool and the granular ``pin_ms``/``h2d_issue_ms``/``gc_pause_ms``/
-``producer_wait_ms`` telemetry are always on.
+``--learner-cpu-producer`` moves page open/derive/plan/decode/pack into one
+spawned CUDA-free process (shared-memory ring, zero pickled tensors).  Its
+lookahead chunk is derived exactly once in the child; the parent only copies
+ring slots into pinned staging and queues H2D.  The pinned staging pool and
+the granular ``pin_ms``/``h2d_issue_ms``/``gc_pause_ms``/``producer_wait_ms``/
+``producer_open_derive_ms``/``producer_decode_ms``/``producer_shm_write_ms``
+telemetry are always on.
 """
 from __future__ import annotations
 
@@ -181,8 +184,12 @@ _LEARNER_PINNED_POOL_ALIGN = 512
 # pre-allocated POSIX shared-memory ring; the queues carry only compact
 # descriptors (a few KiB), never pickled tensors.
 _RL6_COMPILE_MODES = ("default", "max-autotune-no-cudagraphs", "reduce-overhead")
-_CPU_PRODUCER_SCHEMA = "stpd/rl6-cpu-producer-1"
+_CPU_PRODUCER_SCHEMA = "stpd/rl6-cpu-producer-2"
 _CPU_PRODUCER_SLOTS = 3
+# Persistent decode threads inside the spawned producer.  Page loading already
+# uses the process-wide page-loader pool; this pool is only for
+# ``Rl6ShardDataset.batch`` so 16 microbatches no longer serialise on one core.
+_CPU_PRODUCER_DECODE_WORKERS = 4
 _CPU_PRODUCER_ALIGN = 64
 _CPU_PRODUCER_TIMEOUT_SECONDS = 600.0
 _CPU_PRODUCER_JOIN_SECONDS = 5.0
@@ -2948,13 +2955,29 @@ class Rl6ShardDataset:
         return selected[np.lexsort((keys[1], keys[0]))].tolist()
 
     def group_short_scenes(self, local: list[int], rows_per_step: int) -> list[int]:
-        """Stable partition inside each full step, never across steps or ranks."""
+        """Stable three-tier partition inside each full step, never across.
+
+        Rows are ordered ``<=31`` -> ``32..48`` -> ``>48`` scene entities, with
+        ``action <= 16`` first inside each tier.  The old two-way split only
+        isolated ``<=31``; a 32..48 row then stayed in the sorted remainder and
+        could share a microbatch with a 96-entity row, padding the whole graph
+        key up.  The partition is a permutation: membership and the dropped
+        tail computed by the caller are untouched, and rows with equal keys
+        keep their relative order.  One microbatch at a tier boundary can still
+        mix adjacent tiers because rows may not be added or removed.
+        """
         indices = np.asarray(local, dtype=np.int64).reshape(-1, rows_per_step)
         offsets = np.cumsum([0, *(page.row_count for page in self._pages[:-1])])
         counts = np.concatenate([page.row_shape_counts() for page in self._pages])
         rows = offsets[self._arr_page_index[indices]] + self._arr_page_row[indices]
-        short = (counts[rows, 0] <= 31) & (counts[rows, 1] <= 16)
-        order = np.argsort(~short, axis=1, kind="stable")
+        scenes = counts[rows, 0]
+        scenes = np.maximum(scenes, 1)
+        actions = np.maximum(counts[rows, 1], 1)
+        tier = np.where(scenes <= 31, 0, np.where(scenes <= 48, 1, 2))
+        action_tier = (actions > 16).astype(np.int64)
+        # lexsort's last key is primary; both keys are stable, so equal
+        # (tier, action_tier) rows keep the input order exactly.
+        order = np.lexsort((action_tier, tier), axis=1)
         return np.take_along_axis(indices, order, axis=1).ravel().tolist()
 
     def decoded_row(self, page_index: int, page_row: int) -> schema.P1v3Row:
@@ -3189,6 +3212,14 @@ class Rl6PreparedIngest:
     # Wall time this snapshot's CPU producer spent from submit to last batch
     # (spawned-process path only; 0 for the in-process prefetch path).
     producer_wait_ms: float = 0.0
+    # Spawned-producer stage split.  A producer-owned lookahead does page
+    # open/derive, planning, decode and shm copy once inside the child; these
+    # fields make that one job auditable instead of a single opaque wait.
+    producer_open_derive_ms: float = 0.0
+    producer_plan_ms: float = 0.0
+    producer_decode_ms: float = 0.0
+    producer_shm_write_ms: float = 0.0
+    producer_copy_ms: float = 0.0
     # Selection provenance.  The lookahead is selected for the *next successful*
     # policy version, before this step's KL gate is known: ``target`` is that
     # version and ``min_policy_version`` is the lag floor it implies.  These
@@ -3200,6 +3231,94 @@ class Rl6PreparedIngest:
     selected_rows: int = 0
     oldest_page_version: int = 0
     newest_page_version: int = 0
+
+
+class _Rl6ProducerChunk:
+    """Parent handle for a chunk whose pages one CPU producer already derived.
+
+    The producer-owned lookahead must not open page bytes in the trainer
+    process: doing so was the R18+ double ``open_page``/``_derive`` that put a
+    second full derive on the same thread that was supposed to overlap the GPU
+    update.  This object carries the metadata the live loop needs (page paths,
+    ids, row count, advantage stats, the B2 flag) and materializes a real
+    :class:`Rl6ShardDataset` only on the first attribute that genuinely needs
+    the immutable pages.  The production single-epoch fresh path never asks for
+    them, so the only derive is the child's.  A multi-epoch or non-fresh
+    fallback pays one normal derive in the main thread, exactly the old
+    synchronous cost, and keeps every value identical.
+    """
+
+    __slots__ = ("_paths", "page_ids", "advantage_stats", "_row_count",
+                 "_new_indices", "_any_problem_rows", "_materialize",
+                 "_materialized", "_closed")
+
+    def __init__(self, *, page_paths: Sequence[str | os.PathLike[str]],
+                 page_ids: Sequence[str], new_indices: Sequence[int],
+                 advantage_stats: Mapping[str, Any], any_problem_rows: bool,
+                 materialize: Callable[[], Rl6ShardDataset]) -> None:
+        self._paths = tuple(Path(path) for path in page_paths)
+        self.page_ids = list(page_ids)
+        self.advantage_stats = dict(advantage_stats)
+        self._row_count = len(new_indices)
+        # The exact list the live loop passes to ``_live_problem_context``;
+        # identity lets the common "all rows of this chunk" query stay O(1).
+        self._new_indices = new_indices
+        self._any_problem_rows = bool(any_problem_rows)
+        self._materialize = materialize
+        self._materialized: Rl6ShardDataset | None = None
+        self._closed = False
+
+    @property
+    def _page_paths(self) -> tuple[Path, ...]:
+        return self._paths
+
+    @property
+    def rows(self) -> Sequence[Rl6DatasetRow]:
+        return self._dataset().rows
+
+    @property
+    def page_count(self) -> int:
+        return len(self.page_ids)
+
+    @property
+    def advantage_config(self) -> Rl6AdvantageConfig:
+        return self._dataset().advantage_config
+
+    @property
+    def model_config(self) -> Rl6ModelConfig:
+        return self._dataset().model_config
+
+    @property
+    def bucket_spec(self) -> BucketSpec:
+        return self._dataset().bucket_spec
+
+    def any_problem_rows(self, indices: Sequence[int] | None = None) -> bool:
+        """Answer the adoption-time B2 check without re-deriving the chunk."""
+        if indices is None or indices is self._new_indices:
+            return self._any_problem_rows
+        return self._dataset().any_problem_rows(indices)
+
+    def _dataset(self) -> Rl6ShardDataset:
+        if self._closed:
+            raise Rl6RunnerError("rl6_producer_chunk_closed",
+                                 str(self._paths[:1]))
+        if self._materialized is None:
+            self._materialized = self._materialize()
+        return self._materialized
+
+    def __len__(self) -> int:
+        return self._row_count
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._dataset(), name)
+
+    def close(self) -> None:
+        materialized, self._materialized = self._materialized, None
+        self._closed = True
+        if materialized is not None:
+            materialized.close()
 
 
 @dataclass
@@ -3862,6 +3981,31 @@ class Rl6LiveShardSource:
             page_paths=tuple(unconsumed),
             new_page_ids=tuple(new_ids))
 
+    def producer_chunk(self, *, page_paths: Sequence[str | os.PathLike[str]],
+                       page_ids: Sequence[str], new_indices: Sequence[int],
+                       advantage_stats: Mapping[str, Any],
+                       any_problem_rows: bool) -> _Rl6ProducerChunk:
+        """Wrap child-derived chunk metadata without opening any page here.
+
+        The returned handle is adopted exactly like ``prepare_ingest``'s
+        dataset; ``_commit_ingest`` owns its close.  Materialization, if ever
+        needed, uses this source's frozen constructor arguments so the rows are
+        the same bytes the child derived.
+        """
+        paths = tuple(Path(path) for path in page_paths)
+
+        def materialize() -> Rl6ShardDataset:
+            return Rl6ShardDataset(
+                paths, vocabulary=self.vocabulary, advantage=self.advantage,
+                model_config=self.model_config, bucket_spec=self.bucket_spec,
+                verify_pages=self.verify_pages,
+                require_committed=self.require_committed)
+
+        return _Rl6ProducerChunk(
+            page_paths=paths, page_ids=page_ids, new_indices=new_indices,
+            advantage_stats=advantage_stats,
+            any_problem_rows=any_problem_rows, materialize=materialize)
+
     def adopt_prepared(self, prepared: Rl6PreparedIngest, *,
                        min_policy_version: int = 0,
                        diagnostics: dict[str, Any] | None = None
@@ -3930,6 +4074,17 @@ class Rl6LiveShardSource:
                 diagnostics["reason"] = "already_consumed"
             self._last_batch_paths = []
             return self.dataset, []
+        if (isinstance(prepared.dataset, _Rl6ProducerChunk)
+                and self.consumed_page_ids.intersection(prepared.new_page_ids)):
+            # The child only ever opens the exact unconsumed path list rank 0
+            # selected, so its ``new_indices`` is the whole chunk.  A page id
+            # already consumed under another path would make that assumption
+            # false; fail the snapshot closed instead of training it twice.
+            prepared.dataset.close()
+            if diagnostics is not None:
+                diagnostics["reason"] = "already_consumed"
+            self._last_batch_paths = []
+            return self.dataset, []
         dataset, new_indices = self._commit_ingest(
             prepared.dataset, prepared.page_paths, prepared.new_page_ids,
             prepared.new_indices)
@@ -3985,6 +4140,22 @@ def rl6_warmup_shapes(*, short_scenes: bool = False) -> list[tuple[int, int]]:
         (48, 32), (64, 64),
         (64, 32), (96, 64),
     ] + ([(31, 16), (31, 32)] if short_scenes else [])
+
+
+# Under ``short_scenes`` every 31/48/64/96 scene bucket crossed with the 16/32
+# action buckets is reachable by the live router.  This set is the completeness
+# contract ``warmup_compile`` checks before paying the capture cost.
+RL6_SHORT_SCENE_WARMUP_SHAPES: frozenset[tuple[int, int]] = frozenset(
+    (scene, action)
+    for scene in (31, 48, 64, 96)
+    for action in (16, 32)
+)
+
+
+def rl6_missing_warmup_shapes(shapes: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The reachable short-scene shapes absent from ``shapes`` (stable order)."""
+    present = {(int(scene), int(action)) for scene, action in shapes}
+    return sorted(RL6_SHORT_SCENE_WARMUP_SHAPES - present)
 
 
 class _CompiledShapeRouter:
@@ -4303,9 +4474,11 @@ def _rl6_cpu_producer_main(requests: Any, replies: Any,
                            init: Mapping[str, Any]) -> None:  # pragma: no cover - child
     """Long-lived spawned CPU producer; never initializes CUDA.
 
-    The child only imports torch on the CPU path (`CUDA_VISIBLE_DEVICES` is
-    cleared before the first CUDA-capable call) and writes dense arrays into the
-    parent-created shared-memory ring.  The queues carry compact descriptors.
+    The child owns the complete CPU pipeline for a producer-backed lookahead:
+    it opens and derives the chunk once, computes the exact live plan (the same
+    :func:`_live_step_grouping` the trainer uses), decodes all microbatches on a
+    persistent thread pool, and writes dense arrays into the parent-created
+    shared-memory ring.  The queues carry compact descriptors only.
     """
     import traceback
 
@@ -4315,6 +4488,9 @@ def _rl6_cpu_producer_main(requests: Any, replies: Any,
     segments: list[shared_memory.SharedMemory] = []
     dataset: Rl6ShardDataset | None = None
     dataset_paths: tuple[str, ...] | None = None
+    decode_pool = ThreadPoolExecutor(
+        max_workers=int(init.get("decode_workers", _CPU_PRODUCER_DECODE_WORKERS)),
+        thread_name_prefix="rl6-cpu-decode")
     try:
         import torch as _torch
 
@@ -4329,6 +4505,13 @@ def _rl6_cpu_producer_main(requests: Any, replies: Any,
         segments = [shared_memory.SharedMemory(name=name)
                     for name in init["shm_names"]]
         free_slots: list[int] = list(range(len(segments)))
+        decode_workers = max(1, int(init.get("decode_workers",
+                                             _CPU_PRODUCER_DECODE_WORKERS)))
+        # PyTorch/C99 lazy initialisation is not safely parallel on its first
+        # touch: four cold threads decoding a 1024-row batch took seconds while
+        # the same work after one serial row took ~50 ms.  The first group of
+        # the first job is decoded on the main thread, then the pool takes over.
+        warmed = False
         replies.put(("ready",))
 
         def next_slot(job_id: int) -> int:
@@ -4352,6 +4535,135 @@ def _rl6_cpu_producer_main(requests: Any, replies: Any,
                                          f"unexpected {kind!r} while waiting")
             return free_slots.pop(0)
 
+        def open_dataset(paths: tuple[str, ...], *, swallow: bool
+                         ) -> tuple[Rl6ShardDataset | None, float]:
+            """Open+derive once per distinct chunk; return (dataset, wall ms)."""
+            nonlocal dataset, dataset_paths
+            if dataset is not None and dataset_paths == paths:
+                return dataset, 0.0
+            if dataset is not None:
+                dataset.close()
+                dataset = None
+                dataset_paths = None
+            started = time.perf_counter()
+            try:
+                built = Rl6ShardDataset(
+                    paths, vocabulary=vocabulary,
+                    model_config=model_config, bucket_spec=bucket_spec,
+                    advantage=advantage,
+                    verify_pages=bool(init["verify_pages"]),
+                    require_committed=bool(init["require_committed"]))
+            except Rl6RunnerError as error:
+                if swallow and error.code in (
+                        "rl6_uncommitted_synthetic_row",
+                        "rl6_bootstrap_requires_successor",
+                        "rl6_nonterminal_trajectory_requires_boundary",
+                        "rl6_empty_dataset"):
+                    return None, (time.perf_counter() - started) * 1000.0
+                raise
+            dataset = built
+            dataset_paths = paths
+            return built, (time.perf_counter() - started) * 1000.0
+
+        def grouping_for(current: Rl6ShardDataset, new_indices: Sequence[int],
+                         message: Mapping[str, Any]
+                         ) -> tuple[Any, Any, bool, float]:
+            batch_rows_slice, has_problem_rows, loss_weight = (
+                _live_problem_context(
+                    current, new_indices,
+                    problem_replay_weight=float(
+                        message["problem_replay_weight"]),
+                    fresh_only=bool(message["fresh_only"])))
+            grouping = _live_step_grouping(
+                current, new_indices,
+                rank=int(message["rank"]), world_size=int(message["world_size"]),
+                microbatch=int(message["microbatch"]),
+                accumulation=int(message["accumulation"]),
+                seed=int(message["seed"]), step=int(message["step"]),
+                epoch=int(message["epoch"]),
+                fresh_only=bool(message["fresh_only"]),
+                no_wrap=bool(message["no_wrap"]),
+                problem_replay_weight=float(
+                    message["problem_replay_weight"]),
+                compiled=bool(message["compiled"]),
+                short_scenes=bool(message["short_scenes"]),
+                batch_rows_slice=batch_rows_slice,
+                loss_problem_weight=loss_weight,
+                has_problem_rows=has_problem_rows)
+            return grouping, batch_rows_slice, has_problem_rows, loss_weight
+
+        def decode_groups(job_id: int, current: Rl6ShardDataset,
+                          groups: Sequence[Sequence[int]],
+                          loss_weight: float) -> tuple[float, float]:
+            """Decode with bounded parallelism, write slots in submission order.
+
+            At most ``decode_workers`` batches are decoded ahead; the main
+            thread waits on them in order, so the parent sees the exact group
+            order regardless of which decode finished first.  A slot is only
+            requested after a batch is decoded, which keeps decoded tensors
+            bounded and lets the parent's releases recycle the ring.
+
+            The first group of the first job is decoded synchronously: a cold
+            concurrent first touch of the Python/C99 decoders serialises badly
+            (seconds vs. milliseconds), and only that one call needs warming.
+            """
+            nonlocal warmed
+            groups = list(groups)
+            pending: list[Any] = []
+            decode_ms = 0.0
+            write_ms = 0.0
+
+            def publish(prepared: Any) -> None:
+                nonlocal write_ms
+                slot_id = next_slot(job_id)
+                sent = False
+                try:
+                    write_started = time.perf_counter()
+                    descriptor = _cpu_producer_encode_batch(
+                        segments[slot_id], job_id=job_id, slot_id=slot_id,
+                        prepared=prepared)
+                    write_ms += (time.perf_counter() - write_started) * 1000.0
+                    replies.put(("batch", descriptor))
+                    sent = True
+                finally:
+                    if not sent and slot_id not in free_slots:
+                        free_slots.append(slot_id)
+
+            def write_one() -> None:
+                nonlocal decode_ms
+                future = pending.pop(0)
+                decode_started = time.perf_counter()
+                prepared = future.result()
+                decode_ms += (time.perf_counter() - decode_started) * 1000.0
+                publish(prepared)
+
+            try:
+                if groups and not warmed:
+                    decode_started = time.perf_counter()
+                    warm_prepared = current.batch(
+                        groups[0], pin_memory=False,
+                        problem_replay_weight=loss_weight)
+                    decode_ms += (time.perf_counter() - decode_started) * 1000.0
+                    warmed = True
+                    publish(warm_prepared)
+                    groups = groups[1:]
+                for group in groups:
+                    while len(pending) >= decode_workers:
+                        write_one()
+                    pending.append(decode_pool.submit(
+                        current.batch, group, pin_memory=False,
+                        problem_replay_weight=loss_weight))
+                while pending:
+                    write_one()
+            except BaseException:
+                for future in pending:
+                    future.cancel()
+                for future in pending:
+                    with contextlib.suppress(BaseException):
+                        future.result()
+                raise
+            return decode_ms, write_ms
+
         while True:
             message = requests.get()
             if message is None:
@@ -4364,7 +4676,7 @@ def _rl6_cpu_producer_main(requests: Any, replies: Any,
                 continue
             if kind == "cancel":
                 continue
-            if kind != "job":
+            if kind not in ("job", "prepare"):
                 replies.put(("error", 0,
                              "rl6_cpu_producer_protocol_error",
                              f"unexpected message kind {kind!r}"))
@@ -4372,79 +4684,115 @@ def _rl6_cpu_producer_main(requests: Any, replies: Any,
             job_id = int(message["job_id"])
             try:
                 paths = tuple(str(path) for path in message["page_paths"])
-                if dataset is None or dataset_paths != paths:
-                    if dataset is not None:
-                        dataset.close()
-                    dataset = Rl6ShardDataset(
-                        paths, vocabulary=vocabulary,
-                        model_config=model_config, bucket_spec=bucket_spec,
-                        advantage=advantage,
-                        verify_pages=bool(init["verify_pages"]),
-                        require_committed=bool(init["require_committed"]))
-                    dataset_paths = paths
-                new_indices = [int(index) for index in message["new_indices"]]
-                round_index = int(message["round_index"])
-                batch_rows_slice, has_problem_rows, loss_weight = (
-                    _live_problem_context(
-                        dataset, new_indices,
-                        problem_replay_weight=float(
-                            message["problem_replay_weight"]),
-                        fresh_only=bool(message["fresh_only"])))
-                grouping = _live_step_grouping(
-                    dataset, new_indices,
-                    rank=int(message["rank"]), world_size=int(message["world_size"]),
-                    microbatch=int(message["microbatch"]),
-                    accumulation=int(message["accumulation"]),
-                    seed=int(message["seed"]), step=int(message["step"]),
-                    epoch=int(message["epoch"]),
-                    fresh_only=bool(message["fresh_only"]),
-                    no_wrap=bool(message["no_wrap"]),
-                    problem_replay_weight=float(
-                        message["problem_replay_weight"]),
-                    compiled=bool(message["compiled"]),
-                    short_scenes=bool(message["short_scenes"]),
-                    batch_rows_slice=batch_rows_slice,
-                    loss_problem_weight=loss_weight,
-                    has_problem_rows=has_problem_rows)
-                expected_groups = [[int(index) for index in group]
-                                   for group in message["groups"]]
-                actual_groups = [[int(index) for index in group]
-                                 for group in grouping.groups_at(round_index)]
-                if actual_groups != expected_groups:
-                    detail = (f"round {round_index}: {len(actual_groups)} vs "
-                              f"{len(expected_groups)} microbatches")
-                    for index in range(min(len(actual_groups),
-                                           len(expected_groups))):
-                        actual = actual_groups[index]
-                        expected = expected_groups[index]
-                        if actual != expected:
-                            detail += (f"; microbatch {index} "
-                                       f"actual={actual[:8]} expected={expected[:8]}")
-                            break
-                    raise Rl6RunnerError(
-                        "rl6_cpu_producer_plan_mismatch", detail)
-                for group in expected_groups:
-                    slot_id = next_slot(job_id)
-                    sent = False
-                    try:
-                        prepared = dataset.batch(
-                            group, pin_memory=False,
-                            problem_replay_weight=float(
-                                message["loss_problem_weight"]))
-                        descriptor = _cpu_producer_encode_batch(
-                            segments[slot_id], job_id=job_id, slot_id=slot_id,
-                            prepared=prepared)
-                        replies.put(("batch", descriptor))
-                        sent = True
-                    finally:
-                        if not sent and slot_id not in free_slots:
-                            free_slots.append(slot_id)
-                replies.put(("done", job_id, {
-                    "rounds": int(grouping.rounds),
-                    "groups": expected_groups,
-                    "dropped_tail_rows": int(grouping.dropped_tail_rows),
-                    "use_balanced": bool(grouping.use_balanced),
-                }))
+                current, open_derive_ms = open_dataset(
+                    paths, swallow=(kind == "prepare"))
+                if current is None:
+                    # A chunk whose successor has not landed yet is not an
+                    # error: stay pending and let the next poll re-select it.
+                    replies.put(("prepared", job_id, {
+                        "new_rows": 0,
+                        "page_paths": list(paths),
+                        "open_derive_ms": open_derive_ms,
+                        "plan_ms": 0.0, "decode_ms": 0.0,
+                        "shm_write_ms": 0.0, "rounds": 0,
+                        "groups": [], "dropped_tail_rows": 0,
+                        "use_balanced": False, "any_problem_rows": False,
+                    }))
+                    continue
+                new_rows = len(current)
+                if kind == "prepare":
+                    # Rank 0 selected only paths no rank has consumed, and the
+                    # dataset is built exclusively from that list, so every
+                    # derived row is new.  This is exactly
+                    # ``indices_for_page_ids(all page ids)`` = ``range(rows)``.
+                    new_indices = list(range(new_rows))
+                    min_new_rows = int(message.get("min_new_rows", 1))
+                    if new_rows < min_new_rows:
+                        current.close()
+                        dataset = None
+                        dataset_paths = None
+                        replies.put(("prepared", job_id, {
+                            "new_rows": 0,
+                            "page_paths": list(paths),
+                            "open_derive_ms": open_derive_ms,
+                            "plan_ms": 0.0, "decode_ms": 0.0,
+                            "shm_write_ms": 0.0, "rounds": 0,
+                            "groups": [], "dropped_tail_rows": 0,
+                            "use_balanced": False, "any_problem_rows": False,
+                        }))
+                        continue
+                    plan_started = time.perf_counter()
+                    grouping, _rows_slice, has_problem_rows, loss_weight = (
+                        grouping_for(current, new_indices, message))
+                    round_index = int(message["round_index"])
+                    groups = [[int(index) for index in group]
+                              for group in grouping.groups_at(round_index)]
+                    plan_ms = (time.perf_counter() - plan_started) * 1000.0
+                    meta: dict[str, Any] = {
+                        "new_rows": new_rows,
+                        "new_indices": new_indices,
+                        "page_ids": list(current.page_ids),
+                        "page_paths": [str(path) for path in current._page_paths],
+                        "advantage_stats": dict(current.advantage_stats),
+                        "any_problem_rows": bool(current.any_problem_rows(
+                            new_indices)),
+                        "has_problem_rows": bool(has_problem_rows),
+                        "loss_problem_weight": float(loss_weight),
+                        "rounds": int(grouping.rounds),
+                        "local_len": int(grouping.local_len),
+                        "dropped_tail_rows": int(grouping.dropped_tail_rows),
+                        "use_balanced": bool(grouping.use_balanced),
+                        "groups": groups,
+                        "open_derive_ms": open_derive_ms,
+                        "plan_ms": plan_ms,
+                    }
+                    done_kind = "prepared"
+                else:
+                    new_indices = [int(index) for index in message["new_indices"]]
+                    round_index = int(message["round_index"])
+                    grouping, _rows_slice, _has, loss_weight = grouping_for(
+                        current, new_indices, message)
+                    expected_groups = [[int(index) for index in group]
+                                       for group in message["groups"]]
+                    actual_groups = [[int(index) for index in group]
+                                     for group in grouping.groups_at(round_index)]
+                    if actual_groups != expected_groups:
+                        detail = (f"round {round_index}: {len(actual_groups)} vs "
+                                  f"{len(expected_groups)} microbatches")
+                        for index in range(min(len(actual_groups),
+                                               len(expected_groups))):
+                            actual = actual_groups[index]
+                            expected = expected_groups[index]
+                            if actual != expected:
+                                detail += (f"; microbatch {index} "
+                                           f"actual={actual[:8]} "
+                                           f"expected={expected[:8]}")
+                                break
+                        raise Rl6RunnerError(
+                            "rl6_cpu_producer_plan_mismatch", detail)
+                    groups = expected_groups
+                    # The synchronous caller already owns the chunk and its B2
+                    # context; keep decoding with the exact weight it sent so
+                    # the pre-R19 path is unchanged.  ``grouping_for`` above is
+                    # the deterministic cross-check, not the weight authority.
+                    loss_weight = float(message["loss_problem_weight"])
+                    meta = {
+                        "rounds": int(grouping.rounds),
+                        "local_len": int(grouping.local_len),
+                        "dropped_tail_rows": int(grouping.dropped_tail_rows),
+                        "use_balanced": bool(grouping.use_balanced),
+                        "has_problem_rows": bool(_has),
+                        "loss_problem_weight": float(loss_weight),
+                        "groups": groups,
+                        "open_derive_ms": open_derive_ms,
+                        "plan_ms": 0.0,
+                    }
+                    done_kind = "done"
+                decode_ms, write_ms = decode_groups(
+                    job_id, current, groups, float(loss_weight))
+                meta["decode_ms"] = decode_ms
+                meta["shm_write_ms"] = write_ms
+                replies.put((done_kind, job_id, meta))
             except _ProducerStopped:
                 raise
             except BaseException as error:  # noqa: BLE001 - reported to parent
@@ -4460,6 +4808,7 @@ def _rl6_cpu_producer_main(requests: Any, replies: Any,
                                              type(error).__name__),
                         traceback.format_exc()))
     finally:
+        decode_pool.shutdown(wait=True, cancel_futures=True)
         if dataset is not None:
             with contextlib.suppress(BaseException):
                 dataset.close()
@@ -4471,7 +4820,7 @@ def _rl6_cpu_producer_main(requests: Any, replies: Any,
 class Rl6CpuProducerJob:
     """One submitted producer job; batches arrive in deterministic order."""
 
-    __slots__ = ("job_id", "rows", "groups", "started", "empty")
+    __slots__ = ("job_id", "rows", "groups", "started", "empty", "meta")
 
     def __init__(self, job_id: int, *, rows: int,
                  groups: Sequence[Sequence[int]], empty: bool = False) -> None:
@@ -4480,6 +4829,9 @@ class Rl6CpuProducerJob:
         self.groups = [list(group) for group in groups]
         self.started = time.perf_counter()
         self.empty = bool(empty)
+        # Child-side metadata: plan, page ids, stage timings, or the exact
+        # reasons an empty prepare found no rows.
+        self.meta: dict[str, Any] = {}
 
 
 class Rl6CpuProducer:
@@ -4490,6 +4842,7 @@ class Rl6CpuProducer:
                  bucket_spec: BucketSpec, microbatch: int,
                  pinned_pool: _LearnerPinnedPool | None = None,
                  slots: int = _CPU_PRODUCER_SLOTS,
+                 decode_workers: int = _CPU_PRODUCER_DECODE_WORKERS,
                  verify_pages: bool = True,
                  require_committed: bool = True) -> None:
         if type(microbatch) is not int or microbatch <= 0:
@@ -4497,7 +4850,11 @@ class Rl6CpuProducer:
                                  repr(microbatch))
         if type(slots) is not int or not 2 <= slots <= 8:
             raise Rl6RunnerError("rl6_cpu_producer_invalid_slots", repr(slots))
+        if type(decode_workers) is not int or not 1 <= decode_workers <= 16:
+            raise Rl6RunnerError("rl6_cpu_producer_invalid_decode_workers",
+                                 repr(decode_workers))
         self.microbatch = microbatch
+        self.decode_workers = int(decode_workers)
         self.pinned_pool = pinned_pool
         self.bucket_spec = bucket_spec
         max_scene = max(int(bucket_spec.scene[-1]), 256)
@@ -4527,6 +4884,7 @@ class Rl6CpuProducer:
             "advantage": advantage,
             "model_config": model_config,
             "bucket_spec": bucket_spec,
+            "decode_workers": int(decode_workers),
             "verify_pages": bool(verify_pages),
             "require_committed": bool(require_committed),
         }
@@ -4573,6 +4931,55 @@ class Rl6CpuProducer:
                 raise Rl6RunnerError("rl6_cpu_producer_start_failed",
                                      f"{reply[2]}\n{reply[3]}")
 
+    def _submit_message(self, message: dict[str, Any], *, rows: int,
+                        groups: Sequence[Sequence[int]],
+                        empty: bool | None = None) -> Rl6CpuProducerJob:
+        if self._closed:
+            raise Rl6RunnerError("rl6_cpu_producer_closed")
+        self._next_job += 1
+        job = Rl6CpuProducerJob(self._next_job, rows=rows, groups=groups,
+                                empty=(not groups if empty is None else empty))
+        if not groups and job.empty:
+            return job
+        message["job_id"] = job.job_id
+        self._requests.put(message)
+        return job
+
+    def prepare(self, *, page_paths: Sequence[str | os.PathLike[str]],
+                rank: int, world_size: int, seed: int, step: int, epoch: int,
+                round_index: int, accumulation: int,
+                problem_replay_weight: float, fresh_only: bool, no_wrap: bool,
+                compiled: bool, short_scenes: bool,
+                min_new_rows: int = 1) -> Rl6CpuProducerJob:
+        """Submit one producer-owned prepare+derive+plan+decode job.
+
+        The child receives only page paths and the deterministic step inputs;
+        it opens/derives the chunk once, computes ``new_indices`` and the live
+        plan exactly as the trainer would, then decodes every microbatch on its
+        persistent thread pool.  The parent never opens a page for this job.
+        """
+        if type(min_new_rows) is not int or min_new_rows < 0:
+            raise Rl6RunnerError("rl6_cpu_producer_invalid_min_new_rows",
+                                 repr(min_new_rows))
+        return self._submit_message({
+            "kind": "prepare",
+            "page_paths": [str(path) for path in page_paths],
+            "rank": int(rank),
+            "world_size": int(world_size),
+            "microbatch": int(self.microbatch),
+            "accumulation": int(accumulation),
+            "seed": int(seed),
+            "step": int(step),
+            "epoch": int(epoch),
+            "round_index": int(round_index),
+            "problem_replay_weight": float(problem_replay_weight),
+            "fresh_only": bool(fresh_only),
+            "no_wrap": bool(no_wrap),
+            "compiled": bool(compiled),
+            "short_scenes": bool(short_scenes),
+            "min_new_rows": int(min_new_rows),
+        }, rows=0, groups=(), empty=False)
+
     def submit(self, *, page_paths: Sequence[str | os.PathLike[str]],
                new_indices: Sequence[int], rank: int, world_size: int,
                seed: int, step: int, epoch: int, round_index: int,
@@ -4584,14 +4991,8 @@ class Rl6CpuProducer:
         if self._closed:
             raise Rl6RunnerError("rl6_cpu_producer_closed")
         rows = sum(len(group) for group in groups)
-        self._next_job += 1
-        job = Rl6CpuProducerJob(self._next_job, rows=rows, groups=groups,
-                                empty=not groups)
-        if not groups:
-            return job
-        self._requests.put({
+        return self._submit_message({
             "kind": "job",
-            "job_id": job.job_id,
             "page_paths": [str(path) for path in page_paths],
             "new_indices": [int(index) for index in new_indices],
             "rank": int(rank),
@@ -4609,8 +5010,7 @@ class Rl6CpuProducer:
             "compiled": bool(compiled),
             "short_scenes": bool(short_scenes),
             "groups": [[int(index) for index in group] for group in groups],
-        })
-        return job
+        }, rows=rows, groups=groups)
 
     def _release(self, job_id: int, slot_id: int) -> None:
         if not self._closed:
@@ -4622,6 +5022,56 @@ class Rl6CpuProducer:
         if not self._closed:
             with contextlib.suppress(BaseException):
                 self._requests.put({"kind": "cancel", "job_id": int(job_id)})
+
+    def run_prepare(
+                self, *, page_paths: Sequence[str | os.PathLike[str]],
+                rank: int, world_size: int, seed: int, step: int, epoch: int,
+                round_index: int, accumulation: int,
+                problem_replay_weight: float, fresh_only: bool, no_wrap: bool,
+                compiled: bool, short_scenes: bool, min_new_rows: int = 1,
+                timeout: float | None = None
+                ) -> tuple[list[Rl6TrainingBatch], dict[str, Any]]:
+        """Submit+collect one producer-owned prepare job under ``_call_lock``.
+
+        The lookahead thread and the main thread both use this one producer;
+        without the lock their ``batch``/``prepared`` replies can be consumed
+        by the wrong collector and one side waits for a reply the other already
+        took.
+        """
+        with self._call_lock:
+            job = self.prepare(
+                page_paths=page_paths, rank=rank, world_size=world_size,
+                seed=seed, step=step, epoch=epoch, round_index=round_index,
+                accumulation=accumulation,
+                problem_replay_weight=problem_replay_weight,
+                fresh_only=fresh_only, no_wrap=no_wrap, compiled=compiled,
+                short_scenes=short_scenes, min_new_rows=min_new_rows)
+            batches = self.collect(job, timeout=timeout)
+            return batches, dict(job.meta)
+
+    def run_job_with_meta(
+                self, *, page_paths: Sequence[str | os.PathLike[str]],
+                new_indices: Sequence[int], rank: int, world_size: int,
+                seed: int, step: int, epoch: int, round_index: int,
+                accumulation: int, problem_replay_weight: float,
+                loss_problem_weight: float,
+                fresh_only: bool, no_wrap: bool, compiled: bool,
+                short_scenes: bool,
+                groups: Sequence[Sequence[int]],
+                timeout: float | None = None
+                ) -> tuple[list[Rl6TrainingBatch], dict[str, Any]]:
+        """Submit+collect one synchronous job and return its child metadata."""
+        with self._call_lock:
+            job = self.submit(
+                page_paths=page_paths, new_indices=new_indices, rank=rank,
+                world_size=world_size, seed=seed, step=step, epoch=epoch,
+                round_index=round_index, accumulation=accumulation,
+                problem_replay_weight=problem_replay_weight,
+                loss_problem_weight=loss_problem_weight,
+                fresh_only=fresh_only, no_wrap=no_wrap, compiled=compiled,
+                short_scenes=short_scenes, groups=groups)
+            batches = self.collect(job, timeout=timeout)
+            return batches, dict(job.meta)
 
     def run_job(self, *, page_paths: Sequence[str | os.PathLike[str]],
                 new_indices: Sequence[int], rank: int, world_size: int,
@@ -4641,16 +5091,15 @@ class Rl6CpuProducer:
         prevents two threads from interleaving queue messages or stealing each
         other's ``batch``/``done`` replies.
         """
-        with self._call_lock:
-            job = self.submit(
-                page_paths=page_paths, new_indices=new_indices, rank=rank,
-                world_size=world_size, seed=seed, step=step, epoch=epoch,
-                round_index=round_index, accumulation=accumulation,
-                problem_replay_weight=problem_replay_weight,
-                loss_problem_weight=loss_problem_weight,
-                fresh_only=fresh_only, no_wrap=no_wrap, compiled=compiled,
-                short_scenes=short_scenes, groups=groups)
-            return self.collect(job, timeout=timeout)
+        batches, _meta = self.run_job_with_meta(
+            page_paths=page_paths, new_indices=new_indices, rank=rank,
+            world_size=world_size, seed=seed, step=step, epoch=epoch,
+            round_index=round_index, accumulation=accumulation,
+            problem_replay_weight=problem_replay_weight,
+            loss_problem_weight=loss_problem_weight,
+            fresh_only=fresh_only, no_wrap=no_wrap, compiled=compiled,
+            short_scenes=short_scenes, groups=groups, timeout=timeout)
+        return batches
 
     def collect(self, job: Rl6CpuProducerJob, *,
                 timeout: float | None = None
@@ -4660,6 +5109,7 @@ class Rl6CpuProducer:
         deadline = time.monotonic() + (
             _CPU_PRODUCER_TIMEOUT_SECONDS if timeout is None else float(timeout))
         batches: list[Rl6TrainingBatch] = []
+        copy_ms = 0.0
         try:
             while True:
                 if self._closed:
@@ -4687,16 +5137,20 @@ class Rl6CpuProducer:
                     if reply_job_id != job.job_id:
                         self._release(reply_job_id, slot_id)
                         continue
+                    copy_started = time.perf_counter()
                     batch = _cpu_producer_decode_batch(
                         self._segments[slot_id], descriptor, self.pinned_pool)
+                    copy_ms += (time.perf_counter() - copy_started) * 1000.0
                     # The values now live in pinned (or cloned) storage; the ring
                     # slot is free for the producer immediately.
                     self._release(reply_job_id, slot_id)
                     batches.append(batch)
                     continue
-                if kind == "done":
+                if kind in ("done", "prepared"):
                     if int(reply[1]) != job.job_id:
                         continue
+                    if len(reply) > 2 and isinstance(reply[2], dict):
+                        job.meta = dict(reply[2])
                     break
                 if kind == "error":
                     if int(reply[1]) not in (0, job.job_id):
@@ -4709,8 +5163,15 @@ class Rl6CpuProducer:
                 raise Rl6RunnerError("rl6_cpu_producer_protocol_error",
                                      repr(kind))
         except BaseException:
+            # No H2D copy was queued for these host batches, so their pooled
+            # slots can return to the free list immediately.
+            if self.pinned_pool is not None:
+                for batch in batches:
+                    with contextlib.suppress(BaseException):
+                        self.pinned_pool.release(batch)
             self._cancel(job.job_id)
             raise
+        job.meta["copy_ms"] = copy_ms
         return batches
 
     def _close_segments(self) -> None:
@@ -5644,6 +6105,11 @@ class Rl6LiveTrainer:
             # the action-32/64 mask axis) that the old 6-shape warmup omitted.
             # Bound the warmup to those two observed misses; see the helper.
             shapes = rl6_warmup_shapes(short_scenes=self.config.short_scenes)
+            if self.config.short_scenes:
+                missing = rl6_missing_warmup_shapes(shapes)
+                if missing:
+                    raise Rl6RunnerError(
+                        "rl6_warmup_shapes_incomplete", repr(missing))
         else:
             shapes = [(128, 32)]
         if self.shape_router is not None:
@@ -5781,6 +6247,133 @@ class Rl6LiveTrainer:
             loss_problem_weight=grouping.loss_problem_weight,
             use_balanced=grouping.use_balanced, local_len=grouping.local_len,
             dropped_tail_rows=grouping.dropped_tail_rows)
+
+    def _producer_step_plan(
+            self, chunk: _Rl6ProducerChunk, new_indices: Sequence[int], *,
+            meta: Mapping[str, Any], groups: Sequence[Sequence[int]],
+            step: int, epoch: int, seed: int, fresh_only: bool,
+            no_wrap: bool) -> Rl6LiveStepPlan:
+        """Reuse the child's round-0 plan; recompute later rounds identically.
+
+        The production fresh path only ever consumes round 0, whose exact
+        groups and metadata came back from the producer.  A later epoch (only
+        possible in the non-fresh configuration) rebuilds the same pure
+        grouping over the materialized chunk, so the shuffle/B2 seed cannot
+        silently change.
+        """
+        frozen_groups = [list(group) for group in groups]
+
+        def groups_at(round_index: int) -> list[Sequence[int]]:
+            if int(round_index) == 0:
+                return [list(group) for group in frozen_groups]
+            rows_slice = ([chunk.rows[index] for index in new_indices]
+                          if meta.get("has_problem_rows") else None)
+            grouping = _live_step_grouping(
+                chunk, new_indices, rank=self.rank,
+                world_size=self.world_size,
+                microbatch=self.train_config.microbatch_rows,
+                accumulation=max(1, self.config.grad_accum_steps), seed=seed,
+                step=step, epoch=epoch, fresh_only=fresh_only,
+                no_wrap=no_wrap,
+                problem_replay_weight=self.config.problem_replay_weight,
+                compiled=self.compiled,
+                short_scenes=self.config.short_scenes,
+                batch_rows_slice=rows_slice,
+                loss_problem_weight=float(meta["loss_problem_weight"]),
+                has_problem_rows=bool(meta["has_problem_rows"]))
+            return grouping.groups_at(int(round_index))
+
+        return Rl6LiveStepPlan(
+            step=step, epoch=epoch, rounds=int(meta["rounds"]),
+            groups_at=groups_at, batch_rows_slice=None,
+            has_problem_rows=bool(meta["has_problem_rows"]),
+            loss_problem_weight=float(meta["loss_problem_weight"]),
+            use_balanced=bool(meta["use_balanced"]),
+            local_len=int(meta["local_len"]),
+            dropped_tail_rows=int(meta["dropped_tail_rows"]))
+
+    def _prepare_producer_ingest(
+            self, source: Rl6LiveShardSource, page_paths: Sequence[str], *,
+            step: int, epoch: int, seed: int, fresh_only: bool, no_wrap: bool,
+            target_policy_version: int, min_policy_version: int,
+            select_ms: float, selected_rows: int) -> Rl6PreparedIngest:
+        """Thread body: one producer-owned derive+plan+decode+shm job.
+
+        Unlike :func:`_prepare_ingest_task` this never calls
+        ``source.prepare_ingest``: the spawned child opens and derives the page
+        chunk exactly once, and the parent only rechecks cheap sidecar headers
+        for the later adoption window.  Any failure is returned on the prepared
+        object so the main loop can still fall back to its synchronous ingest.
+        """
+        started = time.perf_counter()
+        provenance = {
+            "target_policy_version": int(target_policy_version),
+            "min_policy_version": int(min_policy_version),
+            "select_ms": float(select_ms),
+            "selected_paths": tuple(str(path) for path in page_paths),
+            "selected_rows": int(selected_rows),
+        }
+        producer = self._cpu_producer
+        if producer is None:
+            return Rl6PreparedIngest(
+                error=Rl6RunnerError("rl6_cpu_producer_closed"),
+                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                **provenance)
+        try:
+            # Rank 0 already has these headers from selection; a non-zero rank
+            # gets them here.  This is <1 KiB per page, never a page open, and
+            # it is what makes ``adopt_prepared``'s freshness check local.
+            source._ensure_page_meta([Path(path) for path in page_paths])
+            source.poll_cycles += 1
+            batches, meta = producer.run_prepare(
+                page_paths=page_paths, rank=self.rank,
+                world_size=self.world_size, seed=seed, step=step, epoch=epoch,
+                round_index=0,
+                accumulation=max(1, self.config.grad_accum_steps),
+                problem_replay_weight=self.config.problem_replay_weight,
+                fresh_only=fresh_only, no_wrap=no_wrap,
+                compiled=self.compiled,
+                short_scenes=self.config.short_scenes,
+                min_new_rows=source.min_new_rows)
+        except BaseException as error:  # noqa: BLE001 - re-raised after agreement
+            return Rl6PreparedIngest(
+                error=error,
+                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                **provenance)
+        wait_ms = (time.perf_counter() - started) * 1000.0
+        prepared = Rl6PreparedIngest(
+            elapsed_ms=float(meta.get("open_derive_ms", 0.0))
+            + float(meta.get("plan_ms", 0.0)),
+            batch_decode_ms=float(meta.get("decode_ms", 0.0))
+            + float(meta.get("shm_write_ms", 0.0))
+            + float(meta.get("copy_ms", 0.0)),
+            producer_wait_ms=wait_ms,
+            producer_open_derive_ms=float(meta.get("open_derive_ms", 0.0)),
+            producer_plan_ms=float(meta.get("plan_ms", 0.0)),
+            producer_decode_ms=float(meta.get("decode_ms", 0.0)),
+            producer_shm_write_ms=float(meta.get("shm_write_ms", 0.0)),
+            producer_copy_ms=float(meta.get("copy_ms", 0.0)),
+            **provenance)
+        if not int(meta.get("new_rows", 0)):
+            if batches:
+                self._drop_host_batches(batches)
+            return prepared
+        new_indices = [int(index) for index in meta["new_indices"]]
+        chunk = source.producer_chunk(
+            page_paths=meta["page_paths"], page_ids=meta["page_ids"],
+            new_indices=new_indices, advantage_stats=meta["advantage_stats"],
+            any_problem_rows=bool(meta["any_problem_rows"]))
+        prepared.dataset = chunk
+        prepared.page_paths = tuple(Path(path) for path in meta["page_paths"])
+        prepared.new_page_ids = tuple(str(page_id)
+                                      for page_id in meta["page_ids"])
+        prepared.new_indices = new_indices
+        prepared.plan = self._producer_step_plan(
+            chunk, new_indices, meta=meta, groups=meta["groups"],
+            step=step, epoch=epoch, seed=seed, fresh_only=fresh_only,
+            no_wrap=no_wrap)
+        prepared.batches = self._queue_device_batches(batches, prepared)
+        return prepared
 
     def _decode_live_step(self, prepared: Rl6PreparedIngest, *,
                           step: int, epoch: int, seed: int,
@@ -5924,7 +6517,7 @@ class Rl6LiveTrainer:
         min_version = (max(0, target_version - max_lag)
                        if max_lag > 0 else 0)
         decode = None
-        if self.config.prefetch_workers or self._cpu_producer is not None:
+        if self._cpu_producer is None and self.config.prefetch_workers:
             decode = functools.partial(
                 self._decode_live_step, step=step, epoch=epoch, seed=seed,
                 fresh_only=fresh_only, no_wrap=no_wrap)
@@ -6007,12 +6600,23 @@ class Rl6LiveTrainer:
                 source._page_row_counts.get(Path(path), 0) for path in paths)
             oldest_version = min(versions, default=0)
             newest_version = max(versions, default=0)
-        future = executor.submit(
-            _prepare_ingest_task, source, paths, decode=decode,
-            on_decode_error=self._release_dropped_prepared,
-            target_policy_version=target_version,
-            min_policy_version=min_version, select_ms=select_ms,
-            selected_rows=selected_rows)
+        if self._cpu_producer is not None:
+            # The producer owns open/derive/plan/decode end to end; this thread
+            # only submits the job, collects compact descriptors and queues the
+            # H2D copies.  No page bytes are opened in the trainer process.
+            future = executor.submit(
+                self._prepare_producer_ingest, source, paths,
+                step=step, epoch=epoch, seed=seed, fresh_only=fresh_only,
+                no_wrap=no_wrap, target_policy_version=target_version,
+                min_policy_version=min_version, select_ms=select_ms,
+                selected_rows=selected_rows)
+        else:
+            future = executor.submit(
+                _prepare_ingest_task, source, paths, decode=decode,
+                on_decode_error=self._release_dropped_prepared,
+                target_policy_version=target_version,
+                min_policy_version=min_version, select_ms=select_ms,
+                selected_rows=selected_rows)
         return Rl6LookaheadTicket(
             future=future, select_ms=select_ms,
             target_policy_version=target_version,
@@ -6400,6 +7004,11 @@ class Rl6LiveTrainer:
                 lookahead_plan_used = False
                 lookahead_h2d_step_ms = 0.0
                 lookahead_producer_step_ms = 0.0
+                lookahead_producer_open_derive_ms = 0.0
+                lookahead_producer_plan_ms = 0.0
+                lookahead_producer_decode_ms = 0.0
+                lookahead_producer_shm_write_ms = 0.0
+                lookahead_producer_copy_ms = 0.0
                 ticket = lookahead
                 if ticket is not None:
                     lookahead_target = ticket.target_policy_version
@@ -6450,6 +7059,13 @@ class Rl6LiveTrainer:
                         lookahead_batch_step_ms = prepared.batch_decode_ms
                         lookahead_h2d_step_ms = prepared.h2d_issue_ms
                         lookahead_producer_step_ms = prepared.producer_wait_ms
+                        lookahead_producer_open_derive_ms = (
+                            prepared.producer_open_derive_ms)
+                        lookahead_producer_plan_ms = prepared.producer_plan_ms
+                        lookahead_producer_decode_ms = prepared.producer_decode_ms
+                        lookahead_producer_shm_write_ms = (
+                            prepared.producer_shm_write_ms)
+                        lookahead_producer_copy_ms = prepared.producer_copy_ms
                         diagnostics: dict[str, Any] = {}
                         ingest_error: str | None = None
                         observed_floor = (
@@ -6582,9 +7198,12 @@ class Rl6LiveTrainer:
                                 # partially built dataset) is what the ranks
                                 # share.  Both ranks then ingest in parallel.
                                 page_paths = source.select_next_paths()
-                                if not page_paths:
+                                if not page_paths and self._cpu_producer is None:
                                     # No full chunk yet: use the wait to warm the
                                     # idle page cache both ranks will ingest from.
+                                    # With the spawned producer the child opens
+                                    # its own pages, so a parent warm would be a
+                                    # second open this rank never consumes.
                                     cache_paths = source.cache_candidates(
                                         source.max_batch_rows)
                             payload = {"stop": bool(timed_out),
@@ -6649,10 +7268,12 @@ class Rl6LiveTrainer:
                                 lookahead_reason or "rejected", 0) + 1)
                     if wall_seconds is None and idle_polls >= 1:
                         break
-                    if wall_seconds is not None:
+                    if wall_seconds is not None and self._cpu_producer is None:
                         # Warm pages while no full step is ready.  The cache is
                         # auxiliary: ingest still opens and verifies any page it
                         # did not cache, and rank 0 still selects the chunk.
+                        # A spawned producer opens its chunk itself; warming in
+                        # this process would only duplicate that work.
                         source.warm_page_cache(
                             cache_paths if distributed else None,
                             max_rows=source.max_batch_rows,
@@ -6794,6 +7415,7 @@ class Rl6LiveTrainer:
                         batch_build_ms = 0.0
                         prefetch_submit_ms = 0.0
                         producer_wait_step_ms = 0.0
+                        producer_meta_step: dict[str, Any] = {}
                         prefetched_step = False
                         decode_error: str | None = None
                         batches: list[Rl6TrainingBatch] = []
@@ -6811,20 +7433,21 @@ class Rl6LiveTrainer:
                                 pending_jobs = []
                             elif self._cpu_producer is not None:
                                 producer_started = time.monotonic()
-                                batches = self._cpu_producer.run_job(
-                                    page_paths=dataset._page_paths,
-                                    new_indices=new_indices, rank=self.rank,
-                                    world_size=self.world_size, seed=seed,
-                                    step=plan.step, epoch=plan.epoch,
-                                    round_index=local_step,
-                                    accumulation=accumulation,
-                                    problem_replay_weight=(
-                                        self.config.problem_replay_weight),
-                                    loss_problem_weight=loss_problem_weight,
-                                    fresh_only=fresh_only, no_wrap=no_wrap,
-                                    compiled=self.compiled,
-                                    short_scenes=self.config.short_scenes,
-                                    groups=plan.groups_at(local_step))
+                                batches, producer_meta_step = (
+                                    self._cpu_producer.run_job_with_meta(
+                                        page_paths=dataset._page_paths,
+                                        new_indices=new_indices, rank=self.rank,
+                                        world_size=self.world_size, seed=seed,
+                                        step=plan.step, epoch=plan.epoch,
+                                        round_index=local_step,
+                                        accumulation=accumulation,
+                                        problem_replay_weight=(
+                                            self.config.problem_replay_weight),
+                                        loss_problem_weight=loss_problem_weight,
+                                        fresh_only=fresh_only, no_wrap=no_wrap,
+                                        compiled=self.compiled,
+                                        short_scenes=self.config.short_scenes,
+                                        groups=plan.groups_at(local_step)))
                                 producer_wait_step_ms = (
                                     time.monotonic() - producer_started) * 1000.0
                                 batch_build_ms = producer_wait_step_ms
@@ -6951,6 +7574,31 @@ class Rl6LiveTrainer:
                                 (lookahead_producer_step_ms
                                  if local_step == 0 and lookahead_adopted
                                  else 0.0) + producer_wait_step_ms),
+                            "producer_open_derive_ms": (
+                                lookahead_producer_open_derive_ms
+                                if local_step == 0 and lookahead_adopted
+                                else float(producer_meta_step.get(
+                                    "open_derive_ms", 0.0))),
+                            "producer_plan_ms": (
+                                lookahead_producer_plan_ms
+                                if local_step == 0 and lookahead_adopted
+                                else float(producer_meta_step.get(
+                                    "plan_ms", 0.0))),
+                            "producer_decode_ms": (
+                                lookahead_producer_decode_ms
+                                if local_step == 0 and lookahead_adopted
+                                else float(producer_meta_step.get(
+                                    "decode_ms", 0.0))),
+                            "producer_shm_write_ms": (
+                                lookahead_producer_shm_write_ms
+                                if local_step == 0 and lookahead_adopted
+                                else float(producer_meta_step.get(
+                                    "shm_write_ms", 0.0))),
+                            "producer_copy_ms": (
+                                lookahead_producer_copy_ms
+                                if local_step == 0 and lookahead_adopted
+                                else float(producer_meta_step.get(
+                                    "copy_ms", 0.0))),
                             "lookahead_active_during_update": bool(
                                 lookahead_active_step and local_step == 0),
                             "lookahead_adopted_next": bool(
@@ -7054,6 +7702,16 @@ class Rl6LiveTrainer:
                                 "gc_pause_ms": telemetry.get("gc_pause_ms", 0.0),
                                 "producer_wait_ms": telemetry.get(
                                     "producer_wait_ms", 0.0),
+                                "producer_open_derive_ms": telemetry.get(
+                                    "producer_open_derive_ms", 0.0),
+                                "producer_plan_ms": telemetry.get(
+                                    "producer_plan_ms", 0.0),
+                                "producer_decode_ms": telemetry.get(
+                                    "producer_decode_ms", 0.0),
+                                "producer_shm_write_ms": telemetry.get(
+                                    "producer_shm_write_ms", 0.0),
+                                "producer_copy_ms": telemetry.get(
+                                    "producer_copy_ms", 0.0),
                                 "lookahead_active_during_update": telemetry.get(
                                     "lookahead_active_during_update", False),
                                 "lookahead_adopted_next": telemetry.get(

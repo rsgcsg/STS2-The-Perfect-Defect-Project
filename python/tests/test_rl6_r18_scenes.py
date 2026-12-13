@@ -51,7 +51,12 @@ def test_short_grouping_does_not_move_rows_across_local_updates():
     original = dataset.sort_indices_by_bucket(rows)
     dataset.bucket_spec = BucketSpec.tight(short_scenes=True)
     assert dataset.sort_indices_by_bucket(rows) == original
-    assert dataset.group_short_scenes(rows, 4) == [7, 1, 0, 6, 5, 3, 4, 2]
+    # Three stable scene tiers (<=31 -> 32..48 -> >48) with action<=16 first
+    # inside each tier.  The first step's (32,1) row moves behind the two
+    # <=31 rows, and the 22/17 row stays ahead of it; membership is unchanged.
+    grouped = dataset.group_short_scenes(rows, 4)
+    assert grouped == [7, 1, 6, 0, 5, 3, 2, 4]
+    assert sorted(grouped) == sorted(rows)
 
 
 def test_learner_dispatch_reads_independent_bucket_options(tmp_path):
