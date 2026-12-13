@@ -38,6 +38,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
@@ -1158,3 +1159,82 @@ def check_zero_lag_logp_parity(model_a: nn.Module, model_b: nn.Module,
             f"rl6_zero_lag_logp_parity:{maximum:.3e}:{agreement:.4f}")
     return {"max_abs_logp_delta": maximum, "greedy_agreement": agreement,
             "rows": int(valid.shape[0]), "valid_actions": int(valid.sum())}
+
+
+@dataclass(slots=True)
+class SceneSplit:
+    """Partition an admitted CPU batch without changing its logical row order.
+
+    One lock and one packed output transfer cover both distinct graph keys.
+    The original CPU metadata and inverse map restore the input order before
+    sampling, recording receipts or writing any drafts.
+    """
+
+    original: Rl6GpuBatch
+    restore: np.ndarray
+    short: int
+
+    @staticmethod
+    def plan(
+        batch: Rl6GpuBatch, tiers: Sequence[int], keys: Sequence[tuple[int, int, int]]
+    ) -> tuple[SceneSplit | None, Rl6GpuBatch]:
+        if (
+            batch.scene_len != 96
+            or batch.action_len not in (16, 32)
+            or batch.text_ids is not None
+            or batch.batch_size < 48
+        ):
+            return None, batch
+        valid = batch.scene_valid.numpy()
+        small = ~valid[:, 31:].any(1)
+        if batch.action_len > 16:
+            small &= ~batch.action_valid.numpy()[:, 16:].any(1)
+        for field in (batch.action_src_idx, batch.action_dst_idx):
+            small &= (field.numpy()[:, :16] < 31).all(1)
+        count = int(small.sum())
+        if not 0 < count < len(small):
+            return None, batch
+
+        def bucket(n):
+            return next((t for t in tiers if t >= n), n)
+
+        left, right = bucket(count), bucket(len(small) - count)
+        if (
+            (31, 16, left) not in keys
+            or (96, batch.action_len, right) not in keys
+            or 32 * left + 97 * right > 0.8 * 97 * bucket(len(small))
+        ):
+            return None, batch
+        order = np.concatenate((np.flatnonzero(small), np.flatnonzero(~small)))
+        index = torch.from_numpy(order)
+        sorted_batch = Rl6GpuBatch(
+            **{
+                name: x.index_select(0, index) if x is not None else None
+                for name, x in vars(batch).items()
+            }
+        )
+        return SceneSplit(batch, np.argsort(order), count), sorted_batch
+
+    def run(self, runner: CudaGraphBucketRunner, batch: Rl6GpuBatch) -> Rl6ForwardOutput:
+        first = {}
+        rest = {}
+        for name, x in vars(batch).items():
+            if x is None:
+                first[name] = rest[name] = None
+                continue
+            rest[name] = x[self.short :]
+            y = x[: self.short]
+            if name in _SCENE_FIELDS:
+                y = y[:, :31]
+            elif name in _ACTION_FIELDS:
+                y = y[:, :16]
+            first[name] = y
+        a = runner.run(Rl6GpuBatch(**first), validate=False, clone=False)
+        b = runner.run(Rl6GpuBatch(**rest), validate=False, clone=False)
+        scores = torch.nn.functional.pad(a.scores, (0, batch.action_len - 16), value=-torch.inf)
+        return Rl6ForwardOutput(
+            torch.cat((scores, b.scores)),
+            torch.cat((a.outcome_logits, b.outcome_logits)),
+            torch.cat((a.hp, b.hp)),
+            torch.cat((a.pooled, b.pooled)),
+        )
