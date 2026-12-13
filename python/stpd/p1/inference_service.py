@@ -407,6 +407,10 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
                         help="stage the next decoded batch on a separate CUDA copy stream")
     parser.add_argument("--shape-counters", action="store_true",
                         help="record requested keys in compact graph service statistics")
+    parser.add_argument("--split-scenes", action="store_true",
+                        help="run short and long scenes on distinct compact graphs")
+    parser.add_argument("--async-fetch", action="store_true",
+                        help="wait for the packed D2H in the finalize worker")
     parser.add_argument("--vectorized-copies", action="store_true",
                         help="group RL6 staging and graph input copies by dtype")
     parser.add_argument("--reuse-graph-shapes", action="store_true",
@@ -564,6 +568,8 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         compile_inference=bool(getattr(arguments, "compile_inference", False)),
         compact_graphs=bool(getattr(arguments, "compact_graphs", False)),
         compact_graph_extra_keys=getattr(arguments, "compact_graph_extra_keys", None),
+        split_scenes=bool(getattr(arguments, "split_scenes", False)),
+        async_fetch=bool(getattr(arguments, "async_fetch", False)),
         vectorized_copies=bool(getattr(arguments, "vectorized_copies", False)),
         reuse_graph_shapes=bool(getattr(arguments, "reuse_graph_shapes", False)),
         shape_counters=bool(getattr(arguments, "shape_counters", False)),

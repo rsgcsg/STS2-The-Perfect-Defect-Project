@@ -92,7 +92,7 @@ from stpd.p1.v3.transport import (
 from stpd.p1.v3.vocab import Vocabulary
 from stpd.rl.rl6_heads import NUM_PRESENT, outcome_reward_table
 
-from .rl6_forward import BucketSpec, CudaGraphBucketRunner, precision_scope
+from .rl6_forward import BucketSpec, CudaGraphBucketRunner, SceneSplit, precision_scope
 from .rl6_graph_policy import PRODUCTION_ROW_TIERS, PRODUCTION_SCENE_ACTION, CompactGraphPlan
 from .rl6_model import Rl6ForwardOutput, Rl6GpuBatch, Rl6MFast, Rl6ModelConfig
 from .rl6_sidecar import (
@@ -252,6 +252,7 @@ class _PendingRow:
     responder: Any = None
     timing: Any = None
     enqueued_at: float = 0.0
+    scene_split: SceneSplit | None = None
 
 
 @dataclass(slots=True)
@@ -880,6 +881,7 @@ class _PendingRawFetch:
     rows: int
     width: int
     consumed: bool = False
+    timing: tuple[tuple[Any, ...], list[Any], int] | None = None
 
     def wait(self) -> torch.Tensor:
         if self.consumed:
@@ -1135,6 +1137,7 @@ class Rl6InferenceRuntime:
                  reuse_graph_shapes: bool = False,
                  shape_counters: bool = False,
                  async_staging: bool = False,
+                 split_scenes: bool = False,
                  async_fetch: bool = False,
                  require_commit_ack: bool = True,
                  commit_ttl_s: float = DEFAULT_COMMIT_TTL_S,
@@ -1269,7 +1272,14 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_page_prefix_must_be_1_to_30_safe_characters")
         self.device = torch.device(
             device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        self.buckets = buckets or BucketSpec.common()
+        if type(split_scenes) is not bool:
+            raise ValueError("rl6_split_scenes_must_be_boolean")
+        if split_scenes and (not compact_graphs or buckets != BucketSpec.tight()
+                             or reuse_graph_shapes):
+            raise ValueError("rl6_split_scenes_requires_tight_compact_distinct_graphs")
+        self.split_scenes = split_scenes
+        self.buckets = (BucketSpec.tight(short_scenes=True) if split_scenes
+                        else buckets or BucketSpec.common())
         if not isinstance(self.buckets, BucketSpec):
             raise ValueError("rl6_buckets_must_be_a_BucketSpec")
         if (compact_graph_extra_keys or reuse_graph_shapes or shape_counters) and not compact_graphs:
@@ -1325,6 +1335,8 @@ class Rl6InferenceRuntime:
         self.use_bf16 = use_bf16
         self.compile_inference = compile_inference
         self.async_staging = async_staging
+        if async_fetch and torch.device(device).type == "cuda" and not async_staging:
+            raise ValueError("rl6_async_fetch_requires_async_staging_on_cuda")
         self.async_fetch = async_fetch
         self.vectorized_copies = vectorized_copies
         self.require_commit_ack = require_commit_ack
@@ -1455,6 +1467,9 @@ class Rl6InferenceRuntime:
             "async_staging_active": False,
             "async_fetch": bool(async_fetch),
             "async_fetch_active": False,
+            "split_scenes": split_scenes,
+            "scene_split_batches": 0,
+            "scene_split_short_rows": 0,
             "vectorized_copies": bool(vectorized_copies),
             "async_staging_bad_batches": 0,
             "finalize_ms": 0.0,
@@ -3442,6 +3457,14 @@ class Rl6InferenceRuntime:
             self._stats["decide_queue_rows"] += len(queued_at)
             self._stats["decide_queue_ms"] += queue_residence_ms
         self._remember_probe([item.frame for item in accepted])
+        if self.split_scenes and self.simulated_forward_ms is None:
+            plan, batch = SceneSplit.plan(
+                batch, self.runner.batch_buckets, self._compact_plan.keys)
+            if plan is not None:
+                accepted[0].scene_split = plan
+                with self._stats_lock:
+                    self._stats["scene_split_batches"] += 1
+                    self._stats["scene_split_short_rows"] += plan.short
         return accepted, batch
 
     def _run_batch(self, items: list[_PendingRow]) -> None:
@@ -3509,12 +3532,7 @@ class Rl6InferenceRuntime:
             # reported by ``staging_ms``/``staging_wait_enqueue_ms``/``prefetch_ms``.
             gpu_events: tuple[Any, Any, Any, Any] | None = None
             if (self.cuda_event_every and timing_rows and self.device.type == "cuda"
-                    and self.simulated_forward_ms is None
-                    and not self.async_fetch):
-                # async_fetch deliberately returns before the D2H completes;
-                # elapsed_time on its terminal event is only valid in finalize,
-                # so this opt-in path leaves the timing split to the next
-                # profiling round instead of reading an unfinished event.
+                    and self.simulated_forward_ms is None):
                 sample_events = self._cuda_event_sequence % self.cuda_event_every == 0
                 self._cuda_event_sequence += 1
                 if sample_events:
@@ -3612,7 +3630,9 @@ class Rl6InferenceRuntime:
                             time.sleep(scaled_ms / 1000.0)
                         output = self._simulated_output(device_batch)
                     else:
-                        output = runner.run(device_batch, validate=False, clone=False)
+                        split = retained[0].scene_split
+                        output = (split.run(runner, device_batch) if split is not None
+                                  else runner.run(device_batch, validate=False, clone=False))
                     if gpu_events is not None and not self._record_gpu_stage_event(
                             gpu_events[2]):
                         gpu_events = None
@@ -3628,25 +3648,10 @@ class Rl6InferenceRuntime:
                 if self._protocol_timing_enabled:
                     forward_exec_end_ns = time.perf_counter_ns()
                 if gpu_events is not None:
-                    try:
-                        h2d_ns = max(1, round(
-                            gpu_events[0].elapsed_time(gpu_events[1]) * 1e6))
-                        exec_ns = max(1, round(
-                            gpu_events[1].elapsed_time(gpu_events[2]) * 1e6))
-                        d2h_ns = max(1, round(
-                            gpu_events[2].elapsed_time(gpu_events[3]) * 1e6))
-                    except Exception:  # noqa: BLE001 - diagnostics only
-                        h2d_ns = exec_ns = d2h_ns = 0
-                        with self._stats_lock:
-                            self._stats["gpu_event_errors"] += 1
+                    if pending_fetch is None:
+                        self._measure_gpu_events(gpu_events, timing_rows, fetch_ns)
                     else:
-                        with self._stats_lock:
-                            self._stats["gpu_event_sampled_batches"] += 1
-                    for timing in timing_rows:
-                        timing.gpu_h2d_ns = h2d_ns
-                        timing.gpu_exec_ns = exec_ns
-                        timing.gpu_d2h_ns = d2h_ns
-                        timing.gpu_fetch_ns = fetch_ns
+                        pending_fetch.timing = (gpu_events, timing_rows, fetch_ns)
             except Rl6InferenceError as error:
                 if pending_fetch is not None:
                     pending_fetch.pool.abandon(pending_fetch.slot)
@@ -3686,8 +3691,7 @@ class Rl6InferenceRuntime:
                 self._stats["compile_fallback_reason"] = (
                     runner.compile_fallback_reason)
         if staged is not None and self._async_staging is not None:
-            # The D2H sync above is the point at which the graph input buffer
-            # is no longer read; the release event documents that boundary.
+            # Reuse must wait for the stream event even when D2H is deferred.
             self._async_staging.release(staged)
         if self._protocol_timing_enabled:
             forward_stage_end_ns = time.perf_counter_ns()
@@ -3698,11 +3702,39 @@ class Rl6InferenceRuntime:
         return (retained, batch, raw_host, version, receipt_ids,
                 greedy_rows, forward_ms)
 
+    def _measure_gpu_events(self, gpu_events: tuple[Any, ...],
+                            timing_rows: list[Any], fetch_ns: int) -> None:
+        try:
+            h2d_ns = max(1, round(
+                gpu_events[0].elapsed_time(gpu_events[1]) * 1e6))
+            exec_ns = max(1, round(
+                gpu_events[1].elapsed_time(gpu_events[2]) * 1e6))
+            d2h_ns = max(1, round(
+                gpu_events[2].elapsed_time(gpu_events[3]) * 1e6))
+        except Exception:  # noqa: BLE001 - diagnostics only
+            h2d_ns = exec_ns = d2h_ns = 0
+            with self._stats_lock:
+                self._stats["gpu_event_errors"] += 1
+        else:
+            with self._stats_lock:
+                self._stats["gpu_event_sampled_batches"] += 1
+        for timing in timing_rows:
+            timing.gpu_h2d_ns = h2d_ns
+            timing.gpu_exec_ns = exec_ns
+            timing.gpu_d2h_ns = d2h_ns
+            timing.gpu_fetch_ns = fetch_ns
+
     def _await_raw_fetch(
             self, raw_host: torch.Tensor | _PendingRawFetch) -> torch.Tensor:
         """Wait one async D2H on the finalize thread and release its slot."""
         if isinstance(raw_host, _PendingRawFetch):
-            return raw_host.wait()
+            started = time.perf_counter_ns() if raw_host.timing else 0
+            result = raw_host.wait()
+            if raw_host.timing is not None:
+                events, timings, issue = raw_host.timing
+                self._measure_gpu_events(
+                    events, timings, issue + time.perf_counter_ns() - started)
+            return result
         return raw_host
 
     def _finalize_batch(self, retained: list[_PendingRow], batch: Rl6GpuBatch,
@@ -3719,6 +3751,11 @@ class Rl6InferenceRuntime:
         classes = self.config.outcome_classes
         action_len = batch.action_len
         raw_np = raw_host.numpy()
+        split = retained[0].scene_split
+        if split is not None:
+            raw_np = raw_np[split.restore]
+            batch = split.original
+            retained[0].scene_split = None
         score_started = time.perf_counter()
         packed_host = self._score_batch_cpu(
             raw_np[:, :action_len],
