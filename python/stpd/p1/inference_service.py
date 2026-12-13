@@ -413,9 +413,17 @@ def rl6_dhr1_parser() -> argparse.ArgumentParser:
                         action=argparse.BooleanOptionalAction, default=None,
                         help="stage only the 31 entity / 16 action columns of the "
                              "short SceneSplit rows (default: on with --split-scenes)")
+    parser.add_argument("--c99-split-decode",
+                        action=argparse.BooleanOptionalAction, default=True,
+                        help="decode short/long SceneSplit halves directly in C99 pass 2 "
+                             "(default: on; --no-c99-split-decode uses fill_selected)")
+    parser.add_argument("--split-short-entities", type=int, default=31,
+                        choices=(31, 48),
+                        help="entity cap for the short SceneSplit half (31 or 48; default: 31)")
     parser.add_argument("--graph-preset", default="auto",
-                        choices=("auto", "production", "r18plus_compact"),
-                        help="compact graph key preset (auto: r18plus_compact with "
+                        choices=("auto", "production", "r18plus_compact", "r19_compact"),
+                        help="compact graph key preset (auto: r19_compact with "
+                             "--split-scenes --reuse-graph-shapes, r18plus_compact with "
                              "--split-scenes, production otherwise)")
     parser.add_argument("--compact-graphs", action="store_true",
                         help="pre-capture the RL6 hot graph family and route other shapes eagerly")
@@ -647,6 +655,8 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
         compile_mode=str(getattr(arguments, "compile_mode", "default")),
         share_graph_pool=bool(getattr(arguments, "share_graph_pool", True)),
         narrow_split_staging=getattr(arguments, "narrow_split_staging", None),
+        c99_split_decode=bool(getattr(arguments, "c99_split_decode", True)),
+        split_short_entities=int(getattr(arguments, "split_short_entities", 31)),
         graph_preset=str(getattr(arguments, "graph_preset", "auto")),
         buckets=(BucketSpec.tight() if getattr(arguments, "tight_buckets", False)
                  else BucketSpec.common()),

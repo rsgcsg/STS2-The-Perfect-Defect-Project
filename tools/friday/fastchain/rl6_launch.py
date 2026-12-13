@@ -474,13 +474,19 @@ def inference_probe_flags(rl6: dict[str, Any]) -> list[str]:
         flags += ["--compile-mode", inference_mode]
     flags.append("--share-graph-pool" if rl6.get("share_graph_pool", True)
                  else "--no-share-graph-pool")
-    if rl6.get("narrow_split_staging"):
-        flags.append("--narrow-split-staging")
+    if "narrow_split_staging" in rl6:
+        flags.append("--narrow-split-staging" if rl6["narrow_split_staging"]
+                     else "--no-narrow-split-staging")
+    if "c99_split_decode" in rl6:
+        flags.append("--c99-split-decode" if rl6["c99_split_decode"]
+                     else "--no-c99-split-decode")
+    if "split_short_entities" in rl6:
+        flags += ["--split-short-entities", str(int(rl6["split_short_entities"]))]
     preset = str(rl6.get("graph_preset") or "auto")
-    if preset not in ("auto", "production", "r18plus_compact"):
+    if preset not in ("auto", "production", "r18plus_compact", "r19_compact"):
         raise Rl6PlanError(
-            f"rl6.graph_preset {preset!r}: expected auto, production or "
-            "r18plus_compact")
+            f"rl6.graph_preset {preset!r}: expected auto, production, "
+            "r18plus_compact or r19_compact")
     if preset != "auto":
         flags += ["--graph-preset", preset]
     if rl6.get("async_staging"):
@@ -732,8 +738,6 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         raise Rl6PlanError("graph keys, shape reuse, and shape counters require compact_graphs")
     if rl6.get("async_fetch") and not rl6.get("async_staging"):
         raise Rl6PlanError("async_fetch requires async_staging on CUDA")
-    if rl6.get("split_scenes") and rl6.get("reuse_graph_shapes"):
-        raise Rl6PlanError("split scenes require distinct compact graph keys")
     if (rl6.get("short_scenes") or rl6.get("split_scenes")) and not rl6.get("tight_buckets"):
         raise Rl6PlanError("short and split scenes require tight_buckets")
     if rl6.get("split_scenes") and not rl6.get("compact_graphs"):
@@ -744,8 +748,8 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
     if rl6.get("split_scenes") and str(
             rl6.get("graph_preset") or "auto") == "production":
         raise Rl6PlanError(
-            "split scenes need a graph preset with the (31,16) short graph "
-            "(auto or r18plus_compact), not production")
+            "split scenes need a graph preset with short graphs "
+            "(auto, r18plus_compact or r19_compact), not production")
     if rl6.get("prefetch_h2d") and (
         not rl6.get("pin_memory", True)
         or (not rl6.get("prefetch_workers", 2)

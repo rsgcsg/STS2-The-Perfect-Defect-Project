@@ -1510,6 +1510,7 @@ class Rl6InferenceRuntime:
                  compile_mode: str = "default",
                  share_graph_pool: bool = True,
                  narrow_split_staging: bool | None = None,
+                 c99_split_decode: bool = True,
                  split_short_entities: int = 31,
                  graph_preset: str = "auto",
                  require_commit_ack: bool = True,
@@ -1653,9 +1654,12 @@ class Rl6InferenceRuntime:
             device or ("cuda" if torch.cuda.is_available() else "cpu"))
         if type(split_scenes) is not bool:
             raise ValueError("rl6_split_scenes_must_be_boolean")
+        if type(c99_split_decode) is not bool:
+            raise ValueError("rl6_c99_split_decode_must_be_boolean")
         if type(split_short_entities) is not int \
                 or split_short_entities not in (31, 48):
             raise ValueError("rl6_split_short_entities_must_be_31_or_48")
+        self.c99_split_decode = bool(c99_split_decode)
         if split_scenes and (not compact_graphs or buckets != BucketSpec.tight()):
             # R19 allows ``reuse_graph_shapes`` with split scenes: the long half
             # and an unsplit batch may land on a canonical key that is not
@@ -4078,7 +4082,8 @@ class Rl6InferenceRuntime:
         historical full decode plus :meth:`SceneSplit.plan`, so error mapping
         and semantics stay owned by exactly one path.
         """
-        if not (self.split_scenes and self.narrow_split_staging
+        if not (self.c99_split_decode and self.split_scenes
+                and self.narrow_split_staging
                 and self._compact_plan is not None):
             return None
         scan = scan_wire_frames(frames)
@@ -4483,18 +4488,13 @@ class Rl6InferenceRuntime:
                 self._stats["compile_inference_error"] = runner.compile_error
                 self._stats["compile_fallback_reason"] = (
                     runner.compile_fallback_reason)
-        # R19: the current batch's packed D2H is already enqueued, so filling
-        # the next batch's pinned host buffers and enqueueing its copy-stream
-        # H2D can never delay ``gpu_d2h``.  This runs outside ``_model_lock``:
-        # only the forward thread touches ``_async_staging``, and weight reload
-        # / graph capture never do, so the fill needs no model serialization.
-        if prefetch and self.async_staging:
-            self._prefetch_next()
         if staged is not None and self._async_staging is not None:
             # Reuse must wait for the stream event even when D2H is deferred.
             # ``release`` returns False when a failed release-event record could
             # not be recovered by a synchronize: the slot stays quarantined and
             # the batch is refused fatally rather than risking a stale read.
+            # Release before prefetching the next batch so a quarantine failure
+            # never orphans a freshly staged next slot.
             stager = self._async_staging
             if not stager.release(staged):
                 if isinstance(raw_host, _PendingRawFetch):
@@ -4520,6 +4520,14 @@ class Rl6InferenceRuntime:
                         f"event and synchronize: {stager.last_release_error}",
                         fatal=True)
                 return None
+        # R19: the current batch's packed D2H is already enqueued and its input
+        # slots are released (event-ordered on compute stream), so filling the
+        # next batch's pinned host buffers and enqueueing its copy-stream H2D
+        # can never delay ``gpu_d2h``.  This runs outside ``_model_lock``:
+        # only the forward thread touches ``_async_staging``, and weight reload
+        # / graph capture never do, so the fill needs no model serialization.
+        if prefetch and self.async_staging:
+            self._prefetch_next()
         if self._protocol_timing_enabled:
             forward_stage_end_ns = time.perf_counter_ns()
             for item in retained:

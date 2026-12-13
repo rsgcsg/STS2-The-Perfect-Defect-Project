@@ -1,0 +1,46 @@
+# RL6 R19 production candidate: one-pass C99 split decode, lock-free post-D2H
+# prefetch, r19_compact graph preset + masked superset graph reuse (zero hot
+# eager fallbacks), single-derive parallel-decode CPU learner producer, pooled
+# pinned weight publish, 3-tier learner short-scene grouping, and 16 env slots/core.
+#
+# Inherits the Stage-3 chassis (3xA100 PCIe 40GB, 1 inference + 2 DDP training
+# cards, MFast-192, pure A0, Cooling v2.1, B2 weighting).
+schema = "spireagent/friday-fastchain-profile-1"
+base = "rl6-stage3.toml"
+
+[knobs]
+
+[rl6]
+# --- 3-card 1i+2t + matching fast CPU cores --------------------------------
+inference_workers = 8
+service_cores = 32
+# 416 fast cores x 16 slots/core = 6,656 env slots (416 cores ~54% busy at 250M TD/h).
+workers_per_core = 16
+env_cores = 416
+env_spread_job = true
+cuda_memory_fraction = 0.115
+max_wait_ms = 4.0
+
+# --- R19 zero-copy serving & zero-eager graph path -------------------------
+compact_graphs = true
+graph_preset = "r19_compact"
+reuse_graph_shapes = true
+vectorized_copies = true
+async_staging = true
+prefetch_h2d = true
+short_scenes = true
+split_scenes = true
+split_short_entities = 31
+narrow_split_staging = true
+c99_split_decode = true
+async_fetch = true
+share_graph_pool = true
+
+# --- R19 single-derive parallel-decode CPU learner producer ----------------
+compile_mode = "default"
+learner_cpu_producer = true
+prefetch_workers = 0
+
+# 51 planned static shapes x 8 workers compile at startup (cached in Inductor
+# dir across runs); 900 s covers cold startup cleanly.
+ready_timeout_s = 900
