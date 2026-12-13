@@ -1083,9 +1083,9 @@ class CudaGraphBucketRunner:
             # clone it before the next replay (``SceneSplit`` does exactly that,
             # and ``run(clone=True)`` is the default).
             pool = self._ensure_graph_pool()
-            graph_scope = (torch.cuda.graph(graph, pool=pool) if pool is not None
-                           else torch.cuda.graph(graph))
             try:
+                graph_scope = (torch.cuda.graph(graph, pool=pool)
+                               if pool is not None else torch.cuda.graph(graph))
                 with torch.no_grad(), graph_scope:
                     output = self._forward_model(static, validate=False)
             except Exception as error:  # noqa: BLE001 - compile fallback is the contract

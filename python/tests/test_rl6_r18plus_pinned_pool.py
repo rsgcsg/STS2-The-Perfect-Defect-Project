@@ -133,3 +133,24 @@ def test_pinned_pool_close_is_clean_and_cpu_pin_is_a_noop(tmp_path):
         assert pool.bytes == 0
     finally:
         dataset.close()
+
+
+def test_pinned_pool_quarantines_slot_on_unknown_horizon(tmp_path):
+    fixture = _fixture(tmp_path)
+    dataset = fixture.dataset()
+    try:
+        allocate, _ = _clone_allocator()
+        pool = _LearnerPinnedPool(max_slots=1, pin_fn=allocate)
+        first = pool.fill(_batch(dataset, [0, 1, 2, 3]))
+        assert first is not None
+        pool.quarantine(first)
+        assert pool.quarantined_slots == 1
+        assert first.pool_slot.quarantined is True
+        # A quarantined slot must never be recycled even when capacity is 1.
+        assert pool.fill(_batch(dataset, [4, 5, 6, 7])) is None
+        assert pool.fallbacks == 1
+        # Calling release() after quarantine is a safe no-op.
+        pool.release(first)
+        assert pool.fill(_batch(dataset, [4, 5, 6, 7])) is None
+    finally:
+        dataset.close()

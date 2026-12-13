@@ -1307,11 +1307,11 @@ def test_r18plus_profile_is_the_full_split_scene_recipe(tmp_path):
     values = run_profile.load_profile(R18PLUS)["rl6"]["value"]
     expected = {
         "inference_workers": 8, "workers_per_core": 12, "service_cores": 32,
-        "prefetch_workers": 2, "compact_graphs": True,
+        "env_cores": 416, "prefetch_workers": 2, "compact_graphs": True,
         "graph_preset": "r18plus_compact", "vectorized_copies": True,
         "async_staging": True, "prefetch_h2d": True, "short_scenes": True,
         "split_scenes": True, "narrow_split_staging": True, "async_fetch": True,
-        "share_graph_pool": True, "learner_cpu_producer": True,
+        "share_graph_pool": True, "learner_cpu_producer": False,
         "cuda_memory_fraction": 0.115, "compile_mode": "default",
         "learner_compile_mode": None, "ready_timeout_s": 900.0,
     }
@@ -1343,7 +1343,7 @@ def test_r18plus_plan_wires_split_pool_and_learner_flags(tmp_path):
     contract = plan["contract"]
     assert contract["compile_mode"] == "default"
     assert contract["learner_compile_mode"] == "default"
-    assert contract["learner_cpu_producer"] is True
+    assert contract["learner_cpu_producer"] is False
     assert contract["share_graph_pool"] is True
     assert contract["narrow_split_staging"] is True
     assert contract["split_scenes"] is True
@@ -1361,7 +1361,19 @@ def test_r18plus_plan_wires_split_pool_and_learner_flags(tmp_path):
     # learner CLI is not asked to parse a no-op.
     assert "--compile-mode" not in command
     learner = role(plan, rl6_launch.RL6_ROLE_LEARNER)["command"]
-    assert "--learner-cpu-producer" in learner
+    assert "--learner-cpu-producer" not in learner
+    # Turning on the A/B producer override forwards --learner-cpu-producer with
+    # zero parser warnings now that rl6_runner accepts it.
+    ab_profile = run_profile.load_profile(
+        R18PLUS, overrides=["rl6.learner_cpu_producer=true", "rl6.prefetch_workers=0"])
+    ab_plan = rl6_launch.build_rl6_launch_plan(
+        ab_profile, site, Path(site["work_root"]) / "run-r18plus-ab",
+        runtag="r18plus-ab")
+    assert ab_plan["contract"]["learner_cpu_producer"] is True
+    assert "--learner-cpu-producer" in role(ab_plan, rl6_launch.RL6_ROLE_LEARNER)["command"]
+    ab_checks = {check["name"]: check for check in ab_plan["checks"]}
+    assert ab_checks["learner.parser-flags"]["ok"]
+    assert not ab_checks["learner.parser-flags"].get("warn")
     checks = {check["name"]: check for check in plan["checks"]}
     assert checks["learner.compile-mode"]["ok"]
     assert checks["inference.graph-sharing"]["ok"]

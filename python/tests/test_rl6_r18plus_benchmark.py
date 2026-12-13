@@ -134,6 +134,23 @@ def test_single_card_full_step_calibration_runs_on_cpu():
             627_492_864, 208_564_224)
         assert entry["compiled_route_verified"] is True
         assert entry["step_ms_median"] > 0.0
+        assert entry["update_only_rows_per_hour"] > 0.0
+        assert entry["step_with_h2d_rows_per_hour"] > 0.0
+        assert entry["e2e_rows_per_hour"] > 0.0
+        assert entry["exact_matmul_flops_scope"] == "cpu_forward_structural_only"
+
+
+def test_single_card_full_step_rejects_mismatched_total_rows():
+    import pytest
+
+    from stpd.rl.rl6_runner import Rl6RunnerError
+
+    benchmark = _benchmark()
+    with pytest.raises(Rl6RunnerError, match="rl6_benchmark_full_step_row_mismatch"):
+        benchmark.run_full_step_calibration(
+            model_arch="mfast_192", device_name="cpu", total_rows=16,
+            scene_lens=(31,), action_len=16,
+            microbatch_styles=((4, 2),), steps=1)
 
 
 def test_benchmark_cli_sdpa_probe_writes_clean_json(tmp_path):

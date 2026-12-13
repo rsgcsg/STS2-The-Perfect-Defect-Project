@@ -1149,6 +1149,7 @@ class _RawFetchSlot:
     device: torch.Tensor
     event: Any
     busy: bool = False
+    quarantined: bool = False
 
 
 @dataclass(slots=True)
@@ -1158,6 +1159,8 @@ class _PendingRawFetch:
     ``wait`` is the only place that synchronizes the event.  It clones the
     pinned rows before releasing the slot so the next forward can reuse it
     immediately, while CPU scoring always receives private host storage.
+    If ``event.synchronize()`` fails, the D2H completion horizon is unknown so
+    the slot is quarantined instead of being returned to the pool.
     """
 
     host: torch.Tensor
@@ -1172,11 +1175,16 @@ class _PendingRawFetch:
         if self.consumed:
             raise RuntimeError("rl6_async_fetch_already_consumed")
         self.consumed = True
+        synced = False
         try:
             self.slot.event.synchronize()
+            synced = True
             return self.host.clone()
         finally:
-            self.pool.release(self.slot)
+            if synced:
+                self.pool.release(self.slot)
+            else:
+                self.pool.quarantine(self.slot)
 
 
 class _AsyncRawFetchPool:
@@ -1221,6 +1229,7 @@ class _AsyncRawFetchPool:
         self.batches = 0
         self.waits = 0
         self.wait_ms = 0.0
+        self.sync_errors = 0
 
     def acquire(self) -> _RawFetchSlot:
         waited = False
@@ -1229,8 +1238,10 @@ class _AsyncRawFetchPool:
             while True:
                 if self._closed:
                     raise RuntimeError("rl6_async_fetch_closed")
+                if all(slot.quarantined for slot in self._slots):
+                    raise RuntimeError("rl6_async_fetch_all_slots_quarantined")
                 for slot in self._slots:
-                    if not slot.busy:
+                    if not slot.busy and not slot.quarantined:
                         slot.busy = True
                         self.batches += 1
                         if waited:
@@ -1251,18 +1262,33 @@ class _AsyncRawFetchPool:
 
     def release(self, slot: _RawFetchSlot) -> None:
         with self._condition:
-            slot.busy = False
+            if not slot.quarantined:
+                slot.busy = False
             self._condition.notify()
 
+    def quarantine(self, slot: _RawFetchSlot) -> None:
+        """Keep a slot permanently unavailable when its D2H sync failed."""
+        with self._condition:
+            slot.busy = True
+            slot.quarantined = True
+            self.sync_errors += 1
+            self._condition.notify_all()
+
     def abandon(self, slot: _RawFetchSlot) -> None:
-        """Release a slot after a submission error without a reader."""
-        if self.device.type == "cuda":
-            with contextlib.suppress(Exception):
+        """Release a slot after a submission error only if sync succeeds."""
+        synced = False
+        try:
+            if self.device.type == "cuda":
                 torch.cuda.current_stream(self.device).synchronize()
-        else:
-            with contextlib.suppress(Exception):
+            else:
                 slot.event.synchronize()
-        self.release(slot)
+            synced = True
+        except Exception:  # noqa: BLE001 - quarantine on unknown D2H horizon
+            synced = False
+        if synced:
+            self.release(slot)
+        else:
+            self.quarantine(slot)
 
     def handle(self, slot: _RawFetchSlot, rows: int) -> _PendingRawFetch:
         return _PendingRawFetch(host=slot.host[:rows], pool=self, slot=slot,
@@ -1296,6 +1322,9 @@ class _AsyncRawFetchPool:
                 "async_fetch_wait_ms": self.wait_ms,
                 "async_fetch_host_bytes": self.host_bytes,
                 "async_fetch_width": self.width,
+                "async_fetch_sync_errors": self.sync_errors,
+                "async_fetch_quarantined_slots": sum(
+                    1 for slot in self._slots if slot.quarantined),
             }
 
 
@@ -2302,6 +2331,7 @@ class Rl6InferenceRuntime:
             runner = self.runner
             captures_before = runner.captures
             replays_before = runner.replays
+            self._reset_cuda_peak_memory()
             memory_start = self._cuda_memory_mib()
             peak_allocated = memory_start[0] if memory_start is not None else None
             peak_reserved = memory_start[1] if memory_start is not None else None
@@ -2369,6 +2399,10 @@ class Rl6InferenceRuntime:
                 else:
                     report["replayed"].append(list(key))
             memory_end = self._cuda_memory_mib()
+            true_peak = self._cuda_peak_memory_mib()
+            if true_peak is not None:
+                peak_allocated = max(peak_allocated or 0.0, true_peak[0])
+                peak_reserved = max(peak_reserved or 0.0, true_peak[1])
             if memory_start is not None and memory_end is not None:
                 report["graph_vram_net_mib"] = {
                     "allocated": round(memory_end[0] - memory_start[0], 3),
@@ -2376,6 +2410,8 @@ class Rl6InferenceRuntime:
                 report["graph_vram_peak_mib"] = {
                     "allocated": round((peak_allocated or 0.0) - memory_start[0], 3),
                     "reserved": round((peak_reserved or 0.0) - memory_start[1], 3)}
+                report["cuda_peak_allocated_mib"] = round(peak_allocated or 0.0, 3)
+                report["cuda_peak_reserved_mib"] = round(peak_reserved or 0.0, 3)
             report["cuda_graph_captures"] = runner.captures - captures_before
             report["cuda_graph_replays"] = runner.replays - replays_before
             report["total_captures"] = runner.captures
@@ -2387,6 +2423,28 @@ class Rl6InferenceRuntime:
             report["share_graph_pool"] = bool(runner.share_graph_pool)
             report["graph_pool_active"] = runner._graph_pool is not None
             report["graph_pool_error"] = runner.graph_pool_error
+            if self._compact_plan is not None:
+                # Fail closed if a mid-warmup compile fallback cleared earlier
+                # graphs or if the shared graph pool failed to initialise on
+                # CUDA: never mark a crippled compact server ready.
+                missing_keys = sorted(
+                    set(self._compact_plan.keys) - set(runner.graphs.keys()))
+                if missing_keys:
+                    raise RuntimeError(
+                        "rl6_compact_warmup_incomplete:"
+                        f"missing={len(missing_keys)}/{self._compact_plan.graph_count} "
+                        f"first={missing_keys[0]} "
+                        f"compile_fallback={runner.compile_fallback_reason}")
+                if self.compile_inference and not runner.compile_active:
+                    raise RuntimeError(
+                        "rl6_compact_warmup_compile_dropped:"
+                        f"{runner.compile_fallback_reason}")
+                if (runner.share_graph_pool and self.device.type == "cuda"
+                        and torch.cuda.is_available()
+                        and runner._graph_pool is None):
+                    raise RuntimeError(
+                        "rl6_compact_warmup_shared_pool_inactive:"
+                        f"{runner.graph_pool_error}")
         self._warmup_report = report
         with self._stats_lock:
             self._stats["warmup_graph_captures"] += report["cuda_graph_captures"]
@@ -2395,6 +2453,25 @@ class Rl6InferenceRuntime:
             self._stats["compile_fallback_reason"] = runner.compile_fallback_reason
             self._stats["share_graph_pool"] = bool(runner.share_graph_pool)
         return report
+
+    def _reset_cuda_peak_memory(self) -> None:
+        if self.device.type != "cuda":
+            return
+        try:
+            torch.cuda.reset_peak_memory_stats(self.device)
+        except Exception:  # noqa: BLE001 - telemetry must never fail warmup
+            return
+
+    def _cuda_peak_memory_mib(self) -> tuple[float, float] | None:
+        """True CUDA allocator peak ``(max_allocated_mib, max_reserved_mib)``."""
+        if self.device.type != "cuda":
+            return None
+        try:
+            return (
+                torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0),
+                torch.cuda.max_memory_reserved(self.device) / (1024.0 * 1024.0))
+        except Exception:  # noqa: BLE001 - telemetry must never fail warmup
+            return None
 
     def _cuda_memory_mib(self) -> tuple[float, float] | None:
         """``(allocated_mib, reserved_mib)`` for this process's device, or None."""

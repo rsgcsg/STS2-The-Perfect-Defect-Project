@@ -1184,6 +1184,19 @@ class _HostToDevicePrefetch:
                     if tensor is not None and tensor.device.type == "cuda":
                         tensor.record_stream(stream)
 
+    def drain(self, stream: Any) -> bool:
+        """Synchronize ``stream`` after a partial failure; False if sync fails."""
+        if stream is None:
+            return True
+        try:
+            stream.synchronize()
+            return True
+        except BaseException as error:  # noqa: BLE001 - caller quarantines slots
+            self.last_error = (
+                f"{self.last_error or 'partial_h2d_failed'};drain:{error!r}")
+            self.enabled = False
+            return False
+
     def close(self) -> None:
         """Quiesce copies after the producer has stopped."""
         if self._stream is not None:
@@ -1509,7 +1522,7 @@ class _PinnedSlot:
     """One bounded pinned-host staging slot for a fixed tensor signature."""
 
     __slots__ = ("slot_id", "signature", "batch_tensors", "target_tensors",
-                 "nbytes", "in_use", "event")
+                 "nbytes", "in_use", "event", "quarantined")
 
     def __init__(self, slot_id: int, signature: tuple[Any, ...],
                  batch_tensors: dict[str, Tensor], target_tensors: dict[str, Tensor],
@@ -1521,6 +1534,7 @@ class _PinnedSlot:
         self.nbytes = int(nbytes)
         self.in_use = False
         self.event: Any | None = None
+        self.quarantined = False
 
 
 class _LearnerPinnedPool:
@@ -1557,6 +1571,8 @@ class _LearnerPinnedPool:
         self.fallbacks = 0
         self.last_fill_ms = 0.0
         self.total_fill_ms = 0.0
+        self.release_event_errors = 0
+        self.quarantined_slots = 0
 
     # -- introspection ---------------------------------------------------
     @property
@@ -1675,18 +1691,35 @@ class _LearnerPinnedPool:
             slot.in_use = True
             return slot
 
+    def quarantine(self, slot_or_batch: Any) -> None:
+        """Permanently withhold a slot whose CUDA read horizon is unknown."""
+        slot = (slot_or_batch if isinstance(slot_or_batch, _PinnedSlot)
+                else getattr(slot_or_batch, "pool_slot", None))
+        if not isinstance(slot, _PinnedSlot):
+            return
+        with self._lock:
+            slot.in_use = False
+            slot.event = None
+            if not slot.quarantined:
+                slot.quarantined = True
+                self.quarantined_slots += 1
+            if slot in self._free:
+                self._free.remove(slot)
+            if slot in self._pending:
+                self._pending.remove(slot)
+
     def release(self, slot_or_batch: Any, *,
                 device: torch.device | None = None) -> None:
         """Return a slot to the pool once its H2D copy is known to be done.
 
         When ``device`` is CUDA, an event is recorded on the current stream and
         a slot whose copy has not completed is held as pending rather than
-        reused (the caller normally releases only after its stream sync, so the
-        event is already complete).
+        reused.  If event recording fails, a stream synchronize is attempted;
+        if that also fails, the slot is quarantined and never recycled.
         """
         slot = (slot_or_batch if isinstance(slot_or_batch, _PinnedSlot)
                 else getattr(slot_or_batch, "pool_slot", None))
-        if not isinstance(slot, _PinnedSlot) or not slot.in_use:
+        if not isinstance(slot, _PinnedSlot) or not slot.in_use or slot.quarantined:
             return
         if device is not None and device.type == "cuda" \
                 and torch.cuda.is_available():
@@ -1695,9 +1728,17 @@ class _LearnerPinnedPool:
                 event = torch.cuda.Event()
                 event.record(torch.cuda.current_stream(device))
                 slot.event = event
-            except BaseException:  # noqa: BLE001 - fail open to an unmarked slot
+            except BaseException:  # noqa: BLE001 - fall back to sync or quarantine
+                self.release_event_errors += 1
+                try:
+                    torch.cuda.current_stream(device).synchronize()
+                except BaseException:  # noqa: BLE001 - unknown read horizon
+                    self.quarantine(slot)
+                    return
                 slot.event = None
         with self._lock:
+            if slot.quarantined:
+                return
             slot.in_use = False
             if slot.event is not None and not slot.event.query():
                 # Keep it out of the free list until the copy has landed.
@@ -2170,16 +2211,21 @@ class Rl6ShardDataset:
                 self.page_bytes_per_row.append(page.bytes_total / page.row_count)
             self._derive()
         except BaseException:
+            closed_pages: set[int] = set()
             for future in futures:
                 future.cancel()
             for future in futures:
-                if future.done() and not future.cancelled():
+                if not future.cancelled():
                     with contextlib.suppress(BaseException):
                         page, _sidecar = future.result()
-                        page.close()
+                        if id(page) not in closed_pages:
+                            closed_pages.add(id(page))
+                            page.close()
             for page, _sidecar in loaded:
-                with contextlib.suppress(BaseException):
-                    page.close()
+                if id(page) not in closed_pages:
+                    closed_pages.add(id(page))
+                    with contextlib.suppress(BaseException):
+                        page.close()
             self.close()
             raise
 
@@ -3139,6 +3185,7 @@ class Rl6PreparedIngest:
     h2d_issue_ms: float = 0.0
     h2d_prefetch_rows: int = 0
     h2d_prefetch_error: str | None = None
+    h2d_drain_failed: bool = False
     # Wall time this snapshot's CPU producer spent from submit to last batch
     # (spawned-process path only; 0 for the in-process prefetch path).
     producer_wait_ms: float = 0.0
@@ -3183,6 +3230,8 @@ class Rl6LookaheadTicket:
 def _prepare_ingest_task(source: Rl6LiveShardSource,
                          page_paths: Sequence[str], *,
                          decode: Callable[[Rl6PreparedIngest], None] | None = None,
+                         on_decode_error: Callable[[Rl6PreparedIngest], None]
+                         | None = None,
                          target_policy_version: int = 0,
                          min_policy_version: int = 0,
                          select_ms: float = 0.0,
@@ -3217,6 +3266,9 @@ def _prepare_ingest_task(source: Rl6LiveShardSource,
         try:
             decode(prepared)
         except BaseException as error:  # noqa: BLE001 - re-raised after agreement
+            if on_decode_error is not None:
+                with contextlib.suppress(BaseException):
+                    on_decode_error(prepared)
             prepared.plan = None
             prepared.batches = None
             prepared.device_batches = None
@@ -4373,14 +4425,20 @@ def _rl6_cpu_producer_main(requests: Any, replies: Any,
                         "rl6_cpu_producer_plan_mismatch", detail)
                 for group in expected_groups:
                     slot_id = next_slot(job_id)
-                    prepared = dataset.batch(
-                        group, pin_memory=False,
-                        problem_replay_weight=float(
-                            message["loss_problem_weight"]))
-                    descriptor = _cpu_producer_encode_batch(
-                        segments[slot_id], job_id=job_id, slot_id=slot_id,
-                        prepared=prepared)
-                    replies.put(("batch", descriptor))
+                    sent = False
+                    try:
+                        prepared = dataset.batch(
+                            group, pin_memory=False,
+                            problem_replay_weight=float(
+                                message["loss_problem_weight"]))
+                        descriptor = _cpu_producer_encode_batch(
+                            segments[slot_id], job_id=job_id, slot_id=slot_id,
+                            prepared=prepared)
+                        replies.put(("batch", descriptor))
+                        sent = True
+                    finally:
+                        if not sent and slot_id not in free_slots:
+                            free_slots.append(slot_id)
                 replies.put(("done", job_id, {
                     "rounds": int(grouping.rounds),
                     "groups": expected_groups,
@@ -4495,8 +4553,10 @@ class Rl6CpuProducer:
         deadline = time.monotonic() + timeout
         while True:
             if not self._process.is_alive() and self._replies.empty():
+                exitcode = self._process.exitcode
+                self.close()
                 raise Rl6RunnerError("rl6_cpu_producer_start_failed",
-                                     f"exitcode={self._process.exitcode}")
+                                     f"exitcode={exitcode}")
             remaining = max(0.0, deadline - time.monotonic())
             try:
                 reply = self._replies.get(timeout=min(0.2, remaining))
@@ -5260,19 +5320,21 @@ class Rl6LiveTrainer:
         # phase measures only the exposed copy tail (normally ~0) and never
         # recopies the same tensors.
         h2d_began = time.perf_counter()
-        on_device = [_training_batch_on_device(item, self.device)
-                     for item in prepared]
-        moved = [item if ready else item.to(self.device)
-                 for item, ready in zip(prepared, on_device, strict=True)]
-        h2d_issue_ms = (time.perf_counter() - h2d_began) * 1000.0
-        self._sync()
-        h2d_ms = (time.perf_counter() - h2d_began) * 1000.0
-        h2d_prefetched = all(on_device)
-        rows = sum(item.rows for item in moved)
-        decode_ms = sum(item.decode_ms for item in moved)
-        pin_ms = sum(float(item.pin_ms) for item in prepared)
-        update_began = time.perf_counter()
+        h2d_synced = False
         try:
+            on_device = [_training_batch_on_device(item, self.device)
+                         for item in prepared]
+            moved = [item if ready else item.to(self.device)
+                     for item, ready in zip(prepared, on_device, strict=True)]
+            h2d_issue_ms = (time.perf_counter() - h2d_began) * 1000.0
+            self._sync()
+            h2d_synced = True
+            h2d_ms = (time.perf_counter() - h2d_began) * 1000.0
+            h2d_prefetched = all(on_device)
+            rows = sum(item.rows for item in moved)
+            decode_ms = sum(item.decode_ms for item in moved)
+            pin_ms = sum(float(item.pin_ms) for item in prepared)
+            update_began = time.perf_counter()
             # A100 BF16 trunk stream (the model's strict-FP32 score head and
             # outcome readout disable autocast internally).  CPU stays FP32:
             # autocast there is slower and is not the roofline this projects.
@@ -5330,9 +5392,16 @@ class Rl6LiveTrainer:
             self._last_telemetry = telemetry
             return telemetry
         finally:
-            # The device copies have completed (``self._sync()`` above), so the
-            # pinned staging slots are safe to refill by the producer.
-            self._release_pinned(prepared)
+            if not h2d_synced:
+                try:
+                    self._sync()
+                    h2d_synced = True
+                except BaseException:  # noqa: BLE001 - quarantine unknown horizon
+                    h2d_synced = False
+            if h2d_synced:
+                self._release_pinned(prepared)
+            else:
+                self._quarantine_pinned(prepared)
 
     def step_distill(self, teacher_batch: Rl6DistillBatch, *, publish: bool = False,
                      milestone: bool | None = None, elapsed_seconds: float = 0.0
@@ -5520,16 +5589,34 @@ class Rl6LiveTrainer:
             self._sync()
         self._release_pinned(list(host or ()) + list(device or ()))
 
+    def _quarantine_pinned(self, batches: Sequence[Rl6TrainingBatch]) -> None:
+        """Quarantine pooled slots whose H2D completion could not be verified."""
+        pool = self.pinned_pool
+        if pool is None:
+            return
+        for batch in batches:
+            pool.quarantine(batch)
+
     def _release_dropped_prepared(self, prepared: Rl6PreparedIngest) -> None:
-        """Release every pooled slot owned by a lookahead snapshot we discard."""
+        """Release every pooled slot owned by a lookahead snapshot we discard.
+
+        If a side-stream H2D copy failed to drain or waiting on its completion
+        event raises, every affected slot is quarantined instead of recycled.
+        """
         host = list(prepared.batches or ())
         device = list(prepared.device_batches or ())
-        if device and prepared.device_event is not None \
+        safe_to_release = not prepared.h2d_drain_failed
+        if safe_to_release and device and prepared.device_event is not None \
                 and self._h2d_prefetch is not None:
-            with contextlib.suppress(BaseException):
+            try:
                 self._h2d_prefetch.wait(prepared.device_event, device)
                 self._sync()
-        self._release_pinned(host + device)
+            except BaseException:  # noqa: BLE001 - quarantine on unknown horizon
+                safe_to_release = False
+        if safe_to_release:
+            self._release_pinned(host + device)
+        else:
+            self._quarantine_pinned(host + device)
         prepared.plan = None
         prepared.batches = None
         prepared.device_batches = None
@@ -5636,6 +5723,25 @@ class Rl6LiveTrainer:
                 ingest_error or (
                     f"rank new_rows range [{min_count}, {max_count}] "
                     f"across {self.world_size} ranks; local={local_count}"))
+
+    def _agree_decode_ok(self, decode_error: str | None) -> None:
+        """Fail all DDP ranks together before entering step_ppo collectives."""
+        flag = torch.tensor(
+            [1 if decode_error is not None else 0],
+            dtype=torch.int64, device=self.device)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+        if int(flag[0].item()):
+            raise Rl6RunnerError(
+                "rl6_live_decode_failed",
+                decode_error or "peer rank failed during batch decode")
+
+    def _agree_stop(self, local_stop: bool) -> bool:
+        """Aggregate stop/SIGTERM across every DDP rank (never rank-0 only)."""
+        flag = torch.tensor(
+            [1 if local_stop else 0],
+            dtype=torch.int64, device=self.device)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+        return bool(int(flag[0].item()))
 
     def _live_problem_context(
             self, dataset: Rl6ShardDataset, new_indices: Sequence[int], *,
@@ -5755,6 +5861,7 @@ class Rl6LiveTrainer:
         stream = mover.begin() if mover is not None else None
         device: list[Rl6TrainingBatch] = []
         failed = stream is None
+        queued_any = False
         for batch in host:
             if failed:
                 continue
@@ -5763,6 +5870,7 @@ class Rl6LiveTrainer:
                 failed = True
                 device = []
             else:
+                queued_any = True
                 device.append(moved)
         if mover is not None:
             prepared.h2d_issue_ms = mover.last_issue_ms
@@ -5774,8 +5882,18 @@ class Rl6LiveTrainer:
                 prepared.device_batches = device
                 prepared.device_event = event
                 prepared.h2d_prefetch_rows = sum(batch.rows for batch in device)
-            else:
-                prepared.h2d_prefetch_error = mover.last_error
+                return list(host)
+            prepared.h2d_prefetch_error = mover.last_error
+            failed = True
+        if (failed and queued_any and mover is not None
+                and stream is not None and not mover.drain(stream)):
+            # Earlier microbatches already queued non-blocking copies from the
+            # host pinned slots on ``stream``.  Drain the copy stream before
+            # falling back to host copies; if draining fails, quarantine the
+            # host slots so they cannot be overwritten while in flight.
+            prepared.h2d_drain_failed = True
+            prepared.h2d_prefetch_error = mover.last_error
+            self._quarantine_pinned(host)
         return list(host)
 
     def _start_ingest_lookahead(
@@ -5891,6 +6009,7 @@ class Rl6LiveTrainer:
             newest_version = max(versions, default=0)
         future = executor.submit(
             _prepare_ingest_task, source, paths, decode=decode,
+            on_decode_error=self._release_dropped_prepared,
             target_policy_version=target_version,
             min_policy_version=min_version, select_ms=select_ms,
             selected_rows=selected_rows)
@@ -5905,6 +6024,9 @@ class Rl6LiveTrainer:
     def _prefetcher(self, dataset: Rl6ShardDataset, *,
                     problem_replay_weight: float = 1.0
                     ) -> Rl6BatchPrefetcher | None:
+        if self.config.learner_cpu_producer or self._cpu_producer is not None:
+            # Keep one unified decode path when the spawned CPU producer is on.
+            return None
         if not self.config.prefetch_workers:
             return None
         workers = self.config.prefetch_workers
@@ -5950,14 +6072,14 @@ class Rl6LiveTrainer:
             producer.close()
 
     def close(self) -> None:
-        """Release the CPU producer, pinned staging and H2D streams cleanly."""
+        """Release the CPU producer, H2D side stream, then pinned staging."""
         self._close_cpu_producer()
-        if self.pinned_pool is not None:
-            self.pinned_pool.close()
-            self.pinned_pool = None
         if self._h2d_prefetch is not None:
             self._h2d_prefetch.close()
             self._h2d_prefetch = None
+        if self.pinned_pool is not None:
+            self.pinned_pool.close()
+            self.pinned_pool = None
 
     def __enter__(self) -> Rl6LiveTrainer:
         return self
@@ -6162,36 +6284,6 @@ class Rl6LiveTrainer:
             else:
                 source.max_batch_rows = max(per_refresh * 2,
                                             int(source.min_new_rows) * 2)
-        # Spawn the CUDA-free CPU producer before the timer starts; the child is
-        # reused for every live step so page open/derive/pack never holds the
-        # learner's GIL during a concurrent lookahead.
-        self._ensure_cpu_producer(source)
-        if self.compiled and self.device.type == "cuda":
-            self.warmup_compile()
-        max_lag = int(self.config.max_policy_lag)
-        # A resumed generation can land in a fresh hot root (new node, new
-        # /dev/shm job dir) while the inference role restored the same vN
-        # checkpoint.  Publish that exact warm version immediately so the hot
-        # pointer exists before the first learner step, independently of the
-        # inference-side checkpoint flag.
-        self._publish_resumed_version_if_empty()
-        if max_lag > 0 and (not distributed or self.rank == 0):
-            # Trim any backlog accumulated during compile warmup so step 1 starts
-            # on the freshest rows instead of draining minutes of stale v0 pages.
-            source.fast_forward_backlog(max(rows_per_step * self.world_size,
-                                            int(source.min_new_rows)))
-            if self.rank == 0:
-                source.unlink_retired()
-        began = time.monotonic()
-        start_rows = self.total_rows
-        history: list[dict[str, Any]] = []
-        step = 0
-        idle_polls = 0
-        # Rows a fixed-shape (torch.compile static) round could not fit into a
-        # full rows_per_step slice.  They are consumed pages, so they cannot be
-        # trained later; account for them instead of silently losing the tail.
-        dropped_tail_rows = 0
-        dataset = source.dataset
         prefetcher: Rl6BatchPrefetcher | None = None
         prefetcher_dataset: Rl6ShardDataset | None = None
         lookahead: Rl6LookaheadTicket | None = None
@@ -6225,13 +6317,47 @@ class Rl6LiveTrainer:
         retry_after_lookahead_reject = False
         metrics = ((Path(step_metrics_dir) / f"rl6-steps-rank{self.rank}.jsonl").open(
             "w", encoding="utf-8") if step_metrics_dir else None)
+        began = time.monotonic()
+        start_rows = self.total_rows
+        history: list[dict[str, Any]] = []
+        step = 0
+        idle_polls = 0
+        # Rows a fixed-shape (torch.compile static) round could not fit into a
+        # full rows_per_step slice.  They are consumed pages, so they cannot be
+        # trained later; account for them instead of silently losing the tail.
+        dropped_tail_rows = 0
+        dataset = source.dataset
+        final_checkpoint_seconds = 0.0
+        final_full: dict[str, Any] | None = None
         try:
+            # Spawn the CUDA-free CPU producer inside try/finally so a warmup
+            # OOM or startup error always tears down and unlinks shared memory.
+            self._ensure_cpu_producer(source)
+            if self.compiled and self.device.type == "cuda":
+                self.warmup_compile()
+            max_lag = int(self.config.max_policy_lag)
+            # A resumed generation can land in a fresh hot root (new node, new
+            # /dev/shm job dir) while the inference role restored the same vN
+            # checkpoint.  Publish that exact warm version immediately so the
+            # hot pointer exists before the first learner step, independently
+            # of the inference-side checkpoint flag.
+            self._publish_resumed_version_if_empty()
+            if max_lag > 0 and (not distributed or self.rank == 0):
+                # Trim any backlog accumulated during compile warmup so step 1
+                # starts on the freshest rows instead of draining stale pages.
+                source.fast_forward_backlog(max(rows_per_step * self.world_size,
+                                                int(source.min_new_rows)))
+                if self.rank == 0:
+                    source.unlink_retired()
+            began = time.monotonic()
             while step < max_steps:
                 phase_started = time.monotonic()
                 elapsed = time.monotonic() - began
                 timed_out = bool(stop_event is not None and stop_event.is_set())
                 timed_out = timed_out or (wall_seconds is not None
                                           and elapsed >= wall_seconds)
+                if distributed:
+                    timed_out = self._agree_stop(timed_out)
                 new_indices: list[int] = []
                 cache_paths: list[str] = []
                 adopted_lookahead = False
@@ -6669,45 +6795,54 @@ class Rl6LiveTrainer:
                         prefetch_submit_ms = 0.0
                         producer_wait_step_ms = 0.0
                         prefetched_step = False
-                        if local_step == 0 and batches_for_step0 is not None:
-                            batches = batches_for_step0
-                            batches_for_step0 = None
-                            prefetched_step = True
-                        elif pending_jobs:
-                            collect_started = time.monotonic()
-                            batches = prefetcher.collect(pending_jobs) if prefetcher \
-                                is not None else []
-                            prefetch_wait_ms = (
-                                time.monotonic() - collect_started) * 1000.0
-                            pending_jobs = []
-                        elif self._cpu_producer is not None:
-                            producer_started = time.monotonic()
-                            batches = self._cpu_producer.run_job(
-                                page_paths=dataset._page_paths,
-                                new_indices=new_indices, rank=self.rank,
-                                world_size=self.world_size, seed=seed,
-                                step=plan.step, epoch=plan.epoch,
-                                round_index=local_step,
-                                accumulation=accumulation,
-                                problem_replay_weight=(
-                                    self.config.problem_replay_weight),
-                                loss_problem_weight=loss_problem_weight,
-                                fresh_only=fresh_only, no_wrap=no_wrap,
-                                compiled=self.compiled,
-                                short_scenes=self.config.short_scenes,
-                                groups=plan.groups_at(local_step))
-                            producer_wait_step_ms = (
-                                time.monotonic() - producer_started) * 1000.0
-                            batch_build_ms = producer_wait_step_ms
-                        else:
-                            build_started = time.monotonic()
-                            batches = [dataset.batch(
-                                group, pin_memory=self.config.pin_memory,
-                                problem_replay_weight=loss_problem_weight,
-                                pinned_pool=self.pinned_pool)
-                                for group in plan.groups_at(local_step)]
-                            batch_build_ms = (
-                                time.monotonic() - build_started) * 1000.0
+                        decode_error: str | None = None
+                        batches: list[Rl6TrainingBatch] = []
+                        try:
+                            if local_step == 0 and batches_for_step0 is not None:
+                                batches = batches_for_step0
+                                batches_for_step0 = None
+                                prefetched_step = True
+                            elif pending_jobs:
+                                collect_started = time.monotonic()
+                                batches = (prefetcher.collect(pending_jobs)
+                                           if prefetcher is not None else [])
+                                prefetch_wait_ms = (
+                                    time.monotonic() - collect_started) * 1000.0
+                                pending_jobs = []
+                            elif self._cpu_producer is not None:
+                                producer_started = time.monotonic()
+                                batches = self._cpu_producer.run_job(
+                                    page_paths=dataset._page_paths,
+                                    new_indices=new_indices, rank=self.rank,
+                                    world_size=self.world_size, seed=seed,
+                                    step=plan.step, epoch=plan.epoch,
+                                    round_index=local_step,
+                                    accumulation=accumulation,
+                                    problem_replay_weight=(
+                                        self.config.problem_replay_weight),
+                                    loss_problem_weight=loss_problem_weight,
+                                    fresh_only=fresh_only, no_wrap=no_wrap,
+                                    compiled=self.compiled,
+                                    short_scenes=self.config.short_scenes,
+                                    groups=plan.groups_at(local_step))
+                                producer_wait_step_ms = (
+                                    time.monotonic() - producer_started) * 1000.0
+                                batch_build_ms = producer_wait_step_ms
+                            else:
+                                build_started = time.monotonic()
+                                batches = [dataset.batch(
+                                    group, pin_memory=self.config.pin_memory,
+                                    problem_replay_weight=loss_problem_weight,
+                                    pinned_pool=self.pinned_pool)
+                                    for group in plan.groups_at(local_step)]
+                                batch_build_ms = (
+                                    time.monotonic() - build_started) * 1000.0
+                        except BaseException as error:  # noqa: BLE001
+                            if not distributed:
+                                raise
+                            decode_error = f"{type(error).__name__}:{error}"
+                        if distributed:
+                            self._agree_decode_ok(decode_error)
                         # Decode the next step while this one trains.
                         if (prefetcher is not None and self._cpu_producer is None
                                 and local_step + 1 < round_steps):
@@ -6810,7 +6945,7 @@ class Rl6LiveTrainer:
                             # overlap explicit instead of inferred.
                             "h2d_issue_ms": (
                                 prefetched_h2d_issue_ms
-                                if local_step == 0 and prefetched_step
+                                if local_step == 0 and h2d_prefetched_step
                                 else telemetry["h2d_issue_ms"]),
                             "producer_wait_ms": (
                                 (lookahead_producer_step_ms
@@ -6967,15 +7102,16 @@ class Rl6LiveTrainer:
                 prefetcher.close()
             if metrics is not None:
                 metrics.close()
+            # Stop the spawned producer BEFORE joining the lookahead thread so
+            # a blocked producer call wakes immediately instead of stalling
+            # teardown for the full 600 s producer timeout.
+            self._close_cpu_producer()
             # A lookahead snapshot is never adopted after the loop exits; close
             # its pages after the worker has stopped, and never close the live
             # dataset twice.
             lookahead_executor.shutdown(wait=True, cancel_futures=True)
             if self._h2d_prefetch is not None:
                 self._h2d_prefetch.close()
-            # Stop the spawned producer and unlink every shared-memory ring slot
-            # before the live dataset/pages are released.
-            self._close_cpu_producer()
             if lookahead is not None and lookahead.future is not None:
                 future = lookahead.future
                 pending = (future.result() if not future.cancelled()

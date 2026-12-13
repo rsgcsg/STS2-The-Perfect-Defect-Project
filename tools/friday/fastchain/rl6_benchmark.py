@@ -771,6 +771,16 @@ def _all_rank_rows(local_rows: int, device: torch.device) -> int:
     return int(packed[0].item())
 
 
+def _all_rank_max_float(local_value: float, device: torch.device) -> float:
+    """Slowest-rank elapsed seconds across DDP ranks (no optimistic rank-0 bias)."""
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1):
+        return float(local_value)
+    packed = torch.tensor([float(local_value)], dtype=torch.float64, device=device)
+    torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.MAX)
+    return float(packed[0].item())
+
+
 def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatch: int,
                       steps: int, world_size: int, rank: int, target_pct: float,
                       ddp_requested: bool, optimizer_rows: int | None = None,
@@ -902,13 +912,22 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     counted_rows = sum(int(entry["rows"]) for entry in history)
     global_counted_rows = _all_rank_rows(counted_rows, device)
     update_seconds = sum(float(entry["update_ms"]) for entry in history) / 1000.0
+    step_with_h2d_seconds = sum(
+        float(entry["update_ms"]) + float(entry.get("h2d_ms", 0.0))
+        for entry in history) / 1000.0
     wall_seconds = sum(wall_ms[1:]) / 1000.0
+    global_update_seconds = _all_rank_max_float(update_seconds, device)
+    global_step_with_h2d_seconds = _all_rank_max_float(step_with_h2d_seconds, device)
+    global_wall_seconds = _all_rank_max_float(wall_seconds, device)
     rows_per_second = counted_rows / update_seconds if update_seconds > 0 else 0.0
-    global_rows_per_second = (global_counted_rows / update_seconds
-                              if update_seconds > 0 else 0.0)
+    global_rows_per_second = (global_counted_rows / global_update_seconds
+                              if global_update_seconds > 0 else 0.0)
+    step_with_h2d_global_rows_per_second = (
+        global_counted_rows / global_step_with_h2d_seconds
+        if global_step_with_h2d_seconds > 0 else 0.0)
     e2e_rows_per_second = counted_rows / wall_seconds if wall_seconds > 0 else 0.0
-    e2e_global_rows_per_second = (global_counted_rows / wall_seconds
-                                  if wall_seconds > 0 else 0.0)
+    e2e_global_rows_per_second = (global_counted_rows / global_wall_seconds
+                                  if global_wall_seconds > 0 else 0.0)
     snapshot_started = time.perf_counter()
     checkpoint = trainer.snapshot()
     snapshot_ms = (time.perf_counter() - snapshot_started) * 1000.0
@@ -970,6 +989,12 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
             "SILENT EAGER FALLBACK: torch.compile is active but every timed "
             "microbatch took the rare/eager route (compiled_route_batches=0); "
             "the reported throughput is NOT compiled throughput")
+    elif rare_route_batches > 0:
+        compiled_route_verified = False
+        compiled_route_warning = (
+            f"PARTIAL EAGER FALLBACK: {rare_route_batches} timed microbatch(es) "
+            f"took the rare/eager route alongside {compiled_route_batches} compiled "
+            "microbatch(es)")
     else:
         compiled_route_verified = True
         compiled_route_warning = None
@@ -1042,6 +1067,8 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "global_rows_per_second": global_rows_per_second,
         "rows_per_second": global_rows_per_second,
         "rows_per_hour": global_rows_per_second * 3600.0,
+        "update_only_rows_per_hour": global_rows_per_second * 3600.0,
+        "step_with_h2d_rows_per_hour": step_with_h2d_global_rows_per_second * 3600.0,
         "per_rank_rows_per_hour": rows_per_second * 3600.0,
         "e2e_rows_per_second": e2e_global_rows_per_second,
         "e2e_rows_per_hour": e2e_global_rows_per_second * 3600.0,
@@ -1058,9 +1085,16 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "hbm_evidence": evidence,
         "admitted_bytes_per_row": admitted_bytes,
         "computing_flops_per_row": computing_flops,
+        "computing_flops_scope": "analytic_3x_forward_not_measured_cuda_backward",
         **exact_flops,
+        "exact_matmul_flops_scope": "cpu_forward_structural_only",
         "optimizer_rows_per_step": rows_per_optimizer_step,
         "step_ms_median": statistics.median(float(entry["update_ms"]) for entry in history),
+        "step_with_h2d_ms_median": statistics.median(
+            float(entry["update_ms"]) + float(entry.get("h2d_ms", 0.0))
+            for entry in history),
+        "e2e_wall_ms_median": (statistics.median(wall_ms[1:])
+                               if len(wall_ms) > 1 else wall_ms[0]),
         "step_breakdown_ms": breakdown,
         "training_bytes_per_row": training_bytes,
         "materialized_attention_bytes_per_row": materialized_bytes,
@@ -1875,6 +1909,11 @@ def run_full_step_calibration(
                 or microbatch <= 0 or accumulation <= 0:
             raise Rl6RunnerError("rl6_benchmark_invalid_microbatch_style",
                                  f"{microbatch}x{accumulation}")
+        if microbatch * accumulation != total_rows:
+            raise Rl6RunnerError(
+                "rl6_benchmark_full_step_row_mismatch",
+                f"style {microbatch}x{accumulation}={microbatch * accumulation} "
+                f"does not equal requested total_rows={total_rows}")
         for scene_len in scene_lens:
             report = run_training_gate(
                 model_arch=model_arch, device_name=device_name,
@@ -1903,16 +1942,27 @@ def run_full_step_calibration(
                     report["rows_per_optimizer_step"]),
                 "full_step_rows": int(report["rows_per_optimizer_step"]),
                 "step_ms_median": float(report["step_ms_median"]),
+                "step_with_h2d_ms_median": float(
+                    report["step_with_h2d_ms_median"]),
+                "e2e_wall_ms_median": float(report["e2e_wall_ms_median"]),
                 "rows_per_hour": float(report["rows_per_hour"]),
+                "update_only_rows_per_hour": float(
+                    report["update_only_rows_per_hour"]),
+                "step_with_h2d_rows_per_hour": float(
+                    report["step_with_h2d_rows_per_hour"]),
+                "e2e_rows_per_hour": float(report["e2e_rows_per_hour"]),
                 "mfu_pct": float(report["mfu_pct"]),
                 "hbm_util_pct": float(report["hbm_util_pct"]),
                 "computing_flops_per_row": float(
                     report["computing_flops_per_row"]),
+                "computing_flops_scope": report["computing_flops_scope"],
                 "exact_matmul_flops_per_row": int(
                     report["exact_matmul_flops_per_row"]),
+                "exact_matmul_flops_scope": report["exact_matmul_flops_scope"],
                 "compiled": bool(report["compiled"]),
                 "compiled_route_batches": int(
                     report["compiled_route_batches"]),
+                "rare_route_batches": int(report["rare_route_batches"]),
                 "compiled_route_verified": bool(
                     report["compiled_route_verified"]),
                 "step_breakdown_ms": report["step_breakdown_ms"],
@@ -2035,50 +2085,65 @@ def run_sdpa_probe(*, model_arch: str, device_name: str,
                 sorted(counter.sdpa_ops.items()))
             entry["forward_backends"] = sorted({
                 _sdpa_backend_for_op(op) for op in counter.sdpa_ops})
-            # Forward+backward gets a fresh model/grad path so the probe shows
-            # the backward SDPA backend selection too.
+            # Warm up backward once before timing, then capture backward-only
+            # SDPA dispatch ops so forward ops never mask a missing backward op.
             model.train()
             model.zero_grad(set_to_none=True)
-            counter = _MatmulFlopCounter()
+            with context:
+                warm_out = model(batch, validate=False)
+                warm_loss = (warm_out.scores.float().sum()
+                             + warm_out.hp.float().sum()
+                             + warm_out.outcome_logits.float().masked_fill(
+                                 ~torch.isfinite(warm_out.outcome_logits), 0.0).sum())
+                warm_loss.backward()
+            model.zero_grad(set_to_none=True)
+            if device.type == "cuda":
+                _sync(device)
+            bwd_counter = _MatmulFlopCounter()
             started = time.perf_counter()
-            with context, counter:
+            with context:
                 output = model(batch, validate=False)
                 loss = (output.scores.float().sum()
                         + output.hp.float().sum()
                         + output.outcome_logits.float().masked_fill(
                             ~torch.isfinite(output.outcome_logits), 0.0).sum())
+            with bwd_counter:
                 loss.backward()
             if device.type == "cuda":
                 _sync(device)
             entry["forward_backward_ms"] = (
                 time.perf_counter() - started) * 1000.0
             entry["backward_dispatched_ops"] = dict(
-                sorted(counter.sdpa_ops.items()))
+                sorted(bwd_counter.sdpa_ops.items()))
             entry["backward_backends"] = sorted({
-                _sdpa_backend_for_op(op) for op in counter.sdpa_ops})
+                _sdpa_backend_for_op(op) for op in bwd_counter.sdpa_ops})
         except BaseException as error:  # noqa: BLE001 - one shape must not kill the probe
             entry["error"] = f"{type(error).__name__}: {error}"
         shape_reports.append(entry)
     dispatched = sorted({
         backend for entry in shape_reports
         for backend in (entry["forward_backends"] + entry["backward_backends"])})
+    all_shapes_ok = all(entry["error"] is None for entry in shape_reports)
+    all_shapes_dispatched_attention = all(
+        bool(entry["forward_backends"]) and bool(entry["backward_backends"])
+        for entry in shape_reports)
     return {
         "schema": "stpd/rl6-sdpa-probe-1",
         "generated_at": _now_iso(),
         "device": device_name,
         "cpu_smoke": bool(device.type != "cuda"),
-        "admitted_hardware_measurement": bool(device.type == "cuda"),
+        "admitted_hardware_measurement": bool(
+            device.type == "cuda" and all_shapes_ok
+            and all_shapes_dispatched_attention),
         "model_arch": model_arch,
         "torch_version": torch.__version__,
         "backend_flags": backends,
         "shapes": shape_reports,
         "dispatched_backends": dispatched,
-        "all_shapes_dispatched_attention": all(
-            entry["forward_backends"] and entry["backward_backends"]
-            for entry in shape_reports),
-        "all_shapes_ok": all(entry["error"] is None for entry in shape_reports),
+        "all_shapes_dispatched_attention": all_shapes_dispatched_attention,
+        "all_shapes_ok": all_shapes_ok,
         "note": ("CUDA reports the real dispatched Flash/Efficient/cuDNN/Math "
-                 "kernel for each shape in both forward and forward+backward; a "
+                 "kernel for each shape in forward and backward separately; a "
                  "CPU run is an explicit FP32 smoke, not a hardware claim"),
     }
 
@@ -2129,6 +2194,9 @@ def build_parser() -> argparse.ArgumentParser:
                         default="2048x32,4096x16",
                         help="comma-separated MICROBATCHxACCUM styles for the "
                              "single-card full-step calibration")
+    parser.add_argument("--sdpa-rows", type=int, default=None,
+                        help="batch size for --mode sdpa-probe "
+                             "(default: 256 on CUDA, 1 on CPU)")
     parser.add_argument("--scene-len", type=int, default=0,
                         help="optional fixed scene bucket length (e.g. 96 for real STS2)")
     parser.add_argument("--action-len", type=int, default=0,
@@ -2331,8 +2399,10 @@ def main(argv: list[str] | None = None) -> int:
         if model_arch not in RL6_ARCHITECTURE_FLOPS:
             raise Rl6RunnerError("rl6_benchmark_unknown_model", model_arch)
         if args.mode == "sdpa-probe":
+            sdpa_rows = (int(args.sdpa_rows) if args.sdpa_rows is not None
+                         else (256 if args.device == "cuda" else 1))
             probe = run_sdpa_probe(
-                model_arch=model_arch, device_name=args.device, rows=1)
+                model_arch=model_arch, device_name=args.device, rows=sdpa_rows)
             output_dir = Path(args.output_dir) if args.output_dir else (
                 Path.cwd() / "rl6-benchmark")
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -2342,13 +2412,18 @@ def main(argv: list[str] | None = None) -> int:
                 "schema": probe["schema"],
                 "json": str(path),
                 "device": args.device,
+                "rows": sdpa_rows,
                 "cpu_smoke": probe["cpu_smoke"],
+                "admitted_hardware_measurement": probe[
+                    "admitted_hardware_measurement"],
                 "dispatched_backends": probe["dispatched_backends"],
                 "all_shapes_ok": probe["all_shapes_ok"],
                 "all_shapes_dispatched_attention": probe[
                     "all_shapes_dispatched_attention"],
             }, indent=2, sort_keys=True))
-            return 0 if probe["all_shapes_ok"] else 1
+            ok = probe["all_shapes_ok"] and (
+                probe["cpu_smoke"] or probe["all_shapes_dispatched_attention"])
+            return 0 if ok else 1
         if args.short_scenes and not args.tight_buckets:
             raise Rl6RunnerError(
                 "rl6_benchmark_short_scenes_requires_tight_buckets")
@@ -2517,8 +2592,18 @@ def main(argv: list[str] | None = None) -> int:
         # With a complete 1i+2t audit, the report's pass fact is the hardware
         # Roofline gate itself; the isolated gate1/gate2 micro-benchmarks keep
         # their own `passed` flags and are never a substitute for Gate 3.
-        overall = (bool(gate3.get("passed")) if gate3 is not None
-                   else all(bool(gate.get("passed")) for gate in gates.values()))
+        calibration_only = (
+            gate3 is None and "full_step_calibration" in gates
+            and len(gates) == 1)
+        overall = (False if calibration_only
+                   else (bool(gate3.get("passed")) if gate3 is not None
+                         else all(bool(gate.get("passed"))
+                                  for gate in gates.values())))
+        verdict = (
+            gate3["verdict"] if gate3 is not None
+            else ("CALIBRATION_ONLY_NOT_ADMITTED"
+                  if (calibration_only and args.device == "cuda")
+                  else ("ADMITTED" if overall else "PROJECTED_ONLY_NOT_ADMITTED")))
         report = {
             "schema": BENCHMARK_SCHEMA,
             "generated_at": _now_iso(),
@@ -2566,8 +2651,7 @@ def main(argv: list[str] | None = None) -> int:
             "ncu_counters_waived": bool(
                 gate3 is not None and gate3.get("ncu_counters_waived")),
             "passed": overall,
-            "verdict": (gate3["verdict"] if gate3 is not None
-                        else ("ADMITTED" if overall else "PROJECTED_ONLY_NOT_ADMITTED")),
+            "verdict": verdict,
         }
         output_dir = Path(args.output_dir) if args.output_dir else (
             Path.cwd() / "rl6-benchmark")

@@ -714,9 +714,13 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
             "split scenes need a graph preset with the (31,16) short graph "
             "(auto or r18plus_compact), not production")
     if rl6.get("prefetch_h2d") and (
-        not rl6.get("pin_memory", True) or not rl6.get("prefetch_workers", 2)
+        not rl6.get("pin_memory", True)
+        or (not rl6.get("prefetch_workers", 2)
+            and not rl6.get("learner_cpu_producer"))
     ):
-        raise Rl6PlanError("prefetch_h2d requires pinned memory and prefetch workers")
+        raise Rl6PlanError(
+            "prefetch_h2d requires pinned memory and prefetch workers "
+            "or learner_cpu_producer")
     if cards != RL6_CARDS:
         raise Rl6PlanError(f"rl6 layout {RL6_LAYOUT} needs exactly {RL6_CARDS} cards, "
                            f"got {cards}")
@@ -1524,18 +1528,25 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
     requested_pending = pending_learner_flags(learner_command)
     parser_options = learner_parser_options()
     if requested_pending:
-        unsupported = ([] if parser_options is None
-                       else [flag for flag in requested_pending
-                             if flag not in parser_options])
-        # A dry run may plan a recipe whose training-side flag lands with the
-        # next learner merge (visible WARN, plan still valid); a submit would
-        # run a command that parser rejects, so it fails closed.
-        add("learner.parser-flags", not unsupported or dry_run,
-            ("installed learner CLI accepts " + ", ".join(requested_pending)
-             if not unsupported else
-             "installed learner CLI does not accept " + ", ".join(unsupported)
-             + "; land the training-side flag before submit"),
-            warn=bool(unsupported))
+        if parser_options is None:
+            add("learner.parser-flags", dry_run,
+                "could not inspect installed learner CLI for "
+                + ", ".join(requested_pending)
+                + "; verify training CLI before submit",
+                warn=True)
+        else:
+            unsupported = [flag for flag in requested_pending
+                           if flag not in parser_options]
+            # A dry run may plan a recipe whose training-side flag lands with
+            # the next learner merge (visible WARN, plan still valid); a submit
+            # would run a command that parser rejects, so it fails closed.
+            add("learner.parser-flags", not unsupported or dry_run,
+                ("installed learner CLI accepts " + ", ".join(requested_pending)
+                 if not unsupported else
+                 "installed learner CLI does not accept "
+                 + ", ".join(unsupported)
+                 + "; land the training-side flag before submit"),
+                warn=bool(unsupported))
     add("learner.compile-mode",
         contract["learner_compile_mode"] in COMPILE_MODES,
         f"learner mode={contract['learner_compile_mode']} "

@@ -17,9 +17,11 @@
 #     graph memory pool (serialized replays), which is the W=8 VRAM fix
 #   - async_staging + prefetch_h2d + async_fetch: the next batch's H2D overlaps
 #     the current forward, and the finalize thread waits the packed D2H
-#   - learner_cpu_producer: one lookahead CPU producer thread in the learner
-#     (requires a training CLI that accepts --learner-cpu-producer; the dry-run
-#     reports a WARN until that flag is present in the installed parser)
+#   - learner_cpu_producer: opt-in A/B knob (false by default so the baseline
+#     R18+ run keeps zero double-derive with _LearnerPinnedPool + persistent
+#     page loader pool + prefetch_workers=2; enable with
+#     --set rl6.learner_cpu_producer=true --set rl6.prefetch_workers=0 for the
+#     Friday Phase-1 head-to-head producer comparison)
 #
 # `rl6-stage3.toml` and `rl6-100m.toml` stay the historical, byte-compatible
 # recipes; this file is the R18+ production candidate only.
@@ -60,7 +62,9 @@ share_graph_pool = true
 # The explicit CUDA graphs own the capture, so reduce-overhead is refused;
 # max-autotune-no-cudagraphs is the only aggressive alternative.
 compile_mode = "default"
-learner_cpu_producer = true
+# Default false to avoid double page-derive; benchmarked head-to-head in Phase 1
+# with --set rl6.learner_cpu_producer=true --set rl6.prefetch_workers=0.
+learner_cpu_producer = false
 # 38 planned static shapes x 8 workers compile at startup.  900 s is the
 # cold-start budget for that plan; the historical 480 s floor is sized for the
 # 10-key production plan and would be tight here.
