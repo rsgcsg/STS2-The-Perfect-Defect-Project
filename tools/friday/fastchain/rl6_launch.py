@@ -651,6 +651,10 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                                    "shape_counters")) \
             and not rl6.get("compact_graphs"):
         raise Rl6PlanError("graph keys, shape reuse, and shape counters require compact_graphs")
+    if rl6.get("async_fetch") and not rl6.get("async_staging"):
+        raise Rl6PlanError("async_fetch requires async_staging on CUDA")
+    if rl6.get("split_scenes") and rl6.get("reuse_graph_shapes"):
+        raise Rl6PlanError("split scenes require distinct compact graph keys")
     if (rl6.get("short_scenes") or rl6.get("split_scenes")) and not rl6.get("tight_buckets"):
         raise Rl6PlanError("short and split scenes require tight_buckets")
     if rl6.get("split_scenes") and not rl6.get("compact_graphs"):

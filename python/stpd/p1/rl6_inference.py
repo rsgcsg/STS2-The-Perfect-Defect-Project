@@ -1335,7 +1335,7 @@ class Rl6InferenceRuntime:
         self.use_bf16 = use_bf16
         self.compile_inference = compile_inference
         self.async_staging = async_staging
-        if async_fetch and torch.device(device).type == "cuda" and not async_staging:
+        if async_fetch and self.device.type == "cuda" and not async_staging:
             raise ValueError("rl6_async_fetch_requires_async_staging_on_cuda")
         self.async_fetch = async_fetch
         self.vectorized_copies = vectorized_copies
