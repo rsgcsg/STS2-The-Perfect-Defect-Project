@@ -3577,6 +3577,8 @@ class Rl6LiveConfig:
                      "bf16_allreduce", "cleanup_consumed_shards"):
             if not isinstance(getattr(self, name), bool):
                 raise Rl6RunnerError(f"rl6_invalid_{name}", repr(getattr(self, name)))
+        if self.short_scenes and not self.tight_buckets:
+            raise Rl6RunnerError("rl6_short_scenes_requires_tight_buckets")
 
 
 def _ddp_view_class(model_class: type[torch.nn.Module]) -> type[torch.nn.Module]:
@@ -6429,7 +6431,7 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         pin_memory=bool(rl6.get("pin_memory", False)),
         prefetch_h2d=bool(rl6.get("prefetch_h2d", False)),
         short_scenes=bool(rl6.get("short_scenes", False)),
-        tight_buckets=bool(rl6.get("short_scenes", False)),
+        tight_buckets=bool(rl6.get("tight_buckets", False)),
         bf16_allreduce=bool(rl6.get("bf16_allreduce", True)),
         cleanup_consumed_shards=bool(rl6.get("cleanup_consumed_shards", False)),
     )

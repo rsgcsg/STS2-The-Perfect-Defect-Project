@@ -52,3 +52,17 @@ def test_short_grouping_does_not_move_rows_across_local_updates():
     dataset.bucket_spec = BucketSpec.tight(short_scenes=True)
     assert dataset.sort_indices_by_bucket(rows) == original
     assert dataset.group_short_scenes(rows, 4) == [7, 1, 0, 6, 5, 3, 4, 2]
+
+
+def test_learner_dispatch_reads_independent_bucket_options(tmp_path):
+    import pytest
+    from stpd.rl.rl6_runner import Rl6RunnerError, live_config_from_learner
+
+    def dispatch(**options):
+        return live_config_from_learner(SimpleNamespace(), tmp_path, {"rl6": options})
+
+    baseline = dispatch(tight_buckets=True)
+    assert baseline.tight_buckets and not baseline.short_scenes
+    assert dispatch(tight_buckets=True, short_scenes=True).short_scenes
+    with pytest.raises(Rl6RunnerError, match="short_scenes_requires_tight"):
+        dispatch(tight_buckets=False, short_scenes=True)
