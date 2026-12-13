@@ -397,29 +397,38 @@ def _update_ema(ema: nn.Module | None, model: nn.Module, decay: float) -> None:
 
 
 def _policy_diagnostics(probability: Tensor, valid: Tensor, weights: Tensor,
-                        policy_rows: Tensor, noncombat: Tensor) -> dict[str, Tensor]:
+                        policy_rows: Tensor, noncombat: Tensor,
+                        valid_count: Tensor | None = None) -> dict[str, Tensor]:
     """Detached domain telemetry as raw sums, so one pack can form ratios.
 
     Returning numerators/denominators (instead of already-divided ratios) lets
     multi-microbatch accumulation sum them on the GPU and divide once, matching
-    the single-batch value without any extra host synchronization.
+    the single-batch value without any extra host synchronization.  The caller
+    may pass the already-computed per-row catalog size to avoid a duplicate
+    reduction.
     """
     policy = weights > 0
     top_p = probability.detach().amax(-1)
     high = top_p > 0.99
     combat_rows = policy & ~noncombat
     noncombat_rows = policy & noncombat
-    combat_count = combat_rows.sum().float()
-    noncombat_count = noncombat_rows.sum().float()
+    # Four integer counts in one reduction. Counts are exact in FP32, so the
+    # packed reduction is bit-identical to four separate ``sum().float()``
+    # launches. The two weighted means stay separate to preserve the original
+    # FP32 reduction order of their numerators.
+    counts = torch.stack((high & combat_rows, combat_rows,
+                          high & noncombat_rows, noncombat_rows)).sum(-1).float()
+    if valid_count is None:
+        valid_count = valid.sum(-1)
     return {
-        "combat_top_p_gt_99_num": (high & combat_rows).sum().float(),
-        "combat_top_p_gt_99_den": combat_count,
-        "noncombat_top_p_gt_99_num": (high & noncombat_rows).sum().float(),
-        "noncombat_top_p_gt_99_den": noncombat_count,
-        "combat_rows": combat_count,
-        "noncombat_rows": noncombat_count,
+        "combat_top_p_gt_99_num": counts[0],
+        "combat_top_p_gt_99_den": counts[1],
+        "noncombat_top_p_gt_99_num": counts[2],
+        "noncombat_top_p_gt_99_den": counts[3],
+        "combat_rows": counts[1],
+        "noncombat_rows": counts[3],
         "top_p_sum": (top_p * policy).sum().float(),
-        "catalog_size_sum": (valid.sum(-1).float() * policy).sum().float(),
+        "catalog_size_sum": (valid_count.float() * policy).sum().float(),
         "policy_rows_sum": policy_rows.float(),
     }
 
@@ -464,6 +473,76 @@ def _term_denominator(mask: Tensor, sample_weights: Tensor | None) -> Tensor:
     return (masked * sample_weights.float()).sum()
 
 
+@dataclass(frozen=True)
+class _PpoTermPrepass:
+    """Masks, raw denominators and integer row counts of one microbatch.
+
+    The accumulated step needs all four before the first backward so it can
+    scale each microbatch by its share of the global denominator.  Computing
+    them once here lets :func:`_ppo_loss_state` reuse the same tensors instead
+    of issuing the four denominator reductions a second time.
+    """
+
+    policy_mask: Tensor
+    td_mask: Tensor
+    terminal_mask: Tensor
+    hp_mask: Tensor
+    # (policy, td, terminal, hp) raw denominators, matching _term_denominator.
+    denominators: tuple[Tensor, Tensor, Tensor, Tensor]
+    # (policy, td, terminal, hp) integer row counts.
+    row_counts: tuple[Tensor, Tensor, Tensor, Tensor]
+
+
+def _ppo_term_prepass(
+        items: Sequence[tuple[Rl6GpuBatch, Rl6PpoTargets]], device: torch.device
+) -> tuple[list[_PpoTermPrepass], tuple[Tensor, Tensor, Tensor, Tensor]]:
+    """Build one microbatch's term masks/denominators and the global totals.
+
+    Without ``sample_weights`` every denominator is an integer row count, so
+    the four per-microbatch counts are produced by one packed reduction and the
+    global totals by one more.  Counts up to the 65,536-row recipe are exactly
+    representable in FP32, hence this is bit-identical to summing four separate
+    ``mask.float().sum()`` scalars.  With optional weights the per-term sums are
+    kept separate (and added in microbatch order) to preserve the original FP32
+    reduction order exactly.
+    """
+    prepared: list[_PpoTermPrepass] = []
+    weighted = False
+    for batch, targets in items:
+        if batch.entity_kind.device != device:
+            raise ValueError("rl6_batch_device_mismatch")
+        policy_mask = targets.policy_mask_or_default(batch)
+        td_mask = targets.td_mask_or_empty(batch)
+        terminal_mask = targets.terminal_mask_or_empty(batch)
+        hp_mask = targets.hp_mask_or_default(batch)
+        masks = (policy_mask, td_mask, terminal_mask, hp_mask)
+        counts = torch.stack(masks).sum(-1)
+        row_counts = cast(tuple[Tensor, Tensor, Tensor, Tensor], tuple(counts.unbind()))
+        sample_weights = targets.sample_weights
+        if sample_weights is None:
+            denominators = cast(tuple[Tensor, Tensor, Tensor, Tensor],
+                                tuple(count.float() for count in row_counts))
+        else:
+            weighted = True
+            denominators = cast(tuple[Tensor, Tensor, Tensor, Tensor],
+                                tuple(_term_denominator(mask, sample_weights)
+                                      for mask in masks))
+        prepared.append(_PpoTermPrepass(
+            policy_mask=policy_mask, td_mask=td_mask,
+            terminal_mask=terminal_mask, hp_mask=hp_mask,
+            denominators=denominators, row_counts=row_counts))
+    if weighted:
+        # Mixed weighted/unweighted microbatches keep the exact legacy order.
+        totals = [torch.zeros((), device=device) for _ in range(4)]
+        for info in prepared:
+            for index in range(4):
+                totals[index] = totals[index] + info.denominators[index]
+    else:
+        packed = torch.stack([torch.stack(info.denominators) for info in prepared])
+        totals = list(packed.sum(0).unbind())
+    return prepared, cast(tuple[Tensor, Tensor, Tensor, Tensor], tuple(totals))
+
+
 def _synchronized_kl_gate(approx_kl: Tensor, policy_rows: Tensor, target_kl: float
                           ) -> tuple[float, float, bool]:
     """Reduce KL numerator/count over DDP ranks, then make one shared decision.
@@ -479,9 +558,13 @@ def _synchronized_kl_gate(approx_kl: Tensor, policy_rows: Tensor, target_kl: flo
         packed = torch.stack((numerator, count))
         torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
         numerator, count = packed[0], packed[1]
-    value = float(numerator / count.clamp_min(1.0))
+    # One packed device->host read for both the KL value and its denominator.
+    # The two Python floats are identical to separate ``float(...)`` calls, but
+    # the gate performs one synchronization instead of two.
+    value, count_value = torch.stack(
+        (numerator / count.clamp_min(1.0), count)).to("cpu").tolist()
     gate = bool(target_kl > 0 and value > target_kl)
-    return value, float(count), gate
+    return value, count_value, gate
 
 
 @dataclass
@@ -516,13 +599,19 @@ class _PpoLossState:
 
 def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
                     config: Rl6TrainConfig, *, validate_batch: bool,
-                    validate_targets: bool, value_config: Tensor | None
+                    validate_targets: bool, value_config: Tensor | None,
+                    prepass: _PpoTermPrepass | None = None
                     ) -> _PpoLossState:
     """Compute one microbatch's frozen RL6 PPO loss (no host synchronization).
 
     ``validate_targets=False`` is the live-loop contract: ``Rl6ShardDataset``
     already validated actions/classes/soft masses on the CPU before the H2D
     copy, so the GPU step must not re-run any ``bool(tensor.any())`` check.
+
+    ``prepass`` carries masks/denominators already built by the accumulated
+    step.  Supplying it removes four duplicate denominator reductions per
+    microbatch without changing any value; the single-batch path leaves it
+    ``None`` and computes the same terms inline.
     """
     if validate_batch:
         batch.validate(model.config)
@@ -544,12 +633,18 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
     chosen = logp.gather(1, action[:, None])[:, 0]
     log_ratio = chosen - targets.old_logp
     ratio = log_ratio.exp()
-    policy_mask = targets.policy_mask_or_default(batch)
+    if prepass is None:
+        policy_mask = targets.policy_mask_or_default(batch)
+        policy_rows = policy_mask.sum().clamp_min(1)
+        sample_weights = targets.sample_weights
+        policy_weight = _term_denominator(policy_mask, sample_weights)
+    else:
+        policy_mask = prepass.policy_mask
+        policy_rows = prepass.row_counts[0].clamp_min(1)
+        sample_weights = targets.sample_weights
+        policy_weight = prepass.denominators[0]
     if policy_mask.dtype is not torch.bool:
         raise ValueError("rl6_ppo_policy_mask_must_be_bool")
-    policy_rows = policy_mask.sum().clamp_min(1)
-    sample_weights = targets.sample_weights
-    policy_weight = _term_denominator(policy_mask, sample_weights)
     policy_den = policy_weight.clamp_min(
         1.0 if sample_weights is None else 1.0e-12)
     # Mean-one renormalization keeps the total policy gradient (and the
@@ -565,7 +660,8 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
     clipped_low = (ratio.detach() < 1.0 - config.clip) & policy_mask
     clipped_high = (ratio.detach() > 1.0 + config.clip) & policy_mask
     row_entropy = -(probability * safe_logp).sum(-1)
-    catalog_k = valid.sum(-1).clamp_min(2).float()
+    valid_count = valid.sum(-1)
+    catalog_k = valid_count.clamp_min(2).float()
     entropy_nats = (row_entropy * weights).sum()
     entropy_normalized = ((row_entropy / catalog_k.log()) * weights).sum()
     entropy = (entropy_normalized if config.entropy_normalization == "ln_k"
@@ -593,9 +689,14 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
     outcome_logp = masked_logits.log_softmax(-1)
     classes = targets.outcome_classes.long()
     hard_ce = -outcome_logp.gather(1, classes[:, None])[:, 0]
-    terminal_mask = targets.terminal_mask_or_empty(batch)
-    td_mask = targets.td_mask_or_empty(batch)
-    hp_mask = targets.hp_mask_or_default(batch)
+    if prepass is None:
+        terminal_mask = targets.terminal_mask_or_empty(batch)
+        td_mask = targets.td_mask_or_empty(batch)
+        hp_mask = targets.hp_mask_or_default(batch)
+    else:
+        terminal_mask = prepass.terminal_mask
+        td_mask = prepass.td_mask
+        hp_mask = prepass.hp_mask
     if targets.outcome_soft is not None:
         weights_soft = targets.outcome_soft.detach().float().masked_fill(~legal, 0.0)
         soft_mass = weights_soft.sum(-1, keepdim=True)
@@ -610,9 +711,14 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
     # A pure TD row may carry a placeholder class whose hard CE is +inf; it is
     # not part of hard/terminal supervision, so never let it poison the loss.
     terminal_ce = torch.where(terminal_mask, hard_ce, torch.zeros_like(hard_ce))
-    terminal_weight = _term_denominator(terminal_mask, sample_weights)
-    td_weight = _term_denominator(td_mask, sample_weights)
-    hp_weight = _term_denominator(hp_mask, sample_weights)
+    if prepass is None:
+        terminal_weight = _term_denominator(terminal_mask, sample_weights)
+        td_weight = _term_denominator(td_mask, sample_weights)
+        hp_weight = _term_denominator(hp_mask, sample_weights)
+    else:
+        td_weight = prepass.denominators[1]
+        terminal_weight = prepass.denominators[2]
+        hp_weight = prepass.denominators[3]
     terminal_den = terminal_weight.clamp_min(
         1.0 if sample_weights is None else 1.0e-12)
     td_den = td_weight.clamp_min(
@@ -644,19 +750,28 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
             soft_class = targets.outcome_soft.masked_fill(~legal, -torch.inf).argmax(-1)
             target_class = torch.where(td_mask, soft_class, classes)
         correct = (outcome_logits.argmax(-1) == target_class)
-        correct_labeled = (correct & labeled).sum().float()
-        labeled_rows = labeled.sum().float()
+        # Four integer counts in one reduction: both clip fractions, the
+        # labeled-correct numerator and its denominator.  Exact for the same
+        # reason as the mask counts above.
+        counts = torch.stack((clipped_low, clipped_high,
+                              correct & labeled, labeled)).sum(-1).float()
+        correct_labeled = counts[2]
+        labeled_rows = counts[3]
         domain = _policy_diagnostics(probability, valid, weights, policy_rows,
-                                     noncombat)
+                                     noncombat, valid_count=valid_count)
+    if prepass is None:
+        row_counts = (policy_rows, td_mask.sum(), terminal_mask.sum(), hp_mask.sum())
+    else:
+        row_counts = (policy_rows,) + prepass.row_counts[1:]
     return _PpoLossState(
         loss=loss, policy_component=policy_component, policy_loss=policy_loss,
         value_loss=value_loss, terminal_loss=terminal_loss, hp_loss=hp_loss,
         barrier=barrier, entropy_nats=entropy_nats,
         entropy_normalized=entropy_normalized, approx_kl=approx_kl,
-        clipped_low=clipped_low.sum().float(), clipped_high=clipped_high.sum().float(),
+        clipped_low=counts[0], clipped_high=counts[1],
         correct_labeled=correct_labeled, labeled_rows=labeled_rows,
-        policy_rows=policy_rows.float(), td_rows=td_mask.sum().float(),
-        terminal_rows=terminal_mask.sum().float(), hp_rows=hp_mask.sum().float(),
+        policy_rows=row_counts[0].float(), td_rows=row_counts[1].float(),
+        terminal_rows=row_counts[2].float(), hp_rows=row_counts[3].float(),
         policy_weight=policy_weight.detach(),
         td_weight=td_weight.detach(),
         terminal_weight=terminal_weight.detach(),
@@ -812,6 +927,16 @@ def rl6_ppo_step_accumulated(
     (policy rows, TD rows, terminal rows, HP rows), which makes the accumulated
     gradient and loss equal to one step over the concatenated microbatches.
     A single-element call is delegated to :func:`rl6_ppo_step` for exact parity.
+
+    The step first builds one :class:`_PpoTermPrepass` per microbatch (four
+    masks, four raw denominators and four exact integer row counts) with one
+    packed reduction, folds the per-microbatch denominators into the global
+    totals with one more packed reduction on the unweighted path, then reuses
+    those tensors in every loss.  This removes the four separate denominator
+    reductions from both the prepass and the loss loop; the remaining
+    per-microbatch scalar work is one packed count reduction plus the fused
+    scale products.  The single DDP gradient AllReduce and the single KL gate
+    AllReduce are unchanged.
     """
     items = list(microbatches)
     if not items:
@@ -834,24 +959,16 @@ def rl6_ppo_step_accumulated(
             raise ValueError("rl6_batch_exceeds_microbatch_rows")
     _check_optimizer_partition(model, optimizer)
     device = next(model.parameters()).device
-    total_rows = 0
-    policy_total = torch.zeros((), device=device)
-    td_total = torch.zeros((), device=device)
-    terminal_total = torch.zeros((), device=device)
-    hp_total = torch.zeros((), device=device)
-    for batch, targets in items:
-        if batch.entity_kind.device != device:
-            raise ValueError("rl6_batch_device_mismatch")
-        total_rows += batch.batch_size
-        weights = targets.sample_weights
-        policy_total = policy_total + _term_denominator(
-            targets.policy_mask_or_default(batch), weights)
-        td_total = td_total + _term_denominator(
-            targets.td_mask_or_empty(batch), weights)
-        terminal_total = terminal_total + _term_denominator(
-            targets.terminal_mask_or_empty(batch), weights)
-        hp_total = hp_total + _term_denominator(
-            targets.hp_mask_or_default(batch), weights)
+    total_rows = sum(batch.batch_size for batch, _ in items)
+    # One vectorized prepass builds every microbatch's masks/denominators and
+    # the global totals.  The loss loop then reuses them instead of repeating
+    # four denominator reductions per microbatch.
+    term_inputs, (policy_total, td_total, terminal_total, hp_total) = (
+        _ppo_term_prepass(items, device))
+    policy_denom = policy_total.clamp_min(1.0e-12)
+    td_denom = td_total.clamp_min(1.0e-12)
+    terminal_denom = terminal_total.clamp_min(1.0e-12)
+    hp_denom = hp_total.clamp_min(1.0e-12)
     optimizer.zero_grad(set_to_none=True)
     diagnostic_sum: Tensor | None = None
     losses: list[Tensor] = []
@@ -864,27 +981,39 @@ def rl6_ppo_step_accumulated(
         with sync:
             state = _ppo_loss_state(
                 model, batch, targets, config, validate_batch=validate_batch,
-                validate_targets=validate_targets, value_config=value_config)
+                validate_targets=validate_targets, value_config=value_config,
+                prepass=term_inputs[index])
             # Each microbatch contributes its share of the whole step's weight.
-            policy_scale = state.policy_weight / policy_total.clamp_min(1.0e-12)
-            td_scale = state.td_weight / td_total.clamp_min(1.0e-12)
-            terminal_scale = state.terminal_weight / terminal_total.clamp_min(1.0e-12)
-            hp_scale = state.hp_weight / hp_total.clamp_min(1.0e-12)
-            loss = (state.policy_component * policy_scale
+            # One fused elementwise launch for the four denominator shares.
+            policy_scale, td_scale, terminal_scale, hp_scale = torch._foreach_div(
+                (state.policy_weight, state.td_weight, state.terminal_weight,
+                 state.hp_weight),
+                (policy_denom, td_denom, terminal_denom, hp_denom))
+            # One fused elementwise launch for the five policy-shared
+            # diagnostics and one for the three value-head terms, instead of
+            # eight scalar launches per microbatch.  Each product is the same
+            # IEEE operation as the explicit ``term * scale`` it replaces.
+            policy_terms = torch._foreach_mul(
+                (state.policy_component, state.policy_loss, state.barrier,
+                 state.entropy_nats, state.entropy_normalized), policy_scale)
+            value_terms = torch._foreach_mul(
+                (state.value_loss, state.terminal_loss, state.hp_loss),
+                (td_scale, terminal_scale, hp_scale))
+            loss = (policy_terms[0]
                     + config.value_coef * state.value_loss * td_scale
                     + config.terminal_coef * state.terminal_loss * terminal_scale
                     + config.hp_coef * state.hp_loss * hp_scale)
             loss.backward()
         losses.append(loss.detach())
         terms = {
-            "policy_component": state.policy_component * policy_scale,
-            "policy_loss": state.policy_loss * policy_scale,
-            "value_loss": state.value_loss * td_scale,
-            "terminal_loss": state.terminal_loss * terminal_scale,
-            "hp_loss": state.hp_loss * hp_scale,
-            "barrier": state.barrier * policy_scale,
-            "entropy_nats": state.entropy_nats * policy_scale,
-            "entropy_normalized": state.entropy_normalized * policy_scale,
+            "policy_component": policy_terms[0],
+            "policy_loss": policy_terms[1],
+            "value_loss": value_terms[0],
+            "terminal_loss": value_terms[1],
+            "hp_loss": value_terms[2],
+            "barrier": policy_terms[2],
+            "entropy_nats": policy_terms[3],
+            "entropy_normalized": policy_terms[4],
             "approx_kl": state.approx_kl,
             "clipped_low": state.clipped_low,
             "clipped_high": state.clipped_high,
