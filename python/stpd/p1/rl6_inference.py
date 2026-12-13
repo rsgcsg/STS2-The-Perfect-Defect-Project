@@ -831,6 +831,210 @@ class _AsyncBatchStaging:
         return tuple(self._busy)
 
 
+class _RawFetchReadyEvent:
+    """Immediate event used by the CPU stand-in; no asynchronous claim."""
+
+    def record(self, *_args: object, **_kwargs: object) -> None:
+        pass
+
+    def query(self) -> bool:
+        return True
+
+    def synchronize(self) -> None:
+        pass
+
+
+def _create_raw_fetch_event(device: torch.device) -> Any:
+    """Create the event paired with one async raw-fetch slot.
+
+    Tests replace this function with a gated CPU event; production CUDA uses a
+    real event recorded on the same stream as the packed D2H copy.
+    """
+    if torch.device(device).type == "cuda":
+        return torch.cuda.Event()
+    return _RawFetchReadyEvent()
+
+
+@dataclass(slots=True)
+class _RawFetchSlot:
+    """One exclusively owned pinned/device pair and its completion event."""
+
+    host: torch.Tensor
+    device: torch.Tensor
+    event: Any
+    busy: bool = False
+
+
+@dataclass(slots=True)
+class _PendingRawFetch:
+    """A submitted D2H whose finalize-side consumer owns one pool slot.
+
+    ``wait`` is the only place that synchronizes the event.  It clones the
+    pinned rows before releasing the slot so the next forward can reuse it
+    immediately, while CPU scoring always receives private host storage.
+    """
+
+    host: torch.Tensor
+    pool: _AsyncRawFetchPool
+    slot: _RawFetchSlot
+    rows: int
+    width: int
+    consumed: bool = False
+
+    def wait(self) -> torch.Tensor:
+        if self.consumed:
+            raise RuntimeError("rl6_async_fetch_already_consumed")
+        self.consumed = True
+        try:
+            self.slot.event.synchronize()
+            return self.host.clone()
+        finally:
+            self.pool.release(self.slot)
+
+
+class _AsyncRawFetchPool:
+    """Bounded exclusive pinned slots for one raw-output width.
+
+    The forward thread submits the single packed D2H and records ``event`` on
+    the current (compute) stream; it never synchronizes.  The finalize thread
+    waits that event and clones the rows before the slot is released.  Two
+    slots let batch N+1 be submitted while batch N's event is still pending;
+    a third submission blocks instead of allocating more memory, so pinned
+    host and device staging stay bounded by ``2 * max_batch_rows * width``.
+    """
+
+    _BUFFERS = 2
+
+    def __init__(self, *, max_rows: int, width: int, device: torch.device,
+                 event_factory: Any | None = None) -> None:
+        if max_rows <= 0:
+            raise ValueError("rl6_async_fetch_rows_must_be_positive")
+        if width <= 0:
+            raise ValueError("rl6_async_fetch_width_must_be_positive")
+        self.max_rows = int(max_rows)
+        self.width = int(width)
+        self.device = torch.device(device)
+        self._condition = threading.Condition()
+        self._closed = False
+        pinned = self.device.type == "cuda"
+        make_event = event_factory or (
+            lambda: _create_raw_fetch_event(self.device))
+        self._slots = [
+            _RawFetchSlot(
+                host=torch.empty((self.max_rows, self.width),
+                                 dtype=torch.float32, pin_memory=pinned),
+                device=torch.empty((self.max_rows, self.width),
+                                   dtype=torch.float32, device=self.device),
+                event=make_event())
+            for _ in range(self._BUFFERS)
+        ]
+        self.host_bytes = sum(
+            slot.host.numel() * slot.host.element_size()
+            for slot in self._slots)
+        self.batches = 0
+        self.waits = 0
+        self.wait_ms = 0.0
+
+    def acquire(self) -> _RawFetchSlot:
+        waited = False
+        started = 0.0
+        with self._condition:
+            while True:
+                if self._closed:
+                    raise RuntimeError("rl6_async_fetch_closed")
+                for slot in self._slots:
+                    if not slot.busy:
+                        slot.busy = True
+                        self.batches += 1
+                        if waited:
+                            self.waits += 1
+                            self.wait_ms += (
+                                time.perf_counter() - started) * 1000.0
+                        return slot
+                if not waited:
+                    waited = True
+                    started = time.perf_counter()
+                # Wake periodically so a concurrent close() is observable even
+                # if no finalize handle releases this pool.
+                self._condition.wait(timeout=0.1)
+
+    def submit(self, slot: _RawFetchSlot) -> None:
+        """Record the completion event after the packed D2H on this stream."""
+        slot.event.record()
+
+    def release(self, slot: _RawFetchSlot) -> None:
+        with self._condition:
+            slot.busy = False
+            self._condition.notify()
+
+    def abandon(self, slot: _RawFetchSlot) -> None:
+        """Release a slot after a submission error without a reader."""
+        if self.device.type == "cuda":
+            with contextlib.suppress(Exception):
+                torch.cuda.current_stream(self.device).synchronize()
+        else:
+            with contextlib.suppress(Exception):
+                slot.event.synchronize()
+        self.release(slot)
+
+    def handle(self, slot: _RawFetchSlot, rows: int) -> _PendingRawFetch:
+        return _PendingRawFetch(host=slot.host[:rows], pool=self, slot=slot,
+                                rows=rows, width=self.width)
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+        for slot in self._slots:
+            if slot.busy:
+                # A handle may still be queued when close is called from the
+                # finalize thread; waiting here makes buffer teardown safe and
+                # the later wait() becomes a no-op on an already-complete event.
+                with contextlib.suppress(Exception):
+                    slot.event.synchronize()
+                with self._condition:
+                    slot.busy = False
+
+    def debug_slots(self) -> tuple[bool, ...]:
+        with self._condition:
+            return tuple(slot.busy for slot in self._slots)
+
+    def report(self) -> dict[str, Any]:
+        with self._condition:
+            return {
+                "async_fetch_buffers": len(self._slots),
+                "async_fetch_busy": sum(1 for slot in self._slots if slot.busy),
+                "async_fetch_batches": self.batches,
+                "async_fetch_waits": self.waits,
+                "async_fetch_wait_ms": self.wait_ms,
+                "async_fetch_host_bytes": self.host_bytes,
+                "async_fetch_width": self.width,
+            }
+
+
+def _pack_raw_views(output: Any, device: torch.Tensor, *,
+                    action_len: int, classes: int,
+                    vectorized: bool) -> int:
+    """Pack scores | outcome logits | hp into one contiguous device view.
+
+    Returns the number of Python copy dispatches (one per dtype on the
+    vectorized path, one per field otherwise).  Both the synchronous and the
+    asynchronous fetch paths use this exact helper so their bytes are equal.
+    """
+    score_view = device[:, :action_len]
+    outcome_view = device[:, action_len:action_len + classes]
+    hp_view = device[:, action_len + classes]
+    if vectorized and _FOREACH_COPY is not None:
+        _FOREACH_COPY(
+            [score_view, outcome_view, hp_view],
+            [output.scores, output.outcome_logits, output.hp])
+        return 1
+    score_view.copy_(output.scores)
+    outcome_view.copy_(output.outcome_logits)
+    hp_view.copy_(output.hp)
+    return 3
+
+
 def _model_config(model: Rl6ModelConfig | str | None) -> Rl6ModelConfig:
     if model is None:
         return Rl6ModelConfig.mfast_256()
@@ -898,7 +1102,14 @@ def _atomic_json(path: Path, value: Mapping[str, Any], *,
 
 
 class Rl6InferenceRuntime:
-    """Batched live scorer plus immutable ``ColumnarWirePage`` shard emitter."""
+    """Batched live scorer plus immutable ``ColumnarWirePage`` shard emitter.
+
+    ``async_fetch=True`` is opt-in: the forward thread submits one packed D2H
+    plus a completion event and returns without synchronizing, so the next
+    batch can be submitted; the finalize thread waits that event before CPU
+    scoring.  Two exclusive pinned slots per output width bound the memory.
+    The default synchronous path and CPU numerics are unchanged.
+    """
 
     def __init__(self, model: Rl6ModelConfig | str | None = None, *,
                  device: str | None = None,
@@ -924,6 +1135,7 @@ class Rl6InferenceRuntime:
                  reuse_graph_shapes: bool = False,
                  shape_counters: bool = False,
                  async_staging: bool = False,
+                 async_fetch: bool = False,
                  require_commit_ack: bool = True,
                  commit_ttl_s: float = DEFAULT_COMMIT_TTL_S,
                  max_pending_commits: int = DEFAULT_MAX_PENDING_COMMITS,
@@ -960,6 +1172,8 @@ class Rl6InferenceRuntime:
             raise ValueError("rl6_compile_inference_must_be_boolean")
         if type(async_staging) is not bool:
             raise ValueError("rl6_async_staging_must_be_boolean")
+        if type(async_fetch) is not bool:
+            raise ValueError("rl6_async_fetch_must_be_boolean")
         if type(vectorized_copies) is not bool:
             raise ValueError("rl6_vectorized_copies_must_be_boolean")
         if type(compact_graphs) is not bool:
@@ -1111,6 +1325,7 @@ class Rl6InferenceRuntime:
         self.use_bf16 = use_bf16
         self.compile_inference = compile_inference
         self.async_staging = async_staging
+        self.async_fetch = async_fetch
         self.vectorized_copies = vectorized_copies
         self.require_commit_ack = require_commit_ack
         self.commit_ttl_s = float(commit_ttl_s)
@@ -1161,6 +1376,10 @@ class Rl6InferenceRuntime:
         self._model_lock = threading.RLock()
         self._pinned_staging: _PinnedBatchStaging | None = None
         self._async_staging: _AsyncBatchStaging | None = None
+        # Width-keyed bounded D2H pools; only the forward thread creates them
+        # and only finalize handles release their slots.
+        self._async_fetch_pools: dict[int, _AsyncRawFetchPool] = {}
+        self._async_fetch_pools_lock = threading.Lock()
         # ``(decoded entry, staged handle)`` prefetched by the forward thread.
         # A ``(None, None)`` pair carries the decoded-queue stop sentinel.
         self._staged_next: tuple[_DecodedBatch | None,
@@ -1234,6 +1453,8 @@ class Rl6InferenceRuntime:
             "prefetch_ms": 0.0,
             "async_staging": bool(async_staging),
             "async_staging_active": False,
+            "async_fetch": bool(async_fetch),
+            "async_fetch_active": False,
             "vectorized_copies": bool(vectorized_copies),
             "async_staging_bad_batches": 0,
             "finalize_ms": 0.0,
@@ -3288,7 +3509,12 @@ class Rl6InferenceRuntime:
             # reported by ``staging_ms``/``staging_wait_enqueue_ms``/``prefetch_ms``.
             gpu_events: tuple[Any, Any, Any, Any] | None = None
             if (self.cuda_event_every and timing_rows and self.device.type == "cuda"
-                    and self.simulated_forward_ms is None):
+                    and self.simulated_forward_ms is None
+                    and not self.async_fetch):
+                # async_fetch deliberately returns before the D2H completes;
+                # elapsed_time on its terminal event is only valid in finalize,
+                # so this opt-in path leaves the timing split to the next
+                # profiling round instead of reading an unfinished event.
                 sample_events = self._cuda_event_sequence % self.cuda_event_every == 0
                 self._cuda_event_sequence += 1
                 if sample_events:
@@ -3361,6 +3587,9 @@ class Rl6InferenceRuntime:
                         item.timing.forward_exec_start_ns = forward_exec_start_ns
             forward_started = time.perf_counter()
             forward_exec_end_ns = 0
+            # If anything after the D2H submission fails, the slot must not
+            # stay busy waiting for a finalize handle that will never exist.
+            pending_fetch: _PendingRawFetch | None = None
             try:
                 with torch.no_grad(), precision_scope(self.device, self.use_bf16):
                     # ``_model_lock`` serializes graph replay and the one packed
@@ -3393,6 +3622,8 @@ class Rl6InferenceRuntime:
                     raw_host = self._fetch_raw(
                         batch, output,
                         event=(None if gpu_events is None else gpu_events[3]))
+                    if isinstance(raw_host, _PendingRawFetch):
+                        pending_fetch = raw_host
                     fetch_ns = time.perf_counter_ns() - fetch_started_ns if gpu_events else 0
                 if self._protocol_timing_enabled:
                     forward_exec_end_ns = time.perf_counter_ns()
@@ -3417,6 +3648,8 @@ class Rl6InferenceRuntime:
                         timing.gpu_d2h_ns = d2h_ns
                         timing.gpu_fetch_ns = fetch_ns
             except Rl6InferenceError as error:
+                if pending_fetch is not None:
+                    pending_fetch.pool.abandon(pending_fetch.slot)
                 if self._protocol_timing_enabled:
                     forward_exec_end_ns = time.perf_counter_ns()
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
@@ -3428,6 +3661,8 @@ class Rl6InferenceRuntime:
                     self._refuse(item, error.code, error.detail)
                 return None
             except Exception as error:  # noqa: BLE001 - device failure is fatal
+                if pending_fetch is not None:
+                    pending_fetch.pool.abandon(pending_fetch.slot)
                 if self._protocol_timing_enabled:
                     forward_exec_end_ns = time.perf_counter_ns()
                 forward_ms = (time.perf_counter() - forward_started) * 1000.0
@@ -3463,11 +3698,19 @@ class Rl6InferenceRuntime:
         return (retained, batch, raw_host, version, receipt_ids,
                 greedy_rows, forward_ms)
 
+    def _await_raw_fetch(
+            self, raw_host: torch.Tensor | _PendingRawFetch) -> torch.Tensor:
+        """Wait one async D2H on the finalize thread and release its slot."""
+        if isinstance(raw_host, _PendingRawFetch):
+            return raw_host.wait()
+        return raw_host
+
     def _finalize_batch(self, retained: list[_PendingRow], batch: Rl6GpuBatch,
-                        raw_host: torch.Tensor, version: int,
+                        raw_host: torch.Tensor | _PendingRawFetch, version: int,
                         receipt_ids: list[int], greedy_rows: list[bool],
                         forward_ms: float) -> None:
         """Build drafts, bind receipts and deliver replies off the GPU lock."""
+        raw_host = self._await_raw_fetch(raw_host)
         if self._protocol_timing_enabled:
             finalize_start_ns = time.perf_counter_ns()
             for item in retained:
@@ -3701,26 +3944,59 @@ class Rl6InferenceRuntime:
             pooled=torch.zeros((rows, 1), dtype=torch.float32, device=device))
 
     def _fetch_raw(self, batch: Rl6GpuBatch, output: Any, *,
-                   event: Any = None) -> torch.Tensor:
-        """One pinned D2H copy of ``scores | outcome logits | hp``.
+                   event: Any = None) -> torch.Tensor | _PendingRawFetch:
+        """One packed D2H copy of ``scores | outcome logits | hp``.
 
-        The returned CPU tensor is ``[rows, action_len + classes + 1]`` float32
-        and is a private clone: the pinned buffer is reused by the next forward
-        while :meth:`_finalize_batch` scores this one off the model lock.  The
-        three device slices are packed into a pre-allocated device staging
-        buffer first, so the pinned transfer is a single contiguous D2H copy.
+        With ``async_fetch`` the return value is a :class:`_PendingRawFetch`
+        handle: the single D2H and its completion event are submitted under the
+        model lock, but the synchronous wait moves to the finalize thread.  The
+        default path still returns a private CPU clone after synchronizing, so
+        CPU/default behavior is unchanged.  On CPU the opt-in path runs the
+        same slot/event protocol with an already-ready event; it is a
+        lifecycle/numerics stand-in, not a CPU speed path.  The three device
+        slices are packed into a pre-allocated device staging buffer first, so
+        there is exactly one contiguous D2H copy on both paths.
         """
         rows = batch.batch_size
         classes = self.config.outcome_classes
         action_len = int(output.scores.shape[-1])
         width = action_len + classes + 1
-        if self.device.type != "cuda":
+        async_fetch = bool(getattr(self, "async_fetch", False))
+        if not async_fetch and self.device.type != "cuda":
             packed = torch.empty((rows, width), dtype=torch.float32)
             packed[:, :action_len] = output.scores.float()
             packed[:, action_len:action_len + classes] = output.outcome_logits.float()
             packed[:, action_len + classes] = output.hp.float()
             self._raw_pack_calls += 3
             return packed
+        if async_fetch:
+            with self._async_fetch_pools_lock:
+                pool = self._async_fetch_pools.get(width)
+                if pool is None:
+                    pool = _AsyncRawFetchPool(
+                        max_rows=max(self.max_batch_rows, rows),
+                        width=width, device=self.device)
+                    self._async_fetch_pools[width] = pool
+            if rows > pool.max_rows:
+                raise ValueError("rl6_async_fetch_rows_exceed_capacity")
+            slot = pool.acquire()
+            try:
+                device = slot.device[:rows]
+                self._raw_pack_calls += _pack_raw_views(
+                    output, device, action_len=action_len, classes=classes,
+                    vectorized=self.vectorized_copies)
+                slot.host[:rows].copy_(
+                    device, non_blocking=self.device.type == "cuda")
+                if event is not None:
+                    self._record_gpu_stage_event(event)
+                # Record on the same current stream that just received the
+                # single packed D2H.  The finalize thread waits this event,
+                # never the forwarding thread's lock.
+                pool.submit(slot)
+            except BaseException:
+                pool.abandon(slot)
+                raise
+            return pool.handle(slot, rows)
         # Width-keyed pinned staging avoids repeated cudaHostAlloc/cudaFreeHost
         # whenever live batches alternate between action_len=16 and 32/64.
         cached = self._raw_buffers.get(width)
@@ -3734,21 +4010,9 @@ class Rl6InferenceRuntime:
         else:
             raw_host, raw_device = cached
         device = raw_device[:rows]
-        score_view = device[:, :action_len]
-        outcome_view = device[:, action_len:action_len + classes]
-        hp_view = device[:, action_len + classes]
-        if self.vectorized_copies and _FOREACH_COPY is not None:
-            # Three same-dtype slices, one C++ dispatch; the packed layout and
-            # the single D2H below are byte-identical to the loop path.
-            _FOREACH_COPY(
-                [score_view, outcome_view, hp_view],
-                [output.scores, output.outcome_logits, output.hp])
-            self._raw_pack_calls += 1
-        else:
-            score_view.copy_(output.scores)
-            outcome_view.copy_(output.outcome_logits)
-            hp_view.copy_(output.hp)
-            self._raw_pack_calls += 3
+        self._raw_pack_calls += _pack_raw_views(
+            output, device, action_len=action_len, classes=classes,
+            vectorized=self.vectorized_copies)
         host = raw_host[:rows]
         host.copy_(device, non_blocking=True)
         if event is not None:
@@ -3864,6 +4128,8 @@ class Rl6InferenceRuntime:
         classes = self.config.outcome_classes
         action_len = int(output.scores.shape[-1])
         raw = self._fetch_raw(batch, output)
+        if isinstance(raw, _PendingRawFetch):
+            raw = raw.wait()
         return self._score_batch_cpu(
             raw[:, :action_len],
             raw[:, action_len:action_len + classes],
@@ -4326,6 +4592,19 @@ class Rl6InferenceRuntime:
         snapshot["async_staging_active"] = stager is not None
         if stager is not None:
             snapshot.update(stager.report())
+        with self._async_fetch_pools_lock:
+            fetch_pools = tuple(self._async_fetch_pools.values())
+        if fetch_pools:
+            reports = [pool.report() for pool in fetch_pools]
+            snapshot["async_fetch_active"] = True
+            for key in ("async_fetch_buffers", "async_fetch_busy",
+                        "async_fetch_batches", "async_fetch_waits",
+                        "async_fetch_host_bytes"):
+                snapshot[key] = sum(int(report[key]) for report in reports)
+            snapshot["async_fetch_wait_ms"] = sum(
+                float(report["async_fetch_wait_ms"]) for report in reports)
+            snapshot["async_fetch_widths"] = sorted(
+                int(report["async_fetch_width"]) for report in reports)
         if self._compact_plan is not None:
             with self._model_lock:
                 snapshot["graph_policy"] = self.runner.graph_policy_report()
@@ -4366,6 +4645,13 @@ class Rl6InferenceRuntime:
                 and finalize_thread is not threading.current_thread():
             self._finalize_queue.put(None)
             finalize_thread.join(timeout=60.0)
+        # Every queued finalize batch has now waited/released its slot.  Close
+        # any straggler event (e.g. close from the finalize thread itself) so
+        # pinned buffers are quiescent before the process tears them down.
+        with self._async_fetch_pools_lock:
+            fetch_pools = tuple(self._async_fetch_pools.values())
+        for pool in fetch_pools:
+            pool.close()
         while True:
             try:
                 item = self._queue.get_nowait()
