@@ -77,6 +77,7 @@ public:
     void set_stopping(bool value);
     void notify_all();
     uint64_t pending_rows() const;
+    uint64_t min_live_offset() const;
     SchedulerStats stats() const;
     void clear();
 

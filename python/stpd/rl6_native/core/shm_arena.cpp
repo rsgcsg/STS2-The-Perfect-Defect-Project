@@ -1,7 +1,9 @@
 #include "shm_arena.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -204,6 +206,7 @@ bool ShmArena::create(const std::string &name,
         error = std::string("rl6_shm_ftruncate_failed:") + std::strerror(errno);
         arena->unlink_name();
         close(arena->fd_);
+        arena->fd_ = -1;
         return false;
     }
     void *mapped = mmap(nullptr, static_cast<size_t>(region_bytes),
@@ -212,6 +215,7 @@ bool ShmArena::create(const std::string &name,
         error = std::string("rl6_shm_mmap_failed:") + std::strerror(errno);
         arena->unlink_name();
         close(arena->fd_);
+        arena->fd_ = -1;
         return false;
     }
     arena->base_ = static_cast<uint8_t *>(mapped);
@@ -262,6 +266,11 @@ uint8_t *ShmArena::row_data(uint64_t monotonic_offset) const {
     return base_ + arena_offset_ + position;
 }
 
+void ShmArena::set_live_offset_provider(std::function<uint64_t()> provider) {
+    std::lock_guard<std::mutex> lock(alloc_mu_);
+    live_offset_provider_ = std::move(provider);
+}
+
 bool ShmArena::allocate_row(size_t total_row_bytes, RowAllocation &out) {
     const uint64_t length = align64(static_cast<uint64_t>(total_row_bytes));
     if (header_ == nullptr || length == 0 || length > arena_bytes_) {
@@ -272,11 +281,27 @@ bool ShmArena::allocate_row(size_t total_row_bytes, RowAllocation &out) {
     if (header_ == nullptr) {
         return false;
     }
-    const uint64_t safe_tail =
+    uint64_t safe_tail =
         __atomic_load_n(&header_->arena_safe_tail, __ATOMIC_ACQUIRE);
     const uint64_t cursor = cursor_;
     uint64_t offset = cursor;
     const uint64_t position = cursor % arena_bytes_;
+    /*
+     * Before allowing any byte to be overwritten across a lap wrap (or when
+     * consumer_safe_tail has advanced past rows still pinned in scheduler /
+     * pending receipts / open episode buffers), clamp safe_tail to the
+     * minimum live producer offset. Fast path: only scan when arena usage or
+     * lap-wrap approaches capacity (cursor >= arena_bytes_).
+     */
+    if (live_offset_provider_ &&
+        (cursor + length > arena_bytes_ ||
+         (cursor >= safe_tail &&
+          (cursor - safe_tail) + length > (arena_bytes_ * 3ULL) / 4ULL))) {
+        const uint64_t producer_min = live_offset_provider_();
+        if (producer_min < safe_tail) {
+            safe_tail = producer_min;
+        }
+    }
     const uint64_t live_bytes =
         (cursor >= safe_tail && cursor - safe_tail < arena_bytes_)
             ? cursor - safe_tail

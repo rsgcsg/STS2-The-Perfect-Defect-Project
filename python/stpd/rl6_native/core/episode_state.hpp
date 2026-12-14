@@ -59,6 +59,7 @@ public:
     void flush_connection(uint64_t connection_id);
     void flush_all();
     void flush_log();
+    uint64_t min_buffered_offset() const;
 
     uint64_t chunks_published() const { return chunks_published_.load(); }
     uint64_t chunk_rows_published() const { return chunk_rows_published_.load(); }

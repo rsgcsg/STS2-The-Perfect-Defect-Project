@@ -630,6 +630,13 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
     if r20_native_mode(rl6):
         r20_cfg = r20_inference_config(rl6)
         shm_name = str(paths.get("shm_name") or r20_shm_name(rl6))
+        action_b8 = bool(rl6.get("action_bucket_8", True))
+        raw_preset = str(rl6.get("graph_preset") or "r20_native")
+        effective_preset = (
+            "r20_native_a16"
+            if (raw_preset == "r20_native" and not action_b8)
+            else raw_preset
+        )
         command = [
             python, "-m", "stpd.rl6_native.inference_owner",
             "--r20-native",
@@ -649,8 +656,8 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
             "--seed", str(int(rl6.get("seed", 1))),
             INFERENCE_FLAGS["device"], "cuda:0",
             INFERENCE_FLAGS["report"], str(artifact["report"]),
-            "--graph-preset", str(rl6.get("graph_preset") or "r20_native"),
-            "--action-bucket-8",
+            "--graph-preset", effective_preset,
+            "--action-bucket-8" if action_b8 else "--no-action-bucket-8",
         ]
         if rl6.get("compact_graphs"):
             command.append("--compact-graphs")
@@ -746,7 +753,7 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
         command.append(LEARNER_FLAGS["pin_memory"])
     if rl6.get("short_scenes"):
         command.append("--short-scenes")
-    if r20_native_mode(rl6) or bool(rl6.get("action_bucket_8", False)):
+    if bool(rl6.get("action_bucket_8", r20_native_mode(rl6))):
         command.append(LEARNER_FLAGS["action_bucket_8"])
     shm_name = r20_shm_name(rl6)
     if shm_name:
@@ -1234,7 +1241,9 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                  "RL6_USE_CUDA_GRAPH": "1" if shared_contract["use_cuda_graph"] else "0",
                  "RL6_COMPILE_INFERENCE": "1" if shared_contract["compile_inference"] else "0",
                  **({"FC_RL6_R20_NATIVE": "1", "FC_RL6_SHM_NAME": r20_shm,
-                     "FC_RL6_ACTION_BUCKET_8": "1", "FC_RL6_MPS": "0"}
+                     "FC_RL6_ACTION_BUCKET_8": (
+                         "1" if bool(rl6.get("action_bucket_8", True)) else "0"),
+                     "FC_RL6_MPS": "0"}
                     if r20_native else {})},
          "readiness": readiness,
          "cli": dict(INFERENCE_FLAGS),
@@ -1254,7 +1263,9 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
          "env": {"CUDA_VISIBLE_DEVICES": ",".join(map(str, train_cards)),
                  "OMP_NUM_THREADS": "1", "LOCAL_RANK": "0",
                  **({"FC_RL6_R20_NATIVE": "1", "FC_RL6_SHM_NAME": r20_shm,
-                     "FC_RL6_ACTION_BUCKET_8": "1", "FC_RL6_MPS": "0"}
+                     "FC_RL6_ACTION_BUCKET_8": (
+                         "1" if bool(rl6.get("action_bucket_8", True)) else "0"),
+                     "FC_RL6_MPS": "0"}
                     if r20_native else {})},
          "cli": dict(LEARNER_FLAGS),
          "capabilities": {
@@ -1306,8 +1317,11 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "r20_native": bool(r20_native),
         "r20": {**r20_config, "native": bool(r20_native),
                 "shm_name": r20_shm, "mps": not r20_native,
+                "action_bucket_8": bool(rl6.get("action_bucket_8", True)),
                 "graph_preset": str(rl6.get("graph_preset") or "auto"),
-                "shapes": [[31, 8], [48, 8], [96, 8]]},
+                "shapes": ([[31, 8], [48, 8], [96, 8]]
+                           if bool(rl6.get("action_bucket_8", True))
+                           else [[31, 16], [48, 16], [96, 16]])},
         "shm_name": r20_shm,
         "mps": not r20_native,
         "mps_enabled": not r20_native,
@@ -1852,13 +1866,15 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
             not bool(plan.get("mps", False))
             and plan.get("inference_workers") == 1,
             "MPS disabled on card 0 (one native GPU owner process)")
+        r20_b8 = bool((plan.get("r20") or {}).get(
+            "action_bucket_8", rl6_plan.get("action_bucket_8", True)))
         add("r20.shm-path",
             bool(shm_expected)
             and shm_expected in inference_command
             and "--shm-name" in learner_command
             and shm_expected in learner_command
-            and "--action-bucket-8" in learner_command,
-            f"shm_name={shm_expected}")
+            and (("--action-bucket-8" in learner_command) == r20_b8),
+            f"shm_name={shm_expected} action_bucket_8={r20_b8}")
     else:
         add("inference.dhr1", "rl6-dhr1" in inference_command
             and "stpd.p1.inference_service" in inference_command,

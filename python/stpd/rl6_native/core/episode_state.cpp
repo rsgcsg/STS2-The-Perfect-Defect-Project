@@ -7,6 +7,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace rl6 {
@@ -272,21 +273,29 @@ void EpisodeState::emit_chunk(const EpisodeBuffer &buffer,
     desc.created_ns = wall_ns();
     desc.successor_snapshot_id = has_boundary ? successor_snapshot_id : 0;
     desc.row_count = static_cast<uint32_t>(rows.size());
-    desc.flags = flags;
+    desc.flags = flags & ~static_cast<uint32_t>(RL6_CHUNK_FLAG_HAS_SNAPSHOT);
     if (has_boundary) {
         desc.flags |= RL6_CHUNK_FLAG_HAS_BOUNDARY;
-        desc.flags |= RL6_CHUNK_FLAG_HAS_SNAPSHOT;
         if (boundary_probs != nullptr) {
             std::memcpy(desc.boundary_probs, boundary_probs,
                         RL6_OUTCOME_CLASSES * sizeof(float));
         }
         desc.bootstrap_value = bootstrap_value;
-        /* Mark the last emitted row as bootstrap anchored. */
+        /* Mark the last emitted row as bootstrap anchored and only assert
+         * HAS_SNAPSHOT when a distinct non-zero successor snapshot exists. */
         uint8_t *last_data = arena_->row_data(rows.back().offset);
-        Rl6RowMeta last_meta;
+        Rl6RowMeta last_meta{};
         if (read_row_meta(arena_, last_data, last_meta)) {
+            if (successor_snapshot_id != 0 &&
+                successor_snapshot_id != last_meta.snapshot_id) {
+                desc.flags |= RL6_CHUNK_FLAG_HAS_SNAPSHOT;
+            } else {
+                desc.successor_snapshot_id = 0;
+            }
             last_meta.flags |= RL6_ROW_FLAG_HAS_BOOTSTRAP;
             write_row_meta(last_data, last_meta);
+        } else {
+            desc.successor_snapshot_id = 0;
         }
     } else {
         desc.successor_snapshot_id = 0;
@@ -329,19 +338,22 @@ void EpisodeState::emit_terminal_run(EpisodeBuffer &buffer) {
                                   buffer.ordered.begin() + RL6_MAX_CHUNK_ROWS);
         const RowRef &successor = buffer.ordered[RL6_MAX_CHUNK_ROWS];
         uint8_t *succ_data = arena_->row_data(successor.offset);
-        Rl6RowMeta succ_meta;
+        Rl6RowMeta succ_meta{};
         float succ_probs[RL6_OUTCOME_CLASSES]{};
-        bool have = read_row_meta(arena_, succ_data, succ_meta);
+        CompactRowView view;
+        const bool have = read_row_meta(arena_, succ_data, succ_meta) &&
+                          succ_meta.generation == successor.generation &&
+                          compact_row_view(succ_data, successor.total_row_bytes,
+                                           view);
         if (have) {
-            CompactRowView view;
-            if (compact_row_view(succ_data, successor.total_row_bytes, view)) {
-                read_outcome_probs(view, succ_probs);
-            }
+            read_outcome_probs(view, succ_probs);
+            emit_chunk(buffer, chunk, RL6_CHUNK_FLAG_HAS_BOUNDARY,
+                       true, succ_probs, succ_meta.value,
+                       succ_meta.snapshot_id);
+        } else {
+            episode_gaps_.fetch_add(1);
+            unanchored_tail_rows_dropped_.fetch_add(chunk.size());
         }
-        emit_chunk(buffer, chunk,
-                   RL6_CHUNK_FLAG_HAS_BOUNDARY | RL6_CHUNK_FLAG_HAS_SNAPSHOT,
-                   true, succ_probs, succ_meta.value,
-                   succ_meta.snapshot_id);
         buffer.ordered.erase(buffer.ordered.begin(),
                              buffer.ordered.begin() + RL6_MAX_CHUNK_ROWS);
     }
@@ -358,8 +370,9 @@ void EpisodeState::flush_buffer_force(EpisodeBuffer &buffer) {
     {
         const RowRef &tail = buffer.ordered.back();
         uint8_t *tail_data = arena_->row_data(tail.offset);
-        Rl6RowMeta tail_meta;
+        Rl6RowMeta tail_meta{};
         if (read_row_meta(arena_, tail_data, tail_meta) &&
+            tail_meta.generation == tail.generation &&
             (tail_meta.flags & RL6_ROW_FLAG_TERMINAL) != 0) {
             emit_terminal_run(buffer);
             return;
@@ -370,14 +383,15 @@ void EpisodeState::flush_buffer_force(EpisodeBuffer &buffer) {
         std::vector<RowRef> chunk(buffer.ordered.begin(),
                                   buffer.ordered.end() - 1);
         uint8_t *succ_data = arena_->row_data(successor.offset);
-        Rl6RowMeta succ_meta;
+        Rl6RowMeta succ_meta{};
         float succ_probs[RL6_OUTCOME_CLASSES]{};
-        bool have = read_row_meta(arena_, succ_data, succ_meta);
-        if (have) {
-            CompactRowView view;
-            if (compact_row_view(succ_data, successor.total_row_bytes, view)) {
-                read_outcome_probs(view, succ_probs);
-            }
+        CompactRowView succ_view;
+        const bool have_succ =
+            read_row_meta(arena_, succ_data, succ_meta) &&
+            succ_meta.generation == successor.generation &&
+            compact_row_view(succ_data, successor.total_row_bytes, succ_view);
+        if (have_succ) {
+            read_outcome_probs(succ_view, succ_probs);
         }
         /* Split into <=32-row chunks, each anchored by its real successor. */
         while (chunk.size() > RL6_MAX_CHUNK_ROWS) {
@@ -385,26 +399,32 @@ void EpisodeState::flush_buffer_force(EpisodeBuffer &buffer) {
                                       chunk.begin() + RL6_MAX_CHUNK_ROWS);
             const RowRef &next = chunk[RL6_MAX_CHUNK_ROWS];
             uint8_t *next_data = arena_->row_data(next.offset);
-            Rl6RowMeta next_meta;
+            Rl6RowMeta next_meta{};
             float next_probs[RL6_OUTCOME_CLASSES]{};
-            if (read_row_meta(arena_, next_data, next_meta)) {
-                CompactRowView next_view;
-                if (compact_row_view(next_data, next.total_row_bytes, next_view)) {
-                    read_outcome_probs(next_view, next_probs);
-                }
+            CompactRowView next_view;
+            if (read_row_meta(arena_, next_data, next_meta) &&
+                next_meta.generation == next.generation &&
+                compact_row_view(next_data, next.total_row_bytes, next_view)) {
+                read_outcome_probs(next_view, next_probs);
+                emit_chunk(buffer, first, RL6_CHUNK_FLAG_HAS_BOUNDARY,
+                           true, next_probs, next_meta.value,
+                           next_meta.snapshot_id);
+            } else {
+                episode_gaps_.fetch_add(1);
+                unanchored_tail_rows_dropped_.fetch_add(first.size());
             }
-            emit_chunk(buffer, first,
-                       RL6_CHUNK_FLAG_HAS_BOUNDARY | RL6_CHUNK_FLAG_HAS_SNAPSHOT,
-                       true, next_probs, next_meta.value,
-                       next_meta.snapshot_id);
             chunk.erase(chunk.begin(),
                         chunk.begin() + RL6_MAX_CHUNK_ROWS);
         }
-        emit_chunk(buffer, chunk,
-                   RL6_CHUNK_FLAG_HAS_BOUNDARY | RL6_CHUNK_FLAG_HAS_SNAPSHOT,
-                   true, succ_probs, succ_meta.value,
-                   succ_meta.snapshot_id);
-        unanchored_tail_rows_dropped_.fetch_add(1);
+        if (have_succ) {
+            emit_chunk(buffer, chunk, RL6_CHUNK_FLAG_HAS_BOUNDARY,
+                       true, succ_probs, succ_meta.value,
+                       succ_meta.snapshot_id);
+            unanchored_tail_rows_dropped_.fetch_add(1);
+        } else {
+            episode_gaps_.fetch_add(1);
+            unanchored_tail_rows_dropped_.fetch_add(chunk.size() + 1);
+        }
     } else {
         unanchored_tail_rows_dropped_.fetch_add(1);
     }
@@ -566,28 +586,27 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
                     old.ordered.begin() + RL6_MAX_CHUNK_ROWS);
                 const RowRef &next = old.ordered[RL6_MAX_CHUNK_ROWS];
                 uint8_t *next_data = arena_->row_data(next.offset);
-                Rl6RowMeta next_meta;
+                Rl6RowMeta next_meta{};
                 float next_probs[RL6_OUTCOME_CLASSES]{};
-                if (read_row_meta(arena_, next_data, next_meta)) {
-                    CompactRowView next_view;
-                    if (compact_row_view(next_data, next.total_row_bytes,
-                                         next_view)) {
-                        read_outcome_probs(next_view, next_probs);
-                    }
+                CompactRowView next_view;
+                if (read_row_meta(arena_, next_data, next_meta) &&
+                    next_meta.generation == next.generation &&
+                    compact_row_view(next_data, next.total_row_bytes,
+                                     next_view)) {
+                    read_outcome_probs(next_view, next_probs);
+                    emit_chunk(old, chunk, RL6_CHUNK_FLAG_HAS_BOUNDARY,
+                               true, next_probs, next_meta.value,
+                               next_meta.snapshot_id);
+                } else {
+                    episode_gaps_.fetch_add(1);
+                    unanchored_tail_rows_dropped_.fetch_add(chunk.size());
                 }
-                emit_chunk(old, chunk,
-                           RL6_CHUNK_FLAG_HAS_BOUNDARY |
-                               RL6_CHUNK_FLAG_HAS_SNAPSHOT,
-                           true, next_probs, next_meta.value,
-                           next_meta.snapshot_id);
                 old.ordered.erase(
                     old.ordered.begin(),
                     old.ordered.begin() + RL6_MAX_CHUNK_ROWS);
             }
             std::vector<RowRef> remaining = old.ordered;
-            emit_chunk(old, remaining,
-                       RL6_CHUNK_FLAG_HAS_BOUNDARY |
-                           RL6_CHUNK_FLAG_HAS_SNAPSHOT,
+            emit_chunk(old, remaining, RL6_CHUNK_FLAG_HAS_BOUNDARY,
                        true, arriving_probs, meta.value, meta.snapshot_id);
             old.ordered.clear();
         } else {
@@ -636,20 +655,21 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
                 const RowRef successor =
                     buffer.ordered[static_cast<size_t>(chunk_steps_)];
                 uint8_t *succ_data = arena_->row_data(successor.offset);
-                Rl6RowMeta succ_meta;
+                Rl6RowMeta succ_meta{};
                 float succ_probs[RL6_OUTCOME_CLASSES]{};
-                if (read_row_meta(arena_, succ_data, succ_meta)) {
-                    CompactRowView succ_view;
-                    if (compact_row_view(succ_data, successor.total_row_bytes,
-                                         succ_view)) {
-                        read_outcome_probs(succ_view, succ_probs);
-                    }
+                CompactRowView succ_view;
+                if (read_row_meta(arena_, succ_data, succ_meta) &&
+                    succ_meta.generation == successor.generation &&
+                    compact_row_view(succ_data, successor.total_row_bytes,
+                                     succ_view)) {
+                    read_outcome_probs(succ_view, succ_probs);
+                    emit_chunk(buffer, chunk, RL6_CHUNK_FLAG_HAS_BOUNDARY,
+                               true, succ_probs, succ_meta.value,
+                               succ_meta.snapshot_id);
+                } else {
+                    episode_gaps_.fetch_add(1);
+                    unanchored_tail_rows_dropped_.fetch_add(chunk.size());
                 }
-                emit_chunk(buffer, chunk,
-                           RL6_CHUNK_FLAG_HAS_BOUNDARY |
-                               RL6_CHUNK_FLAG_HAS_SNAPSHOT,
-                           true, succ_probs, succ_meta.value,
-                           succ_meta.snapshot_id);
                 buffer.ordered.erase(
                     buffer.ordered.begin(),
                     buffer.ordered.begin() + chunk_steps_);
@@ -727,6 +747,21 @@ void EpisodeState::flush_all() {
         }
         stripe.segments.clear();
     }
+}
+
+uint64_t EpisodeState::min_buffered_offset() const {
+    uint64_t min_off = std::numeric_limits<uint64_t>::max();
+    for (const EpisodeStripe &stripe : stripes_) {
+        std::lock_guard<std::mutex> lock(const_cast<std::mutex &>(stripe.mu));
+        for (const auto &entry : stripe.buffers) {
+            for (const RowRef &ref : entry.second.ordered) {
+                if (ref.offset < min_off) {
+                    min_off = ref.offset;
+                }
+            }
+        }
+    }
+    return min_off;
 }
 
 } /* namespace rl6 */

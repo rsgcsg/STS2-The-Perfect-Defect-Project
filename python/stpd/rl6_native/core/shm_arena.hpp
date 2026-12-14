@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -44,6 +45,7 @@ public:
 
     bool allocate_row(size_t total_row_bytes, RowAllocation &out);
     bool publish_chunk(Rl6ChunkDescriptor descriptor, uint64_t *out_seq);
+    void set_live_offset_provider(std::function<uint64_t()> provider);
 
     Rl6RegionHeader *header() const { return header_; }
     uint8_t *base() const { return base_; }
@@ -84,6 +86,7 @@ private:
     std::mutex alloc_mu_;
     uint64_t cursor_ = 0;
     uint64_t generation_ = 0;
+    std::function<uint64_t()> live_offset_provider_;
     std::atomic<uint64_t> backpressure_events_{0};
     std::mutex publish_mu_;
 };

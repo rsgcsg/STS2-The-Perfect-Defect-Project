@@ -341,7 +341,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.checkpoint:
         from stpd.rl.rl6_checkpoint import load_checkpoint
-        ckpt = load_checkpoint(Path(args.checkpoint))
+        ckpt = load_checkpoint(
+            Path(args.checkpoint), expected=owner._checkpoint_contract())
         state = (
             ckpt.model_state if hasattr(ckpt, "model_state")
             else (ckpt.get("model") if isinstance(ckpt, dict) else None)
@@ -352,12 +353,33 @@ def main(argv: list[str] | None = None) -> int:
             getattr(ckpt, "policy_version", 0) if not isinstance(ckpt, dict)
             else ckpt.get("policy_version", 0)
         )
-        owner.reload_weights_in_place(state, ver)
+        if ver > owner.policy_version:
+            owner.reload_weights_in_place(state, ver)
+        else:
+            assert owner.model is not None
+            owner.model.load_state_dict(state, strict=True)
+            owner.policy_version = ver
+            backend.set_policy_version(ver)
     elif args.weights:
         payload = torch.load(args.weights, map_location="cpu", weights_only=True)
-        state = payload.get("model", payload) if isinstance(payload, dict) else payload
-        ver = int(payload.get("policy_version", 0)) if isinstance(payload, dict) else 0
-        owner.reload_weights_in_place(state, ver)
+        if isinstance(payload, dict) and isinstance(payload.get("model"), dict):
+            state = payload["model"]
+            ver = int(payload.get("policy_version", 0))
+        elif isinstance(payload, dict) and isinstance(payload.get("model_state"), dict):
+            state = payload["model_state"]
+            ver = int(payload.get("policy_version", 0))
+        elif isinstance(payload, dict):
+            ver = int(payload.get("policy_version", 0)) if "policy_version" in payload else 0
+            state = {k: v for k, v in payload.items() if isinstance(v, torch.Tensor)}
+        else:
+            raise RuntimeError(f"rl6_native_invalid_weights:{args.weights}")
+        if ver > owner.policy_version:
+            owner.reload_weights_in_place(state, ver)
+        else:
+            assert owner.model is not None
+            owner.model.load_state_dict(state, strict=True)
+            owner.policy_version = ver
+            backend.set_policy_version(ver)
 
     stop_event = threading.Event()
 

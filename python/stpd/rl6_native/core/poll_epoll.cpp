@@ -17,7 +17,7 @@ namespace {
 uint32_t to_epoll_events(uint32_t events) {
     uint32_t out = 0;
     if ((events & kPollRead) != 0) {
-        out |= EPOLLIN;
+        out |= EPOLLIN | EPOLLRDHUP;
     }
     if ((events & kPollWrite) != 0) {
         out |= EPOLLOUT;

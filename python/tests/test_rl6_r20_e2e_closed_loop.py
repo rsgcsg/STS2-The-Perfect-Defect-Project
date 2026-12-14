@@ -468,3 +468,67 @@ def test_r20_t6_cross_process_ddp_hot_reload_and_cold_resume(tmp_path: Path) -> 
     assert gw["chunks_published"] > 0
     assert gw["episode_log_rows"] > 0
     assert counters["errors"] == 0
+
+
+def test_r20_audit_p0_action8_false_and_weights_startup(tmp_path: Path) -> None:
+    """Locks P0-4 (action_bucket_8=False A/B) and P0-5 (--weights v0 startup)."""
+    import importlib
+
+    import torch
+
+    rl6_launch = importlib.import_module("rl6_launch")
+    rl6_benchmark = importlib.import_module("rl6_benchmark")
+    from stpd.p1.rl6_model import Rl6MFast, Rl6ModelConfig
+
+    # P0-4: action_bucket_8=False disables action-8 across learner & benchmark.
+    flags_false = rl6_launch.learner_execution_flags(
+        {"r20_native": True, "action_bucket_8": False, "shm_name": "/dev/shm/x"},
+        "ppo",
+    )
+    assert "--action-bucket-8" not in flags_false
+    assert "--shm-name" in flags_false
+    steady_false = rl6_benchmark.evaluate_r20_steady_window(
+        steady_window_seconds=60.0,
+        steady_td_rows=100_000,
+        profile={"action_bucket_8": False, "reference_rows_per_hour": 250_000_000.0},
+    )
+    assert steady_false["action_bucket_8"] is False
+    assert steady_false["calibration_shapes"] == [[31, 16], [48, 16], [96, 16]]
+    assert steady_false["passed"] is False
+
+    # P0-5: --weights with raw state dict boots cleanly at v0 without crashing.
+    model = Rl6MFast(Rl6ModelConfig.mfast_192())
+    weights_path = tmp_path / "warm_weights.pt"
+    torch.save(model.state_dict(), weights_path)
+    shm_path = tmp_path / "r20_w0.shm"
+    ready_file = tmp_path / "ready_w0.txt"
+    cmd = [
+        sys.executable, "-m", "stpd.rl6_native.inference_owner",
+        "--r20-native",
+        "--r20-shm-name", str(shm_path),
+        "--socket", "tcp://127.0.0.1:0",
+        "--ready-file", str(ready_file),
+        "--vocabulary", str(DEFAULT_VOCABULARY_PATH),
+        "--model", "MFast-192",
+        "--device", "cpu",
+        "--no-bf16",
+        "--no-action-bucket-8",
+        "--weights", str(weights_path),
+        "--shm-arena-bytes", str(16 * 1024 * 1024),
+        "--chunk-ring-capacity", "1024",
+    ]
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 20.0
+        while not ready_file.is_file() or not ready_file.read_text().strip():
+            assert proc.poll() is None, (
+                f"--weights startup failed: {proc.stderr.read() if proc.stderr else ''}"
+            )
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=15.0)
+    assert proc.returncode == 0

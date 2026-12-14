@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 
 namespace rl6 {
 
@@ -36,16 +37,49 @@ std::vector<CanonicalShape> canonical_shapes(bool action_bucket_8) {
     };
 }
 
-std::vector<int32_t> tier_list(const CanonicalShape &shape) {
-    std::vector<int32_t> tiers;
-    if (shape.hot) {
-        tiers = {16, 32, 64, 96, 128, 160, 192, 256};
-    } else if (shape.cold_group) {
-        tiers = {16, 32, 64, 96, 128};
+std::vector<int32_t> tier_list(const CanonicalShape &shape, bool action_bucket_8) {
+    /* Exact 1:1 parity with python/stpd/p1/rl6_graph_policy.py
+     * R20_NATIVE_SHAPE_ROW_TIERS and R20_NATIVE_A16_SHAPE_ROW_TIERS. */
+    if (action_bucket_8) {
+        if (shape.scene == 31 && shape.action == 8) {
+            return {16, 32, 64, 96, 128, 160, 192, 256};
+        }
+        if (shape.scene == 48 && shape.action == 8) {
+            return {16, 32, 64, 96, 128, 192, 256};
+        }
+        if (shape.scene == 96 && shape.action == 8) {
+            return {16, 32, 64, 96, 128};
+        }
+        if ((shape.scene == 31 || shape.scene == 48) && shape.action == 16) {
+            return {16, 32, 64, 128};
+        }
+        if (shape.scene == 96 && shape.action == 16) {
+            return {16, 32, 64};
+        }
+        if (shape.scene == 96 && shape.action == 32) {
+            return {16, 32};
+        }
+        if (shape.scene == 128 && shape.action == 32) {
+            return {16};
+        }
     } else {
-        tiers = {16, 32};
+        if (shape.scene == 31 && shape.action == 16) {
+            return {16, 32, 64, 96, 128, 160, 192, 256};
+        }
+        if (shape.scene == 48 && shape.action == 16) {
+            return {16, 32, 64, 96, 128, 192, 256};
+        }
+        if (shape.scene == 96 && shape.action == 16) {
+            return {16, 32, 64, 96, 128};
+        }
+        if (shape.scene == 96 && shape.action == 32) {
+            return {16, 32};
+        }
+        if (shape.scene == 128 && shape.action == 32) {
+            return {16};
+        }
     }
-    return tiers;
+    return {16, 32};
 }
 
 std::vector<int32_t> filter_tiers(const std::vector<int32_t> &base,
@@ -109,8 +143,9 @@ void BatchScheduler::build_canonical_buckets() {
         bucket.hot = shape.hot;
         bucket.max_wait_ms =
             shape.hot ? config_.hot_max_wait_ms : config_.cold_max_wait_ms;
-        bucket.tiers = filter_tiers(tier_list(shape), config_.max_batch_rows,
-                                    config_.max_rows);
+        bucket.tiers = filter_tiers(
+            tier_list(shape, config_.action_bucket_8 != 0),
+            config_.max_batch_rows, config_.max_rows);
         if (shape.hot) {
             int32_t target = config_.hot_target_rows;
             const int32_t max_tier = bucket.tiers.back();
@@ -162,6 +197,10 @@ int32_t BatchScheduler::add_row(const SchedulerRow &row) {
     };
     const int32_t scene = scene_bucket(static_cast<int32_t>(row.entity_count));
     const int32_t action = action_bucket(static_cast<int32_t>(row.action_count));
+    if ((config_.max_scene > 0 && scene > config_.max_scene) ||
+        (config_.max_action > 0 && action > config_.max_action)) {
+        return -2;
+    }
 
     std::lock_guard<std::mutex> lock(mu_);
     int32_t chosen = -1;
@@ -214,8 +253,9 @@ int32_t BatchScheduler::add_row(const SchedulerRow &row) {
             bucket.hot = false;
             bucket.max_wait_ms = config_.cold_max_wait_ms;
             CanonicalShape shape{scene, action, false, true};
-            bucket.tiers = filter_tiers(tier_list(shape), config_.max_batch_rows,
-                                        config_.max_rows);
+            bucket.tiers = filter_tiers(
+                tier_list(shape, config_.action_bucket_8 != 0),
+                config_.max_batch_rows, config_.max_rows);
             bucket.target_rows = bucket.tiers.back();
             buckets_.push_back(std::move(bucket));
             chosen = static_cast<int32_t>(buckets_.size() - 1);
@@ -444,6 +484,19 @@ uint64_t BatchScheduler::pending_rows() const {
         total += bucket.rows.size();
     }
     return total;
+}
+
+uint64_t BatchScheduler::min_live_offset() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    uint64_t min_off = std::numeric_limits<uint64_t>::max();
+    for (const Bucket &bucket : buckets_) {
+        for (const SchedulerRow &row : bucket.rows) {
+            if (row.row_offset < min_off) {
+                min_off = row.row_offset;
+            }
+        }
+    }
+    return min_off;
 }
 
 SchedulerStats BatchScheduler::stats() const {

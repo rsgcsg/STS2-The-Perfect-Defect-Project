@@ -1015,7 +1015,8 @@ class Rl6ShmChunkSource:
                         "rl6_shm_invalid_bootstrap_value",
                         f"{chunk.episode_id}:{chunk.seq}")
                 all_bootstrap_value[stop - 1] = bootstrap
-                if bool(chunk.flags & RL6_CHUNK_FLAG_HAS_SNAPSHOT):
+                if (bool(chunk.flags & RL6_CHUNK_FLAG_HAS_SNAPSHOT)
+                        and int(descriptor.successor_snapshot_id) != 0):
                     all_has_snapshot[stop - 1] = True
             label = f"shm-{chunk.seq}"
             chunk_labels.extend([label] * count)
@@ -1703,33 +1704,37 @@ class Rl6ShmChunkSource:
     # -- consumption ack -------------------------------------------------
     def _unconsumed_min_offset(self, consumed_seq: int,
                                write_seq: int) -> int | None:
-        """Minimum monotonic row offset among published chunks after consumed."""
+        """Minimum monotonic row offset among ALL published chunks after consumed."""
         if write_seq <= consumed_seq:
             return None
-        start = max(1, int(consumed_seq) + 1)
-        remaining = write_seq - start + 1
-        if remaining <= 0:
+        cursor = max(1, int(consumed_seq) + 1)
+        end_seq = int(write_seq)
+        if cursor > end_seq:
             return None
-        if remaining > 4096:
-            remaining = 4096
-        descriptor_array = (Rl6ChunkDescriptor * int(remaining))()
+        page_cap = 4096
+        descriptor_array = (Rl6ChunkDescriptor * page_cap)()
         out_write = ctypes.c_uint64(0)
         out_state = ctypes.c_uint32(0)
-        with self._lock:
-            count = int(self._lib.rl6_shm_reader_poll_chunks(
-                self._handle, ctypes.c_uint64(start),
-                ctypes.c_int32(int(remaining)), descriptor_array,
-                ctypes.byref(out_write), ctypes.byref(out_state)))
-        if count < 0:
-            self._raise("rl6_shm_poll_failed", f"code={count}")
         minimum: int | None = None
-        for index in range(count):
-            descriptor = descriptor_array[index]
-            rows = int(descriptor.row_count)
-            for r in range(rows):
-                offset = int(descriptor.row_offsets[r])
-                if minimum is None or offset < minimum:
-                    minimum = offset
+        while cursor <= end_seq:
+            batch = min(page_cap, end_seq - cursor + 1)
+            with self._lock:
+                count = int(self._lib.rl6_shm_reader_poll_chunks(
+                    self._handle, ctypes.c_uint64(cursor),
+                    ctypes.c_int32(int(batch)), descriptor_array,
+                    ctypes.byref(out_write), ctypes.byref(out_state)))
+            if count < 0:
+                self._raise("rl6_shm_poll_failed", f"code={count}")
+            if count == 0:
+                break
+            for index in range(count):
+                descriptor = descriptor_array[index]
+                rows = int(descriptor.row_count)
+                for r in range(rows):
+                    offset = int(descriptor.row_offsets[r])
+                    if minimum is None or offset < minimum:
+                        minimum = offset
+            cursor += count
         return minimum
 
     def advance_consumed(self, consumed_seq: int | None = None,

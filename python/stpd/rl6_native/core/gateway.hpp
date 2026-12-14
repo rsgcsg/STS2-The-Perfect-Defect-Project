@@ -82,6 +82,7 @@ public:
                      uint64_t control_token,
                      PendingReceipt &out);
     uint64_t pending_count() const;
+    uint64_t min_pending_offset() const;
     bool has_active_connection(uint64_t connection_id,
                                uint64_t connection_epoch) const;
 
@@ -235,6 +236,7 @@ private:
     void close_listener();
     void drain_decode_queue();
     uint64_t pending_total() const;
+    uint64_t min_live_arena_offset() const;
     size_t decode_queue_size();
 
     Rl6GatewayConfig raw_config_{};
@@ -330,7 +332,7 @@ private:
     std::atomic<uint64_t> stat_sum_frame_to_write_us_{0};
     std::atomic<uint64_t> stat_max_frame_to_write_us_{0};
 
-    std::mutex batch_mu_;
+    mutable std::mutex batch_mu_;
     std::unordered_map<uint64_t, ActiveBatch> active_batches_;
     std::atomic<int32_t> active_batch_count_{0};
     uint64_t next_batch_error_id_ = 0;

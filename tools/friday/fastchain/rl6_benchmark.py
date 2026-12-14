@@ -2254,13 +2254,22 @@ def evaluate_r20_steady_window(
     training_map = dict(training or {})
     inference_map = dict(inference or {})
     evidence_map = dict(system_evidence or {})
+    action_b8 = bool(
+        extra.get("action_bucket_8")
+        if "action_bucket_8" in extra
+        else profile_map.get("action_bucket_8", True)
+    )
+    cal_shapes = (
+        [[int(scene), int(action)] for scene, action in R20_CALIBRATION_SHAPES]
+        if action_b8
+        else [[31, 16], [48, 16], [96, 16]]
+    )
     return {
         "schema": "stpd/rl6-r20-steady-window-1",
         "gate": "r20_steady_window",
         "r20_native": True,
-        "action_bucket_8": True,
-        "calibration_shapes": [[int(scene), int(action)]
-                               for scene, action in R20_CALIBRATION_SHAPES],
+        "action_bucket_8": action_b8,
+        "calibration_shapes": cal_shapes,
         "steady_window_seconds": window,
         "steady_td_rows": td_rows,
         "steady_rows": observed_rows,
@@ -2277,8 +2286,17 @@ def evaluate_r20_steady_window(
         "training": training_map,
         "inference": inference_map,
         "system_evidence_present": bool(evidence_map),
-        "verdict": "STEADY_WINDOW_MEASURED",
-        "passed": bool(td_rows > 0 and window > 0.0),
+        "measured": bool(td_rows > 0 and window > 0.0),
+        "verdict": (
+            "STEADY_WINDOW_PASSED"
+            if (td_rows > 0 and window > 0.0 and bool(evidence_map)
+                and td_per_hour >= reference)
+            else "STEADY_WINDOW_MEASURED"
+        ),
+        "passed": bool(
+            td_rows > 0 and window > 0.0 and bool(evidence_map)
+            and td_per_hour >= reference
+        ),
         "extra": dict(extra),
     }
 

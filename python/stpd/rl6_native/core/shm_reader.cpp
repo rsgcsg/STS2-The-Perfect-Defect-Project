@@ -302,6 +302,11 @@ int32_t gather_one_row(ShmReaderHandle *handle,
         return *out_error;
     }
     const uint8_t *payload = row + sizeof(Rl6RowMeta);
+    if (shm_crc32_ieee(payload, layout.payload_bytes) != meta.payload_crc32) {
+        *out_error = RL6_SHM_ERR_CORRUPT_ROW;
+        out_error_message = "rl6_shm_reader_gather_row_crc_mismatch";
+        return *out_error;
+    }
     const size_t S = static_cast<size_t>(scene_len);
     const size_t A = static_cast<size_t>(action_len);
     const size_t r = static_cast<size_t>(row_index);
@@ -380,6 +385,17 @@ int32_t gather_one_row(ShmReaderHandle *handle,
     out.floor[r] = static_cast<int64_t>(meta.floor);
     out.bosses_cleared[r] = static_cast<int64_t>(meta.bosses_cleared);
     out.ascension[r] = static_cast<int64_t>(meta.ascension);
+    /* Fail-closed post-copy generation check against concurrent arena wrap. */
+    std::atomic_thread_fence(std::memory_order_acquire);
+    Rl6RowMeta post_meta {};
+    std::memcpy(&post_meta, row, sizeof(post_meta));
+    if (post_meta.generation != expected_generation ||
+        post_meta.payload_crc32 != meta.payload_crc32) {
+        *out_error = RL6_SHM_ERR_MISMATCH;
+        out_error_message =
+            "rl6_shm_reader_gather_post_copy_generation_mismatch";
+        return *out_error;
+    }
     *out_error = RL6_SHM_OK;
     return RL6_SHM_OK;
 }
@@ -459,6 +475,11 @@ extern "C" int32_t rl6_shm_reader_poll_chunks(
         const uint64_t slot = seq & (capacity - 1ULL);
         Rl6ChunkDescriptor descriptor {};
         std::memcpy(&descriptor, &reader->ring[slot], sizeof(descriptor));
+        if (descriptor.chunk_id != seq) {
+            return fail(reader, RL6_SHM_ERR_CORRUPT_CHUNK,
+                        "rl6_shm_reader_corrupt_descriptor_chunk_id:" +
+                            std::to_string(seq));
+        }
         if (descriptor.row_count < 1 ||
             descriptor.row_count > RL6_MAX_CHUNK_ROWS) {
             return fail(reader, RL6_SHM_ERR_CORRUPT_CHUNK,
@@ -700,9 +721,26 @@ extern "C" int32_t rl6_shm_reader_advance_consumed(
         return fail(reader, RL6_SHM_ERR_READ_ONLY,
                     "rl6_shm_reader_advance_requires_allow_consume_ack");
     }
-    __atomic_store_n(&reader->header->consumed_chunk_seq, consumed_seq,
+    const uint64_t write_seq =
+        __atomic_load_n(&reader->header->write_chunk_seq, __ATOMIC_ACQUIRE);
+    const uint64_t write_cursor =
+        __atomic_load_n(&reader->header->arena_write_cursor, __ATOMIC_ACQUIRE);
+    const uint64_t prev_seq =
+        __atomic_load_n(&reader->header->consumed_chunk_seq, __ATOMIC_ACQUIRE);
+    const uint64_t prev_tail =
+        __atomic_load_n(&reader->header->arena_safe_tail, __ATOMIC_ACQUIRE);
+    uint64_t clamped_seq = consumed_seq > write_seq ? write_seq : consumed_seq;
+    if (clamped_seq < prev_seq) {
+        clamped_seq = prev_seq;
+    }
+    uint64_t clamped_tail =
+        safe_arena_tail > write_cursor ? write_cursor : safe_arena_tail;
+    if (clamped_tail < prev_tail) {
+        clamped_tail = prev_tail;
+    }
+    __atomic_store_n(&reader->header->consumed_chunk_seq, clamped_seq,
                      __ATOMIC_RELEASE);
-    __atomic_store_n(&reader->header->arena_safe_tail, safe_arena_tail,
+    __atomic_store_n(&reader->header->arena_safe_tail, clamped_tail,
                      __ATOMIC_RELEASE);
     return RL6_SHM_OK;
 }

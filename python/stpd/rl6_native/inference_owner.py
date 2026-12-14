@@ -1829,18 +1829,20 @@ class Rl6NativeGpuOwner:
                 self._drain_completed(block=False)
                 if max_batches is not None and submitted >= max_batches:
                     break
-                poll_started = time.perf_counter()
-                try:
-                    raw = self.backend.poll_batch(self.poll_timeout_ms)
-                except Exception as error:  # noqa: BLE001 - keep owner alive
+            poll_started = time.perf_counter()
+            try:
+                raw = self.backend.poll_batch(self.poll_timeout_ms)
+            except Exception as error:  # noqa: BLE001 - keep owner alive
+                with self._lock:
                     self.owner_poll_errors += 1
                     self.last_poll_error = (
                         f"{type(error).__name__}:{str(error)[:320]}")
-                    if self._stop_event.is_set():
-                        break
-                    time.sleep(min(
-                        max(self.poll_timeout_ms, 1) / 1000.0, 0.005))
-                    continue
+                if self._stop_event.is_set():
+                    break
+                time.sleep(min(
+                    max(self.poll_timeout_ms, 1) / 1000.0, 0.005))
+                continue
+            with self._lock:
                 if raw is None:
                     self.owner_idle_polls += 1
                     self._drain_completed(block=False)
@@ -2123,8 +2125,12 @@ class Rl6NativeGpuOwner:
                 self.last_shutdown_error = (
                     f"drain:{type(error).__name__}:{str(error)[:200]}")
             # 2. Stop the backend gateway and snapshot its final counters.
+            #    The owner thread has already stopped, so bound the drain wait
+            #    to avoid hanging the full shutdown timeout when live clients
+            #    keep sending frames after SIGTERM.
+            drain_ms = min(int(timeout_s * 1000.0), 1000)
             try:
-                self.backend.drain_and_stop(int(timeout_s * 1000.0))
+                self.backend.drain_and_stop(drain_ms)
             except Exception as error:  # noqa: BLE001
                 self.last_shutdown_error = (
                     f"drain_and_stop:{type(error).__name__}:"

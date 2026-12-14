@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <thread>
 
 #include <fcntl.h>
@@ -323,6 +324,17 @@ int IoShard::take_pending(uint64_t receipt_id,
 uint64_t IoShard::pending_count() const {
     std::lock_guard<std::mutex> lock(pending_mu_);
     return static_cast<uint64_t>(pending_.size());
+}
+
+uint64_t IoShard::min_pending_offset() const {
+    std::lock_guard<std::mutex> lock(pending_mu_);
+    uint64_t min_off = std::numeric_limits<uint64_t>::max();
+    for (const auto &entry : pending_) {
+        if (entry.second.row_offset < min_off) {
+            min_off = entry.second.row_offset;
+        }
+    }
+    return min_off;
 }
 
 bool IoShard::has_active_connection(uint64_t connection_id,
@@ -770,6 +782,9 @@ Gateway::~Gateway() {
         accept_thread_.join();
     }
     close_listener();
+    if (arena_) {
+        arena_->set_live_offset_provider({});
+    }
     scheduler_.reset();
     episodes_.reset();
     scorer_.reset();
@@ -1235,6 +1250,32 @@ uint64_t Gateway::pending_total() const {
     return total;
 }
 
+uint64_t Gateway::min_live_arena_offset() const {
+    uint64_t min_off = std::numeric_limits<uint64_t>::max();
+    if (scheduler_) {
+        min_off = std::min(min_off, scheduler_->min_live_offset());
+    }
+    {
+        std::lock_guard<std::mutex> lock(batch_mu_);
+        for (const auto &entry : active_batches_) {
+            for (const SchedulerRow &row : entry.second.rows) {
+                if (row.row_offset < min_off) {
+                    min_off = row.row_offset;
+                }
+            }
+        }
+    }
+    for (const auto &shard : shards_) {
+        if (shard) {
+            min_off = std::min(min_off, shard->min_pending_offset());
+        }
+    }
+    if (episodes_) {
+        min_off = std::min(min_off, episodes_->min_buffered_offset());
+    }
+    return min_off;
+}
+
 size_t Gateway::decode_queue_size() {
     std::lock_guard<std::mutex> lock(decode_mu_);
     return decode_queue_.size();
@@ -1430,6 +1471,10 @@ std::unique_ptr<Gateway> Gateway::create(const Rl6GatewayConfig &cfg,
     if (!gateway->setup_listener(error)) {
         return nullptr;
     }
+    Gateway *raw_gw = gateway.get();
+    gateway->arena_->set_live_offset_provider([raw_gw]() -> uint64_t {
+        return raw_gw->min_live_arena_offset();
+    });
     return gateway;
 }
 
