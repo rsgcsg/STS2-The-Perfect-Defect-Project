@@ -4,7 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -20,7 +20,10 @@ uint64_t fnv1a64(const char *data, size_t length);
 uint64_t monotonic_ns();
 uint64_t wall_ns();
 
+using RowPin = std::shared_ptr<const uint64_t>;
+
 struct RowAllocation {
+    RowPin pin;
     uint64_t offset = 0;          /* monotonic arena byte offset */
     uint32_t generation = 0;      /* monotonic, >= 1 */
     uint32_t total_row_bytes = 0; /* 64-byte aligned */
@@ -45,7 +48,6 @@ public:
 
     bool allocate_row(size_t total_row_bytes, RowAllocation &out);
     bool publish_chunk(Rl6ChunkDescriptor descriptor, uint64_t *out_seq);
-    void set_live_offset_provider(std::function<uint64_t()> provider);
 
     Rl6RegionHeader *header() const { return header_; }
     uint8_t *base() const { return base_; }
@@ -86,7 +88,7 @@ private:
     std::mutex alloc_mu_;
     uint64_t cursor_ = 0;
     uint64_t generation_ = 0;
-    std::function<uint64_t()> live_offset_provider_;
+    std::deque<std::weak_ptr<const uint64_t>> producer_pins_;
     std::atomic<uint64_t> backpressure_events_{0};
     std::mutex publish_mu_;
 };

@@ -550,7 +550,7 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
     EpisodeStripe &stripe =
         stripes_[static_cast<size_t>(meta.episode_key) & (kEpisodeStripes - 1)];
     std::lock_guard<std::mutex> lock(stripe.mu);
-    const RowRef ref{request.row_offset, request.generation,
+    const RowRef ref{request.pin, request.row_offset, request.generation,
                      request.total_row_bytes};
     std::string effective = resolve_segment(stripe, base, step,
                                             request.connection_id);
@@ -747,21 +747,6 @@ void EpisodeState::flush_all() {
         }
         stripe.segments.clear();
     }
-}
-
-uint64_t EpisodeState::min_buffered_offset() const {
-    uint64_t min_off = std::numeric_limits<uint64_t>::max();
-    for (const EpisodeStripe &stripe : stripes_) {
-        std::lock_guard<std::mutex> lock(const_cast<std::mutex &>(stripe.mu));
-        for (const auto &entry : stripe.buffers) {
-            for (const RowRef &ref : entry.second.ordered) {
-                if (ref.offset < min_off) {
-                    min_off = ref.offset;
-                }
-            }
-        }
-    }
-    return min_off;
 }
 
 } /* namespace rl6 */

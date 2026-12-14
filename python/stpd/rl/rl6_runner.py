@@ -7112,6 +7112,12 @@ class Rl6LiveTrainer:
             if self.compiled and self.device.type == "cuda":
                 self.warmup_compile()
             self._publish_resumed_version_if_empty()
+            admission = os.environ.get("FC_RL6_SHM_ADMISSION_FILE")
+            if admission:
+                if distributed:
+                    torch.distributed.barrier()
+                if self.rank == 0:
+                    Path(admission).write_text("ready\n", encoding="utf-8")
             began = time.monotonic()
             while step < max_steps:
                 elapsed = time.monotonic() - began
@@ -7243,6 +7249,9 @@ class Rl6LiveTrainer:
                         "update_ms": telemetry["update_ms"],
                         "step_wall_ms": telemetry["step_wall_ms"],
                         "ingest_ms": telemetry["ingest_ms"],
+                        "kl_gate_triggered": telemetry["kl_gate_triggered"],
+                        "approx_kl": telemetry["approx_kl"],
+                        "snapshot_ms": telemetry.get("snapshot_ms"),
                         "shm_poll_ms": telemetry["shm_poll_ms"],
                         "shm_derive_ms": telemetry["shm_derive_ms"],
                         "shm_gather_ms": telemetry["shm_gather_ms"],

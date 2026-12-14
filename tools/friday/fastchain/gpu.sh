@@ -319,7 +319,13 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     echo "rl6 inference workers did not bind all ${IW} endpoints within ${LIMIT}s (listening=${LISTENINGS[*]} logs=${ILOGS[*]}) $(date -Is)"
     stop_once "service failure: rl6 inference not ready"; exit 5
   fi
-  echo "$(date -Is)" > "$FC_RL6_READY_FILE"
+  # R20 has a bounded SHM ring and cannot accumulate rollouts while
+  # both learner ranks compile. Rank zero admits workers after warmup.
+  if [ "$R20" = 1 ]; then
+    export FC_RL6_SHM_ADMISSION_FILE="$FC_RL6_READY_FILE"
+  else
+    echo "$(date -Is)" > "$FC_RL6_READY_FILE"
+  fi
   read -ra IENDPOINTS <<< "${FC_RL6_INFERENCE_ENDPOINTS:-$FC_RL6_SOCKET}"
   echo "rl6 inference ready $(date -Is): ${IW} worker(s) endpoints=${IENDPOINTS[*]}"
   # A visible page is the writer's commit point: its rollout sidecar is
@@ -343,7 +349,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   ENV_NODES=${FC_RL6_ENV_NODES:-1}
   ENV_WPN=${FC_RL6_ENV_WORKERS_PER_NODE:-1}
   READY_WAIT=0
-  while [ $READY_WAIT -lt 20 ]; do
+  while [ "$R20" != 1 ] && [ $READY_WAIT -lt 20 ]; do
     LIVE_NODES=$($PY -c "
 import glob, json, sys
 need_w = int(sys.argv[1])

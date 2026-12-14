@@ -326,17 +326,6 @@ uint64_t IoShard::pending_count() const {
     return static_cast<uint64_t>(pending_.size());
 }
 
-uint64_t IoShard::min_pending_offset() const {
-    std::lock_guard<std::mutex> lock(pending_mu_);
-    uint64_t min_off = std::numeric_limits<uint64_t>::max();
-    for (const auto &entry : pending_) {
-        if (entry.second.row_offset < min_off) {
-            min_off = entry.second.row_offset;
-        }
-    }
-    return min_off;
-}
-
 bool IoShard::has_active_connection(uint64_t connection_id,
                                     uint64_t connection_epoch) const {
     std::lock_guard<std::mutex> lock(active_mu_);
@@ -611,6 +600,7 @@ void IoShard::handle_commit_ack(Connection &conn, const Dhr1Frame &frame) {
         gateway_->page_prefix_, conn.conn_id, ack.episode_id,
         pending.control_token);
     CommitRequest request;
+    request.pin = pending.pin;
     request.row_offset = pending.row_offset;
     request.generation = pending.generation;
     request.total_row_bytes = pending.total_row_bytes;
@@ -782,9 +772,6 @@ Gateway::~Gateway() {
         accept_thread_.join();
     }
     close_listener();
-    if (arena_) {
-        arena_->set_live_offset_provider({});
-    }
     scheduler_.reset();
     episodes_.reset();
     scorer_.reset();
@@ -1215,6 +1202,7 @@ void Gateway::process_decode_task(DecodeTask &&task) {
 
     SchedulerRow row;
     row.receipt_id = receipt_id;
+    row.pin = allocation.pin;
     row.row_offset = allocation.offset;
     row.generation = allocation.generation;
     row.total_row_bytes = allocation.total_row_bytes;
@@ -1248,32 +1236,6 @@ uint64_t Gateway::pending_total() const {
         }
     }
     return total;
-}
-
-uint64_t Gateway::min_live_arena_offset() const {
-    uint64_t min_off = std::numeric_limits<uint64_t>::max();
-    if (scheduler_) {
-        min_off = std::min(min_off, scheduler_->min_live_offset());
-    }
-    {
-        std::lock_guard<std::mutex> lock(batch_mu_);
-        for (const auto &entry : active_batches_) {
-            for (const SchedulerRow &row : entry.second.rows) {
-                if (row.row_offset < min_off) {
-                    min_off = row.row_offset;
-                }
-            }
-        }
-    }
-    for (const auto &shard : shards_) {
-        if (shard) {
-            min_off = std::min(min_off, shard->min_pending_offset());
-        }
-    }
-    if (episodes_) {
-        min_off = std::min(min_off, episodes_->min_buffered_offset());
-    }
-    return min_off;
 }
 
 size_t Gateway::decode_queue_size() {
@@ -1471,10 +1433,6 @@ std::unique_ptr<Gateway> Gateway::create(const Rl6GatewayConfig &cfg,
     if (!gateway->setup_listener(error)) {
         return nullptr;
     }
-    Gateway *raw_gw = gateway.get();
-    gateway->arena_->set_live_offset_provider([raw_gw]() -> uint64_t {
-        return raw_gw->min_live_arena_offset();
-    });
     return gateway;
 }
 
@@ -1655,6 +1613,7 @@ int32_t Gateway::complete_batch(uint64_t batch_id,
         }
         PendingReceipt pending;
         pending.receipt_id = row.receipt_id;
+        pending.pin = row.pin;
         pending.row_offset = row.row_offset;
         pending.generation = row.generation;
         pending.total_row_bytes = row.total_row_bytes;

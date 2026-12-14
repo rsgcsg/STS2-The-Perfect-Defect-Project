@@ -26,6 +26,7 @@ namespace rl6 {
 class Gateway;
 
 struct PendingReceipt {
+    RowPin pin;
     uint64_t receipt_id = 0;
     uint64_t row_offset = 0;
     uint32_t generation = 0;
@@ -82,7 +83,6 @@ public:
                      uint64_t control_token,
                      PendingReceipt &out);
     uint64_t pending_count() const;
-    uint64_t min_pending_offset() const;
     bool has_active_connection(uint64_t connection_id,
                                uint64_t connection_epoch) const;
 
@@ -236,7 +236,6 @@ private:
     void close_listener();
     void drain_decode_queue();
     uint64_t pending_total() const;
-    uint64_t min_live_arena_offset() const;
     size_t decode_queue_size();
 
     Rl6GatewayConfig raw_config_{};

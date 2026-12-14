@@ -266,11 +266,6 @@ uint8_t *ShmArena::row_data(uint64_t monotonic_offset) const {
     return base_ + arena_offset_ + position;
 }
 
-void ShmArena::set_live_offset_provider(std::function<uint64_t()> provider) {
-    std::lock_guard<std::mutex> lock(alloc_mu_);
-    live_offset_provider_ = std::move(provider);
-}
-
 bool ShmArena::allocate_row(size_t total_row_bytes, RowAllocation &out) {
     const uint64_t length = align64(static_cast<uint64_t>(total_row_bytes));
     if (header_ == nullptr || length == 0 || length > arena_bytes_) {
@@ -286,21 +281,16 @@ bool ShmArena::allocate_row(size_t total_row_bytes, RowAllocation &out) {
     const uint64_t cursor = cursor_;
     uint64_t offset = cursor;
     const uint64_t position = cursor % arena_bytes_;
-    /*
-     * Before allowing any byte to be overwritten across a lap wrap (or when
-     * consumer_safe_tail has advanced past rows still pinned in scheduler /
-     * pending receipts / open episode buffers), clamp safe_tail to the
-     * minimum live producer offset. Fast path: only scan when arena usage or
-     * lap-wrap approaches capacity (cursor >= arena_bytes_).
-     */
-    if (live_offset_provider_ &&
-        (cursor + length > arena_bytes_ ||
-         (cursor >= safe_tail &&
-          (cursor - safe_tail) + length > (arena_bytes_ * 3ULL) / 4ULL))) {
-        const uint64_t producer_min = live_offset_provider_();
-        if (producer_min < safe_tail) {
-            safe_tail = producer_min;
+    // Pins follow a row through decode, scheduling, reply, CommitAck and
+    // episode buffering. Allocation order is monotone, so only the first
+    // surviving pin can lower the consumer watermark. Each expired entry
+    // is removed once, including across laps and out-of-order releases.
+    while (!producer_pins_.empty()) {
+        if (auto oldest = producer_pins_.front().lock()) {
+            safe_tail = std::min(safe_tail, *oldest);
+            break;
         }
+        producer_pins_.pop_front();
     }
     const uint64_t live_bytes =
         (cursor >= safe_tail && cursor - safe_tail < arena_bytes_)
@@ -330,6 +320,8 @@ bool ShmArena::allocate_row(size_t total_row_bytes, RowAllocation &out) {
         backpressure_events_.fetch_add(1);
         return false;
     }
+    out.pin = std::make_shared<const uint64_t>(offset);
+    producer_pins_.push_back(out.pin);
     const uint32_t generation = ++generation_;
     cursor_ = offset + length;
     __atomic_store_n(&header_->arena_write_cursor, cursor_, __ATOMIC_RELEASE);

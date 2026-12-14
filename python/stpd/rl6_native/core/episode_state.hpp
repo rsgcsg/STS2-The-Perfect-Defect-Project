@@ -19,6 +19,7 @@
 namespace rl6 {
 
 struct CommitRequest {
+    RowPin pin;
     uint64_t row_offset = 0;
     uint32_t generation = 0;
     uint32_t total_row_bytes = 0;
@@ -59,7 +60,6 @@ public:
     void flush_connection(uint64_t connection_id);
     void flush_all();
     void flush_log();
-    uint64_t min_buffered_offset() const;
 
     uint64_t chunks_published() const { return chunks_published_.load(); }
     uint64_t chunk_rows_published() const { return chunk_rows_published_.load(); }
@@ -73,6 +73,7 @@ public:
 
 private:
     struct RowRef {
+        RowPin pin;
         uint64_t offset = 0;
         uint32_t generation = 0;
         uint32_t total_row_bytes = 0;

@@ -488,19 +488,6 @@ uint64_t BatchScheduler::pending_rows() const {
     return total;
 }
 
-uint64_t BatchScheduler::min_live_offset() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    uint64_t min_off = std::numeric_limits<uint64_t>::max();
-    for (const Bucket &bucket : buckets_) {
-        for (const SchedulerRow &row : bucket.rows) {
-            if (row.row_offset < min_off) {
-                min_off = row.row_offset;
-            }
-        }
-    }
-    return min_off;
-}
-
 SchedulerStats BatchScheduler::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
     SchedulerStats copy = stats_;

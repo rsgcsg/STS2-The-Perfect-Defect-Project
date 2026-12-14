@@ -1063,6 +1063,9 @@ if role == "rl6-inference":
     while True:
         time.sleep(0.05)
 if role == "rl6-learner":
+    admission = Path(os.environ["FC_RL6_SHM_ADMISSION_FILE"])
+    assert not admission.exists()
+    admission.touch()
     Path(os.environ["FC_RUN"], "learner-report.json").write_text(
         '{{"failure": null}}\\n')
     raise SystemExit(0)
@@ -1226,7 +1229,9 @@ def test_r20_benchmark_calibration_and_steady_window_helper() -> None:
 
 
 def test_prefetch_background_gather_and_cpu_trainer_run_live(
-        tmp_path: Path) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    admission = tmp_path / "admit"
+    monkeypatch.setenv("FC_RL6_SHM_ADMISSION_FILE", str(admission))
     probs = np.asarray(fixture_outcome_distribution(), dtype=np.float32)
     boundary = np.asarray(fixture_outcome_distribution(bias=1),
                           dtype=np.float32)
@@ -1266,6 +1271,7 @@ def test_prefetch_background_gather_and_cpu_trainer_run_live(
         trainer.close()
     assert summary["steps"] == 1
     assert summary["r20_native"] is True
+    assert admission.is_file()
     assert summary["shm_name"] == str(path)
     assert summary["shm_chunks_consumed"] == 1
     assert summary["shm_stale_chunks_dropped"] == 0

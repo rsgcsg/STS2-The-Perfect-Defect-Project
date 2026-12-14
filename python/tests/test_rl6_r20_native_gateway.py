@@ -1485,6 +1485,21 @@ int main(int argc, char **argv) {
     rl6::RowAllocation second;
     assert(!tiny->allocate_row(6144, second));
     assert(tiny->backpressure_events() == 1);
+    // A consumer watermark cannot release a row still held by a producer.
+    auto pending = alloc.pin;
+    alloc.pin.reset();
+    tiny->header()->arena_safe_tail = 6144;
+    assert(!tiny->allocate_row(6144, second));
+    pending.reset();
+    assert(tiny->allocate_row(3072, second));
+    assert(second.offset == 6144);
+    assert(tiny->allocate_row(3072, alloc));
+    tiny->header()->arena_safe_tail = 12288;
+    alloc.pin.reset();
+    assert(!tiny->allocate_row(64, alloc));
+    second.pin.reset();
+    assert(tiny->allocate_row(6144, alloc));
+    assert(alloc.offset == 12288);
     float table[11 * RL6_OUTCOME_CLASSES];
     for (int i = 0; i < 11 * (int)RL6_OUTCOME_CLASSES; ++i) {
         table[i] = static_cast<float>(i) / 1000.0f;
