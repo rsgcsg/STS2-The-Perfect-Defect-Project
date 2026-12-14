@@ -5648,7 +5648,11 @@ class Rl6InferenceRuntime:
             payload = encode_binary_sidecar(
                 meta, job.drafts, outcome_classes=self.config.outcome_classes)
             try:
-                write_page(page, temporary_page, fsync=self.shard_fsync)
+                # ``page`` was just built above and ``temporary_page`` is this
+                # worker's private staging file, published atomically via
+                # ``os.replace(temporary_page, page_path)`` after the sidecar.
+                write_page(page, temporary_page, fsync=self.shard_fsync,
+                           verify=False, atomic=False)
                 write_binary_sidecar_atomic(sidecar_path, payload, fsync=self.shard_fsync)
                 os.replace(temporary_page, page_path)
             except BaseException as error:
@@ -5689,7 +5693,8 @@ class Rl6InferenceRuntime:
                 "rows": sidecar_rows,
             }
             try:
-                write_page(page, temporary_page, fsync=self.shard_fsync)
+                write_page(page, temporary_page, fsync=self.shard_fsync,
+                           verify=False, atomic=False)
                 _atomic_json(sidecar_path, sidecar, fsync=self.shard_fsync)
                 os.replace(temporary_page, page_path)
             except BaseException as error:
