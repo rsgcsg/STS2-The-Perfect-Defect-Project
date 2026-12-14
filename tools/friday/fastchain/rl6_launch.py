@@ -76,6 +76,21 @@ RL6_R19_CONFIG_KEYS: tuple[tuple[str, type], ...] = (
     ("c99_split_decode", bool),
     ("env_spread_job", bool),
 )
+# R20 native single-owner / SHM data-plane keys, forwarded as plain data.
+RL6_R20_CONFIG_KEYS: tuple[tuple[str, type], ...] = (
+    ("r20_native", bool),
+    ("action_bucket_8", bool),
+    ("io_shards", int),
+    ("decode_workers", int),
+    ("hot_target_rows", int),
+    ("hot_max_wait_ms", (int, float)),
+    ("cold_max_wait_ms", (int, float)),
+    ("shm_arena_gib", (int, float)),
+    ("chunk_ring_capacity", int),
+    ("audit_sample_modulus", int),
+)
+# Runtime expansion happens in gpu.sh/job-env.sh (Job ID is only known there).
+RL6_R20_SHM_DEFAULT = "/dev/shm/rl6-r20-${SLURM_JOB_ID:-local}"
 # Linux sockaddr_un.sun_path is 108 bytes including the trailing NUL.
 UNIX_PATH_MAX = 107
 # The service/learner parsers' accepted spellings for the one contract.  A test
@@ -135,6 +150,7 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "output": "--output", "steps": "--steps",
                  "wall_seconds": "--wall-seconds", "seed": "--seed",
                  "live": "--live", "grad_accum_steps": "--grad-accum-steps",
+                 "shm_name": "--shm-name", "action_bucket_8": "--action-bucket-8",
                  "ppo_epochs": "--ppo-epochs", "fresh_only": "--fresh-only",
                  "min_batch_rows": "--min-new-rows", "no_wrap": "--no-wrap",
                  "compile_model": "--compile",
@@ -345,6 +361,46 @@ def r19_inference_config(rl6: dict[str, Any]) -> dict[str, Any]:
     return forwarded
 
 
+def r20_native_mode(rl6: dict[str, Any]) -> bool:
+    """Validated ``rl6.r20_native`` opt-in (default false)."""
+    value = rl6.get("r20_native", False)
+    if type(value) is not bool:
+        raise Rl6PlanError(f"rl6.r20_native must be a boolean, got {value!r}")
+    return value
+
+
+def r20_shm_name(rl6: dict[str, Any]) -> str:
+    """The runtime SHM region path/name for R20 native mode (or '')."""
+    explicit = str(rl6.get("shm_name") or "").strip()
+    if explicit:
+        return explicit
+    return RL6_R20_SHM_DEFAULT if r20_native_mode(rl6) else ""
+
+
+def r20_inference_config(rl6: dict[str, Any]) -> dict[str, Any]:
+    """Validate and forward the R20 native data-plane knobs as plain data."""
+    forwarded: dict[str, Any] = {}
+    for key, kind in RL6_R20_CONFIG_KEYS:
+        if key not in rl6:
+            continue
+        value = rl6[key]
+        if kind is bool:
+            if type(value) is not bool:
+                raise Rl6PlanError(f"rl6.{key} must be a boolean, got {value!r}")
+        elif kind is int:
+            if type(value) is not int or value < 0:
+                raise Rl6PlanError(
+                    f"rl6.{key} must be a non-negative integer, got {value!r}")
+        else:
+            if (isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value)) or float(value) < 0):
+                raise Rl6PlanError(
+                    f"rl6.{key} must be a non-negative finite number, got {value!r}")
+        forwarded[key] = value
+    return forwarded
+
+
 def inference_worker_endpoint(base: str, worker: int, *,
                               transport: str) -> str:
     """Deterministic per-worker DHR1 endpoint; worker 0 keeps ``base``."""
@@ -531,10 +587,11 @@ def inference_probe_flags(rl6: dict[str, Any]) -> list[str]:
     if "split_short_entities" in rl6:
         flags += ["--split-short-entities", str(int(rl6["split_short_entities"]))]
     preset = str(rl6.get("graph_preset") or "auto")
-    if preset not in ("auto", "production", "r18plus_compact", "r19_compact"):
+    if preset not in ("auto", "production", "r18plus_compact", "r19_compact",
+                      "r20_native", "r20_native_a16"):
         raise Rl6PlanError(
             f"rl6.graph_preset {preset!r}: expected auto, production, "
-            "r18plus_compact or r19_compact")
+            "r18plus_compact, r19_compact, r20_native or r20_native_a16")
     if preset != "auto":
         flags += ["--graph-preset", preset]
     if rl6.get("async_staging"):
@@ -570,6 +627,57 @@ def _inference_command(*, python: str, rl6: dict[str, Any], arch: str,
     artifact = artifacts[worker]
     endpoint = inference_worker_endpoint(
         str(paths["endpoint"]), worker, transport=str(paths["transport"]))
+    if r20_native_mode(rl6):
+        r20_cfg = r20_inference_config(rl6)
+        shm_name = str(paths.get("shm_name") or r20_shm_name(rl6))
+        command = [
+            python, "-m", "stpd.rl6_native.inference_owner",
+            "--r20-native",
+            "--r20-shm-name", shm_name,
+            INFERENCE_FLAGS["socket"], endpoint,
+            INFERENCE_FLAGS["ready_file"], str(artifact["listening_file"]),
+            INFERENCE_FLAGS["shard_dir"], str(paths["shard_dir"]),
+            INFERENCE_FLAGS["publish_dir"], str(paths["publish_dir"]),
+            INFERENCE_FLAGS["vocab_path"], str(paths["vocab_path"]),
+            INFERENCE_FLAGS["model"], service_model(arch),
+            INFERENCE_FLAGS["max_batch_rows"], str(int(paths["max_batch_rows"])),
+            INFERENCE_FLAGS["max_wait_ms"], _number(paths["max_wait_ms"]),
+            INFERENCE_FLAGS["episode_chunk_steps"],
+            str(int(paths["episode_chunk_steps"])),
+            "--max-connections", str(int(paths["max_connections"])),
+            INFERENCE_FLAGS["poll_interval_s"], _number(paths["poll_interval_s"]),
+            "--seed", str(int(rl6.get("seed", 1))),
+            INFERENCE_FLAGS["device"], "cuda:0",
+            INFERENCE_FLAGS["report"], str(artifact["report"]),
+            "--graph-preset", str(rl6.get("graph_preset") or "r20_native"),
+            "--action-bucket-8",
+        ]
+        if rl6.get("compact_graphs"):
+            command.append("--compact-graphs")
+        if rl6.get("reuse_graph_shapes"):
+            command.append("--reuse-graph-shapes")
+        if rl6.get("tight_buckets"):
+            command.append("--tight-buckets")
+        if rl6.get("episode_log"):
+            command += [INFERENCE_FLAGS["episode_log"], str(artifact["episode_log"])]
+        for key, flag in (
+                ("io_shards", "--io-shards"),
+                ("decode_workers", "--decode-workers"),
+                ("hot_target_rows", "--hot-target-rows"),
+                ("hot_max_wait_ms", "--hot-max-wait-ms"),
+                ("cold_max_wait_ms", "--cold-max-wait-ms"),
+                ("shm_arena_gib", "--shm-arena-gib"),
+                ("chunk_ring_capacity", "--chunk-ring-capacity"),
+                ("audit_sample_modulus", "--audit-sample-modulus")):
+            if key in r20_cfg:
+                value = r20_cfg[key]
+                command += [flag, str(value) if isinstance(value, int)
+                            and not isinstance(value, bool) else _number(value)]
+        if bool(rl6.get("compile_inference", False)):
+            command.append(INFERENCE_FLAGS["compile_inference"])
+        fraction = float(rl6.get("greedy_worker_fraction", 0.0) or 0.0)
+        command += [INFERENCE_FLAGS["greedy_worker_fraction"], _number(fraction)]
+        return command
     command = [python, "-m", "stpd.p1.inference_service", "rl6-dhr1",
                INFERENCE_FLAGS["socket"], endpoint,
                INFERENCE_FLAGS["ready_file"], str(artifact["listening_file"]),
@@ -638,6 +746,11 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
         command.append(LEARNER_FLAGS["pin_memory"])
     if rl6.get("short_scenes"):
         command.append("--short-scenes")
+    if r20_native_mode(rl6) or bool(rl6.get("action_bucket_8", False)):
+        command.append(LEARNER_FLAGS["action_bucket_8"])
+    shm_name = r20_shm_name(rl6)
+    if shm_name:
+        command += [LEARNER_FLAGS["shm_name"], shm_name]
     if rl6.get("prefetch_h2d"):
         command.append("--prefetch-h2d")
     if bool(rl6.get("freeze_text_encoder", True)):
@@ -857,6 +970,17 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
             tcp_host = tcp_bind
     inference_workers = inference_worker_count(rl6)
     r19_config = r19_inference_config(rl6)
+    r20_native = r20_native_mode(rl6)
+    r20_config = r20_inference_config(rl6)
+    r20_shm = r20_shm_name(rl6)
+    if r20_native and inference_workers != 1:
+        raise Rl6PlanError(
+            "rl6.r20_native requires inference_workers=1 "
+            "(one native GPU owner process, no CUDA MPS)")
+    if r20_native and not rl6.get("compact_graphs"):
+        raise Rl6PlanError("rl6.r20_native requires compact_graphs")
+    if r20_native and rl6.get("split_scenes"):
+        raise Rl6PlanError("rl6.r20_native is the single-owner path; split_scenes is not used")
     if transport == "tcp" and tcp_port + inference_workers - 1 >= 1 << 16:
         raise Rl6PlanError(
             f"rl6.tcp_port={tcp_port} + inference_workers={inference_workers} "
@@ -901,7 +1025,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "gpu_cores": service_cores + rank_cores * ranks,
         "learner_visible": list(train_cards),
         "learner_device": "cuda",
-        "mps_scope": "service_card_only",
+        "mps_scope": "disabled" if r20_native else "service_card_only",
     }
     extra = rl6.get("inference_per_learner_card", 0)
     if type(extra) is not int or not 0 <= extra <= 2:
@@ -956,6 +1080,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
             env_endpoint, worker, transport=transport)
     paths["endpoint"] = inference_endpoint
     paths["dial_endpoint"] = env_endpoint
+    paths["shm_name"] = r20_shm
     paths["listening_file"] = artifacts[0]["listening_file"]
     paths["inference_workers"] = inference_workers
     paths["artifacts"] = artifacts
@@ -1015,6 +1140,10 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "share_graph_pool": bool(rl6.get("share_graph_pool", True)),
         "graph_preset": str(rl6.get("graph_preset") or "auto"),
         "inference_workers": inference_workers,
+        "r20_native": bool(r20_native),
+        "action_bucket_8": bool(rl6.get("action_bucket_8", False)),
+        "shm_name": r20_shm,
+        "mps": not r20_native,
         "shadow_parity": shadow, "transport": transport,
     }
     inference_commands = [
@@ -1103,7 +1232,10 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
          "env": {"CUDA_VISIBLE_DEVICES": str(service_card),
                  "RL6_REQUIRE_COMMIT_ACK": "1", "RL6_USE_BF16": "1",
                  "RL6_USE_CUDA_GRAPH": "1" if shared_contract["use_cuda_graph"] else "0",
-                 "RL6_COMPILE_INFERENCE": "1" if shared_contract["compile_inference"] else "0"},
+                 "RL6_COMPILE_INFERENCE": "1" if shared_contract["compile_inference"] else "0",
+                 **({"FC_RL6_R20_NATIVE": "1", "FC_RL6_SHM_NAME": r20_shm,
+                     "FC_RL6_ACTION_BUCKET_8": "1", "FC_RL6_MPS": "0"}
+                    if r20_native else {})},
          "readiness": readiness,
          "cli": dict(INFERENCE_FLAGS),
          "capabilities": {
@@ -1120,7 +1252,10 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
          "visible_cards": ",".join(map(str, train_cards)),
          "command": learner_command,
          "env": {"CUDA_VISIBLE_DEVICES": ",".join(map(str, train_cards)),
-                 "OMP_NUM_THREADS": "1", "LOCAL_RANK": "0"},
+                 "OMP_NUM_THREADS": "1", "LOCAL_RANK": "0",
+                 **({"FC_RL6_R20_NATIVE": "1", "FC_RL6_SHM_NAME": r20_shm,
+                     "FC_RL6_ACTION_BUCKET_8": "1", "FC_RL6_MPS": "0"}
+                    if r20_native else {})},
          "cli": dict(LEARNER_FLAGS),
          "capabilities": {
              "teacher_dir": "the canonical --teacher-dir is resolved to the runner's "
@@ -1163,9 +1298,19 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
                           for artifact in artifacts],
                       "compile_inference": bool(
                           rl6.get("compile_inference", False)),
-                      # Optional R19 knobs, forwarded as data only.
-                      "r19": r19_config},
+                      # Optional R19/R20 knobs, forwarded as data only.
+                      "r19": r19_config,
+                      "r20": r20_config,
+                      "mps": not r20_native},
         "r19": r19_config,
+        "r20_native": bool(r20_native),
+        "r20": {**r20_config, "native": bool(r20_native),
+                "shm_name": r20_shm, "mps": not r20_native,
+                "graph_preset": str(rl6.get("graph_preset") or "auto"),
+                "shapes": [[31, 8], [48, 8], [96, 8]]},
+        "shm_name": r20_shm,
+        "mps": not r20_native,
+        "mps_enabled": not r20_native,
         "env_nodes": env_nodes, "env_cores_per_node": cores_per_node,
         "env_workers_per_core": workers_per_core,
         "env_workers_per_node": spawned_workers_per_node,
@@ -1237,6 +1382,7 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "shard_dir": paths["shard_dir"],
         "publish_dir": paths["publish_dir"], "checkpoint_dir": paths["checkpoint_dir"],
         "checkpoint": paths["checkpoint"], "vocab_path": paths["vocab_path"],
+        "shm_name": r20_shm,
         "learner_summary": run / "learner-summary.json",
         "learner_report": run / "learner-report.json",
         "inference_report": run / "rl6-inference-report.json",
@@ -1476,6 +1622,26 @@ def job_env(plan: dict[str, Any]) -> str:
             Path(str(site.get("src_dir") or REPO_ROOT)) / "tools" / "friday"
             / "fastchain" / "rl6-100m.toml"),
     }
+    r20_keys_present = bool(rl6.get("r20_native", False)) or any(
+        key in rl6 for key in (
+            "action_bucket_8", "io_shards", "decode_workers",
+            "hot_target_rows", "hot_max_wait_ms", "cold_max_wait_ms",
+            "shm_arena_gib", "chunk_ring_capacity", "audit_sample_modulus"))
+    if r20_keys_present:
+        derived.update({
+            "FC_RL6_R20_NATIVE": int(bool(rl6.get("r20_native", False))),
+            "FC_RL6_ACTION_BUCKET_8": int(bool(rl6.get("action_bucket_8", False))),
+            "FC_RL6_MPS": int(not rl6.get("r20_native", False)),
+            "FC_RL6_GRAPH_PRESET": str(rl6.get("graph_preset") or "auto"),
+            "FC_RL6_IO_SHARDS": int(rl6.get("io_shards", 8)),
+            "FC_RL6_DECODE_WORKERS": int(rl6.get("decode_workers", 6)),
+            "FC_RL6_HOT_TARGET_ROWS": int(rl6.get("hot_target_rows", 192)),
+            "FC_RL6_HOT_MAX_WAIT_MS": float(rl6.get("hot_max_wait_ms", 2.5)),
+            "FC_RL6_COLD_MAX_WAIT_MS": float(rl6.get("cold_max_wait_ms", 5.0)),
+            "FC_RL6_SHM_ARENA_GIB": float(rl6.get("shm_arena_gib", 6)),
+            "FC_RL6_CHUNK_RING_CAPACITY": int(rl6.get("chunk_ring_capacity", 65536)),
+            "FC_RL6_AUDIT_SAMPLE_MODULUS": int(rl6.get("audit_sample_modulus", 256)),
+        })
     aggregation_mode, aggregation_target, aggregation_wait = (
         batch_aggregation_knobs(rl6))
     if aggregation_mode is not None:
@@ -1484,8 +1650,14 @@ def job_env(plan: dict[str, Any]) -> str:
         derived["FC_RL6_AGGREGATION_TARGET_ROWS"] = aggregation_target
     if aggregation_wait is not None:
         derived["FC_RL6_AGGREGATION_MAX_WAIT_MS"] = aggregation_wait
+    shm_export = str(r20_shm_name(rl6) or "")
+    expand_shm = bool(shm_export) and "$" in shm_export
+    if shm_export and not expand_shm:
+        derived["FC_RL6_SHM_NAME"] = shm_export
     lines += [f"export {key}={shlex.quote(str(value))}"
               for key, value in derived.items()]
+    if expand_shm:
+        lines.append(f'export FC_RL6_SHM_NAME="{shm_export}"')
     if "nccl_ib_disable" in rl6:
         # Absent means "inherit the site/operator value"; only an explicit
         # profile choice writes it, so the default network environment is
@@ -1606,12 +1778,18 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
     rl6_plan = plan.get("rl6") or {}
     extra = int(rl6_plan.get("inference_per_learner_card", 0) or 0)
     allocator_cap = float(rl6_plan.get("cuda_memory_fraction", 0) or 0)
-    add("inference.mps-scope",
-        service_workers >= 1 and (shared_workers == 0 or (
-            extra > 0 and bool(rl6_plan.get("compact_graphs"))
-            and 0 < allocator_cap <= 0.125)),
-        f"MPS on service card {service} only; shared workers={shared_workers}; "
-        f"per-process CUDA cap={allocator_cap or 'unset'}")
+    r20_flag = bool(rl6_plan.get("r20_native", False))
+    mps_ok = (service_workers >= 1 and shared_workers == 0
+              if r20_flag else
+              service_workers >= 1 and (shared_workers == 0 or (
+                  extra > 0 and bool(rl6_plan.get("compact_graphs"))
+                  and 0 < allocator_cap <= 0.125)))
+    add("inference.mps-scope", mps_ok,
+        ("r20 native: MPS disabled; single native GPU owner on service card "
+         f"{service}; shared workers={shared_workers}"
+         if r20_flag else
+         f"MPS on service card {service} only; shared workers={shared_workers}; "
+         f"per-process CUDA cap={allocator_cap or 'unset'}"))
     add("learner.allocator", True,
         "PYTORCH_CUDA_ALLOC_CONF=" + (
             str(rl6_plan.get("learner_alloc_conf") or "")
@@ -1658,9 +1836,33 @@ def checks(plan: dict[str, Any], *, dry_run: bool = False) -> list[dict[str, Any
         f"compact_graphs={contract['compact_graphs']} "
         f"preset={contract['graph_preset']}")
     inference_command = inference.get("command") or []
-    add("inference.dhr1", "rl6-dhr1" in inference_command
-        and "stpd.p1.inference_service" in inference_command,
-        " ".join(inference_command[:5]))
+    if r20_flag:
+        shm_expected = str(plan.get("shm_name")
+                           or r20_shm_name(rl6_plan) or "")
+        add("inference.dhr1", "stpd.rl6_native.inference_owner" in inference_command
+            and "--r20-native" in inference_command
+            and "--r20-shm-name" in inference_command,
+            " ".join(inference_command[:5]))
+        add("r20.native",
+            plan.get("inference_workers") == 1
+            and bool(contract.get("r20_native"))
+            and contract.get("graph_preset") in ("r20_native", "r20_native_a16"),
+            f"single native GPU owner; preset={contract.get('graph_preset')}")
+        add("r20.mps-disabled",
+            not bool(plan.get("mps", False))
+            and plan.get("inference_workers") == 1,
+            "MPS disabled on card 0 (one native GPU owner process)")
+        add("r20.shm-path",
+            bool(shm_expected)
+            and shm_expected in inference_command
+            and "--shm-name" in learner_command
+            and shm_expected in learner_command
+            and "--action-bucket-8" in learner_command,
+            f"shm_name={shm_expected}")
+    else:
+        add("inference.dhr1", "rl6-dhr1" in inference_command
+            and "stpd.p1.inference_service" in inference_command,
+            " ".join(inference_command[:5]))
     add("inference.vocab", "--vocabulary" in inference_command
         and contract["vocab_path"] in inference_command, contract["vocab_path"])
     add("inference.shards", "--shard-dir" in inference_command
@@ -1790,6 +1992,11 @@ def plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
         "job_mem_g": plan.get("job_mem_g"), "cpu": plan.get("cpu"),
         "transport": plan["transport"], "tcp": plan.get("tcp"),
         "inference_workers": plan.get("inference_workers", 1),
+        "r20_native": bool(plan.get("r20_native", False)),
+        "r20": plan.get("r20"),
+        "shm_name": plan.get("shm_name", ""),
+        "mps": bool(plan.get("mps", False)),
+        "mps_enabled": bool(plan.get("mps_enabled", False)),
         "inference": plan.get("inference"),
         "teacher": plan["teacher"],
         "recipe": plan.get("recipe"), "paths": plan.get("paths"),
@@ -1801,6 +2008,7 @@ def plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
         "commands": plan["commands"],
         "checks": plan["checks"],
         "ok": all(check["ok"] for check in plan["checks"]),
+        "checks_ok": all(check["ok"] for check in plan["checks"]),
         "valid": all(check["ok"] for check in plan["checks"]),
     }
 
@@ -3228,7 +3436,8 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
                       ncu_unavailable_reason: str | None = None,
                       prefetch_workers: int | None = None,
                       pin_memory: bool | None = None,
-                      train_steps: int | None = None
+                      train_steps: int | None = None,
+                      action_bucket_8: bool = False
                       ) -> list[str]:
     """The post-window `rl6_benchmark.py` invocation (measured system evidence).
 
@@ -3282,6 +3491,8 @@ def benchmark_command(profile: str | os.PathLike[str] | None,
         command += ["--action-len", str(int(action_len))]
     if tight_buckets:
         command.append("--tight-buckets")
+    if action_bucket_8:
+        command.append("--action-bucket-8")
     if device == "cuda":
         # Overlap the column decode/pack with the GPU step (default 0 workers
         # decodes the whole 2048-row micro-batch in the timed step) and pin the

@@ -74,7 +74,7 @@ import statistics
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -141,6 +141,32 @@ DEFAULT_MICROBATCH_ROWS = 256
 # never disagree about the same policy version.
 LOGPROB_TOLERANCE = 1e-4
 COMPILED_BF16_LOGPROB_TOLERANCE = 5e-3
+
+
+# R20 native action-bucket-8 calibration shapes: (31,8) 66%, (48,8) 21% and
+# (96,8) 6.5% of live traffic (93.8% combined).  The legacy 16/32-action shape
+# contracts (C3/C4 calibration) stay untouched; these are additive helpers.
+R20_CALIBRATION_SHAPES: tuple[tuple[int, int], ...] = (
+    (31, 8), (48, 8), (96, 8))
+R20_C3_CALIBRATION_SHAPES: tuple[tuple[int, int], ...] = R20_CALIBRATION_SHAPES
+R20_C4_CALIBRATION_SHAPES: tuple[tuple[int, int], ...] = R20_CALIBRATION_SHAPES
+
+
+def r20_action8_shapes() -> tuple[tuple[int, int], ...]:
+    """The three R20 native (scene, action=8) calibration shapes."""
+    return R20_CALIBRATION_SHAPES
+
+
+def _bucket_spec_for(tight_buckets: bool, short_scenes: bool,
+                     action_bucket_8: bool) -> BucketSpec:
+    """Exact BucketSpec shared by the R20-aware gates (legacy flag default)."""
+    if not tight_buckets:
+        return BucketSpec.common()
+    if not action_bucket_8:
+        return BucketSpec.tight(short_scenes=short_scenes)
+    scene = ((31, 48, 64, 96, 128, 192, 256) if short_scenes
+             else (48, 64, 96, 128, 192, 256))
+    return BucketSpec(scene=scene, action=(8, 16, 32, 64))
 
 
 def _now_iso() -> str:
@@ -544,6 +570,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
                        compile_inference: bool = False,
                        tight_buckets: bool = False,
                        short_scenes: bool = False,
+                       action_bucket_8: bool = False,
                        scene_len_override: int = 0,
                        action_len_override: int = 0,
                        hbm_bytes_per_second: float = A100_HBM_BYTES_PER_S,
@@ -562,8 +589,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     if device.type == "cuda" and not torch.cuda.is_available():
         raise Rl6RunnerError("rl6_benchmark_cuda_unavailable")
     config = model_config_for_arch(model_arch)
-    base_spec = (BucketSpec.tight(short_scenes=short_scenes)
-                 if tight_buckets else BucketSpec.common())
+    base_spec = _bucket_spec_for(tight_buckets, short_scenes, action_bucket_8)
     if scene_len_override > 0 or action_len_override > 0:
         bucket_spec = BucketSpec(
             scene=(scene_len_override,) if scene_len_override > 0 else base_spec.scene,
@@ -695,6 +721,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
         "model_arch": model_arch,
         "tight_buckets": bool(tight_buckets),
         "short_scenes": bool(short_scenes),
+        "action_bucket_8": bool(action_bucket_8),
         "rows": total_rows,
         "microbatch_rows": batch_rows,
         "batches": len(batches),
@@ -791,6 +818,7 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
                       pin_memory: bool = False,
                       tight_buckets: bool = False,
                       short_scenes: bool = False,
+                      action_bucket_8: bool = False,
                       compile_mode: str = "default",
                       scene_len_override: int = 0,
                       action_len_override: int = 0,
@@ -827,8 +855,7 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     # production shape.  The reuse factor is reported for audit.
     fixture_rows = max(rows, microbatch, 64)
     fixture = write_fixture_run(fixture_root, rows=fixture_rows, page_size=64)
-    base_spec = (BucketSpec.tight(short_scenes=short_scenes)
-                 if tight_buckets else BucketSpec.common())
+    base_spec = _bucket_spec_for(tight_buckets, short_scenes, action_bucket_8)
     if scene_len_override > 0 or action_len_override > 0:
         bucket_spec = BucketSpec(
             scene=(scene_len_override,) if scene_len_override > 0 else base_spec.scene,
@@ -849,6 +876,7 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         pin_memory=bool(pin_memory or device.type == "cuda"),
         tight_buckets=tight_buckets,
         short_scenes=short_scenes,
+        action_bucket_8=action_bucket_8,
         compile_mode=compile_mode,
         advantage=Rl6AdvantageConfig(norm="by_combat", combat_end_kappa=0.5))
     trainer = Rl6LiveTrainer(config, vocabulary=fixture.vocabulary)
@@ -1038,6 +1066,7 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
         "model_arch": model_arch,
         "tight_buckets": bool(tight_buckets),
         "short_scenes": bool(short_scenes),
+        "action_bucket_8": bool(action_bucket_8),
         "compile_mode": str(compile_mode),
         "world_size": world_size,
         "rank": rank,
@@ -1883,7 +1912,10 @@ def _write_report(report: dict[str, Any], output_dir: Path) -> tuple[Path, Path]
 
 def run_full_step_calibration(
         *, model_arch: str, device_name: str, total_rows: int = 65536,
-        scene_lens: Sequence[int] = (96, 31), action_len: int = 16,
+        scene_lens: Sequence[int] | None = None, action_len: int = 16,
+        action_lens: Sequence[int] | None = None,
+        shapes: Sequence[tuple[int, int]] | None = None,
+        action_bucket_8: bool = False,
         microbatch_styles: Sequence[tuple[int, int]] = ((2048, 32), (4096, 16)),
         steps: int = 1, target_pct: float = DEFAULT_TARGET_ROOFLINE_PCT,
         compile_model: bool = False, compile_mode: str = "default",
@@ -1901,7 +1933,24 @@ def run_full_step_calibration(
     """
     if type(total_rows) is not int or total_rows <= 0:
         raise Rl6RunnerError("rl6_benchmark_invalid_full_step_rows", repr(total_rows))
-    if not scene_lens or action_len <= 0:
+    if shapes is not None:
+        shape_list = tuple((int(sc), int(ac)) for sc, ac in shapes)
+    elif action_bucket_8:
+        if scene_lens is None and action_lens is None:
+            shape_list = R20_CALIBRATION_SHAPES
+        else:
+            scenes = tuple(scene_lens) if scene_lens is not None else (31, 48, 96)
+            actions = (tuple(action_lens) if action_lens is not None
+                       else (8,))
+            shape_list = tuple((int(sc), int(ac))
+                               for sc in scenes for ac in actions)
+    else:
+        scenes = tuple(scene_lens) if scene_lens is not None else (96, 31)
+        actions = (tuple(action_lens) if action_lens is not None
+                   else (int(action_len),))
+        shape_list = tuple((int(sc), int(ac))
+                           for sc in scenes for ac in actions)
+    if not shape_list or any(sc <= 0 or ac <= 0 for sc, ac in shape_list):
         raise Rl6RunnerError("rl6_benchmark_invalid_full_step_shape")
     reports: list[dict[str, Any]] = []
     for microbatch, accumulation in microbatch_styles:
@@ -1914,7 +1963,7 @@ def run_full_step_calibration(
                 "rl6_benchmark_full_step_row_mismatch",
                 f"style {microbatch}x{accumulation}={microbatch * accumulation} "
                 f"does not equal requested total_rows={total_rows}")
-        for scene_len in scene_lens:
+        for scene_len, shape_action_len in shape_list:
             report = run_training_gate(
                 model_arch=model_arch, device_name=device_name,
                 rows=int(total_rows), microbatch=int(microbatch),
@@ -1927,8 +1976,9 @@ def run_full_step_calibration(
                 compile_mode=str(compile_mode),
                 tight_buckets=bool(tight_buckets),
                 short_scenes=bool(short_scenes),
+                action_bucket_8=bool(action_bucket_8),
                 scene_len_override=int(scene_len),
-                action_len_override=int(action_len),
+                action_len_override=int(shape_action_len),
                 hbm_bytes_per_second=hbm_bytes_per_second,
                 hbm_deliverable_bytes_per_second=(
                     hbm_deliverable_bytes_per_second),
@@ -1937,7 +1987,7 @@ def run_full_step_calibration(
                 "microbatch_rows": int(microbatch),
                 "grad_accum_steps": int(accumulation),
                 "scene_len": int(scene_len),
-                "action_len": int(action_len),
+                "action_len": int(shape_action_len),
                 "rows_per_optimizer_step": int(
                     report["rows_per_optimizer_step"]),
                 "full_step_rows": int(report["rows_per_optimizer_step"]),
@@ -1981,8 +2031,10 @@ def run_full_step_calibration(
         "microbatch_styles": [
             {"microbatch_rows": int(mb), "grad_accum_steps": int(acc)}
             for mb, acc in microbatch_styles],
-        "scene_lens": [int(value) for value in scene_lens],
-        "action_len": int(action_len),
+        "scene_lens": sorted({int(sc) for sc, _ac in shape_list}),
+        "action_len": int(shape_list[0][1]),
+        "action_bucket_8": bool(action_bucket_8),
+        "shapes": [[int(sc), int(ac)] for sc, ac in shape_list],
         "reports": reports,
         "passed": passed,
         "note": ("single-card 65,536-row optimizer steps; rows_per_hour is the "
@@ -2025,8 +2077,9 @@ def _sdpa_backend_for_op(operator: str) -> str:
 
 
 def run_sdpa_probe(*, model_arch: str, device_name: str,
-                   shapes: Sequence[tuple[int, int]] = _SDPA_PROBE_SHAPES,
-                   rows: int = 1) -> dict[str, Any]:
+                   shapes: Sequence[tuple[int, int]] | None = None,
+                   rows: int = 1,
+                   action_bucket_8: bool = False) -> dict[str, Any]:
     """Probe which SDPA backend MFast actually dispatches per shape.
 
     Runs a real forward and forward+backward BF16 (CUDA) or FP32 smoke (CPU) for
@@ -2035,6 +2088,9 @@ def run_sdpa_probe(*, model_arch: str, device_name: str,
     backend fact, not a Roofline measurement; on CPU it is an explicit smoke,
     and no CUDA API is touched.
     """
+    if shapes is None:
+        shapes = (_SDPA_PROBE_SHAPES + R20_CALIBRATION_SHAPES
+                  if action_bucket_8 else _SDPA_PROBE_SHAPES)
     device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise Rl6RunnerError("rl6_benchmark_cuda_unavailable")
@@ -2148,6 +2204,85 @@ def run_sdpa_probe(*, model_arch: str, device_name: str,
     }
 
 
+def evaluate_r20_steady_window(
+        steady_window_seconds: float = 0.0,
+        steady_td_rows: int = 0,
+        *,
+        steady_rows: int | None = None,
+        profile: Mapping[str, Any] | None = None,
+        inference: Mapping[str, Any] | None = None,
+        training: Mapping[str, Any] | None = None,
+        system_evidence: Mapping[str, Any] | None = None,
+        measurement_window: Mapping[str, Any] | None = None,
+        target_roofline_pct: float | None = None,
+        **extra: Any) -> dict[str, Any]:
+    """R20 companion evaluator for a steady concurrent measurement window.
+
+    This is deliberately separate from :func:`run_system_gate` so the legacy
+    Gate-3 verdict contract is untouched.  ``steady_window_seconds`` is the
+    measured window length and ``steady_td_rows`` the successful optimizer TD
+    rows observed inside it; the derived rows/s and rows/h are reported with
+    the R20 action-bucket-8 calibration shapes.
+    """
+    if (isinstance(steady_window_seconds, bool)
+            or not isinstance(steady_window_seconds, (int, float))
+            or not math.isfinite(float(steady_window_seconds))
+            or float(steady_window_seconds) <= 0.0):
+        raise Rl6RunnerError("rl6_benchmark_invalid_steady_window",
+                             repr(steady_window_seconds))
+    if type(steady_td_rows) is not int or steady_td_rows < 0:
+        raise Rl6RunnerError("rl6_benchmark_invalid_steady_td_rows",
+                             repr(steady_td_rows))
+    window = float(steady_window_seconds)
+    td_rows = int(steady_td_rows)
+    observed_rows = int(steady_rows) if steady_rows is not None else td_rows
+    if observed_rows < 0:
+        raise Rl6RunnerError("rl6_benchmark_invalid_steady_rows",
+                             repr(steady_rows))
+    profile_map = dict(profile or {})
+    reference = float(profile_map.get("reference_rows_per_hour",
+                                      DEFAULT_REFERENCE_ROWS_PER_HOUR))
+    target = (float(target_roofline_pct)
+              if target_roofline_pct is not None
+              else float(profile_map.get("target_roofline_pct",
+                                         DEFAULT_TARGET_ROOFLINE_PCT)))
+    td_per_second = td_rows / window
+    rows_per_second = observed_rows / window
+    td_per_hour = td_per_second * 3600.0
+    rows_per_hour = rows_per_second * 3600.0
+    window_info = dict(measurement_window or {})
+    training_map = dict(training or {})
+    inference_map = dict(inference or {})
+    evidence_map = dict(system_evidence or {})
+    return {
+        "schema": "stpd/rl6-r20-steady-window-1",
+        "gate": "r20_steady_window",
+        "r20_native": True,
+        "action_bucket_8": True,
+        "calibration_shapes": [[int(scene), int(action)]
+                               for scene, action in R20_CALIBRATION_SHAPES],
+        "steady_window_seconds": window,
+        "steady_td_rows": td_rows,
+        "steady_rows": observed_rows,
+        "steady_td_rows_per_second": td_per_second,
+        "steady_td_rows_per_hour": td_per_hour,
+        "steady_rows_per_second": rows_per_second,
+        "steady_rows_per_hour": rows_per_hour,
+        "rows_per_second": rows_per_second,
+        "rows_per_hour": rows_per_hour,
+        "target_roofline_pct": target,
+        "reference_rows_per_hour": reference,
+        "reference_cleared": bool(td_per_hour >= reference),
+        "measurement_window": window_info,
+        "training": training_map,
+        "inference": inference_map,
+        "system_evidence_present": bool(evidence_map),
+        "verdict": "STEADY_WINDOW_MEASURED",
+        "passed": bool(td_rows > 0 and window > 0.0),
+        "extra": dict(extra),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="RL6 Friday Roofline benchmark")
     parser.add_argument("--mode",
@@ -2180,6 +2315,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--short-scenes", action="store_true",
                         help="add the 31x16 short-scene bucket (requires "
                              "--tight-buckets)")
+    parser.add_argument("--action-bucket-8", action="store_true",
+                        help="R20 native action bucket 8 (31x8/48x8/96x8)")
+    parser.add_argument("--steady-window-seconds", type=float, default=0.0,
+                        help="R20 companion steady-window length (seconds)")
+    parser.add_argument("--steady-td-rows", type=int, default=0,
+                        help="R20 companion successful TD rows in the window")
     parser.add_argument("--compile-mode",
                         choices=("default", "max-autotune-no-cudagraphs",
                                  "reduce-overhead"),
@@ -2402,7 +2543,8 @@ def main(argv: list[str] | None = None) -> int:
             sdpa_rows = (int(args.sdpa_rows) if args.sdpa_rows is not None
                          else (256 if args.device == "cuda" else 1))
             probe = run_sdpa_probe(
-                model_arch=model_arch, device_name=args.device, rows=sdpa_rows)
+                model_arch=model_arch, device_name=args.device, rows=sdpa_rows,
+                action_bucket_8=bool(args.action_bucket_8))
             output_dir = Path(args.output_dir) if args.output_dir else (
                 Path.cwd() / "rl6-benchmark")
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -2510,6 +2652,7 @@ def main(argv: list[str] | None = None) -> int:
                     or (args.mode in ("inference", "all") and args.compile_model)),
                 tight_buckets=tight_buckets,
                 short_scenes=short_scenes,
+                action_bucket_8=bool(args.action_bucket_8),
                 scene_len_override=int(args.scene_len),
                 action_len_override=int(args.action_len),
                 hbm_bytes_per_second=hbm_peak,
@@ -2529,6 +2672,7 @@ def main(argv: list[str] | None = None) -> int:
                 pin_memory=args.pin_memory,
                 tight_buckets=tight_buckets,
                 short_scenes=short_scenes,
+                action_bucket_8=bool(args.action_bucket_8),
                 compile_mode=compile_mode,
                 scene_len_override=int(args.scene_len),
                 action_len_override=int(args.action_len),
@@ -2555,7 +2699,9 @@ def main(argv: list[str] | None = None) -> int:
                 gates["full_step_calibration"] = run_full_step_calibration(
                     model_arch=model_arch, device_name=args.device,
                     total_rows=int(args.full_step_rows),
-                    scene_lens=(96, 31), action_len=16,
+                    scene_lens=None if args.action_bucket_8 else (96, 31),
+                    action_len=8 if args.action_bucket_8 else 16,
+                    action_bucket_8=bool(args.action_bucket_8),
                     microbatch_styles=tuple(styles),
                     steps=int(args.train_steps),
                     target_pct=target,
@@ -2653,6 +2799,16 @@ def main(argv: list[str] | None = None) -> int:
             "passed": overall,
             "verdict": verdict,
         }
+        if (float(getattr(args, "steady_window_seconds", 0.0) or 0.0) > 0.0
+                or int(getattr(args, "steady_td_rows", 0) or 0) > 0):
+            report["r20_steady_window"] = evaluate_r20_steady_window(
+                steady_window_seconds=float(args.steady_window_seconds or 0.0),
+                steady_td_rows=int(args.steady_td_rows or 0),
+                profile=profile,
+                inference=gates.get("gate1_inference"),
+                training=gates.get("gate2_training"),
+                system_evidence=evidence,
+                target_roofline_pct=target)
         output_dir = Path(args.output_dir) if args.output_dir else (
             Path.cwd() / "rl6-benchmark")
         json_path, markdown_path = _write_report(report, output_dir)

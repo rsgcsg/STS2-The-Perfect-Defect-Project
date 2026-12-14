@@ -1,0 +1,43 @@
+# RL6 R20 native production candidate: one native C++17 gateway + single GPU
+# owner on Card 0 (NO CUDA MPS), zero-re-decode SHM learner source on the two
+# torchrun training cards, 6-tier (scene x action) learner shape grouping with
+# action bucket 8, and the r20_native compact graph preset.
+#
+# Inherits the Stage-3 chassis (3xA100 PCIe 40GB, 1 inference + 2 DDP training
+# cards, MFast-192, pure A0, Cooling v2.1, B2 weighting).
+schema = "spireagent/friday-fastchain-profile-1"
+base = "rl6-stage3.toml"
+
+[knobs]
+
+[rl6]
+# --- R20 native single-owner data plane ------------------------------------
+r20_native = true
+inference_workers = 1
+service_cores = 28
+io_shards = 8
+decode_workers = 6
+
+# --- R20 compact graphs & action-8 learner shapes ---------------------------
+compact_graphs = true
+graph_preset = "r20_native"
+action_bucket_8 = true
+reuse_graph_shapes = true
+short_scenes = true
+
+# --- R20 SHM batch scheduler / learner source -------------------------------
+max_batch_rows = 256
+hot_target_rows = 192
+hot_max_wait_ms = 2.5
+cold_max_wait_ms = 5.0
+shm_arena_gib = 6
+chunk_ring_capacity = 65536
+audit_sample_modulus = 256
+prefetch_workers = 0
+compile_mode = "default"
+
+# --- R20 env pool & startup budget ------------------------------------------
+workers_per_core = 16
+env_cores = 416
+env_spread_job = true
+ready_timeout_s = 600

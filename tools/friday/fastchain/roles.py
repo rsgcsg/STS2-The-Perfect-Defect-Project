@@ -721,6 +721,15 @@ def rl6_int(name: str, default: int = 0) -> int:
         raise SystemExit(f"{name} is not an integer") from None
 
 
+def rl6_extra_option(flag: str, default: str | None = None) -> str | None:
+    """Optional extra CLI option after ``roles.py ROLE RUN`` (R20 launcher)."""
+    args = sys.argv[3:]
+    for index, arg in enumerate(args):
+        if arg == flag and index + 1 < len(args):
+            return args[index + 1]
+    return default
+
+
 def rl6_write(path: Path, value: Any) -> None:
     try:
         path.write_text(json.dumps(value, indent=1, default=str) + "\n")
@@ -792,6 +801,86 @@ def rl6_inference() -> int:
                  or str(artifact["listening_file"]))
     report = (os.environ.get("FC_RL6_REPORT_FILE")
               or str(artifact["report"]))
+    if (bool(config.get("r20_native", False))
+            or os.environ.get("FC_RL6_R20_NATIVE", "0") == "1"):
+        shm_name = (rl6_extra_option("--r20-shm-name")
+                    or os.environ.get("FC_RL6_SHM_NAME")
+                    or str(config.get("shm_name") or "")
+                    or f"/dev/shm/rl6-r20-{os.environ.get('SLURM_JOB_ID', 'local')}")
+        argv = [sys.executable, "-m", "stpd.rl6_native.inference_owner",
+                "--r20-native",
+                "--r20-shm-name", shm_name,
+                "--socket", endpoint,
+                "--ready-file", listening,
+                "--shard-dir", os.environ["FC_RL6_SHARD_DIR"],
+                "--publish-dir", os.environ["FC_RL6_PUBLISH_DIR"],
+                "--vocabulary", os.environ["FC_RL6_VOCAB_PATH"],
+                "--model", os.environ["FC_RL6_SERVICE_MODEL"],
+                "--max-batch-rows", str(rl6_int("FC_RL6_MAX_BATCH_ROWS", 256)),
+                "--max-wait-ms", str(rl6_number("FC_RL6_MAX_WAIT_MS", 2.0)),
+                "--episode-chunk-steps", str(rl6_int(
+                    "FC_RL6_EPISODE_CHUNK_STEPS",
+                    int(config.get("episode_chunk_steps", 32)))),
+                "--max-connections", str(rl6_int("FC_RL6_MAX_CONNECTIONS", 256)),
+                "--poll-interval-s", str(rl6_number("FC_RL6_POLL_INTERVAL_S", 2.0)),
+                "--seed", str(rl6_int("FC_RL6_SEED", 1)),
+                "--device", "cuda:0",
+                "--report", report,
+                "--graph-preset", str(config.get("graph_preset") or "r20_native"),
+                "--action-bucket-8"]
+        for env_name, key, flag in (
+                ("FC_RL6_IO_SHARDS", "io_shards", "--io-shards"),
+                ("FC_RL6_DECODE_WORKERS", "decode_workers", "--decode-workers"),
+                ("FC_RL6_HOT_TARGET_ROWS", "hot_target_rows", "--hot-target-rows"),
+                ("FC_RL6_HOT_MAX_WAIT_MS", "hot_max_wait_ms", "--hot-max-wait-ms"),
+                ("FC_RL6_COLD_MAX_WAIT_MS", "cold_max_wait_ms", "--cold-max-wait-ms"),
+                ("FC_RL6_SHM_ARENA_GIB", "shm_arena_gib", "--shm-arena-gib"),
+                ("FC_RL6_CHUNK_RING_CAPACITY", "chunk_ring_capacity",
+                 "--chunk-ring-capacity"),
+                ("FC_RL6_AUDIT_SAMPLE_MODULUS", "audit_sample_modulus",
+                 "--audit-sample-modulus")):
+            raw = os.environ.get(env_name)
+            if raw in (None, ""):
+                value = config.get(key)
+                if value is None:
+                    continue
+            else:
+                value = raw
+            argv += [flag, str(value)]
+        if bool(config.get("compact_graphs", False)):
+            argv.append("--compact-graphs")
+        if bool(config.get("reuse_graph_shapes", False)):
+            argv.append("--reuse-graph-shapes")
+        if rl6_int("FC_RL6_TIGHT_BUCKETS",
+                   int(bool(config.get("tight_buckets", False)))):
+            argv.append("--tight-buckets")
+        if rl6_int("FC_RL6_COMPILE_INFERENCE",
+                   int(bool(config.get("compile_inference", False)))):
+            argv.append("--compile-inference")
+        if os.environ.get("FC_RL6_SAMPLE_METRICS") == "1":
+            argv.append("--sample-metrics")
+        checkpoint = (os.environ.get("FC_RESUME_CHECKPOINT")
+                      or os.environ.get("FC_RL6_CHECKPOINT"))
+        if checkpoint:
+            argv += ["--checkpoint", checkpoint]
+        else:
+            weights = os.environ.get("FC_RL6_WEIGHTS")
+            if weights:
+                argv += ["--weights", weights]
+        fraction = os.environ.get("FC_RL6_GREEDY_WORKER_FRACTION")
+        if fraction in (None, ""):
+            fraction = str(config.get("greedy_worker_fraction", 0.0))
+        argv += ["--greedy-worker-fraction", str(float(fraction))]
+        episode_log = (os.environ.get("FC_RL6_EPISODE_LOG")
+                       or (str(artifact["episode_log"])
+                           if artifact["episode_log"] is not None else ""))
+        if episode_log:
+            path = Path(episode_log)
+            argv += ["--episode-log",
+                     str(path if path.is_absolute() else RUN / path)]
+        rc_name = ("rl6-inference-rc" if workers == 1
+                   else f"rl6-inference-rc-{worker}")
+        return rl6_forwarded(argv, RUN / rc_name)
     argv = [sys.executable, "-m", "stpd.p1.inference_service", "rl6-dhr1",
             "--socket", endpoint,
             "--ready-file", listening,
@@ -968,6 +1057,17 @@ def rl6_learner() -> int:
         learner_config_effective["tight_buckets"] = bool(
             rl6_int("FC_RL6_TIGHT_BUCKETS",
                     int(bool(config.get("tight_buckets", False)))))
+    shm_name = (rl6_extra_option("--shm-name")
+                or os.environ.get("FC_RL6_SHM_NAME")
+                or str(config.get("shm_name") or ""))
+    if "--shm-name" in sys.argv[3:] and not rl6_extra_option("--shm-name"):
+        raise SystemExit("--shm-name requires a value")
+    if shm_name:
+        learner_config_effective["shm_name"] = shm_name
+    if ("--action-bucket-8" in sys.argv[3:]
+            or os.environ.get("FC_RL6_ACTION_BUCKET_8", "0") == "1"
+            or bool(config.get("action_bucket_8", False))):
+        learner_config_effective["action_bucket_8"] = True
     argv += learner_execution_flags(learner_config_effective, mode)
     if os.environ.get("FC_RL6_SAMPLE_METRICS") == "1":
         argv += ["--step-metrics-dir", str(RUN)]
@@ -1410,6 +1510,11 @@ def rl6_benchmark() -> int:
     # pin host batches.  An explicit --train-steps / config value still wins;
     # benchmark_command applies the grad-accum>=8 => 3-step default only when
     # none is supplied here.
+    action_bucket_8 = bool(
+        rl6_int("FC_RL6_ACTION_BUCKET_8",
+                int(bool(config.get("action_bucket_8", False)))))
+    r20_native = bool(rl6_int("FC_RL6_R20_NATIVE",
+                              int(bool(config.get("r20_native", False)))))
     bench_prefetch = rl6_int(
         "FC_RL6_BENCHMARK_PREFETCH_WORKERS",
         int(config.get("benchmark_prefetch_workers", 0) or 0)) or None
@@ -1430,8 +1535,10 @@ def rl6_benchmark() -> int:
         compile_model=bench_compile if device == "cuda" else False,
         compile_inference=(bench_compile_inference if device == "cuda" else False),
         freeze_text_encoder=bench_freeze if device == "cuda" else False,
-        scene_len=96 if (device == "cuda" and tight_buckets) else None,
-        action_len=16 if (device == "cuda" and tight_buckets) else None,
+        scene_len=(31 if r20_native else 96) if (device == "cuda" and tight_buckets) else None,
+        action_len=(8 if (r20_native and action_bucket_8) else 16)
+        if (device == "cuda" and tight_buckets) else None,
+        action_bucket_8=action_bucket_8 if device == "cuda" else False,
         operator_floor=(device == "cuda"),
         ncu_dram_json=ncu, ncu_unavailable_reason=ncu_unavailable,
         prefetch_workers=bench_prefetch if device == "cuda" else None,

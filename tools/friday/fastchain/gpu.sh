@@ -69,6 +69,16 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   LG=$(for i in ${FC_LEARNER_VISIBLE//,/ }; do echo -n "${JG[$i]},"; done); LG=${LG%,}
   export FC_LEARNER_GPUS=$LG FC_SERVICE_GPU=$SVCG
   echo "rl6 placement: inference card $SVCG; learner CUDA_VISIBLE_DEVICES=$LG (2 ranks)" | tee $RUN/rl6-placement.txt
+  R20=${FC_RL6_R20_NATIVE:-0}
+  R20_SHM_NAME="${FC_RL6_SHM_NAME:-}"
+  if [ "$R20" = 1 ] && [ -z "$R20_SHM_NAME" ]; then
+    R20_SHM_NAME="/dev/shm/rl6-r20-${SLURM_JOB_ID:-local}"
+  fi
+  export FC_RL6_R20_NATIVE="$R20" FC_RL6_SHM_NAME="${R20_SHM_NAME:-}" FC_RL6_ACTION_BUCKET_8="${FC_RL6_ACTION_BUCKET_8:-0}"
+  if [ "$R20" = 1 ]; then
+    rm -f -- "$R20_SHM_NAME" 2>/dev/null || true
+    echo "rl6 r20 native: single GPU owner on card $SVCG; MPS disabled; shm=$R20_SHM_NAME"
+  fi
   BG=()
   RL6_LOCAL_SHARD_DIR=""
   if [ "${FC_RL6_LOCAL_SHARDS:-0}" = 1 ]; then
@@ -119,6 +129,11 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     if [ "$RC" -le 0 ] && [ "$SC" -ge "${#CPUS[@]}" ]; then
       SC=$(( ${#CPUS[@]} / 2 ))
     fi
+    if [ "${R20:-0}" = 1 ] && [ "${#CPUS[@]}" -eq 62 ]; then
+      [ "$SC" = 28 ] && SC=26
+      [ "$RC" = 16 ] && RC=15
+      echo "rl6 r20 62-core node: service=$SC rank=$RC"
+    fi
     SCPU=$(IFS=,; echo "${CPUS[*]:0:$SC}")
     RANKS=${FC_RANKS:-2}
     if [ "$RC" -gt 0 ] 2>/dev/null; then
@@ -160,6 +175,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   MPS=0
   rl6_cleanup() { rc=$?; echo $rc > "$RUN/gpu-rc"; kill "${BG[@]}" 2>/dev/null;
     if [ "${MPS:-0}" = 1 ]; then echo quit | nvidia-cuda-mps-control >/dev/null 2>&1 || true; fi
+    if [ "${R20:-0}" = 1 ] && [ -n "${R20_SHM_NAME:-}" ]; then rm -f -- "$R20_SHM_NAME" 2>/dev/null || true; fi
     [ -n "${RL6_LOCAL_SHARD_DIR:-}" ] && rm -rf "$RL6_LOCAL_SHARD_DIR"
     [ -n "${RL6_LOCAL_PUBLISH_DIR:-}" ] && rm -rf "$RL6_LOCAL_PUBLISH_DIR"; }
   trap rl6_cleanup EXIT
@@ -196,6 +212,10 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   NS=$!; BG+=($NS)
   IW=${FC_RL6_INFERENCE_WORKERS:-1}
   [ "$IW" -ge 1 ] 2>/dev/null && [ "$IW" -le 16 ] || { echo "bad FC_RL6_INFERENCE_WORKERS=$IW"; exit 4; }
+  if [ "${R20:-0}" = 1 ] && [ "$IW" != 1 ]; then
+    echo "rl6 r20 native requires exactly one native GPU owner (inference_workers=$IW)"
+    stop_once "service failure: rl6 r20 requires one native owner"; exit 5
+  fi
   read -ra LISTENINGS <<< "${FC_RL6_LISTENING_FILES:-${FC_RL6_LISTENING_FILE:-$RUN/rl6-inference-listening}}"
   read -ra REPORTS <<< "${FC_RL6_INFERENCE_REPORT_FILES:-$RUN/rl6-inference-report.json}"
   read -ra EPISODES <<< "${FC_RL6_INFERENCE_EPISODE_FILES:-${FC_RL6_EPISODE_LOG:--}}"
@@ -234,7 +254,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   # W>1 may share the dedicated service card. Start MPS only on that card.
   # This is best effort: a site without the command or permission falls back to direct
   # CUDA contexts with a loud hint instead of failing the job.
-  if [ "$IW" -gt 1 ]; then
+  if [ "$IW" -gt 1 ] && [ "${R20:-0}" != 1 ]; then
     if command -v nvidia-cuda-mps-control >/dev/null 2>&1; then
       export CUDA_MPS_PIPE_DIRECTORY="$TMPDIR/rl6-mps-pipe"
       export CUDA_MPS_LOG_DIRECTORY="$TMPDIR/rl6-mps-log"
@@ -268,6 +288,9 @@ if [ "${FC_RL6:-0}" = 1 ]; then
           FC_RL6_LISTENING_FILE=${LISTENINGS[$w]}
           FC_RL6_REPORT_FILE=${REPORTS[$w]}
           FC_RL6_PAGE_PREFIX=${PREFIXES[$w]})
+    if [ "${R20:-0}" = 1 ]; then
+      WENV+=(FC_RL6_R20_NATIVE=1 FC_RL6_SHM_NAME="$R20_SHM_NAME" FC_RL6_ACTION_BUCKET_8=1)
+    fi
     if [ "${EPISODES[$w]}" = "-" ]; then WENV+=(FC_RL6_EPISODE_LOG=)
     else WENV+=(FC_RL6_EPISODE_LOG=${EPISODES[$w]}); fi
     if [ -n "$SCPU" ]; then
@@ -277,7 +300,9 @@ if [ "${FC_RL6:-0}" = 1 ]; then
       THR=$(( B - A )); [ "$THR" -gt 12 ] && THR=12; [ "$THR" -lt 1 ] && THR=1
       WENV+=(RL6_FAST_DECODE_THREADS=$THR taskset -c "$CHUNK")
     fi
-    "${WENV[@]}" $PY -u $H/roles.py rl6-inference "$RUN" > "${ILOGS[$w]}" 2>&1 &
+    R20_INF_ARGS=()
+    if [ "${R20:-0}" = 1 ]; then R20_INF_ARGS=(--r20-shm-name "$R20_SHM_NAME"); fi
+    "${WENV[@]}" $PY -u $H/roles.py rl6-inference "$RUN" ${R20_INF_ARGS[@]+"${R20_INF_ARGS[@]}"} > "${ILOGS[$w]}" 2>&1 &
     IPIDS+=($!); BG+=($!)
     echo "rl6 inference worker $w card-slot=$card_slot"
   done
@@ -299,14 +324,20 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   echo "rl6 inference ready $(date -Is): ${IW} worker(s) endpoints=${IENDPOINTS[*]}"
   # A visible page is the writer's commit point: its rollout sidecar is
   # already in place. Let a cold env array produce one before starting DDP.
-  T0=$(date +%s)
-  while ! compgen -G "$FC_RL6_SHARD_DIR/*.p1v3page" >/dev/null; do
-    if ! rl6_all_inf_alive || [ -e "$RUN/STOP" ] || [ $(( $(date +%s) - T0 )) -ge "$LIMIT" ]; then
-      stop_once "rl6 learner startup: no committed shard"
-      exit 6
-    fi
-    sleep 1
-  done
+  # R20 native consumes immutable SHM chunks from the single GPU owner instead
+  # of page files, so there is no page-file readiness wait on that path.
+  if [ "${R20:-0}" = 1 ]; then
+    echo "rl6 r20 native: SHM region $R20_SHM_NAME (no page-file wait) $(date -Is)"
+  else
+    T0=$(date +%s)
+    while ! compgen -G "$FC_RL6_SHARD_DIR/*.p1v3page" >/dev/null; do
+      if ! rl6_all_inf_alive || [ -e "$RUN/STOP" ] || [ $(( $(date +%s) - T0 )) -ge "$LIMIT" ]; then
+        stop_once "rl6 learner startup: no committed shard"
+        exit 6
+      fi
+      sleep 1
+    done
+  fi
   # Wait briefly (bounded) so all env nodes have live workers reporting
   # /proc CPU before opening the steady measurement window.
   ENV_NODES=${FC_RL6_ENV_NODES:-1}
@@ -354,10 +385,14 @@ print(active)
   if [ -n "${FC_RL6_LEARNER_ALLOC_CONF:-}" ]; then
     ALLOC_ENV=(PYTORCH_CUDA_ALLOC_CONF=$FC_RL6_LEARNER_ALLOC_CONF)
   fi
+  R20_LEARNER_ARGS=()
+  if [ "${R20:-0}" = 1 ]; then
+    R20_LEARNER_ARGS=(--shm-name "$R20_SHM_NAME" --action-bucket-8)
+  fi
   if [ -n "$LCPU" ]; then
-    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY ${ALLOC_ENV[@]+"${ALLOC_ENV[@]}"} OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG taskset -c "$LCPU" $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
+    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY ${ALLOC_ENV[@]+"${ALLOC_ENV[@]}"} OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG taskset -c "$LCPU" $PY -u $H/roles.py rl6-learner "$RUN" ${R20_LEARNER_ARGS[@]+"${R20_LEARNER_ARGS[@]}"} > $RUN/learner.log 2>&1 &
   else
-    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY ${ALLOC_ENV[@]+"${ALLOC_ENV[@]}"} OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" > $RUN/learner.log 2>&1 &
+    env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY ${ALLOC_ENV[@]+"${ALLOC_ENV[@]}"} OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG $PY -u $H/roles.py rl6-learner "$RUN" ${R20_LEARNER_ARGS[@]+"${R20_LEARNER_ARGS[@]}"} > $RUN/learner.log 2>&1 &
   fi
   LP=$!; BG+=($LP)
   if [ "${FC_RL6_RESOURCE_SAMPLING:-1}" = 1 ]; then

@@ -1437,6 +1437,7 @@ def _live_step_grouping(
         rank: int, world_size: int, microbatch: int, accumulation: int,
         seed: int, step: int, epoch: int, fresh_only: bool, no_wrap: bool,
         problem_replay_weight: float, compiled: bool, short_scenes: bool,
+        action_bucket_8: bool = False,
         batch_rows_slice: Sequence[Any] | None = None,
         loss_problem_weight: float | None = None,
         has_problem_rows: bool | None = None) -> _LiveGrouping:
@@ -1500,7 +1501,9 @@ def _live_step_grouping(
         local_static = local[:static_full_rounds * rows_per_step]
         dropped_tail_rows = len(local) - len(local_static)
         if short_scenes and dataset.bucket_spec.scene[0] == 31:
-            local_static = dataset.group_short_scenes(local_static, rows_per_step)
+            local_static = dataset.group_short_scenes(
+                local_static, rows_per_step,
+                action_bucket_8=action_bucket_8)
         rounds = static_full_rounds
         groups_at = functools.partial(
             _live_microbatch_groups, local_static,
@@ -2117,6 +2120,252 @@ class _Rl6DatasetRowView(Sequence[Rl6DatasetRow]):
             yield self[index]
 
 
+def _derive_binary_trajectories_arrays(
+        advantage_config: Rl6AdvantageConfig, require_committed: bool,
+        grouped: dict[str, list[int]], total_rows: int, *,
+        all_steps: list[int], all_rewards: np.ndarray,
+        all_values: np.ndarray, all_terminal: np.ndarray,
+        all_combat: np.ndarray, all_outcome_class: np.ndarray,
+        all_hp_target: np.ndarray, all_ascension: np.ndarray,
+        all_bootstrap_value: list[float | None],
+        all_has_snapshot: np.ndarray,
+        all_has_outcome: np.ndarray,
+        outcome_matrix: np.ndarray, boundary_matrix: np.ndarray,
+        all_boundary_slots: np.ndarray, gather: np.ndarray,
+        arr_blended: np.ndarray, arr_outcome_adv: np.ndarray,
+        arr_hp_targets: np.ndarray, arr_hp_valid: np.ndarray,
+        arr_soft: np.ndarray) -> None:
+    """Fully vectorised target derivation for an all-binary dataset.
+
+    Every trajectory still receives the exact sequential gamma=1 GAE /
+    discrete-lambda recursion, but trajectories of the same length are
+    stacked and advanced one step at a time across the whole length group.
+    That turns 65k per-row Python iterations into a few NumPy ops while
+    preserving the frozen by-combat + kappa target contract.
+    """
+    segment_names = list(grouped.keys())
+    segment_entries = list(grouped.values())
+    segment_lengths = np.asarray(
+        [len(entries) for entries in segment_entries], dtype=np.int64)
+    segment_count = int(segment_lengths.shape[0])
+    segment_offsets = np.concatenate(
+        ([0], np.cumsum(segment_lengths)[:-1])).astype(np.int64)
+    last_positions = segment_offsets + segment_lengths - 1
+    last_ids = gather[last_positions]
+    steps = np.asarray(all_steps, dtype=np.int64)[gather]
+    expected_steps = (np.repeat(steps[segment_offsets], segment_lengths)
+                      + np.arange(total_rows, dtype=np.int64)
+                      - np.repeat(segment_offsets, segment_lengths))
+    if not np.array_equal(steps, expected_steps):
+        # Preserve the exact historical error code/detail on the rare
+        # malformed trajectory; the hot path above is vectorised.
+        for trajectory, entries in grouped.items():
+            trajectory_steps = [all_steps[index] for index in entries]
+            if len(set(trajectory_steps)) != len(trajectory_steps):
+                raise Rl6RunnerError(
+                    "rl6_duplicate_trajectory_step", trajectory)
+            if trajectory_steps != list(range(
+                    trajectory_steps[0],
+                    trajectory_steps[0] + len(trajectory_steps))):
+                raise Rl6RunnerError(
+                    "rl6_non_contiguous_trajectory",
+                    f"{trajectory}:{trajectory_steps[0]}.."
+                    f"{trajectory_steps[-1]}")
+        raise Rl6RunnerError("rl6_non_contiguous_trajectory")
+    terminal = np.asarray(all_terminal, dtype=bool)[gather]
+    combat = np.asarray(all_combat, dtype=bool)[gather]
+    outcome_class = np.asarray(all_outcome_class, dtype=np.int64)[gather]
+    has_outcome = np.asarray(all_has_outcome, dtype=bool)[gather]
+    segment_of_row = np.repeat(
+        np.arange(segment_count, dtype=np.int64), segment_lengths)
+    last_mask = np.zeros(total_rows, dtype=bool)
+    last_mask[last_positions] = True
+    terminal_counts = np.add.reduceat(
+        terminal.astype(np.int64), segment_offsets)
+    if bool((terminal_counts > 1).any()):
+        for index in np.flatnonzero(terminal_counts > 1):
+            raise Rl6RunnerError(
+                "rl6_duplicate_terminal_row", segment_names[int(index)])
+    misplaced = np.flatnonzero(terminal & ~last_mask)
+    if misplaced.size:
+        raise Rl6RunnerError(
+            "rl6_terminal_row_must_be_last",
+            segment_names[int(segment_of_row[int(misplaced[0])])])
+    boundary_slots = all_boundary_slots[gather]
+    has_boundary = boundary_slots >= 0
+    terminal_with_boundary = np.flatnonzero(terminal & has_boundary)
+    if terminal_with_boundary.size:
+        raise Rl6RunnerError(
+            "rl6_terminal_row_has_a_boundary",
+            segment_names[int(segment_of_row[
+                int(terminal_with_boundary[0])])])
+    terminal_tail = terminal[last_positions]
+    last_boundary_slots = boundary_slots[last_positions]
+    missing_boundary = np.flatnonzero(
+        ~terminal_tail & (last_boundary_slots < 0))
+    if missing_boundary.size:
+        raise Rl6RunnerError(
+            "rl6_nonterminal_trajectory_requires_boundary",
+            segment_names[int(missing_boundary[0])])
+    if require_committed:
+        snapshot_missing = ~all_has_snapshot[last_ids]
+        candidates = np.flatnonzero(~terminal_tail & snapshot_missing)
+        if candidates.size:
+            boundary = boundary_matrix[last_boundary_slots[candidates]]
+            outcome = outcome_matrix[last_ids[candidates]]
+            same = (np.abs(boundary.astype(np.float64)
+                           - outcome.astype(np.float64)).max(axis=1)
+                    <= 1e-9)
+            for index in np.flatnonzero(same):
+                segment = int(candidates[int(index)])
+                entries = segment_entries[segment]
+                if (segment_lengths[segment] == 1
+                        and float(all_rewards[entries[0]]) == 0.0):
+                    raise Rl6RunnerError(
+                        "rl6_uncommitted_synthetic_row",
+                        f"{segment_names[segment]}:"
+                        f"{all_steps[entries[0]]} has only a self boundary")
+                raise Rl6RunnerError(
+                    "rl6_bootstrap_requires_successor",
+                    f"{segment_names[segment]}:"
+                    f"{all_steps[entries[-1]]} boundary equals its own "
+                    "outcome distribution")
+    # Bootstrap successor value of each trajectory tail.
+    segment_ascension = all_ascension[last_ids].astype(np.int64, copy=False)
+    reward_lookup_32 = np.stack([
+        class_reward_values(ascension).numpy()
+        for ascension in range(11)])
+    reward_lookup_64 = np.stack([
+        class_reward_values(ascension, dtype=torch.float64).numpy()
+        for ascension in range(11)])
+    explicit_bootstrap = np.asarray(
+        [np.nan if all_bootstrap_value[index] is None
+         else float(all_bootstrap_value[index]) for index in last_ids],
+        dtype=np.float64)
+    boundary_values = np.zeros(segment_count, dtype=np.float64)
+    needs_boundary_value = ~terminal_tail & np.isnan(explicit_bootstrap)
+    if bool(needs_boundary_value.any()):
+        boundary_rows = boundary_matrix[last_boundary_slots[needs_boundary_value]]
+        rewards = reward_lookup_64[segment_ascension[needs_boundary_value]]
+        boundary_values[needs_boundary_value] = np.einsum(
+            "ij,ij->i", boundary_rows.astype(np.float64), rewards)
+    bootstrap = np.where(
+        terminal_tail, 0.0,
+        np.where(np.isnan(explicit_bootstrap),
+                 boundary_values, explicit_bootstrap))
+
+    # Raw [N, 53] outcome distributions: one vectorised copy for the
+    # common "row carries outcome_probs" case, one-hot only for a TD row's
+    # terminal fallback.
+    raw_matrix = outcome_matrix[gather]
+    no_outcome = ~has_outcome
+    if bool((no_outcome & ~terminal).any()):
+        bad = int(np.flatnonzero(no_outcome & ~terminal)[0])
+        raise Rl6RunnerError(
+            "rl6_td_row_requires_outcome_probs",
+            f"{segment_names[int(segment_of_row[bad])]}:{int(steps[bad])}")
+    terminal_fallback = np.flatnonzero(no_outcome & terminal)
+    if terminal_fallback.size:
+        raw_matrix[terminal_fallback] = 0.0
+        raw_matrix[terminal_fallback,
+                   outcome_class[terminal_fallback]] = 1.0
+    masses = raw_matrix.sum(axis=1)
+    if (not bool(np.isfinite(raw_matrix).all())
+            or float(raw_matrix.min()) < 0.0
+            or float(np.abs(masses - 1.0).max()) > 1e-5):
+        raise ValueError("rl6_invalid_segment_probability_mass")
+
+    gae_lambda = float(advantage_config.gae_lambda)
+    one_minus_lambda = 1.0 - gae_lambda
+    kappa = float(advantage_config.combat_end_kappa)
+    one_minus_kappa = 1.0 - kappa
+    rewards_np = np.asarray(all_rewards, dtype=np.float64)[gather]
+    values_np = np.asarray(all_values, dtype=np.float64)[gather]
+    hp_np = np.asarray(all_hp_target, dtype=np.float64)[gather]
+    by_length: dict[int, list[int]] = {}
+    for segment, length in enumerate(segment_lengths.tolist()):
+        by_length.setdefault(int(length), []).append(segment)
+    for length, segments in by_length.items():
+        segment_array = np.asarray(segments, dtype=np.int64)
+        # Output rows are already grouped by trajectory in trajectory order;
+        # ``positions`` addresses those local arrays, while ``last_ids``
+        # above addresses the original per-page global arrays.
+        positions = (segment_offsets[segment_array, None]
+                     + np.arange(length, dtype=np.int64))
+        group_rewards = rewards_np[positions]
+        group_values = values_np[positions]
+        group_terminal = terminal[positions]
+        group_combat = combat[positions]
+        group_bootstrap = bootstrap[segment_array]
+        blended = np.empty((len(segments), length), dtype=np.float64)
+        next_gae = np.zeros(len(segments), dtype=np.float64)
+        next_trace = np.zeros(len(segments), dtype=np.float64)
+        for position in range(length - 1, -1, -1):
+            if position == length - 1:
+                next_value = group_bootstrap
+            else:
+                next_value = group_values[:, position + 1]
+            delta = (group_rewards[:, position] + next_value
+                     - group_values[:, position])
+            terminal_here = group_terminal[:, position]
+            next_gae = delta + gae_lambda * np.where(
+                terminal_here, 0.0, next_gae)
+            candidate_trace = delta + gae_lambda * next_trace
+            combat_here = group_combat[:, position]
+            blended[:, position] = np.where(
+                combat_here,
+                one_minus_kappa * candidate_trace + kappa * next_gae,
+                next_gae)
+            next_trace = np.where(combat_here, candidate_trace, 0.0)
+        arr_blended[positions] = blended.astype(np.float32)
+
+        group_raw = raw_matrix[positions]
+        group_soft = np.empty((len(segments), length, OUTCOME_CLASSES),
+                              dtype=np.float32)
+        safe_slots = np.maximum(last_boundary_slots[segment_array], 0)
+        boundary_tail = (
+            boundary_matrix[safe_slots]
+            if boundary_matrix.shape[0]
+            else np.zeros((len(segments), OUTCOME_CLASSES),
+                          dtype=np.float32))
+        tail = np.where(
+            group_terminal[:, length - 1, None],
+            np.eye(OUTCOME_CLASSES, dtype=np.float32)[
+                outcome_class[positions[:, length - 1]]],
+            boundary_tail)
+        group_soft[:, length - 1] = tail
+        for position in range(length - 2, -1, -1):
+            group_soft[:, position] = (
+                one_minus_lambda * group_raw[:, position + 1]
+                + gae_lambda * group_soft[:, position + 1])
+        arr_soft[positions] = group_soft
+
+        group_hp = hp_np[positions]
+        targets = np.empty((len(segments), length), dtype=np.float64)
+        valid = np.empty((len(segments), length), dtype=bool)
+        next_combat_hp = np.full(len(segments), np.nan, dtype=np.float64)
+        combat_complete = np.ones(len(segments), dtype=bool)
+        for position in range(length - 1, -1, -1):
+            combat_here = group_combat[:, position]
+            starting = combat_here & np.isnan(next_combat_hp)
+            next_combat_hp[starting] = group_hp[:, position][starting]
+            combat_complete[starting] = (
+                group_terminal[:, position][starting] | (position < length - 1))
+            targets[:, position] = np.where(
+                combat_here, next_combat_hp, group_hp[:, position])
+            valid[:, position] = np.where(
+                combat_here, combat_complete, True)
+            next_combat_hp[~combat_here] = np.nan
+            combat_complete[~combat_here] = True
+        arr_hp_targets[positions] = targets.astype(np.float32)
+        arr_hp_valid[positions] = valid
+
+    row_ascension = np.repeat(segment_ascension, segment_lengths)
+    reward_rows = reward_lookup_32[row_ascension]
+    arr_outcome_adv[:] = np.einsum(
+        "ij,ij->i", arr_soft - raw_matrix, reward_rows)
+
+
 class Rl6ShardDataset:
     """Immutable ``ColumnarWirePage`` shards + rollout sidecars, decoded on demand.
 
@@ -2640,236 +2889,23 @@ class Rl6ShardDataset:
             arr_blended: np.ndarray, arr_outcome_adv: np.ndarray,
             arr_hp_targets: np.ndarray, arr_hp_valid: np.ndarray,
             arr_soft: np.ndarray) -> None:
-        """Fully vectorised target derivation for an all-binary dataset.
-
-        Every trajectory still receives the exact sequential gamma=1 GAE /
-        discrete-lambda recursion, but trajectories of the same length are
-        stacked and advanced one step at a time across the whole length group.
-        That turns 65k per-row Python iterations into a few NumPy ops while
-        preserving the frozen by-combat + kappa target contract.
-        """
-        segment_names = list(grouped.keys())
-        segment_entries = list(grouped.values())
-        segment_lengths = np.asarray(
-            [len(entries) for entries in segment_entries], dtype=np.int64)
-        segment_count = int(segment_lengths.shape[0])
-        segment_offsets = np.concatenate(
-            ([0], np.cumsum(segment_lengths)[:-1])).astype(np.int64)
-        last_positions = segment_offsets + segment_lengths - 1
-        last_ids = gather[last_positions]
-        steps = np.asarray(all_steps, dtype=np.int64)[gather]
-        expected_steps = (np.repeat(steps[segment_offsets], segment_lengths)
-                          + np.arange(total_rows, dtype=np.int64)
-                          - np.repeat(segment_offsets, segment_lengths))
-        if not np.array_equal(steps, expected_steps):
-            # Preserve the exact historical error code/detail on the rare
-            # malformed trajectory; the hot path above is vectorised.
-            for trajectory, entries in grouped.items():
-                trajectory_steps = [all_steps[index] for index in entries]
-                if len(set(trajectory_steps)) != len(trajectory_steps):
-                    raise Rl6RunnerError(
-                        "rl6_duplicate_trajectory_step", trajectory)
-                if trajectory_steps != list(range(
-                        trajectory_steps[0],
-                        trajectory_steps[0] + len(trajectory_steps))):
-                    raise Rl6RunnerError(
-                        "rl6_non_contiguous_trajectory",
-                        f"{trajectory}:{trajectory_steps[0]}.."
-                        f"{trajectory_steps[-1]}")
-            raise Rl6RunnerError("rl6_non_contiguous_trajectory")
-        terminal = np.asarray(all_terminal, dtype=bool)[gather]
-        combat = np.asarray(all_combat, dtype=bool)[gather]
-        outcome_class = np.asarray(all_outcome_class, dtype=np.int64)[gather]
-        has_outcome = np.asarray(all_has_outcome, dtype=bool)[gather]
-        segment_of_row = np.repeat(
-            np.arange(segment_count, dtype=np.int64), segment_lengths)
-        last_mask = np.zeros(total_rows, dtype=bool)
-        last_mask[last_positions] = True
-        terminal_counts = np.add.reduceat(
-            terminal.astype(np.int64), segment_offsets)
-        if bool((terminal_counts > 1).any()):
-            for index in np.flatnonzero(terminal_counts > 1):
-                raise Rl6RunnerError(
-                    "rl6_duplicate_terminal_row", segment_names[int(index)])
-        misplaced = np.flatnonzero(terminal & ~last_mask)
-        if misplaced.size:
-            raise Rl6RunnerError(
-                "rl6_terminal_row_must_be_last",
-                segment_names[int(segment_of_row[int(misplaced[0])])])
-        boundary_slots = all_boundary_slots[gather]
-        has_boundary = boundary_slots >= 0
-        terminal_with_boundary = np.flatnonzero(terminal & has_boundary)
-        if terminal_with_boundary.size:
-            raise Rl6RunnerError(
-                "rl6_terminal_row_has_a_boundary",
-                segment_names[int(segment_of_row[
-                    int(terminal_with_boundary[0])])])
-        terminal_tail = terminal[last_positions]
-        last_boundary_slots = boundary_slots[last_positions]
-        missing_boundary = np.flatnonzero(
-            ~terminal_tail & (last_boundary_slots < 0))
-        if missing_boundary.size:
-            raise Rl6RunnerError(
-                "rl6_nonterminal_trajectory_requires_boundary",
-                segment_names[int(missing_boundary[0])])
-        if self.require_committed:
-            snapshot_missing = ~all_has_snapshot[last_ids]
-            candidates = np.flatnonzero(~terminal_tail & snapshot_missing)
-            if candidates.size:
-                boundary = boundary_matrix[last_boundary_slots[candidates]]
-                outcome = outcome_matrix[last_ids[candidates]]
-                same = (np.abs(boundary.astype(np.float64)
-                               - outcome.astype(np.float64)).max(axis=1)
-                        <= 1e-9)
-                for index in np.flatnonzero(same):
-                    segment = int(candidates[int(index)])
-                    entries = segment_entries[segment]
-                    if (segment_lengths[segment] == 1
-                            and float(all_rewards[entries[0]]) == 0.0):
-                        raise Rl6RunnerError(
-                            "rl6_uncommitted_synthetic_row",
-                            f"{segment_names[segment]}:"
-                            f"{all_steps[entries[0]]} has only a self boundary")
-                    raise Rl6RunnerError(
-                        "rl6_bootstrap_requires_successor",
-                        f"{segment_names[segment]}:"
-                        f"{all_steps[entries[-1]]} boundary equals its own "
-                        "outcome distribution")
-        # Bootstrap successor value of each trajectory tail.
-        segment_ascension = all_ascension[last_ids].astype(np.int64, copy=False)
-        reward_lookup_32 = np.stack([
-            class_reward_values(ascension).numpy()
-            for ascension in range(11)])
-        reward_lookup_64 = np.stack([
-            class_reward_values(ascension, dtype=torch.float64).numpy()
-            for ascension in range(11)])
-        explicit_bootstrap = np.asarray(
-            [np.nan if all_bootstrap_value[index] is None
-             else float(all_bootstrap_value[index]) for index in last_ids],
-            dtype=np.float64)
-        boundary_values = np.zeros(segment_count, dtype=np.float64)
-        needs_boundary_value = ~terminal_tail & np.isnan(explicit_bootstrap)
-        if bool(needs_boundary_value.any()):
-            boundary_rows = boundary_matrix[last_boundary_slots[needs_boundary_value]]
-            rewards = reward_lookup_64[segment_ascension[needs_boundary_value]]
-            boundary_values[needs_boundary_value] = np.einsum(
-                "ij,ij->i", boundary_rows.astype(np.float64), rewards)
-        bootstrap = np.where(
-            terminal_tail, 0.0,
-            np.where(np.isnan(explicit_bootstrap),
-                     boundary_values, explicit_bootstrap))
-
-        # Raw [N, 53] outcome distributions: one vectorised copy for the
-        # common "row carries outcome_probs" case, one-hot only for a TD row's
-        # terminal fallback.
-        raw_matrix = outcome_matrix[gather]
-        no_outcome = ~has_outcome
-        if bool((no_outcome & ~terminal).any()):
-            bad = int(np.flatnonzero(no_outcome & ~terminal)[0])
-            raise Rl6RunnerError(
-                "rl6_td_row_requires_outcome_probs",
-                f"{segment_names[int(segment_of_row[bad])]}:{int(steps[bad])}")
-        terminal_fallback = np.flatnonzero(no_outcome & terminal)
-        if terminal_fallback.size:
-            raw_matrix[terminal_fallback] = 0.0
-            raw_matrix[terminal_fallback,
-                       outcome_class[terminal_fallback]] = 1.0
-        masses = raw_matrix.sum(axis=1)
-        if (not bool(np.isfinite(raw_matrix).all())
-                or float(raw_matrix.min()) < 0.0
-                or float(np.abs(masses - 1.0).max()) > 1e-5):
-            raise ValueError("rl6_invalid_segment_probability_mass")
-
-        gae_lambda = float(self.advantage_config.gae_lambda)
-        one_minus_lambda = 1.0 - gae_lambda
-        kappa = float(self.advantage_config.combat_end_kappa)
-        one_minus_kappa = 1.0 - kappa
-        rewards_np = np.asarray(all_rewards, dtype=np.float64)[gather]
-        values_np = np.asarray(all_values, dtype=np.float64)[gather]
-        hp_np = np.asarray(all_hp_target, dtype=np.float64)[gather]
-        by_length: dict[int, list[int]] = {}
-        for segment, length in enumerate(segment_lengths.tolist()):
-            by_length.setdefault(int(length), []).append(segment)
-        for length, segments in by_length.items():
-            segment_array = np.asarray(segments, dtype=np.int64)
-            # Output rows are already grouped by trajectory in trajectory order;
-            # ``positions`` addresses those local arrays, while ``last_ids``
-            # above addresses the original per-page global arrays.
-            positions = (segment_offsets[segment_array, None]
-                         + np.arange(length, dtype=np.int64))
-            group_rewards = rewards_np[positions]
-            group_values = values_np[positions]
-            group_terminal = terminal[positions]
-            group_combat = combat[positions]
-            group_bootstrap = bootstrap[segment_array]
-            blended = np.empty((len(segments), length), dtype=np.float64)
-            next_gae = np.zeros(len(segments), dtype=np.float64)
-            next_trace = np.zeros(len(segments), dtype=np.float64)
-            for position in range(length - 1, -1, -1):
-                if position == length - 1:
-                    next_value = group_bootstrap
-                else:
-                    next_value = group_values[:, position + 1]
-                delta = (group_rewards[:, position] + next_value
-                         - group_values[:, position])
-                terminal_here = group_terminal[:, position]
-                next_gae = delta + gae_lambda * np.where(
-                    terminal_here, 0.0, next_gae)
-                candidate_trace = delta + gae_lambda * next_trace
-                combat_here = group_combat[:, position]
-                blended[:, position] = np.where(
-                    combat_here,
-                    one_minus_kappa * candidate_trace + kappa * next_gae,
-                    next_gae)
-                next_trace = np.where(combat_here, candidate_trace, 0.0)
-            arr_blended[positions] = blended.astype(np.float32)
-
-            group_raw = raw_matrix[positions]
-            group_soft = np.empty((len(segments), length, OUTCOME_CLASSES),
-                                  dtype=np.float32)
-            safe_slots = np.maximum(last_boundary_slots[segment_array], 0)
-            boundary_tail = (
-                boundary_matrix[safe_slots]
-                if boundary_matrix.shape[0]
-                else np.zeros((len(segments), OUTCOME_CLASSES),
-                              dtype=np.float32))
-            tail = np.where(
-                group_terminal[:, length - 1, None],
-                np.eye(OUTCOME_CLASSES, dtype=np.float32)[
-                    outcome_class[positions[:, length - 1]]],
-                boundary_tail)
-            group_soft[:, length - 1] = tail
-            for position in range(length - 2, -1, -1):
-                group_soft[:, position] = (
-                    one_minus_lambda * group_raw[:, position + 1]
-                    + gae_lambda * group_soft[:, position + 1])
-            arr_soft[positions] = group_soft
-
-            group_hp = hp_np[positions]
-            targets = np.empty((len(segments), length), dtype=np.float64)
-            valid = np.empty((len(segments), length), dtype=bool)
-            next_combat_hp = np.full(len(segments), np.nan, dtype=np.float64)
-            combat_complete = np.ones(len(segments), dtype=bool)
-            for position in range(length - 1, -1, -1):
-                combat_here = group_combat[:, position]
-                starting = combat_here & np.isnan(next_combat_hp)
-                next_combat_hp[starting] = group_hp[:, position][starting]
-                combat_complete[starting] = (
-                    group_terminal[:, position][starting] | (position < length - 1))
-                targets[:, position] = np.where(
-                    combat_here, next_combat_hp, group_hp[:, position])
-                valid[:, position] = np.where(
-                    combat_here, combat_complete, True)
-                next_combat_hp[~combat_here] = np.nan
-                combat_complete[~combat_here] = True
-            arr_hp_targets[positions] = targets.astype(np.float32)
-            arr_hp_valid[positions] = valid
-
-        row_ascension = np.repeat(segment_ascension, segment_lengths)
-        reward_rows = reward_lookup_32[row_ascension]
-        arr_outcome_adv[:] = np.einsum(
-            "ij,ij->i", arr_soft - raw_matrix, reward_rows)
-
+        """Compatibility wrapper over the shared module-level derivation."""
+        del stores
+        _derive_binary_trajectories_arrays(
+            self.advantage_config, self.require_committed,
+            grouped, total_rows, all_steps=all_steps,
+            all_rewards=all_rewards, all_values=all_values,
+            all_terminal=all_terminal, all_combat=all_combat,
+            all_outcome_class=all_outcome_class,
+            all_hp_target=all_hp_target, all_ascension=all_ascension,
+            all_bootstrap_value=all_bootstrap_value,
+            all_has_snapshot=all_has_snapshot,
+            all_has_outcome=all_has_outcome,
+            outcome_matrix=outcome_matrix, boundary_matrix=boundary_matrix,
+            all_boundary_slots=all_boundary_slots, gather=gather,
+            arr_blended=arr_blended, arr_outcome_adv=arr_outcome_adv,
+            arr_hp_targets=arr_hp_targets, arr_hp_valid=arr_hp_valid,
+            arr_soft=arr_soft)
 
     # -- read side ------------------------------------------------------
     @property
@@ -2945,8 +2981,11 @@ class Rl6ShardDataset:
         # Preserve the original global ordering and dropped tail. The extra
         # scene tier only takes effect inside an already assigned local step.
         spec = self.bucket_spec
-        if spec == BucketSpec.tight(short_scenes=True):
-            spec = BucketSpec.tight()
+        if spec.scene and spec.scene[0] == 31:
+            # The extra short-scene tier only takes effect inside an already
+            # assigned local step; global ordering keeps the historical
+            # (48,64,96,128,192,256) scene buckets.
+            spec = BucketSpec(scene=spec.scene[1:], action=spec.action)
         for width, buckets in zip(counts.T, (spec.scene, spec.action), strict=True):
             bounds = np.asarray(buckets)
             slots = np.searchsorted(bounds, width).clip(max=len(bounds) - 1)
@@ -2954,17 +2993,19 @@ class Rl6ShardDataset:
             keys.append(np.maximum(width, bounds[slots]))
         return selected[np.lexsort((keys[1], keys[0]))].tolist()
 
-    def group_short_scenes(self, local: list[int], rows_per_step: int) -> list[int]:
-        """Stable three-tier partition inside each full step, never across.
+    def group_short_scenes(self, local: list[int], rows_per_step: int,
+                           action_bucket_8: bool = False) -> list[int]:
+        """Stable scene/action-tier partition inside each full step, never across.
 
-        Rows are ordered ``<=31`` -> ``32..48`` -> ``>48`` scene entities, with
-        ``action <= 16`` first inside each tier.  The old two-way split only
-        isolated ``<=31``; a 32..48 row then stayed in the sorted remainder and
-        could share a microbatch with a 96-entity row, padding the whole graph
-        key up.  The partition is a permutation: membership and the dropped
-        tail computed by the caller are untouched, and rows with equal keys
-        keep their relative order.  One microbatch at a tier boundary can still
-        mix adjacent tiers because rows may not be added or removed.
+        Rows are ordered ``<=31`` -> ``32..48`` -> ``>48`` scene entities.  With
+        ``action_bucket_8=False`` the historical three-tier key adds
+        ``action <= 16`` first inside each scene tier.  With
+        ``action_bucket_8=True`` the six-tier key further splits every scene
+        tier into action tiers ``<=8`` / ``9..16`` / ``>16`` so a 2,048-row
+        microbatch genuinely packs into ``(31, 8)`` / ``(48, 8)`` instead of
+        being polluted by one wide action row.  The partition is a permutation:
+        membership and the dropped tail computed by the caller are untouched,
+        and rows with equal keys keep their relative order.
         """
         indices = np.asarray(local, dtype=np.int64).reshape(-1, rows_per_step)
         offsets = np.cumsum([0, *(page.row_count for page in self._pages[:-1])])
@@ -2974,7 +3015,11 @@ class Rl6ShardDataset:
         scenes = np.maximum(scenes, 1)
         actions = np.maximum(counts[rows, 1], 1)
         tier = np.where(scenes <= 31, 0, np.where(scenes <= 48, 1, 2))
-        action_tier = (actions > 16).astype(np.int64)
+        if action_bucket_8:
+            action_tier = np.where(
+                actions <= 8, 0, np.where(actions <= 16, 1, 2)).astype(np.int64)
+        else:
+            action_tier = (actions > 16).astype(np.int64)
         # lexsort's last key is primary; both keys are stable, so equal
         # (tier, action_tier) rows keep the input order exactly.
         order = np.lexsort((action_tier, tier), axis=1)
@@ -4123,7 +4168,8 @@ class Rl6LiveShardSource:
 # live trainer
 
 
-def rl6_warmup_shapes(*, short_scenes: bool = False) -> list[tuple[int, int]]:
+def rl6_warmup_shapes(*, short_scenes: bool = False,
+                      action_bucket_8: bool = False) -> list[tuple[int, int]]:
     """The bounded hot-shape set compiled before the live timer starts.
 
     Ten shapes, not the 18-shape Cartesian product: the six R11 shapes, the
@@ -4134,12 +4180,17 @@ def rl6_warmup_shapes(*, short_scenes: bool = False) -> list[tuple[int, int]]:
     the timed window.  Adding a shape here is therefore a deliberate startup
     cost, and this list is the one place to do it.
     """
-    return [
+    shapes = [
         (48, 16), (64, 16), (96, 16), (128, 16),
         (96, 32), (128, 32),
         (48, 32), (64, 64),
         (64, 32), (96, 64),
-    ] + ([(31, 16), (31, 32)] if short_scenes else [])
+    ]
+    if short_scenes:
+        shapes += [(31, 16), (31, 32)]
+    if action_bucket_8:
+        shapes += [(31, 8), (48, 8), (96, 8)] if short_scenes else [(48, 8), (96, 8)]
+    return shapes
 
 
 # Under ``short_scenes`` every 31/48/64/96 scene bucket crossed with the 16/32
@@ -4152,10 +4203,20 @@ RL6_SHORT_SCENE_WARMUP_SHAPES: frozenset[tuple[int, int]] = frozenset(
 )
 
 
-def rl6_missing_warmup_shapes(shapes: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+RL6_ACTION8_WARMUP_SHAPES: frozenset[tuple[int, int]] = frozenset(
+    ((31, 8), (48, 8), (96, 8))
+)
+
+
+def rl6_missing_warmup_shapes(shapes: Sequence[tuple[int, int]],
+                              *, action_bucket_8: bool = False
+                              ) -> list[tuple[int, int]]:
     """The reachable short-scene shapes absent from ``shapes`` (stable order)."""
     present = {(int(scene), int(action)) for scene, action in shapes}
-    return sorted(RL6_SHORT_SCENE_WARMUP_SHAPES - present)
+    required = set(RL6_SHORT_SCENE_WARMUP_SHAPES)
+    if action_bucket_8:
+        required |= set(RL6_ACTION8_WARMUP_SHAPES)
+    return sorted(required - present)
 
 
 class _CompiledShapeRouter:
@@ -4268,6 +4329,12 @@ class Rl6LiveConfig:
     # only job is producing dense microbatches through a shared-memory ring.
     # Off by default: every existing path keeps its exact in-process behaviour.
     learner_cpu_producer: bool = False
+    # RL6 R20 zero-re-decode SHM ingestion.  When set the live loop reads
+    # immutable chunk descriptors straight from the native gateway's SHM region
+    # (no page files, no second wire decode).  ``action_bucket_8`` adds the
+    # (31,8)/(48,8)/(96,8) shapes and the six-tier learner grouping.
+    shm_name: str | None = None
+    action_bucket_8: bool = False
 
     def __post_init__(self) -> None:
         if self.model_arch not in RL6_MODEL_ARCHES:
@@ -4304,13 +4371,27 @@ class Rl6LiveConfig:
         for name in ("compile_model", "freeze_text_encoder", "async_publish",
                      "pin_memory", "prefetch_h2d", "tight_buckets", "short_scenes",
                      "bf16_allreduce", "cleanup_consumed_shards",
-                     "learner_cpu_producer"):
+                     "learner_cpu_producer", "action_bucket_8"):
             if not isinstance(getattr(self, name), bool):
                 raise Rl6RunnerError(f"rl6_invalid_{name}", repr(getattr(self, name)))
+        if self.shm_name is not None and (
+                not isinstance(self.shm_name, str) or not self.shm_name.strip()):
+            raise Rl6RunnerError("rl6_invalid_shm_name", repr(self.shm_name))
         if self.compile_mode not in _RL6_COMPILE_MODES:
             raise Rl6RunnerError("rl6_invalid_compile_mode", repr(self.compile_mode))
         if self.short_scenes and not self.tight_buckets:
             raise Rl6RunnerError("rl6_short_scenes_requires_tight_buckets")
+
+
+def rl6_bucket_spec_for_config(config: Rl6LiveConfig) -> BucketSpec:
+    """The exact BucketSpec a live config asks for (action-8 aware)."""
+    if not config.tight_buckets:
+        return BucketSpec.common()
+    scene = ((31, 48, 64, 96, 128, 192, 256) if config.short_scenes
+             else (48, 64, 96, 128, 192, 256))
+    action = ((8, 16, 32, 64) if config.action_bucket_8
+              else (16, 32, 64))
+    return BucketSpec(scene=scene, action=action)
 
 
 def _ddp_view_class(model_class: type[torch.nn.Module]) -> type[torch.nn.Module]:
@@ -4587,6 +4668,7 @@ def _rl6_cpu_producer_main(requests: Any, replies: Any,
                     message["problem_replay_weight"]),
                 compiled=bool(message["compiled"]),
                 short_scenes=bool(message["short_scenes"]),
+                action_bucket_8=bool(message.get("action_bucket_8", False)),
                 batch_rows_slice=batch_rows_slice,
                 loss_problem_weight=loss_weight,
                 has_problem_rows=has_problem_rows)
@@ -4950,6 +5032,7 @@ class Rl6CpuProducer:
                 round_index: int, accumulation: int,
                 problem_replay_weight: float, fresh_only: bool, no_wrap: bool,
                 compiled: bool, short_scenes: bool,
+                action_bucket_8: bool = False,
                 min_new_rows: int = 1) -> Rl6CpuProducerJob:
         """Submit one producer-owned prepare+derive+plan+decode job.
 
@@ -4977,6 +5060,7 @@ class Rl6CpuProducer:
             "no_wrap": bool(no_wrap),
             "compiled": bool(compiled),
             "short_scenes": bool(short_scenes),
+            "action_bucket_8": bool(action_bucket_8),
             "min_new_rows": int(min_new_rows),
         }, rows=0, groups=(), empty=False)
 
@@ -4987,7 +5071,8 @@ class Rl6CpuProducer:
                loss_problem_weight: float,
                fresh_only: bool, no_wrap: bool, compiled: bool,
                short_scenes: bool,
-               groups: Sequence[Sequence[int]]) -> Rl6CpuProducerJob:
+               groups: Sequence[Sequence[int]],
+               action_bucket_8: bool = False) -> Rl6CpuProducerJob:
         if self._closed:
             raise Rl6RunnerError("rl6_cpu_producer_closed")
         rows = sum(len(group) for group in groups)
@@ -5009,6 +5094,7 @@ class Rl6CpuProducer:
             "no_wrap": bool(no_wrap),
             "compiled": bool(compiled),
             "short_scenes": bool(short_scenes),
+            "action_bucket_8": bool(action_bucket_8),
             "groups": [[int(index) for index in group] for group in groups],
         }, rows=rows, groups=groups)
 
@@ -5029,6 +5115,7 @@ class Rl6CpuProducer:
                 round_index: int, accumulation: int,
                 problem_replay_weight: float, fresh_only: bool, no_wrap: bool,
                 compiled: bool, short_scenes: bool, min_new_rows: int = 1,
+                action_bucket_8: bool = False,
                 timeout: float | None = None
                 ) -> tuple[list[Rl6TrainingBatch], dict[str, Any]]:
         """Submit+collect one producer-owned prepare job under ``_call_lock``.
@@ -5045,7 +5132,8 @@ class Rl6CpuProducer:
                 accumulation=accumulation,
                 problem_replay_weight=problem_replay_weight,
                 fresh_only=fresh_only, no_wrap=no_wrap, compiled=compiled,
-                short_scenes=short_scenes, min_new_rows=min_new_rows)
+                short_scenes=short_scenes, action_bucket_8=action_bucket_8,
+                min_new_rows=min_new_rows)
             batches = self.collect(job, timeout=timeout)
             return batches, dict(job.meta)
 
@@ -5058,6 +5146,7 @@ class Rl6CpuProducer:
                 fresh_only: bool, no_wrap: bool, compiled: bool,
                 short_scenes: bool,
                 groups: Sequence[Sequence[int]],
+                action_bucket_8: bool = False,
                 timeout: float | None = None
                 ) -> tuple[list[Rl6TrainingBatch], dict[str, Any]]:
         """Submit+collect one synchronous job and return its child metadata."""
@@ -5069,7 +5158,8 @@ class Rl6CpuProducer:
                 problem_replay_weight=problem_replay_weight,
                 loss_problem_weight=loss_problem_weight,
                 fresh_only=fresh_only, no_wrap=no_wrap, compiled=compiled,
-                short_scenes=short_scenes, groups=groups)
+                short_scenes=short_scenes, groups=groups,
+                action_bucket_8=action_bucket_8)
             batches = self.collect(job, timeout=timeout)
             return batches, dict(job.meta)
 
@@ -5081,6 +5171,7 @@ class Rl6CpuProducer:
                 fresh_only: bool, no_wrap: bool, compiled: bool,
                 short_scenes: bool,
                 groups: Sequence[Sequence[int]],
+                action_bucket_8: bool = False,
                 timeout: float | None = None
                 ) -> list[Rl6TrainingBatch]:
         """Atomically submit and collect one job under ``_call_lock``.
@@ -5098,7 +5189,8 @@ class Rl6CpuProducer:
             problem_replay_weight=problem_replay_weight,
             loss_problem_weight=loss_problem_weight,
             fresh_only=fresh_only, no_wrap=no_wrap, compiled=compiled,
-            short_scenes=short_scenes, groups=groups, timeout=timeout)
+            short_scenes=short_scenes, groups=groups,
+            action_bucket_8=action_bucket_8, timeout=timeout)
         return batches
 
     def collect(self, job: Rl6CpuProducerJob, *,
@@ -5362,9 +5454,10 @@ class Rl6LiveTrainer:
         compiled_call = self.module._compiled_call_impl
         if compiled_call is None:
             return False
-        shapes = (rl6_warmup_shapes(short_scenes=self.config.short_scenes)
-                  if self.config.tight_buckets
-                  else [(128, 32)])
+        shapes = (rl6_warmup_shapes(
+            short_scenes=self.config.short_scenes,
+            action_bucket_8=self.config.action_bucket_8)
+            if self.config.tight_buckets else [(128, 32)])
         self.shape_router = _CompiledShapeRouter(
             compiled_call, eager_call, shapes,
             rows=max(2, self.train_config.microbatch_rows))
@@ -6112,9 +6205,12 @@ class Rl6LiveTrainer:
             # R11's three ~23 s live stalls were new 48x32 and 64x64 guards (plus
             # the action-32/64 mask axis) that the old 6-shape warmup omitted.
             # Bound the warmup to those two observed misses; see the helper.
-            shapes = rl6_warmup_shapes(short_scenes=self.config.short_scenes)
+            shapes = rl6_warmup_shapes(
+                short_scenes=self.config.short_scenes,
+                action_bucket_8=self.config.action_bucket_8)
             if self.config.short_scenes:
-                missing = rl6_missing_warmup_shapes(shapes)
+                missing = rl6_missing_warmup_shapes(
+                    shapes, action_bucket_8=self.config.action_bucket_8)
                 if missing:
                     raise Rl6RunnerError(
                         "rl6_warmup_shapes_incomplete", repr(missing))
@@ -6244,6 +6340,7 @@ class Rl6LiveTrainer:
             step=step, epoch=epoch, fresh_only=fresh_only, no_wrap=no_wrap,
             problem_replay_weight=self.config.problem_replay_weight,
             compiled=self.compiled, short_scenes=self.config.short_scenes,
+            action_bucket_8=self.config.action_bucket_8,
             batch_rows_slice=batch_rows_slice,
             loss_problem_weight=loss_problem_weight,
             has_problem_rows=batch_rows_slice is not None)
@@ -6286,6 +6383,7 @@ class Rl6LiveTrainer:
                 problem_replay_weight=self.config.problem_replay_weight,
                 compiled=self.compiled,
                 short_scenes=self.config.short_scenes,
+                action_bucket_8=self.config.action_bucket_8,
                 batch_rows_slice=rows_slice,
                 loss_problem_weight=float(meta["loss_problem_weight"]),
                 has_problem_rows=bool(meta["has_problem_rows"]))
@@ -6342,6 +6440,7 @@ class Rl6LiveTrainer:
                 fresh_only=fresh_only, no_wrap=no_wrap,
                 compiled=self.compiled,
                 short_scenes=self.config.short_scenes,
+                action_bucket_8=self.config.action_bucket_8,
                 min_new_rows=source.min_new_rows)
         except BaseException as error:  # noqa: BLE001 - re-raised after agreement
             return Rl6PreparedIngest(
@@ -6421,6 +6520,7 @@ class Rl6LiveTrainer:
                 fresh_only=fresh_only, no_wrap=no_wrap,
                 compiled=self.compiled,
                 short_scenes=self.config.short_scenes,
+                action_bucket_8=self.config.action_bucket_8,
                 groups=plan.groups_at(0))
             prepared.producer_wait_ms = (
                 time.perf_counter() - submit_started) * 1000.0
@@ -6662,8 +6762,7 @@ class Rl6LiveTrainer:
             verify_pages = source.verify_pages
             require_committed = source.require_committed
         else:
-            bucket_spec = (BucketSpec.tight(short_scenes=self.config.short_scenes)
-                           if self.config.tight_buckets else BucketSpec.common())
+            bucket_spec = rl6_bucket_spec_for_config(self.config)
             model_config = self.model_config
             advantage = self.config.advantage
             verify_pages = True
@@ -6820,8 +6919,474 @@ class Rl6LiveTrainer:
             summary["latest_publication"] = self.publisher.latest()
         return summary
 
-    def run_live(self, *, shard_root: str | os.PathLike[str],
-                 vocabulary: Vocabulary,
+    def _run_live_shm(
+            self, *, shard_root: str | os.PathLike[str] | None,
+            vocabulary: Vocabulary | None,
+            target_rows: int | None = None,
+            steps: int | None = None,
+            wall_seconds: float | None = None,
+            poll_seconds: float = 0.05,
+            publish_every: int | None = None, seed: int = 1,
+            source: Any | None = None,
+            progress: Callable[[dict[str, Any]], None] | None = None,
+            step_metrics_dir: str | None = None,
+            fresh_only: bool = True, min_new_rows: int = 0,
+            no_wrap: bool = True,
+            stop_event: threading.Event | None = None) -> dict[str, Any]:
+        """Zero-re-decode SHM live PPO loop (RL6 R20 native path)."""
+        from stpd.rl6_native.learner_source import (
+            Rl6ShmChunkSource,
+            Rl6ShmStepPlan,
+        )
+        if type(self.config.shm_name) is not str or not self.config.shm_name:
+            raise Rl6RunnerError("rl6_shm_name_required")
+        accumulation = max(1, self.config.grad_accum_steps)
+        microbatch = self.train_config.microbatch_rows
+        rows_per_step = microbatch * accumulation
+        target = (target_rows if target_rows is not None
+                  else self.train_config.dataset_rows)
+        max_steps = (steps if steps is not None
+                     else max(1, math.ceil(target / rows_per_step)))
+        every = publish_every or self.config.publish_every
+        distributed = bool(self._distributed and _distributed_initialized()
+                           and self.world_size > 1)
+        owns_source = False
+        if source is None:
+            shm_source = Rl6ShmChunkSource(
+                self.config.shm_name,
+                rank=self.rank, world_size=self.world_size,
+                advantage=self.config.advantage,
+                model_config=self.model_config,
+                bucket_spec=rl6_bucket_spec_for_config(self.config),
+                microbatch_rows=microbatch,
+                grad_accum_steps=accumulation,
+                step_rows=microbatch * accumulation * self.world_size,
+                action_bucket_8=self.config.action_bucket_8,
+                short_scenes=self.config.short_scenes,
+                compiled=self.compiled,
+                problem_replay_weight=self.config.problem_replay_weight,
+                max_policy_lag=self.config.max_policy_lag,
+                pin_memory=(self.config.pin_memory
+                            or self.device.type == "cuda"))
+            owns_source = True
+        elif isinstance(source, Rl6ShmChunkSource):
+            shm_source = source
+        else:
+            raise Rl6RunnerError("rl6_shm_source_type_invalid",
+                                 type(source).__name__)
+
+        def agree_error(local_error: str | None, code: str) -> None:
+            if distributed:
+                self._agree_decode_ok(local_error)
+            if local_error is not None:
+                raise Rl6RunnerError(code, local_error)
+
+        def broadcast_select(step_index: int, policy_version: int
+                             ) -> tuple[Any, dict[str, Any] | None]:
+            if not distributed:
+                try:
+                    plan = shm_source.select_step(
+                        step=step_index, epoch=0, seed=seed,
+                        current_policy_version=int(policy_version))
+                except BaseException as error:  # noqa: BLE001
+                    raise Rl6RunnerError("rl6_shm_select_failed",
+                                         repr(error)) from error
+                return plan, None
+            payload: dict[str, Any] = {"plan": None, "error": None}
+            local_plan = None
+            if self.rank == 0:
+                try:
+                    local_plan = shm_source.select_step(
+                        step=step_index, epoch=0, seed=seed,
+                        current_policy_version=int(policy_version))
+                    if local_plan is not None:
+                        payload["plan"] = shm_source.serialize_plan(local_plan)
+                except BaseException as error:  # noqa: BLE001
+                    payload["error"] = repr(error)
+            box: list[dict[str, Any]] = [payload]
+            torch.distributed.broadcast_object_list(box, src=0)
+            payload = box[0]
+            if payload["error"] is not None:
+                raise Rl6RunnerError("rl6_shm_select_failed",
+                                     str(payload["error"]))
+            return (local_plan if self.rank == 0 else None), payload
+
+        def start_plan(step_index: int, policy_version: int) -> Any | None:
+            local_plan, payload = broadcast_select(step_index, policy_version)
+            has_plan = (local_plan is not None if payload is None
+                        else payload.get("plan") is not None)
+            if not has_plan:
+                return None
+            local_error: str | None = None
+            handle = None
+            try:
+                if self.rank == 0:
+                    handle = shm_source.prefetch(local_plan)
+                else:
+                    assert payload is not None
+                    handle = shm_source.prefetch(
+                        None, wire_payload=payload["plan"])
+            except BaseException as error:  # noqa: BLE001
+                local_error = repr(error)
+            agree_error(local_error, "rl6_shm_prefetch_failed")
+            return handle
+
+        def finish_plan(handle: Any | None) -> Any | None:
+            if handle is None:
+                return None
+            local_error: str | None = None
+            batches = None
+            plan = None
+            gather_ms = 0.0
+            slot_id = int(handle.slot_id)
+            try:
+                batches = shm_source.complete_prefetch(handle)
+                plan = handle.plan
+                gather_ms = float(handle.gather_ms)
+            except BaseException as error:  # noqa: BLE001
+                local_error = repr(error)
+                shm_source.abort_prefetch(handle)
+            agree_error(local_error, "rl6_shm_prefetch_failed")
+            if batches is None or plan is None:
+                raise Rl6RunnerError("rl6_shm_prefetch_no_batches")
+            fresh, stale = shm_source.validate_plan_freshness(
+                plan, self.policy_version)
+            stale_flag = 0 if fresh else 1
+            if distributed:
+                flag = torch.tensor([stale_flag], dtype=torch.int64,
+                                    device=self.device)
+                torch.distributed.all_reduce(
+                    flag, op=torch.distributed.ReduceOp.MAX)
+                stale_flag = int(flag[0].item())
+            if stale_flag:
+                shm_source.release_slot(slot_id)
+                shm_source.note_stale_dropped(int(stale))
+                advance_err: str | None = None
+                if self.rank == 0:
+                    try:
+                        shm_source.advance_consumed(plan=plan)
+                    except BaseException as error:  # noqa: BLE001
+                        advance_err = repr(error)
+                agree_error(advance_err, "rl6_shm_advance_failed")
+                return "stale"
+            return (plan, batches, slot_id, gather_ms)
+
+        def advance_current(plan: Rl6ShmStepPlan
+                            ) -> tuple[int, int]:
+            local_error: str | None = None
+            seq = 0
+            tail = 0
+            if self.rank == 0:
+                try:
+                    shm_source.advance_consumed(plan=plan)
+                    seq = int(shm_source._last_consumed_seq)
+                    tail = int(shm_source._last_safe_tail)
+                except BaseException as error:  # noqa: BLE001
+                    local_error = repr(error)
+            agree_error(local_error, "rl6_shm_advance_failed")
+            return seq, tail
+
+        def agree_stale_flag(flag_value: int) -> int:
+            if not distributed:
+                return int(flag_value)
+            flag = torch.tensor([int(flag_value)], dtype=torch.int64,
+                                device=self.device)
+            torch.distributed.all_reduce(flag,
+                                         op=torch.distributed.ReduceOp.MAX)
+            return int(flag[0].item())
+
+        metrics = ((Path(step_metrics_dir) /
+                    f"rl6-steps-rank{self.rank}.jsonl").open(
+                        "w", encoding="utf-8") if step_metrics_dir else None)
+        began = time.monotonic()
+        start_rows = self.total_rows
+        history: list[dict[str, Any]] = []
+        step = 0
+        idle_polls = 0
+        dropped_tail_rows = 0
+        final_checkpoint_seconds = 0.0
+        final_full: dict[str, Any] | None = None
+        last_advantage_stats: dict[str, Any] | None = None
+        current: tuple[Any, list[Rl6TrainingBatch], int, float] | None = None
+        try:
+            if self.compiled and self.device.type == "cuda":
+                self.warmup_compile()
+            self._publish_resumed_version_if_empty()
+            began = time.monotonic()
+            while step < max_steps:
+                elapsed = time.monotonic() - began
+                timed_out = bool(stop_event is not None and stop_event.is_set())
+                timed_out = timed_out or (wall_seconds is not None
+                                          and elapsed >= wall_seconds)
+                if distributed:
+                    timed_out = self._agree_stop(timed_out)
+                if timed_out:
+                    break
+                if current is None:
+                    idle_polls = 0
+                    while True:
+                        elapsed = time.monotonic() - began
+                        timed_out = bool(stop_event is not None
+                                         and stop_event.is_set())
+                        timed_out = timed_out or (
+                            wall_seconds is not None
+                            and elapsed >= wall_seconds)
+                        if distributed:
+                            timed_out = self._agree_stop(timed_out)
+                        if timed_out:
+                            break
+                        handle = start_plan(step, self.policy_version)
+                        if handle is None:
+                            idle_polls += 1
+                            if wall_seconds is None and idle_polls >= 1:
+                                break
+                            delay = float(poll_seconds)
+                            if wall_seconds is not None:
+                                delay = min(
+                                    delay,
+                                    max(0.0, wall_seconds - elapsed))
+                            if delay > 0:
+                                time.sleep(delay)
+                            continue
+                        result = finish_plan(handle)
+                        if result == "stale":
+                            idle_polls += 1
+                            continue
+                        if result is None:
+                            continue
+                        plan, batches, slot_id, gather_ms = result
+                        current = (plan, batches, slot_id, gather_ms)
+                        break
+                    if current is None:
+                        break
+                plan, batches, slot_id, gather_ms = current
+                current = None
+                step_started = time.monotonic()
+                timed_out = bool(stop_event is not None
+                                 and stop_event.is_set())
+                timed_out = timed_out or (
+                    wall_seconds is not None
+                    and time.monotonic() - began >= wall_seconds)
+                if distributed:
+                    timed_out = self._agree_stop(timed_out)
+                next_handle = None
+                if step + 1 < max_steps and not timed_out:
+                    next_handle = start_plan(step + 1, self.policy_version + 1)
+                try:
+                    telemetry = self.step_ppo(
+                        batches,
+                        publish=(self.rank == 0 and self.publisher is not None
+                                 and (self.policy_version + 1) % every == 0),
+                        elapsed_seconds=time.monotonic() - began)
+                except BaseException:
+                    if next_handle is not None:
+                        shm_source.abort_prefetch(next_handle)
+                    shm_source.release_slot(slot_id)
+                    raise
+                if distributed:
+                    torch.distributed.barrier()
+                rank_skew = 0.0
+                if distributed:
+                    local_ms = float(plan.derive_ms + gather_ms)
+                    packed = torch.tensor(
+                        [local_ms, -local_ms], dtype=torch.float64,
+                        device=self.device)
+                    torch.distributed.all_reduce(
+                        packed, op=torch.distributed.ReduceOp.MAX)
+                    max_ms = float(packed[0].item())
+                    min_ms = -float(packed[1].item())
+                    rank_skew = max(0.0, max_ms - min_ms)
+                    shm_source.set_rank_skew_ms(rank_skew)
+                shm_source.release_slot(slot_id)
+                advanced_seq, advanced_tail = advance_current(plan)
+                next_result = finish_plan(next_handle) if next_handle is not None else None
+                dropped_tail_rows += int(plan.dropped_tail_rows)
+                last_advantage_stats = dict(plan.advantage_stats)
+                labels = plan.microbatch_shape_labels()
+                shape_counts: dict[str, int] = {}
+                for label in labels:
+                    shape_counts[label] = shape_counts.get(label, 0) + 1
+                telemetry.update({
+                    "ingest_ms": float(plan.poll_ms + plan.derive_ms
+                                       + gather_ms),
+                    "batch_build_ms": float(gather_ms),
+                    "prefetch_wait_ms": 0.0,
+                    "prefetch_submit_ms": 0.0,
+                    "shm_poll_ms": float(plan.poll_ms),
+                    "shm_derive_ms": float(plan.derive_ms),
+                    "shm_gather_ms": float(gather_ms),
+                    "shm_chunks_consumed": len(plan.chunks),
+                    "shm_stale_chunks_dropped": int(plan.stale_dropped),
+                    "shm_microbatch_shapes": labels,
+                    "shm_microbatch_shape_counts": dict(sorted(
+                        shape_counts.items())),
+                    "shm_rank_skew_ms": float(rank_skew),
+                    "shm_advanced_consumed_seq": int(advanced_seq),
+                    "shm_advanced_safe_tail": int(advanced_tail),
+                    "shm_prefetched_next": bool(
+                        next_result is not None and next_result != "stale"),
+                    "shm_chunks_total": len(plan.chunks),
+                    "plan_step": plan.step, "plan_epoch": plan.epoch,
+                    "step_wall_ms": (time.monotonic() - step_started) * 1000.0,
+                    "dropped_tail_rows": dropped_tail_rows,
+                    "b2_loss_weighted": (
+                        plan.loss_problem_weight != 1.0),
+                    "advantage_stats": dict(plan.advantage_stats),
+                })
+                history.append(telemetry)
+                if metrics is not None:
+                    metrics.write(json.dumps({
+                        "t": time.time(), "step": step + 1,
+                        "rows": telemetry["rows"],
+                        "stepped": telemetry["stepped"],
+                        "policy_version": telemetry["policy_version"],
+                        "update_ms": telemetry["update_ms"],
+                        "step_wall_ms": telemetry["step_wall_ms"],
+                        "ingest_ms": telemetry["ingest_ms"],
+                        "shm_poll_ms": telemetry["shm_poll_ms"],
+                        "shm_derive_ms": telemetry["shm_derive_ms"],
+                        "shm_gather_ms": telemetry["shm_gather_ms"],
+                        "shm_chunks_consumed": telemetry["shm_chunks_consumed"],
+                        "shm_stale_chunks_dropped": telemetry[
+                            "shm_stale_chunks_dropped"],
+                        "shm_microbatch_shapes": telemetry[
+                            "shm_microbatch_shapes"],
+                        "shm_rank_skew_ms": telemetry["shm_rank_skew_ms"],
+                        "shm_prefetched_next": telemetry[
+                            "shm_prefetched_next"],
+                        "plan_step": telemetry["plan_step"],
+                        "plan_epoch": telemetry["plan_epoch"],
+                        "dropped_tail_rows": dropped_tail_rows,
+                    }) + "\n")
+                    metrics.flush()
+                if progress is not None and self.rank == 0:
+                    progress(telemetry)
+                step += 1
+                if next_result is not None and next_result != "stale":
+                    next_plan, next_batches, next_slot, next_gather = (
+                        next_result)
+                    current = (next_plan, next_batches, next_slot,
+                               next_gather)
+            checkpoint_started = time.monotonic()
+            final_full = self._ensure_final_full_checkpoint()
+            final_checkpoint_seconds = time.monotonic() - checkpoint_started
+        finally:
+            if metrics is not None:
+                metrics.close()
+            if owns_source:
+                shm_source.close()
+        elapsed = time.monotonic() - began - final_checkpoint_seconds
+        produced = self.total_rows - start_rows
+        global_rows, global_successful = self._distributed_row_counts(
+            produced, produced)
+        shm_diag = shm_source.diagnostics()
+        summary = {
+            "schema": RL6_RUN_SCHEMA,
+            "mode": "ppo",
+            "model_arch": self.model_arch,
+            "device": str(self.device),
+            "world_size": self.world_size,
+            "rank": self.rank,
+            "steps": step,
+            "rows": produced,
+            "rows_per_rank": produced,
+            "global_rows": global_rows,
+            "successful_optimizer_td_rows": global_successful,
+            "elapsed_seconds": elapsed,
+            "rows_per_hour": (produced / elapsed * 3600.0) if elapsed > 0 else 0.0,
+            "global_rows_per_hour": ((global_rows / elapsed * 3600.0)
+                                     if elapsed > 0 else 0.0),
+            "mfu_pct": (mfu_percent(self.model_arch, global_rows / elapsed,
+                                    self.world_size)
+                        if elapsed > 0 else 0.0),
+            "policy_version": self.policy_version,
+            "optimizer_step": self.optimizer_step,
+            "total_rows": self.total_rows,
+            "grad_accum_steps": accumulation,
+            "grad_accumulated": accumulation > 1,
+            "ppo_epochs": int(self.config.ppo_epochs),
+            "compiled": bool(self.compiled),
+            "compile_mode": self.config.compile_mode,
+            **self._compiled_route_summary(),
+            "prefetch_workers": int(self.config.prefetch_workers),
+            "learner_cpu_producer": bool(self.config.learner_cpu_producer),
+            "r20_native": True,
+            "shm_name": self.config.shm_name,
+            "action_bucket_8": bool(self.config.action_bucket_8),
+            "pinned_pool": (self.pinned_pool.stats()
+                            if self.pinned_pool is not None else None),
+            "prefetch_h2d": bool(self._h2d_prefetch is not None
+                                 and self._h2d_prefetch.enabled),
+            "bf16_allreduce_active": bool(self.bf16_allreduce_active),
+            "milestone_dir": self.config.milestone_dir,
+            "dropped_tail_rows": dropped_tail_rows,
+            "stale_pages_skipped": 0,
+            "stale_rows_skipped": 0,
+            "pages_cleaned": 0,
+            "head_lr_at_step_zero": self.head_lr_at_step_zero,
+            "head_lr_decoupled": True,
+            "advantage": asdict(self.config.advantage),
+            "advantage_stats": last_advantage_stats,
+            "replay_problem_weight": self.config.problem_replay_weight,
+            "shm_poll_ms": float(shm_diag.get("shm_poll_ms", 0.0)),
+            "shm_derive_ms": float(shm_diag.get("shm_derive_ms", 0.0)),
+            "shm_gather_ms": float(shm_diag.get("shm_gather_ms", 0.0)),
+            "shm_chunks_consumed": int(shm_diag.get(
+                "shm_chunks_consumed", 0)),
+            "shm_stale_chunks_dropped": int(shm_diag.get(
+                "shm_stale_chunks_dropped", 0)),
+            "shm_microbatch_shapes": list(shm_diag.get(
+                "shm_microbatch_shapes", [])),
+            "shm_rank_skew_ms": float(shm_diag.get("shm_rank_skew_ms", 0.0)),
+            "shm": shm_diag,
+            "live_shards": {
+                "root": (str(shard_root) if shard_root is not None
+                         else self.config.shm_name),
+                "shm_name": self.config.shm_name,
+                "pages_consumed": 0,
+                "poll_cycles": 0,
+                "stale_pages_skipped": 0,
+                "stale_rows_skipped": 0,
+                "pages_cleaned": 0,
+                "dropped_tail_rows": dropped_tail_rows,
+                "dedupe_key": "chunk_seq",
+                "ddp_rank_zero_broadcast": distributed,
+                "lookahead_ingests": 0,
+                "lookahead_rows": 0,
+                "lookahead_wait_ms": 0.0,
+                "lookahead_prepare_ms": 0.0,
+                "lookahead_batch_ms": 0.0,
+                "lookahead_attempts": 0,
+                "lookahead_selections": 0,
+                "lookahead_rejections": 0,
+                "lookahead_not_started": 0,
+                "lookahead_empty_windows": 0,
+                "lookahead_reject_reasons": {},
+                "lookahead_wasted_ms": 0.0,
+                "lookahead_retry_ingests": 0,
+                "lookahead_retry_ingest_ms": 0.0,
+                "lookahead_plans_used": 0,
+                "lookahead_unused_plans": 0,
+                "lookahead_pending_waste_ms": 0.0,
+                "lookahead_pending_rejections": 0,
+                "lookahead_pending_reasons": {},
+                "pages_cached": 0,
+                "rows_cached": 0,
+                "cache_hit_pages": 0,
+                "cache_hit_rows": 0,
+            },
+            "final_full_checkpoint": final_full,
+            "published_version": self.published_version,
+            "last": history[-1] if history else None,
+        }
+        if self.publisher is not None and self.rank == 0:
+            if hasattr(self.publisher, "flush_async"):
+                self.publisher.flush_async()
+            summary["latest_publication"] = self.publisher.latest()
+        return summary
+
+    def run_live(self, *, shard_root: str | os.PathLike[str] | None = None,
+                 vocabulary: Vocabulary | None = None,
                  target_rows: int | None = None,
                  steps: int | None = None,
                  wall_seconds: float | None = None,
@@ -6856,13 +7421,20 @@ class Rl6LiveTrainer:
         window before adopting it, and a rank-0 stop handshake prevents a peer
         from adopting a chunk another rank abandoned at shutdown.
         """
+        if self.config.shm_name is not None:
+            return self._run_live_shm(
+                shard_root=shard_root, vocabulary=vocabulary,
+                target_rows=target_rows, steps=steps,
+                wall_seconds=wall_seconds, poll_seconds=poll_seconds,
+                publish_every=publish_every, seed=seed, source=source,
+                progress=progress, step_metrics_dir=step_metrics_dir,
+                fresh_only=fresh_only, min_new_rows=min_new_rows,
+                no_wrap=no_wrap, stop_event=stop_event)
         if fresh_only and (self.config.ppo_epochs != 1 or
                            (self.world_size > 1 and self.train_config.microbatch_rows < 2)):
             raise Rl6RunnerError("rl6_fresh_only_requires_single_epoch_and_balanced_microbatches")
         if source is None:
-            bucket_spec = (BucketSpec.tight(short_scenes=self.config.short_scenes)
-                           if self.config.tight_buckets
-                           else BucketSpec.common())
+            bucket_spec = rl6_bucket_spec_for_config(self.config)
             source = Rl6LiveShardSource(
                 shard_root, vocabulary=vocabulary,
                 advantage=self.config.advantage,
@@ -7455,6 +8027,7 @@ class Rl6LiveTrainer:
                                         fresh_only=fresh_only, no_wrap=no_wrap,
                                         compiled=self.compiled,
                                         short_scenes=self.config.short_scenes,
+                                        action_bucket_8=self.config.action_bucket_8,
                                         groups=plan.groups_at(local_step)))
                                 producer_wait_step_ms = (
                                     time.monotonic() - producer_started) * 1000.0
@@ -8436,6 +9009,10 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
     publish = rl6.get("publish_dir")
     if publish is None:
         publish = str(work / "rl6-publish")
+    shm_name = (str(rl6["shm_name"]) if rl6.get("shm_name")
+                else os.environ.get("FC_RL6_SHM_NAME") or None)
+    if not shm_name and rl6.get("r20_native"):
+        shm_name = f"/dev/shm/rl6-r20-{os.environ.get('SLURM_JOB_ID', 'local')}"
     return Rl6LiveConfig(
         model_arch=str(rl6.get("model_arch", "mfast_256")),
         train=train,
@@ -8468,6 +9045,8 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         pin_memory=bool(rl6.get("pin_memory", False)),
         prefetch_h2d=bool(rl6.get("prefetch_h2d", False)),
         short_scenes=bool(rl6.get("short_scenes", False)),
+        action_bucket_8=bool(rl6.get("action_bucket_8", False)),
+        shm_name=shm_name,
         tight_buckets=bool(rl6.get("tight_buckets", False)),
         bf16_allreduce=bool(rl6.get("bf16_allreduce", True)),
         cleanup_consumed_shards=bool(rl6.get("cleanup_consumed_shards", False)),
@@ -8480,13 +9059,17 @@ def run_learner(config: Any, work: Path, io: Any, *, initialize_only: bool = Fal
     dataplane = getattr(io, "dataplane", None) or {}
     live = live_config_from_learner(config, work, dataplane)
     rl6 = dict(dataplane.get("rl6") or {})
+    mode = str(rl6.get("entry", "ppo"))
     shard_root = rl6.get("shard_root")
     if not isinstance(shard_root, str) or not shard_root:
-        raise Rl6RunnerError("rl6_dispatch_requires_shard_root")
+        if live.shm_name is not None and not initialize_only \
+                and mode not in RL6_DISTILL_ENTRIES:
+            shard_root = ""
+        else:
+            raise Rl6RunnerError("rl6_dispatch_requires_shard_root")
     # One frozen vocabulary crosses every role: the shard reader, the trainer,
     # the snapshot/publisher and therefore the first scheduled publication.
     vocabulary = _load_vocabulary(rl6.get("vocab_path"))
-    mode = str(rl6.get("entry", "ppo"))
     # The live PPO path must not eagerly reject an uncommitted page that a later
     # poll completes into a terminal trajectory; the source defers it instead.
     dataset = None
@@ -8652,6 +9235,8 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         prefetch_h2d=args.prefetch_h2d,
         tight_buckets=bool(args.tight_buckets),
         short_scenes=getattr(args, "short_scenes", False),
+        action_bucket_8=bool(getattr(args, "action_bucket_8", False)),
+        shm_name=(getattr(args, "shm_name", None) or None),
         max_policy_lag=int(args.max_policy_lag),
         bf16_allreduce=not bool(args.no_bf16_allreduce),
         cleanup_consumed_shards=bool(args.cleanup_consumed_shards),
@@ -8793,6 +9378,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "with find_unused_parameters=False, static_graph=True")
     parser.add_argument("--short-scenes", action="store_true",
                         help="pack short scenes within each fixed rank step")
+    parser.add_argument("--action-bucket-8", action="store_true",
+                        help="R20 native action bucket 8 + six-tier grouping")
+    parser.add_argument("--shm-name", type=str, default=None,
+                        help="R20 native SHM region consumed instead of pages")
     parser.add_argument("--tight-buckets", action="store_true",
                         help="use finer (48/64/96/128 x 16/32/64) scene/action buckets "
                              "and length-grouped microbatches")
