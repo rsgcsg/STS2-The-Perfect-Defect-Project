@@ -424,6 +424,27 @@ def test_padded_dummy_tail_rows_are_bit_identical(
 # -- 5. Rl6NativeGpuOwner end-to-end --------------------------------------
 
 
+def test_owner_moves_weights_before_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _make_mfast192(seed=7)
+    moved = []
+    original_to = type(model).to
+    original_warmup = Rl6NativeGpuOwner.warmup_graphs
+
+    def move(module, device):
+        moved.append((module, device))
+        return original_to(module, device)
+
+    def warmup(owner):
+        assert any(m is owner.model and d == owner.device for m, d in moved)
+        return original_warmup(owner)
+
+    monkeypatch.setattr(type(model), "to", move)
+    monkeypatch.setattr(Rl6NativeGpuOwner, "warmup_graphs", warmup)
+    for supplied in (model, None):
+        owner = Rl6NativeGpuOwner(_FakeBackend(), supplied, device="cpu")
+        owner.close()
+
+
 def test_owner_end_to_end_cpu_forward_staging_and_telemetry() -> None:
     backend = _FakeBackend()
     model = _make_mfast192(seed=7)

@@ -852,6 +852,11 @@ class Rl6NativeGpuOwner:
             elif self.config is not None:
                 _validate_abi_model_config(self.config)
 
+        # Both injected and freshly initialized weights must be on the
+        # owner device before the runner binds them and captures graphs.
+        if self.model is not None:
+            self.model.to(self.device)
+
         # Compact graph preset / plan / runner.
         self.graph_preset: CompactGraphPreset = resolve_graph_preset(
             graph_preset, split_scenes=True)
