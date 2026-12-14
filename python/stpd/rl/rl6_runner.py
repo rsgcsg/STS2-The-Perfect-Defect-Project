@@ -5184,9 +5184,13 @@ class Rl6CpuProducer:
                 _cpu_producer_shm_names.discard(segment.name)
         self._segments = []
 
-    def close(self) -> None:
-        if self._closed:
-            return
+    def stop_process(self) -> None:
+        """Stop the child process without unmapping shared memory yet.
+
+        Lets a caller wake any lookahead thread blocked in ``collect()`` and
+        join that thread *before* ``close()`` munmaps the ring segments, so
+        shutdown can neither hang for 600 s nor segfault on a live copy.
+        """
         self._closed = True
         process = getattr(self, "_process", None)
         if process is not None and process.is_alive():
@@ -5196,7 +5200,11 @@ class Rl6CpuProducer:
             if process.is_alive():
                 process.terminate()
                 process.join(_CPU_PRODUCER_JOIN_SECONDS)
-        self._close_segments()
+
+    def close(self) -> None:
+        self.stop_process()
+        with self._call_lock:
+            self._close_segments()
         for channel in (self._requests, self._replies):
             with contextlib.suppress(BaseException):
                 channel.close()
@@ -7760,14 +7768,16 @@ class Rl6LiveTrainer:
                 prefetcher.close()
             if metrics is not None:
                 metrics.close()
-            # Stop the spawned producer BEFORE joining the lookahead thread so
-            # a blocked producer call wakes immediately instead of stalling
-            # teardown for the full 600 s producer timeout.
-            self._close_cpu_producer()
+            # Stop the child process BEFORE joining the lookahead thread so any
+            # blocked collect() wakes immediately, then join the lookahead
+            # thread BEFORE close() unmaps shared memory (no use-after-munmap).
+            if self._cpu_producer is not None:
+                self._cpu_producer.stop_process()
             # A lookahead snapshot is never adopted after the loop exits; close
             # its pages after the worker has stopped, and never close the live
             # dataset twice.
             lookahead_executor.shutdown(wait=True, cancel_futures=True)
+            self._close_cpu_producer()
             if self._h2d_prefetch is not None:
                 self._h2d_prefetch.close()
             if lookahead is not None and lookahead.future is not None:

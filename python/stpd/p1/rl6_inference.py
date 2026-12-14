@@ -4523,11 +4523,19 @@ class Rl6InferenceRuntime:
         # R19: the current batch's packed D2H is already enqueued and its input
         # slots are released (event-ordered on compute stream), so filling the
         # next batch's pinned host buffers and enqueueing its copy-stream H2D
-        # can never delay ``gpu_d2h``.  This runs outside ``_model_lock``:
-        # only the forward thread touches ``_async_staging``, and weight reload
-        # / graph capture never do, so the fill needs no model serialization.
+        # can never delay ``gpu_d2h``.  In compact mode all graphs are captured
+        # before serving, so lock-free prefetch cannot race CUDA stream capture
+        # (``cudaErrorStreamCaptureUnsupported``); in legacy lazy-capture mode,
+        # keep ``_model_lock`` around prefetch so ``pin_memory=True`` never
+        # overlaps a concurrent probe/reload graph capture.
         if prefetch and self.async_staging:
-            self._prefetch_next()
+            if (self._compact_plan is not None
+                    or self.device.type != "cuda"
+                    or not self._use_cuda_graph):
+                self._prefetch_next()
+            else:
+                with self._model_lock:
+                    self._prefetch_next()
         if self._protocol_timing_enabled:
             forward_stage_end_ns = time.perf_counter_ns()
             for item in retained:

@@ -1,7 +1,8 @@
 # RL6 R19 production candidate: one-pass C99 split decode, lock-free post-D2H
-# prefetch, r19_compact graph preset + masked superset graph reuse (zero hot
-# eager fallbacks), single-derive parallel-decode CPU learner producer, pooled
-# pinned weight publish, 3-tier learner short-scene grouping, and 16 env slots/core.
+# prefetch, r19_compact graph preset + masked superset graph reuse (eliminating
+# (48,16)/(31,32)/(48,32)/(64,32) eager fallbacks), single-derive parallel-decode
+# CPU learner producer, pooled pinned weight publish, 3-tier learner short-scene
+# grouping, and 16 env slots/core.
 #
 # Inherits the Stage-3 chassis (3xA100 PCIe 40GB, 1 inference + 2 DDP training
 # cards, MFast-192, pure A0, Cooling v2.1, B2 weighting).
