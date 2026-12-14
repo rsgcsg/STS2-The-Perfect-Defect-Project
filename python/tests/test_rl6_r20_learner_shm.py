@@ -1483,3 +1483,20 @@ def test_two_step_prefetched_live_loop_advances_consumed_each_step(
     header = _read_region_header(path)
     assert int(header.consumed_chunk_seq) == 2
     assert int(header.arena_safe_tail) > 0
+
+
+def test_module_entry_uses_same_batch_class_as_shm(monkeypatch: pytest.MonkeyPatch) -> None:
+    import runpy
+
+    from stpd.rl import rl6_runner
+    from stpd.rl6_native import learner_source
+
+    def check_entry():
+        assert rl6_runner.Rl6TrainingBatch is learner_source.Rl6TrainingBatch
+        assert rl6_runner.Rl6RunnerError is learner_source.Rl6RunnerError
+        return 73
+
+    monkeypatch.setattr(rl6_runner, "main", check_entry)
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(rl6_runner.__file__, run_name="__main__")
+    assert exit_info.value.code == 73

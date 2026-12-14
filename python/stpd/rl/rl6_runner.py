@@ -9452,7 +9452,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover - operator entry point
-    raise SystemExit(main())
+    # torchrun -m executes this file as __main__. Use the same module
+    # identity as learner_source for training batches and runner errors.
+    from stpd.rl.rl6_runner import main as run_cli
+
+    raise SystemExit(run_cli())
 
 
 __all__ = [
