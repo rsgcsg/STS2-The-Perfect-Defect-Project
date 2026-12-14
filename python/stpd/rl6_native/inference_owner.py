@@ -2169,3 +2169,9 @@ __all__ = [
     "Rl6StagingSlot",
     "STAGING_PTR_FIELDS",
 ]
+
+
+if __name__ == "__main__":
+    from .service import main as _r20_service_main
+
+    raise SystemExit(_r20_service_main())

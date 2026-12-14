@@ -826,8 +826,11 @@ def rl6_inference() -> int:
                 "--seed", str(rl6_int("FC_RL6_SEED", 1)),
                 "--device", "cuda:0",
                 "--report", report,
-                "--graph-preset", str(config.get("graph_preset") or "r20_native"),
-                "--action-bucket-8"]
+                "--graph-preset", str(config.get("graph_preset") or "r20_native")]
+        action_b8 = bool(rl6_int(
+            "FC_RL6_ACTION_BUCKET_8",
+            int(bool(config.get("action_bucket_8", True)))))
+        argv.append("--action-bucket-8" if action_b8 else "--no-action-bucket-8")
         for env_name, key, flag in (
                 ("FC_RL6_IO_SHARDS", "io_shards", "--io-shards"),
                 ("FC_RL6_DECODE_WORKERS", "decode_workers", "--decode-workers"),
@@ -1064,9 +1067,12 @@ def rl6_learner() -> int:
         raise SystemExit("--shm-name requires a value")
     if shm_name:
         learner_config_effective["shm_name"] = shm_name
-    if ("--action-bucket-8" in sys.argv[3:]
-            or os.environ.get("FC_RL6_ACTION_BUCKET_8", "0") == "1"
-            or bool(config.get("action_bucket_8", False))):
+    if "--action-bucket-8" in sys.argv[3:]:
+        learner_config_effective["action_bucket_8"] = True
+    elif os.environ.get("FC_RL6_ACTION_BUCKET_8") not in (None, ""):
+        learner_config_effective["action_bucket_8"] = bool(
+            rl6_int("FC_RL6_ACTION_BUCKET_8", 0))
+    elif bool(config.get("action_bucket_8", False)):
         learner_config_effective["action_bucket_8"] = True
     argv += learner_execution_flags(learner_config_effective, mode)
     if os.environ.get("FC_RL6_SAMPLE_METRICS") == "1":

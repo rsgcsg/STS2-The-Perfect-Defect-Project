@@ -1,4 +1,5 @@
 #include "shm_reader.hpp"
+#include "shm_arena.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -22,23 +23,7 @@ namespace {
 constexpr int32_t kDefaultGatherThreads = 4;
 
 uint32_t shm_crc32_ieee(const void *data, size_t length) {
-    static const std::vector<uint32_t> table = [] {
-        std::vector<uint32_t> entries(256);
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) {
-                c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
-            }
-            entries[i] = c;
-        }
-        return entries;
-    }();
-    uint32_t crc = 0xFFFFFFFFU;
-    const uint8_t *bytes = static_cast<const uint8_t *>(data);
-    for (size_t i = 0; i < length; ++i) {
-        crc = table[(crc ^ bytes[i]) & 0xFFU] ^ (crc >> 8);
-    }
-    return crc ^ 0xFFFFFFFFU;
+    return rl6::crc32_ieee(data, length);
 }
 
 /* Byte-identical to Track A's rl6::chunk_descriptor_crc(). */

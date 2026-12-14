@@ -41,6 +41,7 @@ struct SchedulerRow {
     uint64_t received_ns = 0;
     uint8_t arm = 0;
     uint32_t source_shard = 0;
+    uint32_t prefix_crc32 = 0xFFFFFFFFU;
     uint64_t enqueue_ns = 0;
 };
 

@@ -12,6 +12,7 @@
 
 namespace rl6 {
 
+uint32_t crc32_ieee_update(uint32_t crc, const void *data, size_t length);
 uint32_t crc32_ieee(const void *data, size_t length);
 uint32_t chunk_descriptor_crc(const Rl6ChunkDescriptor &descriptor);
 uint64_t fnv1a64(const char *data, size_t length);

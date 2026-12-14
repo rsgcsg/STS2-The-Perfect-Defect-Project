@@ -15,8 +15,8 @@ base = "rl6-stage3.toml"
 r20_native = true
 inference_workers = 1
 service_cores = 28
-io_shards = 8
-decode_workers = 6
+io_shards = 12
+decode_workers = 0
 
 # --- R20 compact graphs & action-8 learner shapes ---------------------------
 compact_graphs = true

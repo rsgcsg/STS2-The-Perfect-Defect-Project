@@ -1188,6 +1188,15 @@ void Gateway::process_decode_task(DecodeTask &&task) {
     meta.flags = 0;
     meta.weight = 0.0f;
     compact_store_meta(allocation.data, meta);
+    const Rl6CompactLayout layout =
+        rl6_compact_layout(outcome.entities, outcome.actions);
+    uint32_t prefix_crc = 0xFFFFFFFFU;
+    if (layout.off_outcome_probs <= layout.payload_bytes) {
+        prefix_crc = crc32_ieee_update(
+            0xFFFFFFFFU,
+            allocation.data + sizeof(Rl6RowMeta),
+            layout.off_outcome_probs);
+    }
 
     SchedulerRow row;
     row.receipt_id = receipt_id;
@@ -1202,6 +1211,7 @@ void Gateway::process_decode_task(DecodeTask &&task) {
     row.snapshot_id = task.snapshot_id;
     row.arm = task.arm;
     row.source_shard = task.source_shard;
+    row.prefix_crc32 = prefix_crc;
     row.pending_step = task.pending_step;
     row.received_ns = task.received_ns;
     row.enqueue_ns = monotonic_ns();
@@ -1589,8 +1599,10 @@ int32_t Gateway::complete_batch(uint64_t batch_id,
             meta.flags | RL6_ROW_FLAG_HAS_OUTCOME |
             (meta.arm == RL6_ARM_GREEDY ? RL6_ROW_FLAG_GREEDY : 0));
         write_outcome_probs(row_data, view, result.outcome_probs);
-        meta.payload_crc32 = crc32_ieee(
-            row_data + sizeof(Rl6RowMeta), view.layout.payload_bytes);
+        meta.payload_crc32 = crc32_ieee_update(
+            row.prefix_crc32,
+            row_data + sizeof(Rl6RowMeta) + view.layout.off_outcome_probs,
+            view.layout.payload_bytes - view.layout.off_outcome_probs) ^ 0xFFFFFFFFU;
         compact_store_meta(row_data, meta);
 
         if (sidx >= num_shards) {

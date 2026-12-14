@@ -12,9 +12,7 @@ import contextlib
 import json
 import os
 import signal
-import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -145,8 +143,11 @@ def create_native_inference_stack(
     resolved_device = torch.device(
         device if device is not None
         else ("cuda" if torch.cuda.is_available() else "cpu"))
-    vocab = vocabulary if vocabulary is not None else Vocabulary.load(
-        Path(vocabulary_path or DEFAULT_VOCABULARY_PATH))
+    vocab = (
+        vocabulary if vocabulary is not None
+        else Vocabulary.loads(
+            Path(vocabulary_path or DEFAULT_VOCABULARY_PATH).read_bytes())
+    )
     pool = Rl6StagingPool(
         num_slots=num_slots,
         max_batch_rows=max_batch_rows,
@@ -228,24 +229,37 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="RL6 R20 native single-GPU-owner DHR1 service")
-    p.add_argument("--endpoint", required=True, help="tcp://host:port or unix:///path")
-    p.add_argument("--shm-name", required=True, help="POSIX SHM name or /dev/shm path")
+    p.add_argument("--r20-native", action="store_true", default=True,
+                   help="Explicit R20 native mode marker (accepted for launcher parity)")
+    p.add_argument("--endpoint", "--socket", dest="endpoint", required=True,
+                   help="tcp://host:port or unix:///path")
+    p.add_argument("--shm-name", "--r20-shm-name", dest="shm_name", required=True,
+                   help="POSIX SHM name or /dev/shm path")
     p.add_argument("--model", default="MFast-192")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--vocabulary", default=str(DEFAULT_VOCABULARY_PATH))
     p.add_argument("--graph-preset", default="r20_native")
-    p.add_argument("--action-bucket-8", action="store_true", default=False)
+    p.add_argument("--action-bucket-8", action="store_true", default=True)
     p.add_argument("--no-action-bucket-8", dest="action_bucket_8", action="store_false")
+    p.add_argument("--compact-graphs", action="store_true", default=True)
+    p.add_argument("--reuse-graph-shapes", action="store_true", default=True)
+    p.add_argument("--no-reuse-graph-shapes", dest="reuse_graph_shapes", action="store_false")
+    p.add_argument("--tight-buckets", action="store_true", default=True)
     p.add_argument("--compile-inference", action="store_true", default=False)
     p.add_argument("--compile-mode", default="default")
     p.add_argument("--no-bf16", dest="use_bf16", action="store_false", default=True)
     p.add_argument("--max-batch-rows", type=int, default=256)
+    p.add_argument("--max-wait-ms", type=float, default=None,
+                   help="Fallback hot wait ms when --hot-max-wait-ms is omitted")
+    p.add_argument("--max-connections", type=int, default=65536,
+                   help="Accepted for launcher parity (native epoll/kqueue scales dynamically)")
     p.add_argument("--io-shards", type=int, default=8)
     p.add_argument("--decode-workers", type=int, default=6)
     p.add_argument("--hot-target-rows", type=int, default=192)
-    p.add_argument("--hot-max-wait-ms", type=float, default=2.5)
+    p.add_argument("--hot-max-wait-ms", type=float, default=None)
     p.add_argument("--cold-max-wait-ms", type=float, default=5.0)
-    p.add_argument("--shm-arena-bytes", type=int, default=6 * 1024 * 1024 * 1024)
+    p.add_argument("--shm-arena-bytes", type=int, default=None)
+    p.add_argument("--shm-arena-gib", type=float, default=None)
     p.add_argument("--chunk-ring-capacity", type=int, default=65536)
     p.add_argument("--episode-chunk-steps", type=int, default=32)
     p.add_argument("--max-policy-lag", type=int, default=6)
@@ -253,11 +267,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--greedy-worker-fraction", type=float, default=0.05)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--page-prefix", default="r20")
+    p.add_argument("--shard-dir", default=None,
+                   help="Optional audit/compatibility shard directory")
     p.add_argument("--publish-dir", default=None)
+    p.add_argument("--checkpoint", default=None,
+                   help="Initial complete checkpoint to restore before serving")
+    p.add_argument("--weights", default=None,
+                   help="Initial raw state-dict weights to load before serving")
     p.add_argument("--poll-interval-s", type=float, default=0.15)
     p.add_argument("--episode-log", default=None)
     p.add_argument("--audit-sample-modulus", type=int, default=256)
-    p.add_argument("--listening-file", default=None)
+    p.add_argument("--sample-metrics", action="store_true", default=False)
+    p.add_argument("--listening-file", "--ready-file", dest="listening_file", default=None)
     p.add_argument("--report", default=None)
     p.add_argument("--report-interval-s", type=float, default=2.0)
     p.add_argument("--simulated-forward-ms", type=float, default=None)
@@ -270,6 +291,18 @@ def main(argv: list[str] | None = None) -> int:
     bind_host = ep.host if ep.is_tcp else None
     bind_port = ep.port if ep.is_tcp else 0
     unix_path = str(ep.path) if ep.is_unix else None
+
+    if args.shm_arena_bytes is not None:
+        arena_bytes = int(args.shm_arena_bytes)
+    elif args.shm_arena_gib is not None:
+        arena_bytes = int(round(float(args.shm_arena_gib) * (1024 ** 3)))
+    else:
+        arena_bytes = 6 * 1024 * 1024 * 1024
+
+    hot_wait_ms = (
+        float(args.hot_max_wait_ms) if args.hot_max_wait_ms is not None
+        else (float(args.max_wait_ms) if args.max_wait_ms is not None else 2.5)
+    )
 
     owner, backend, _pool = create_native_inference_stack(
         shm_name=args.shm_name,
@@ -284,13 +317,14 @@ def main(argv: list[str] | None = None) -> int:
         compile_inference=bool(args.compile_inference),
         compile_mode=args.compile_mode,
         use_bf16=bool(args.use_bf16),
+        reuse_graph_shapes=bool(args.reuse_graph_shapes),
         max_batch_rows=args.max_batch_rows,
         num_io_shards=args.io_shards,
         num_decode_workers=args.decode_workers,
         hot_target_rows=args.hot_target_rows,
-        hot_max_wait_ms=args.hot_max_wait_ms,
+        hot_max_wait_ms=hot_wait_ms,
         cold_max_wait_ms=args.cold_max_wait_ms,
-        shm_arena_bytes=args.shm_arena_bytes,
+        shm_arena_bytes=arena_bytes,
         chunk_ring_capacity=args.chunk_ring_capacity,
         episode_chunk_steps=args.episode_chunk_steps,
         max_policy_lag=args.max_policy_lag,
@@ -304,6 +338,26 @@ def main(argv: list[str] | None = None) -> int:
         audit_sample_modulus=args.audit_sample_modulus,
         simulated_forward_ms=args.simulated_forward_ms,
     )
+
+    if args.checkpoint:
+        from stpd.rl.rl6_checkpoint import load_checkpoint
+        ckpt = load_checkpoint(Path(args.checkpoint))
+        state = (
+            ckpt.model_state if hasattr(ckpt, "model_state")
+            else (ckpt.get("model") if isinstance(ckpt, dict) else None)
+        )
+        if not isinstance(state, dict):
+            raise RuntimeError(f"rl6_native_invalid_checkpoint:{args.checkpoint}")
+        ver = int(
+            getattr(ckpt, "policy_version", 0) if not isinstance(ckpt, dict)
+            else ckpt.get("policy_version", 0)
+        )
+        owner.reload_weights_in_place(state, ver)
+    elif args.weights:
+        payload = torch.load(args.weights, map_location="cpu", weights_only=True)
+        state = payload.get("model", payload) if isinstance(payload, dict) else payload
+        ver = int(payload.get("policy_version", 0)) if isinstance(payload, dict) else 0
+        owner.reload_weights_in_place(state, ver)
 
     stop_event = threading.Event()
 

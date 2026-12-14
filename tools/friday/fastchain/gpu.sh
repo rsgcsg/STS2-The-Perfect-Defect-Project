@@ -289,7 +289,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
           FC_RL6_REPORT_FILE=${REPORTS[$w]}
           FC_RL6_PAGE_PREFIX=${PREFIXES[$w]})
     if [ "${R20:-0}" = 1 ]; then
-      WENV+=(FC_RL6_R20_NATIVE=1 FC_RL6_SHM_NAME="$R20_SHM_NAME" FC_RL6_ACTION_BUCKET_8=1)
+      WENV+=(FC_RL6_R20_NATIVE=1 FC_RL6_SHM_NAME="$R20_SHM_NAME" FC_RL6_ACTION_BUCKET_8="${FC_RL6_ACTION_BUCKET_8:-1}")
     fi
     if [ "${EPISODES[$w]}" = "-" ]; then WENV+=(FC_RL6_EPISODE_LOG=)
     else WENV+=(FC_RL6_EPISODE_LOG=${EPISODES[$w]}); fi
@@ -387,7 +387,10 @@ print(active)
   fi
   R20_LEARNER_ARGS=()
   if [ "${R20:-0}" = 1 ]; then
-    R20_LEARNER_ARGS=(--shm-name "$R20_SHM_NAME" --action-bucket-8)
+    R20_LEARNER_ARGS=(--shm-name "$R20_SHM_NAME")
+    if [ "${FC_RL6_ACTION_BUCKET_8:-1}" = 1 ]; then
+      R20_LEARNER_ARGS+=(--action-bucket-8)
+    fi
   fi
   if [ -n "$LCPU" ]; then
     env -u CUDA_MPS_PIPE_DIRECTORY -u CUDA_MPS_LOG_DIRECTORY ${ALLOC_ENV[@]+"${ALLOC_ENV[@]}"} OMP_NUM_THREADS=1 TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${FC_RL6_TERM_GRACE_S:-90} CUDA_VISIBLE_DEVICES=$LG taskset -c "$LCPU" $PY -u $H/roles.py rl6-learner "$RUN" ${R20_LEARNER_ARGS[@]+"${R20_LEARNER_ARGS[@]}"} > $RUN/learner.log 2>&1 &

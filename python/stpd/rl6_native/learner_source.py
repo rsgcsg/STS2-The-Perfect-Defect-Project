@@ -1059,7 +1059,6 @@ class Rl6ShmChunkSource:
         arr_problem = (arr_flags & RL6_ROW_FLAG_PROBLEM) != 0
         arr_save_start = (arr_flags & RL6_ROW_FLAG_SAVE_START) != 0
         arr_outcome_class = extracted.outcome_class[gather]
-        arr_hp_target = extracted.hp_target[gather]
         arr_ascension = extracted.ascension[gather]
         arr_has_outcome = (flags & RL6_ROW_FLAG_HAS_OUTCOME) != 0
         arr_entity_count = extracted.entity_count[gather]
@@ -1075,12 +1074,15 @@ class Rl6ShmChunkSource:
         arr_hp_valid = np.empty(total_rows, dtype=np.bool_)
         arr_soft = np.empty((total_rows, RL6_OUTCOME_CLASSES),
                             dtype=np.float32)
+        raw_terminal = (flags & RL6_ROW_FLAG_TERMINAL) != 0
+        raw_combat = (flags & RL6_ROW_FLAG_COMBAT) != 0
         _derive_binary_trajectories_arrays(
             self.advantage_config, committed, grouped, total_rows,
-            all_steps=all_steps, all_rewards=arr_reward,
-            all_values=arr_value, all_terminal=arr_terminal,
-            all_combat=arr_combat, all_outcome_class=arr_outcome_class,
-            all_hp_target=arr_hp_target, all_ascension=arr_ascension,
+            all_steps=all_steps, all_rewards=extracted.reward,
+            all_values=extracted.value, all_terminal=raw_terminal,
+            all_combat=raw_combat, all_outcome_class=extracted.outcome_class,
+            all_hp_target=extracted.hp_target,
+            all_ascension=extracted.ascension,
             all_bootstrap_value=all_bootstrap_value,
             all_has_snapshot=all_has_snapshot,
             all_has_outcome=arr_has_outcome,

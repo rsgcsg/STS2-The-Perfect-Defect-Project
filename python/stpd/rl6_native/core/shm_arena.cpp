@@ -26,24 +26,53 @@ uint64_t align64(uint64_t value) {
 
 } /* namespace */
 
-uint32_t crc32_ieee(const void *data, size_t length) {
-    static const std::vector<uint32_t> table = [] {
-        std::vector<uint32_t> t(256);
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) {
-                c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+uint32_t crc32_ieee_update(uint32_t crc, const void *data, size_t length) {
+    struct CrcTables {
+        uint32_t t[8][256];
+        CrcTables() {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (int k = 0; k < 8; ++k) {
+                    c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+                }
+                t[0][i] = c;
             }
-            t[i] = c;
+            for (int s = 1; s < 8; ++s) {
+                for (uint32_t i = 0; i < 256; ++i) {
+                    const uint32_t prev = t[s - 1][i];
+                    t[s][i] = (prev >> 8) ^ t[0][prev & 0xFFU];
+                }
+            }
         }
-        return t;
-    }();
-    uint32_t crc = 0xFFFFFFFFU;
-    const uint8_t *bytes = static_cast<const uint8_t *>(data);
-    for (size_t i = 0; i < length; ++i) {
-        crc = table[(crc ^ bytes[i]) & 0xFFU] ^ (crc >> 8);
+    };
+    static const CrcTables tables;
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    while (length >= 8) {
+        uint32_t lo = 0;
+        uint32_t hi = 0;
+        std::memcpy(&lo, p, 4);
+        std::memcpy(&hi, p + 4, 4);
+        crc ^= lo;
+        crc = tables.t[7][crc & 0xFFU] ^
+              tables.t[6][(crc >> 8) & 0xFFU] ^
+              tables.t[5][(crc >> 16) & 0xFFU] ^
+              tables.t[4][(crc >> 24) & 0xFFU] ^
+              tables.t[3][hi & 0xFFU] ^
+              tables.t[2][(hi >> 8) & 0xFFU] ^
+              tables.t[1][(hi >> 16) & 0xFFU] ^
+              tables.t[0][(hi >> 24) & 0xFFU];
+        p += 8;
+        length -= 8;
     }
-    return crc ^ 0xFFFFFFFFU;
+    while (length > 0) {
+        crc = tables.t[0][(crc ^ *p++) & 0xFFU] ^ (crc >> 8);
+        --length;
+    }
+    return crc;
+}
+
+uint32_t crc32_ieee(const void *data, size_t length) {
+    return crc32_ieee_update(0xFFFFFFFFU, data, length) ^ 0xFFFFFFFFU;
 }
 
 uint32_t chunk_descriptor_crc(const Rl6ChunkDescriptor &descriptor) {
