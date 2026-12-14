@@ -20,6 +20,7 @@ import os
 import struct
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ RL6_SIDECAR_COMMIT_STATUS_FIELD = "commit_status"
 RL6_BINARY_SIDECAR_MAGIC = b"RL6S"
 RL6_BINARY_SIDECAR_VERSION = 1
 _BIN_PREFIX = struct.Struct("<4sHHII")
+_F4_DTYPE = np.dtype("<f4")
 
 _FLAG_TERMINAL = 1 << 0
 _FLAG_COMBAT = 1 << 1
@@ -53,6 +55,56 @@ _FLAG_HAS_BOUNDARY_PROBS = 1 << 4
 _FLAG_HAS_BOOTSTRAP_VALUE = 1 << 5
 _FLAG_HAS_SNAPSHOT_PAIR = 1 << 6
 _FLAG_HAS_NATURAL_PROBLEM = 1 << 7
+
+
+@dataclass(slots=True)
+class _LiveDraft:
+    """Slotted live Decide row; replaces 18-key dicts on the bin hot path.
+
+    The live TCP binary-sidecar path builds one of these per Decide and mutates
+    it in place in :meth:`Rl6InferenceRuntime.acknowledge_commit`.  Every other
+    path (JSON sidecars, offline scoring, ``Future``-based calls) keeps using
+    plain ``dict`` rows, so external callers see no schema change.  Read-only
+    ``__getitem__`` exists for diagnostics/tests that still index a draft.
+    """
+
+    trajectory_id: str
+    step: int
+    action: int
+    old_logp: float
+    outcome_probs: Any
+    value: float
+    combat: bool
+    ascension: int
+    policy_version: int
+    snapshot_id: int
+    action_index: int
+    row_index: int
+    catalog_len: int
+    arm: str
+    committed: bool = False
+    commit_status: int | None = None
+    next_snapshot_id: int | None = None
+    next_flags: int = 0
+    terminal: bool = False
+    reward: float = 0.0
+    outcome_class: int = 0
+    hp_target: float = 0.0
+    weight: float = 1.0
+    problem: bool = False
+    save_start: bool = False
+    natural_problem: str | None = None
+    boundary_probs: Any = None
+    bootstrap_value: float | None = None
+    bootstrap_successor_snapshot_id: int | None = None
+    receipt_id: int = 0
+    connection_id: int = 0
+
+    def __getitem__(self, key: str) -> Any:
+        try:
+            return getattr(self, key)
+        except AttributeError as error:
+            raise KeyError(key) from error
 
 
 def is_binary_sidecar_bytes(raw: bytes | memoryview) -> bool:
@@ -89,9 +141,15 @@ def read_binary_sidecar_header(path: str | os.PathLike[str]) -> dict[str, Any] |
 
 
 def encode_binary_sidecar(meta: Mapping[str, Any],
-                          rows: Sequence[Mapping[str, Any]],
+                          rows: Sequence[Mapping[str, Any] | _LiveDraft],
                           *, outcome_classes: int = 53) -> bytes:
-    """Encode sidecar metadata + row dicts into compact little-endian ``RL6S`` bytes."""
+    """Encode sidecar metadata + rows into compact little-endian ``RL6S`` bytes.
+
+    ``rows`` may be plain mappings or slotted :class:`_LiveDraft` rows (a mixed
+    page is accepted).  ``_LiveDraft`` rows use direct attribute reads and skip
+    ``np.asarray`` when ``outcome_probs`` is already a contiguous little-endian
+    float32 vector; the bytes are identical to the mapping path.
+    """
     count = len(rows)
     if count <= 0:
         raise ValueError("rl6_binary_sidecar_empty_rows")
@@ -121,6 +179,92 @@ def encode_binary_sidecar(meta: Mapping[str, Any],
 
     default_pv = int(meta.get("policy_version", 0))
     for i, row in enumerate(rows):
+        if isinstance(row, _LiveDraft):
+            tid = row.trajectory_id
+            if not isinstance(tid, str) or not tid:
+                raise ValueError("rl6_binary_sidecar_missing_trajectory_id")
+            t_i = traj_index.get(tid)
+            if t_i is None:
+                t_i = len(trajectories)
+                traj_index[tid] = t_i
+                trajectories.append(tid)
+            traj_idx[i] = t_i
+            step[i] = row.step
+            action[i] = row.action
+            old_logp[i] = row.old_logp
+            reward[i] = row.reward
+            value[i] = row.value
+            hp_target[i] = row.hp_target
+            weight[i] = row.weight
+            outcome_class[i] = row.outcome_class
+            ascension[i] = row.ascension
+            policy_version[i] = row.policy_version
+            f = 0
+            if row.terminal:
+                f |= _FLAG_TERMINAL
+            if row.combat:
+                f |= _FLAG_COMBAT
+            if row.problem:
+                f |= _FLAG_PROBLEM
+            np_slice = row.natural_problem
+            if np_slice is not None:
+                np_str = str(np_slice)
+                p_i = prob_index.get(np_str)
+                if p_i is None:
+                    p_i = len(natural_problems)
+                    prob_index[np_str] = p_i
+                    natural_problems.append(np_str)
+                natural_problem_idx[i] = p_i
+                f |= _FLAG_HAS_NATURAL_PROBLEM
+            op = row.outcome_probs
+            if op is not None:
+                if isinstance(op, np.ndarray):
+                    if op.shape != (outcome_classes,):
+                        raise ValueError("rl6_binary_sidecar_outcome_probs_shape")
+                    if op.dtype == _F4_DTYPE and op.flags.c_contiguous:
+                        outcome_probs[i] = op
+                    else:
+                        outcome_probs[i] = np.asarray(op, dtype="<f4")
+                else:
+                    arr = np.asarray(op, dtype="<f4")
+                    if arr.shape != (outcome_classes,):
+                        raise ValueError("rl6_binary_sidecar_outcome_probs_shape")
+                    outcome_probs[i] = arr
+                f |= _FLAG_HAS_OUTCOME_PROBS
+            bp = row.boundary_probs
+            if bp is not None:
+                if isinstance(bp, np.ndarray):
+                    if bp.shape != (outcome_classes,):
+                        raise ValueError("rl6_binary_sidecar_boundary_probs_shape")
+                    arr = (bp if bp.dtype == _F4_DTYPE and bp.flags.c_contiguous
+                           else np.asarray(bp, dtype="<f4"))
+                else:
+                    arr = np.asarray(bp, dtype="<f4")
+                    if arr.shape != (outcome_classes,):
+                        raise ValueError("rl6_binary_sidecar_boundary_probs_shape")
+                boundary_list.append(arr)
+                f |= _FLAG_HAS_BOUNDARY_PROBS
+            bv = row.bootstrap_value
+            if bv is not None:
+                bv_f = float(bv)
+                if not math.isfinite(bv_f):
+                    raise ValueError("rl6_binary_sidecar_bootstrap_value_not_finite")
+                bootstrap_value[i] = bv_f
+                f |= _FLAG_HAS_BOOTSTRAP_VALUE
+            witness = row.bootstrap_successor_snapshot_id
+            if witness is not None:
+                succ = int(witness)
+                ack_snap = (int(row.next_snapshot_id)
+                            if row.next_snapshot_id is not None else 0)
+                curr = int(row.snapshot_id)
+                if ack_snap != succ or curr <= 0 or succ <= 0 or succ == curr:
+                    raise ValueError("rl6_invalid_bootstrap_snapshot_witness")
+                snap_current[i] = curr
+                snap_successor[i] = succ
+                f |= _FLAG_HAS_SNAPSHOT_PAIR
+            flags[i] = f
+            continue
+
         tid = row.get("trajectory_id") or row.get("episode_id") or row.get("trajectory")
         if not isinstance(tid, str) or not tid:
             raise ValueError("rl6_binary_sidecar_missing_trajectory_id")
@@ -166,17 +310,27 @@ def encode_binary_sidecar(meta: Mapping[str, Any],
 
         op = row.get("outcome_probs", row.get("probabilities"))
         if op is not None:
-            arr = np.asarray(op, dtype="<f4")
-            if arr.shape != (outcome_classes,):
-                raise ValueError("rl6_binary_sidecar_outcome_probs_shape")
-            outcome_probs[i] = arr
+            if (isinstance(op, np.ndarray) and op.dtype == _F4_DTYPE
+                    and op.flags.c_contiguous
+                    and op.shape == (outcome_classes,)):
+                outcome_probs[i] = op
+            else:
+                arr = np.asarray(op, dtype="<f4")
+                if arr.shape != (outcome_classes,):
+                    raise ValueError("rl6_binary_sidecar_outcome_probs_shape")
+                outcome_probs[i] = arr
             f |= _FLAG_HAS_OUTCOME_PROBS
 
         bp = row.get("boundary_probs", row.get("boundary"))
         if bp is not None:
-            arr = np.asarray(bp, dtype="<f4")
-            if arr.shape != (outcome_classes,):
-                raise ValueError("rl6_binary_sidecar_boundary_probs_shape")
+            if (isinstance(bp, np.ndarray) and bp.dtype == _F4_DTYPE
+                    and bp.flags.c_contiguous
+                    and bp.shape == (outcome_classes,)):
+                arr = bp
+            else:
+                arr = np.asarray(bp, dtype="<f4")
+                if arr.shape != (outcome_classes,):
+                    raise ValueError("rl6_binary_sidecar_boundary_probs_shape")
             boundary_list.append(arr)
             f |= _FLAG_HAS_BOUNDARY_PROBS
 
@@ -338,6 +492,7 @@ __all__ = [
     "RL6_SIDECAR_SCHEMA",
     "RL6_SIDECAR_SCHEMAS",
     "_FLAG_COMBAT",
+    "_LiveDraft",
     "_FLAG_HAS_BOOTSTRAP_VALUE",
     "_FLAG_HAS_BOUNDARY_PROBS",
     "_FLAG_HAS_NATURAL_PROBLEM",

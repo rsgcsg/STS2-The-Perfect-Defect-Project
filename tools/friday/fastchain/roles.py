@@ -827,7 +827,22 @@ def rl6_inference() -> int:
         argv += ["--sidecar-format", sidecar_format]
     if rl6_int("FC_RL6_TIGHT_BUCKETS", int(bool(config.get("tight_buckets", False)))):
         argv.append("--tight-buckets")
-    argv += rl6_launch.inference_probe_flags(config)
+    probe_config = dict(config)
+    aggregation_mode = os.environ.get("FC_RL6_BATCH_AGGREGATION")
+    if aggregation_mode not in (None, ""):
+        probe_config["batch_aggregation"] = aggregation_mode.strip()
+    aggregation_target = os.environ.get("FC_RL6_AGGREGATION_TARGET_ROWS")
+    if aggregation_target not in (None, ""):
+        probe_config["aggregation_target_rows"] = rl6_int(
+            "FC_RL6_AGGREGATION_TARGET_ROWS")
+    aggregation_wait = os.environ.get("FC_RL6_AGGREGATION_MAX_WAIT_MS")
+    if aggregation_wait not in (None, ""):
+        probe_config["aggregation_max_wait_ms"] = rl6_number(
+            "FC_RL6_AGGREGATION_MAX_WAIT_MS")
+    try:
+        argv += rl6_launch.inference_probe_flags(probe_config)
+    except rl6_launch.Rl6PlanError as error:
+        raise SystemExit(str(error)) from None
     if os.environ.get("FC_RL6_SAMPLE_METRICS") == "1":
         argv.append("--sample-metrics")
     # A resumed generation must serve the checkpoint the learner restored from

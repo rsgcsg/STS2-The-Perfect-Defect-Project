@@ -20,7 +20,16 @@ workers_per_core = 16
 env_cores = 416
 env_spread_job = true
 cuda_memory_fraction = 0.115
-max_wait_ms = 4.0
+max_wait_ms = 3.0
+# R19 max_batch_rows=256 matches the r19_compact graph plan cap (256 rows):
+# inheriting Stage-3's 512 would emit 257..512-row eager fallbacks and spike
+# Card-0 VRAM.  Backlog aggregation releases after the fast 3 ms collect wait
+# when the GPU is idle and coalesces up to 192 rows while the GPU is busy, with
+# a 12 ms ceiling, so batches stay GPU-efficient without exceeding 256 rows.
+max_batch_rows = 256
+batch_aggregation = "backlog"
+aggregation_target_rows = 192
+aggregation_max_wait_ms = 12.0
 
 # --- R19 zero-copy serving & zero-eager graph path -------------------------
 compact_graphs = true
