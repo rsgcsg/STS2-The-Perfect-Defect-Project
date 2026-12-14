@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import uuid
+import zlib
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -217,6 +218,12 @@ def _compile(source: Path, target: Path) -> None:
 
 
 def _configure(library: ctypes.CDLL) -> None:
+    library.p1v3_build_page_artifacts.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_int32, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_int32)]
+    library.p1v3_build_page_artifacts.restype = ctypes.c_int32
     library.p1v3_scan_batch.argtypes = [
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
         ctypes.c_int32, ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32),
@@ -274,6 +281,26 @@ def _configure(library: ctypes.CDLL) -> None:
     library.p1v3_error_code.restype = ctypes.c_char_p
 
 
+def _page_artifacts_abi_ok(library: ctypes.CDLL) -> bool:
+    """Smoke-test the empty-page ABI of ``p1v3_build_page_artifacts``."""
+    index = (ctypes.c_uint8 * 8)()
+    sha = (ctypes.c_uint8 * 32)()
+    data_crc = ctypes.c_uint32(0)
+    index_crc = ctypes.c_uint32(0)
+    error_row = ctypes.c_int32(-1)
+    code = library.p1v3_build_page_artifacts(
+        None, None, 0, None, 0, index, sha,
+        ctypes.byref(data_crc), ctypes.byref(index_crc),
+        ctypes.byref(error_row))
+    if code != 0 or int(error_row.value) != -1:
+        return False
+    empty_index = b"\x00" * 8
+    return (bytes(index) == empty_index
+            and int(data_crc.value) == 0
+            and int(index_crc.value) == (zlib.crc32(empty_index) & 0xFFFFFFFF)
+            and bytes(sha) == hashlib.sha256(empty_index).digest())
+
+
 def _ensure_loaded() -> ctypes.CDLL | None:
     global _LIBRARY, _LOAD_ERROR, _LOAD_ATTEMPTED, _LIBRARY_PATH
     if _LIBRARY is not None:
@@ -305,6 +332,8 @@ def _ensure_loaded() -> ctypes.CDLL | None:
             # Smoke-test the ABI before declaring the fast path available.
             if library.p1v3_error_code(0) != b"ok":
                 raise FastBridgeUnavailable("native error table ABI mismatch")
+            if not _page_artifacts_abi_ok(library):
+                raise FastBridgeUnavailable("native page artifact builder ABI mismatch")
             _LIBRARY = library
             return library
         except BaseException as error:  # noqa: BLE001 - degrade, never crash import
@@ -371,6 +400,85 @@ def _frame_buffers(frames: Sequence[Any]) -> Any:
 
 def _PyBuffer_release(buffer: _PyBuffer) -> None:
     _PyBuffer_Release(ctypes.byref(buffer))
+
+
+def build_page_artifacts(frames: Sequence[Any]) -> tuple[
+        memoryview, memoryview, tuple[int, ...], tuple[bytes, ...],
+        bytes, int, int] | None:
+    """Build a packed page's data, index blob, digests and CRCs GIL-free.
+
+    Returns ``(data_view, index_view, row_offsets, row_digests, page_sha256,
+    data_crc32, index_crc32)`` or ``None`` when the native library is
+    unavailable or rejects a frame header (the caller then runs the pure-Python
+    reference builder so the exact ``PageError``/``BridgeError`` is raised).
+    ``data_view``/``index_view`` point into freshly allocated NumPy buffers and
+    ``index_view`` is already the exact ``index_blob`` cached on the page.
+    """
+    library = _ensure_loaded()
+    if library is None:
+        return None
+    from . import schema
+
+    if schema.SCHEMA_HASH != _EXPECTED_SCHEMA_HASH:
+        return None
+    row_count = len(frames)
+    if all(type(frame) is bytes for frame in frames):
+        if type(frames) not in (list, tuple):
+            frames = list(frames)
+        addresses = (ctypes.c_void_p * row_count)()
+        lengths = (ctypes.c_size_t * row_count)()
+        total = 0
+        as_string = _PyBytes_AsString
+        for index, frame in enumerate(frames):
+            addresses[index] = as_string(frame)
+            length = len(frame)
+            lengths[index] = length
+            total += length
+        offsets_bytes = 8 * (row_count + 1)
+        index_size = offsets_bytes + 32 * row_count
+        data_buf = np.empty(total, dtype=np.uint8)
+        index_buf = np.empty(index_size, dtype=np.uint8)
+        sha_out = (ctypes.c_uint8 * 32)()
+        data_crc = ctypes.c_uint32(0)
+        index_crc = ctypes.c_uint32(0)
+        error_row = ctypes.c_int32(-1)
+        code = library.p1v3_build_page_artifacts(
+            addresses, lengths, row_count,
+            ctypes.c_void_p(int(data_buf.ctypes.data)), total,
+            ctypes.c_void_p(int(index_buf.ctypes.data)),
+            ctypes.cast(sha_out, ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(data_crc), ctypes.byref(index_crc),
+            ctypes.byref(error_row))
+    else:
+        with _frame_buffers(frames) as (addresses, lengths):
+            total = sum(int(lengths[index]) for index in range(row_count))
+            offsets_bytes = 8 * (row_count + 1)
+            index_size = offsets_bytes + 32 * row_count
+            data_buf = np.empty(total, dtype=np.uint8)
+            index_buf = np.empty(index_size, dtype=np.uint8)
+            sha_out = (ctypes.c_uint8 * 32)()
+            data_crc = ctypes.c_uint32(0)
+            index_crc = ctypes.c_uint32(0)
+            error_row = ctypes.c_int32(-1)
+            code = library.p1v3_build_page_artifacts(
+                addresses, lengths, row_count,
+                ctypes.c_void_p(int(data_buf.ctypes.data)), total,
+                ctypes.c_void_p(int(index_buf.ctypes.data)),
+                ctypes.cast(sha_out, ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.byref(data_crc), ctypes.byref(index_crc),
+                ctypes.byref(error_row))
+    if code != 0:
+        return None
+    data_view = memoryview(data_buf).toreadonly()
+    index_view = memoryview(index_buf).toreadonly()
+    offsets_array = np.frombuffer(
+        index_view, dtype=np.dtype("<u8"), count=row_count + 1)
+    offsets = tuple(offsets_array.tolist())
+    digest_blob = bytes(index_view[offsets_bytes:])
+    digests = tuple(digest_blob[index:index + 32]
+                    for index in range(0, 32 * row_count, 32))
+    return (data_view, index_view, offsets, digests, bytes(sha_out),
+            int(data_crc.value), int(index_crc.value))
 
 
 _VOCAB_CACHE_LOCK = threading.Lock()
@@ -483,32 +591,35 @@ def decode_frames_to_numpy(
         # BucketSpec is monotone, including the exact-length overflow case.
         scene_len = bucket_spec.scene_bucket(max(1, int(entity_counts.max())))
         action_len = bucket_spec.action_bucket(int(action_counts.max()))
-        entity_kind = np.zeros((batch, scene_len), dtype=np.int64)
-        entity_def = np.zeros((batch, scene_len), dtype=np.int64)
-        entity_zone = np.zeros((batch, scene_len), dtype=np.int64)
-        entity_flags = np.zeros((batch, scene_len), dtype=np.int64)
-        entity_nums = np.zeros((batch, scene_len, 28), dtype=np.float32)
-        entity_num_mask = np.zeros((batch, scene_len, 28), dtype=np.int8)
-        scene_valid = np.zeros((batch, scene_len), dtype=np.bool_)
-        entity_pos = np.zeros((batch, scene_len), dtype=np.int64)
-        pos_mask = np.zeros((batch, scene_len), dtype=np.bool_)
-        global_nums = np.zeros((batch, 14), dtype=np.float32)
-        global_mask = np.zeros((batch, 14), dtype=np.int8)
-        action_kind = np.zeros((batch, action_len), dtype=np.int64)
-        action_src = np.full((batch, action_len), -1, dtype=np.int64)
-        action_dst = np.full((batch, action_len), -1, dtype=np.int64)
-        action_nums = np.zeros((batch, action_len, 15), dtype=np.float32)
-        action_num_mask = np.zeros((batch, action_len, 15), dtype=np.int8)
-        action_valid = np.zeros((batch, action_len), dtype=np.bool_)
-        floor = np.zeros(batch, dtype=np.int64)
-        bosses = np.zeros(batch, dtype=np.int64)
-        ascension = np.zeros(batch, dtype=np.int64)
-        has_unknown_text = np.zeros(batch, dtype=np.uint8)
-        needs_fallback = np.zeros(batch, dtype=np.uint8)
-        text_ids = (np.zeros((capacity, max_text_tokens), dtype=np.int64)
+        # The native decoder zero-initialises these outputs (and fills the
+        # action_src/dst -1 sentinel) while holding no GIL, so Python only
+        # reserves virtual memory here instead of clearing ~2 MB under the GIL.
+        entity_kind = np.empty((batch, scene_len), dtype=np.int64)
+        entity_def = np.empty((batch, scene_len), dtype=np.int64)
+        entity_zone = np.empty((batch, scene_len), dtype=np.int64)
+        entity_flags = np.empty((batch, scene_len), dtype=np.int64)
+        entity_nums = np.empty((batch, scene_len, 28), dtype=np.float32)
+        entity_num_mask = np.empty((batch, scene_len, 28), dtype=np.int8)
+        scene_valid = np.empty((batch, scene_len), dtype=np.bool_)
+        entity_pos = np.empty((batch, scene_len), dtype=np.int64)
+        pos_mask = np.empty((batch, scene_len), dtype=np.bool_)
+        global_nums = np.empty((batch, 14), dtype=np.float32)
+        global_mask = np.empty((batch, 14), dtype=np.int8)
+        action_kind = np.empty((batch, action_len), dtype=np.int64)
+        action_src = np.empty((batch, action_len), dtype=np.int64)
+        action_dst = np.empty((batch, action_len), dtype=np.int64)
+        action_nums = np.empty((batch, action_len, 15), dtype=np.float32)
+        action_num_mask = np.empty((batch, action_len, 15), dtype=np.int8)
+        action_valid = np.empty((batch, action_len), dtype=np.bool_)
+        floor = np.empty(batch, dtype=np.int64)
+        bosses = np.empty(batch, dtype=np.int64)
+        ascension = np.empty(batch, dtype=np.int64)
+        has_unknown_text = np.empty(batch, dtype=np.uint8)
+        needs_fallback = np.empty(batch, dtype=np.uint8)
+        text_ids = (np.empty((capacity, max_text_tokens), dtype=np.int64)
                     if capacity > 0 else None)
-        text_counts = np.zeros(capacity, dtype=np.int32) if capacity > 0 else None
-        text_owners = np.zeros(capacity, dtype=np.int64) if capacity > 0 else None
+        text_counts = np.empty(capacity, dtype=np.int32) if capacity > 0 else None
+        text_owners = np.empty(capacity, dtype=np.int64) if capacity > 0 else None
         buffers = _Buffers(
             entity_kind=_pointer(entity_kind), entity_def=_pointer(entity_def),
             entity_zone=_pointer(entity_zone), entity_flags=_pointer(entity_flags),
@@ -533,8 +644,8 @@ def decode_frames_to_numpy(
             field_paths = (ctypes.c_char_p * 1)()
             have_vocab = 0
             expected_vocab = 0
-        out_entity_counts = np.zeros(batch, dtype=np.int32)
-        out_action_counts = np.zeros(batch, dtype=np.int32)
+        out_entity_counts = np.empty(batch, dtype=np.int32)
+        out_action_counts = np.empty(batch, dtype=np.int32)
         out_text_count = ctypes.c_int32(0)
         shared_text_count = ctypes.c_int32(0)
         error_row = ctypes.c_int32(-1)
@@ -742,30 +853,35 @@ def scan_frames(frames: Sequence[Any]) -> tuple[np.ndarray, np.ndarray, int] | N
 
 def _split_dense_arrays(batch: int, scene_len: int,
                         action_len: int) -> dict[str, np.ndarray]:
-    """Zero-initialised dense halves with the exact reference dtype defaults."""
+    """Uninitialised dense halves with the exact reference dtypes.
+
+    ``p1v3_decode_batch_split_to_dense`` clears exactly the
+    ``batch x scene_len x action_len`` regions (and fills the -1 action
+    source/destination sentinels) inside its GIL-free C pass before decoding.
+    """
     return {
-        "entity_kind": np.zeros((batch, scene_len), dtype=np.int64),
-        "entity_def": np.zeros((batch, scene_len), dtype=np.int64),
-        "entity_zone": np.zeros((batch, scene_len), dtype=np.int64),
-        "entity_flags": np.zeros((batch, scene_len), dtype=np.int64),
-        "entity_nums": np.zeros((batch, scene_len, 28), dtype=np.float32),
-        "entity_num_mask": np.zeros((batch, scene_len, 28), dtype=np.int8),
-        "scene_valid": np.zeros((batch, scene_len), dtype=np.bool_),
-        "entity_pos": np.zeros((batch, scene_len), dtype=np.int64),
-        "pos_mask": np.zeros((batch, scene_len), dtype=np.bool_),
-        "global_nums": np.zeros((batch, 14), dtype=np.float32),
-        "global_mask": np.zeros((batch, 14), dtype=np.int8),
-        "action_kind": np.zeros((batch, action_len), dtype=np.int64),
-        "action_src": np.full((batch, action_len), -1, dtype=np.int64),
-        "action_dst": np.full((batch, action_len), -1, dtype=np.int64),
-        "action_nums": np.zeros((batch, action_len, 15), dtype=np.float32),
-        "action_num_mask": np.zeros((batch, action_len, 15), dtype=np.int8),
-        "action_valid": np.zeros((batch, action_len), dtype=np.bool_),
-        "floor": np.zeros(batch, dtype=np.int64),
-        "bosses": np.zeros(batch, dtype=np.int64),
-        "ascension": np.zeros(batch, dtype=np.int64),
-        "has_unknown_text": np.zeros(batch, dtype=np.uint8),
-        "needs_fallback": np.zeros(batch, dtype=np.uint8),
+        "entity_kind": np.empty((batch, scene_len), dtype=np.int64),
+        "entity_def": np.empty((batch, scene_len), dtype=np.int64),
+        "entity_zone": np.empty((batch, scene_len), dtype=np.int64),
+        "entity_flags": np.empty((batch, scene_len), dtype=np.int64),
+        "entity_nums": np.empty((batch, scene_len, 28), dtype=np.float32),
+        "entity_num_mask": np.empty((batch, scene_len, 28), dtype=np.int8),
+        "scene_valid": np.empty((batch, scene_len), dtype=np.bool_),
+        "entity_pos": np.empty((batch, scene_len), dtype=np.int64),
+        "pos_mask": np.empty((batch, scene_len), dtype=np.bool_),
+        "global_nums": np.empty((batch, 14), dtype=np.float32),
+        "global_mask": np.empty((batch, 14), dtype=np.int8),
+        "action_kind": np.empty((batch, action_len), dtype=np.int64),
+        "action_src": np.empty((batch, action_len), dtype=np.int64),
+        "action_dst": np.empty((batch, action_len), dtype=np.int64),
+        "action_nums": np.empty((batch, action_len, 15), dtype=np.float32),
+        "action_num_mask": np.empty((batch, action_len, 15), dtype=np.int8),
+        "action_valid": np.empty((batch, action_len), dtype=np.bool_),
+        "floor": np.empty(batch, dtype=np.int64),
+        "bosses": np.empty(batch, dtype=np.int64),
+        "ascension": np.empty(batch, dtype=np.int64),
+        "has_unknown_text": np.empty(batch, dtype=np.uint8),
+        "needs_fallback": np.empty(batch, dtype=np.uint8),
     }
 
 
@@ -862,9 +978,9 @@ def decode_frames_to_split_batches(
     text_counts: np.ndarray | None = None
     text_owners: np.ndarray | None = None
     if cap_i > 0:
-        text_ids = np.zeros((cap_i, int(max_text_tokens)), dtype=np.int64)
-        text_counts = np.zeros(cap_i, dtype=np.int32)
-        text_owners = np.zeros(cap_i, dtype=np.int64)
+        text_ids = np.empty((cap_i, int(max_text_tokens)), dtype=np.int64)
+        text_counts = np.empty(cap_i, dtype=np.int32)
+        text_owners = np.empty(cap_i, dtype=np.int64)
     shared_text = ctypes.c_int32(0)
     short_buffers = _split_buffers(
         short_arrays, (text_ids, text_counts, text_owners))
@@ -1069,6 +1185,7 @@ def wire_bytes_to_gpu_batch(
 
 __all__ = [
     "FastBridgeUnavailable",
+    "build_page_artifacts",
     "decode_frames_to_numpy",
     "decode_frames_to_split_batches",
     "fast_bridge_available",

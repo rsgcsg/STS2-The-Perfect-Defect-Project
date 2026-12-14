@@ -373,16 +373,19 @@ class ColumnarWirePage:
     _owner: mmap.mmap | None
     _data_crc32: int
     _index_crc32: int
+    _cached_index_blob: memoryview | None
     _closed: bool
     _frozen: bool
 
     __slots__ = ("page_id", "row_offsets", "row_digests", "bytes_total", "page_sha256",
-                 "_data", "_owner", "_data_crc32", "_index_crc32", "_closed", "_frozen")
+                 "_data", "_owner", "_data_crc32", "_index_crc32",
+                 "_cached_index_blob", "_closed", "_frozen")
 
     def __init__(self, *, page_id: str, row_offsets: Sequence[int],
                  row_digests: Sequence[bytes], bytes_total: int, page_sha256: bytes,
                  data: memoryview, data_crc32: int, index_crc32: int,
-                 owner: mmap.mmap | None = None) -> None:
+                 owner: mmap.mmap | None = None,
+                 index_blob: memoryview | None = None) -> None:
         if not isinstance(page_id, str) or not page_id:
             raise BridgeError("bridge_page_id", "page_id must be a non-empty string")
         if len(page_id.encode("utf-8")) > PAGE_ID_BYTES or "\x00" in page_id:
@@ -406,6 +409,13 @@ class ColumnarWirePage:
             raise BridgeError("bridge_page_index", "page digest must be SHA-256")
         if data.nbytes != bytes_total:
             raise BridgeError("bridge_page_index", "data view does not match bytes_total")
+        if index_blob is not None:
+            if (not isinstance(index_blob, memoryview)
+                    or index_blob.nbytes != 8 * len(offsets) + 32 * len(digests)):
+                raise BridgeError("bridge_page_index",
+                                  "cached index blob does not match the row index")
+            if not index_blob.readonly:
+                index_blob = index_blob.toreadonly()
         object.__setattr__(self, "page_id", page_id)
         object.__setattr__(self, "row_offsets", offsets)
         object.__setattr__(self, "row_digests", digests)
@@ -415,6 +425,7 @@ class ColumnarWirePage:
         object.__setattr__(self, "_owner", owner)
         object.__setattr__(self, "_data_crc32", int(data_crc32))
         object.__setattr__(self, "_index_crc32", int(index_crc32))
+        object.__setattr__(self, "_cached_index_blob", index_blob)
         object.__setattr__(self, "_closed", False)
         object.__setattr__(self, "_frozen", True)
 
@@ -549,9 +560,14 @@ class ColumnarWirePage:
                 raise PageError("page_index_crc", "page index CRC mismatch")
 
     def _index_blob(self) -> memoryview:
+        cached = self._cached_index_blob
+        if cached is not None:
+            return cached
         offsets = np.asarray(self.row_offsets, dtype=U64)
         digests = np.frombuffer(b"".join(self.row_digests), dtype=np.uint8)
-        return memoryview(offsets.tobytes() + digests.tobytes()).toreadonly()
+        blob = memoryview(offsets.tobytes() + digests.tobytes()).toreadonly()
+        object.__setattr__(self, "_cached_index_blob", blob)
+        return blob
 
     # -- lifecycle ------------------------------------------------------
     def close(self) -> None:
@@ -585,8 +601,32 @@ class ColumnarWirePage:
 
         Header-level validation always runs; ``verify=True`` additionally
         decodes every row through the fail-closed wire codec (semantic
-        validation and digest verification).
+        validation and digest verification).  With ``verify=False`` a
+        materialized sequence of bytes-like frames takes the GIL-free C99 page
+        artifact builder when available; any rejected frame falls back to the
+        exact Python header checker so public error codes never change.
         """
+        if not verify:
+            candidate = _page_frame_sequence(rows)
+            if candidate is not None:
+                from . import _fast_bridge
+
+                if _fast_bridge.fast_bridge_available():
+                    try:
+                        artifacts = _fast_bridge.build_page_artifacts(candidate)
+                    except BufferError:
+                        artifacts = None
+                    if artifacts is not None:
+                        (data_view, index_view, offsets, digests, page_sha,
+                         data_crc32, index_crc32) = artifacts
+                        identifier = page_id or f"p1v3-{page_sha.hex()[:16]}"
+                        return cls(page_id=identifier, row_offsets=offsets,
+                                   row_digests=digests,
+                                   bytes_total=data_view.nbytes,
+                                   page_sha256=page_sha, data=data_view,
+                                   data_crc32=data_crc32,
+                                   index_crc32=index_crc32,
+                                   index_blob=index_view)
         parts: list[bytes] = []
         for item in rows:
             if isinstance(item, P1v3Row):
@@ -621,17 +661,36 @@ def _index_bytes(offsets: np.ndarray, digests: Sequence[bytes]) -> bytes:
     return offsets.astype(U64, copy=False).tobytes() + digest_blob
 
 
+def _page_frame_sequence(rows: object) -> Sequence[Any] | None:
+    """Return ``rows`` when it is a materialized sequence of wire-byte frames."""
+    if isinstance(rows, (str, bytes, bytearray, memoryview)):
+        return None
+    if not isinstance(rows, Sequence):
+        return None
+    if not all(isinstance(item, (bytes, bytearray, memoryview)) for item in rows):
+        return None
+    return rows
+
+
 def write_page(page: ColumnarWirePage, path: str | os.PathLike[str], *,
-               fsync: bool = True) -> Path:
+               fsync: bool = True, verify: bool = True,
+               atomic: bool = True) -> Path:
     """Write ``page`` atomically and return the final path.
 
     The container is ``header | data | index`` with a CRC-32 over the data and
     the index inside the header, so :func:`open_page` never returns partial or
-    corrupted bytes.
+    corrupted bytes.  ``verify``/``atomic`` default to the original fail-closed
+    behavior; a hot caller that just built the page may pass
+    ``verify=False`` to skip the redundant row-frame scan, and a caller that
+    writes to its own private temporary path may pass ``atomic=False`` to skip
+    the inner ``mkstemp`` + ``os.replace`` round trip.
     """
     if not isinstance(page, ColumnarWirePage):
         raise TypeError("write_page requires a ColumnarWirePage")
-    page.verify()
+    if page._closed:
+        raise PageError("page_closed", "page is closed")
+    if verify:
+        page.verify()
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     index_blob = page._index_blob()
@@ -640,6 +699,22 @@ def write_page(page: ColumnarWirePage, path: str | os.PathLike[str], *,
         len(index_blob), 0, page.bytes_total, PAGE_HEADER_BYTES + page.bytes_total
         + len(index_blob), page._data_crc32, page._index_crc32, page.page_sha256,
         page.page_id.encode("utf-8").ljust(PAGE_ID_BYTES, b"\x00"))
+    if not atomic:
+        opened = False
+        try:
+            with open(target, "wb") as handle:
+                opened = True
+                handle.write(header)
+                handle.write(page.data)
+                handle.write(index_blob)
+                if fsync:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+        except BaseException:
+            if opened:
+                target.unlink(missing_ok=True)
+            raise
+        return target
     descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.tmp-",
                                              dir=target.parent)
     try:

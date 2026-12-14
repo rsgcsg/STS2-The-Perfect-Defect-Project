@@ -19,6 +19,9 @@
 #if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
 #include <arm_neon.h>
 #endif
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__ARM_BIG_ENDIAN)
+#include <arm_acle.h>
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
@@ -32,6 +35,11 @@
 #define P1V3_FORMAT_VERSION 1
 #define P1V3_NUMERIC_FORMAT_ID 1
 #define P1V3_TABLE_COUNT 30
+/* Mirrors schema.SCHEMA_HASH_U64.  _fast_bridge.py refuses to load this
+ * library when the Python schema hash changes, and the page builder below
+ * rejects any row whose header schema identity differs, matching
+ * batch._check_row_frame byte-for-byte. */
+#define P1V3_PAGE_SCHEMA_HASH_U64 0x797F4BCDD881E8FAULL
 #define P1V3_MAX_TABLES 30
 #define P1V3_MAX_COLUMNS 20
 #define P1V3_NONE_ENTITY 0xFFFFu
@@ -240,6 +248,17 @@ static float rd_f32(const uint8_t *p) {
     float value;
     memcpy(&value, &bits, sizeof(value));
     return value;
+}
+
+static void wr_u64_le(uint8_t *p, uint64_t value) {
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+    p[2] = (uint8_t)(value >> 16);
+    p[3] = (uint8_t)(value >> 24);
+    p[4] = (uint8_t)(value >> 32);
+    p[5] = (uint8_t)(value >> 40);
+    p[6] = (uint8_t)(value >> 48);
+    p[7] = (uint8_t)(value >> 56);
 }
 
 static int is_finite_f32(float value) {
@@ -535,6 +554,32 @@ static const uint32_t p1v3_crc_table[8][256] = {
 static uint32_t p1v3_crc32(const uint8_t *data, size_t length) {
     uint32_t crc = 0xFFFFFFFFu;
     size_t index = 0;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__ARM_BIG_ENDIAN)
+    /* ARMv8 CRC-32 instructions (IEEE polynomial) mirror zlib.crc32 byte for
+     * byte and keep large page data/index checksums off the table path. */
+    while (index + 8 <= length) {
+        uint64_t value;
+        memcpy(&value, data + index, sizeof(value));
+        crc = __crc32d(crc, value);
+        index += 8;
+    }
+    if (index + 4 <= length) {
+        uint32_t value;
+        memcpy(&value, data + index, sizeof(value));
+        crc = __crc32w(crc, value);
+        index += 4;
+    }
+    if (index + 2 <= length) {
+        uint16_t value;
+        memcpy(&value, data + index, sizeof(value));
+        crc = __crc32h(crc, value);
+        index += 2;
+    }
+    if (index < length) {
+        crc = __crc32b(crc, data[index]);
+    }
+    return crc ^ 0xFFFFFFFFu;
+#else
     while (index + 8 <= length) {
         uint32_t one = crc ^ rd_u32(data + index);
         uint32_t two = rd_u32(data + index + 4);
@@ -553,6 +598,7 @@ static uint32_t p1v3_crc32(const uint8_t *data, size_t length) {
         index++;
     }
     return crc ^ 0xFFFFFFFFu;
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -609,25 +655,35 @@ static void p1v3_sha256_block_hw(uint32_t state[8], const uint8_t *block) {
         s0 = vsha256hq_u32(s0, s1, wk); \
         s1 = vsha256h2q_u32(s1, old0, wk); \
     } while (0)
-#define P1V3_SH_SCH(x, y, z, w) do { \
-        (x) = vsha256su1q_u32(vsha256su0q_u32((x), (y)), (z), (w)); \
+    /* Interleave the next message-schedule update with the current round
+     * group (su0 before, su1 after) so the schedule latency hides behind the
+     * SHA2 dependency chain; the final four groups need no new schedule. */
+#define P1V3_SH_STEP(x, y, z, w, off) do { \
+        wk = vaddq_u32((x), vld1q_u32(k + (off))); \
+        (x) = vsha256su0q_u32((x), (y)); \
+        old0 = s0; \
+        s0 = vsha256hq_u32(s0, s1, wk); \
+        s1 = vsha256h2q_u32(s1, old0, wk); \
+        (x) = vsha256su1q_u32((x), (z), (w)); \
     } while (0)
-    P1V3_SH_RD(m0, 0);  P1V3_SH_RD(m1, 4);
-    P1V3_SH_RD(m2, 8);  P1V3_SH_RD(m3, 12);
-    P1V3_SH_SCH(m0, m1, m2, m3); P1V3_SH_RD(m0, 16);
-    P1V3_SH_SCH(m1, m2, m3, m0); P1V3_SH_RD(m1, 20);
-    P1V3_SH_SCH(m2, m3, m0, m1); P1V3_SH_RD(m2, 24);
-    P1V3_SH_SCH(m3, m0, m1, m2); P1V3_SH_RD(m3, 28);
-    P1V3_SH_SCH(m0, m1, m2, m3); P1V3_SH_RD(m0, 32);
-    P1V3_SH_SCH(m1, m2, m3, m0); P1V3_SH_RD(m1, 36);
-    P1V3_SH_SCH(m2, m3, m0, m1); P1V3_SH_RD(m2, 40);
-    P1V3_SH_SCH(m3, m0, m1, m2); P1V3_SH_RD(m3, 44);
-    P1V3_SH_SCH(m0, m1, m2, m3); P1V3_SH_RD(m0, 48);
-    P1V3_SH_SCH(m1, m2, m3, m0); P1V3_SH_RD(m1, 52);
-    P1V3_SH_SCH(m2, m3, m0, m1); P1V3_SH_RD(m2, 56);
-    P1V3_SH_SCH(m3, m0, m1, m2); P1V3_SH_RD(m3, 60);
+    P1V3_SH_STEP(m0, m1, m2, m3, 0);
+    P1V3_SH_STEP(m1, m2, m3, m0, 4);
+    P1V3_SH_STEP(m2, m3, m0, m1, 8);
+    P1V3_SH_STEP(m3, m0, m1, m2, 12);
+    P1V3_SH_STEP(m0, m1, m2, m3, 16);
+    P1V3_SH_STEP(m1, m2, m3, m0, 20);
+    P1V3_SH_STEP(m2, m3, m0, m1, 24);
+    P1V3_SH_STEP(m3, m0, m1, m2, 28);
+    P1V3_SH_STEP(m0, m1, m2, m3, 32);
+    P1V3_SH_STEP(m1, m2, m3, m0, 36);
+    P1V3_SH_STEP(m2, m3, m0, m1, 40);
+    P1V3_SH_STEP(m3, m0, m1, m2, 44);
+    P1V3_SH_RD(m0, 48);
+    P1V3_SH_RD(m1, 52);
+    P1V3_SH_RD(m2, 56);
+    P1V3_SH_RD(m3, 60);
 #undef P1V3_SH_RD
-#undef P1V3_SH_SCH
+#undef P1V3_SH_STEP
     vst1q_u32(state, vaddq_u32(vld1q_u32(state), s0));
     vst1q_u32(state + 4, vaddq_u32(vld1q_u32(state + 4), s1));
 }
@@ -2363,6 +2419,19 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
                 if (text_row >= text_capacity) {
                     status = P1V3_ERR_TEXT_CAPACITY; goto cleanup;
                 }
+                if (out->text_ids == NULL || out->text_counts == NULL ||
+                    out->text_owners == NULL) {
+                    status = P1V3_ERR_INTERNAL; goto cleanup;
+                }
+                if (max_text_tokens > 0) {
+                    /* The Python bridge allocates text_ids with np.empty and
+                     * zeroes only slots actually written, keeping unused
+                     * padding tokens bit-identical to the reference zeros
+                     * without a GIL-held full-buffer clear.  Each reserved
+                     * text slot is owned by exactly one decoder slice. */
+                    memset(out->text_ids + (int64_t)text_row * max_text_tokens, 0,
+                           (size_t)max_text_tokens * sizeof(int64_t));
+                }
                 if (name_end > name_start || description_end > description_start) {
                     int64_t byte_index;
                     for (byte_index = name_start; byte_index < name_end; byte_index++) {
@@ -2674,6 +2743,180 @@ cleanup:
 /* ------------------------------------------------------------------ */
 /* exported batch API                                                   */
 
+/* Initialise the dense outputs of one decoder invocation so the Python
+ * bridge can allocate them with np.empty instead of holding the GIL for a
+ * multi-megabyte np.zeros/np.full pass.
+ *
+ * Only the rows and widths addressed by THIS call are cleared: parallel full
+ * decoders pass disjoint row slices, and the split decoder passes its two
+ * independent halves.  The shared unknown-text pool is intentionally left
+ * untouched (p1v3_fill_row zeroes the individual text rows it claims) because
+ * full-decoder slices share it through one atomic cursor. */
+static int32_t p1v3_zero_dense_buffers(P1v3FastBuffers *out, int32_t rows,
+                                       int32_t scene_len, int32_t action_len) {
+    size_t row_count, scene, action, scene_cells, action_cells;
+    if (out == NULL || rows < 0 || scene_len < 0 || action_len < 0) {
+        return P1V3_ERR_INTERNAL;
+    }
+    if (rows == 0) return P1V3_OK;
+    if (out->entity_kind == NULL || out->entity_def == NULL ||
+        out->entity_zone == NULL || out->entity_flags == NULL ||
+        out->entity_nums == NULL || out->entity_num_mask == NULL ||
+        out->scene_valid == NULL || out->entity_pos == NULL ||
+        out->pos_mask == NULL || out->global_nums == NULL ||
+        out->global_mask == NULL || out->action_kind == NULL ||
+        out->action_src == NULL || out->action_dst == NULL ||
+        out->action_nums == NULL || out->action_num_mask == NULL ||
+        out->action_valid == NULL || out->floor == NULL ||
+        out->bosses == NULL || out->ascension == NULL ||
+        out->has_unknown_text == NULL || out->needs_python_fallback == NULL) {
+        return P1V3_ERR_INTERNAL;
+    }
+    row_count = (size_t)rows;
+    scene = (size_t)scene_len;
+    action = (size_t)action_len;
+    if ((scene > 0 && row_count > SIZE_MAX / scene) ||
+        (action > 0 && row_count > SIZE_MAX / action)) {
+        return P1V3_ERR_BOUNDS;
+    }
+    scene_cells = row_count * scene;
+    action_cells = row_count * action;
+    memset(out->entity_kind, 0, scene_cells * sizeof(int64_t));
+    memset(out->entity_def, 0, scene_cells * sizeof(int64_t));
+    memset(out->entity_zone, 0, scene_cells * sizeof(int64_t));
+    memset(out->entity_flags, 0, scene_cells * sizeof(int64_t));
+    memset(out->entity_nums, 0, scene_cells * P1V3_NUM_ENTITY_FEATURES *
+           sizeof(float));
+    memset(out->entity_num_mask, 0, scene_cells * P1V3_NUM_ENTITY_FEATURES *
+           sizeof(int8_t));
+    memset(out->scene_valid, 0, scene_cells * sizeof(uint8_t));
+    memset(out->entity_pos, 0, scene_cells * sizeof(int64_t));
+    memset(out->pos_mask, 0, scene_cells * sizeof(uint8_t));
+    memset(out->global_nums, 0, row_count * P1V3_NUM_GLOBAL_FEATURES *
+           sizeof(float));
+    memset(out->global_mask, 0, row_count * P1V3_NUM_GLOBAL_FEATURES *
+           sizeof(int8_t));
+    memset(out->action_kind, 0, action_cells * sizeof(int64_t));
+    /* action_src/dst use -1 as their missing sentinel (two's complement). */
+    memset(out->action_src, 0xFF, action_cells * sizeof(int64_t));
+    memset(out->action_dst, 0xFF, action_cells * sizeof(int64_t));
+    memset(out->action_nums, 0, action_cells * P1V3_NUM_ACTION_FEATURES *
+           sizeof(float));
+    memset(out->action_num_mask, 0, action_cells * P1V3_NUM_ACTION_FEATURES *
+           sizeof(int8_t));
+    memset(out->action_valid, 0, action_cells * sizeof(uint8_t));
+    memset(out->floor, 0, row_count * sizeof(int64_t));
+    memset(out->bosses, 0, row_count * sizeof(int64_t));
+    memset(out->ascension, 0, row_count * sizeof(int64_t));
+    memset(out->has_unknown_text, 0, row_count * sizeof(uint8_t));
+    memset(out->needs_python_fallback, 0, row_count * sizeof(uint8_t));
+    return P1V3_OK;
+}
+
+/* Validate one packed page member with the exact fixed-header checks of
+ * batch._check_row_frame (order included).  Any non-zero return makes the
+ * bridge fall back to the Python builder so the public PageError code and
+ * message stay identical. */
+static int32_t p1v3_check_page_row_frame(const uint8_t *frame, size_t length) {
+    if (frame == NULL) return P1V3_ERR_INTERNAL;
+    if (length < P1V3_HEADER_BYTES) return P1V3_ERR_TRUNCATED;
+    if (frame[0] != P1V3_MAGIC_0 || frame[1] != P1V3_MAGIC_1 ||
+        frame[2] != P1V3_MAGIC_2 || frame[3] != P1V3_MAGIC_3) {
+        return P1V3_ERR_MAGIC;
+    }
+    if (rd_u16(frame + 4) != P1V3_FORMAT_VERSION) return P1V3_ERR_VERSION;
+    if (rd_u16(frame + 6) != P1V3_HEADER_BYTES) return P1V3_ERR_HEADER_SIZE;
+    if (rd_u16(frame + 8) != P1V3_TABLE_COUNT) return P1V3_ERR_TABLE_COUNT;
+    if (rd_u8(frame + 10) != P1V3_NUMERIC_FORMAT_ID) {
+        return P1V3_ERR_NUMERIC_FORMAT;
+    }
+    if (rd_u64(frame + 12) != P1V3_PAGE_SCHEMA_HASH_U64) {
+        return P1V3_ERR_SCHEMA_HASH;
+    }
+    if ((uint64_t)rd_u32(frame + 104) != (uint64_t)length) {
+        return P1V3_ERR_LENGTH;
+    }
+    if ((uint64_t)rd_u32(frame + 100) + (uint64_t)P1V3_HEADER_BYTES !=
+        (uint64_t)length) {
+        return P1V3_ERR_LENGTH;
+    }
+    return P1V3_OK;
+}
+
+/* GIL-free (ctypes CDLL) page artifact builder.
+ *
+ * Copies every frame contiguously into data_out, writes the little-endian
+ * cumulative offsets and per-row SHA-256 digests directly into index_out
+ * (offsets first, then digests), and computes the data CRC-32, index CRC-32
+ * and page SHA-256 over (data || index) exactly like
+ * ColumnarWirePage.build/_page_sha256.  The caller allocates index_out with
+ * 8 * (row_count + 1) + 32 * row_count bytes so it is already the cached
+ * index blob. */
+int32_t p1v3_build_page_artifacts(
+        const uint8_t *const *frames, const size_t *lengths, int32_t row_count,
+        uint8_t *data_out, size_t data_capacity, uint8_t *index_out,
+        uint8_t *page_sha256_out, uint32_t *data_crc32_out,
+        uint32_t *index_crc32_out, int32_t *error_row_out) {
+    int32_t row;
+    size_t offset = 0;
+    size_t offsets_bytes;
+    size_t index_bytes;
+    if (error_row_out != NULL) *error_row_out = -1;
+    if (row_count < 0 || index_out == NULL || page_sha256_out == NULL ||
+        data_crc32_out == NULL || index_crc32_out == NULL ||
+        error_row_out == NULL) {
+        return P1V3_ERR_INTERNAL;
+    }
+    if ((uint64_t)row_count > (uint64_t)((SIZE_MAX - 8u) / 40u)) {
+        return P1V3_ERR_BOUNDS;
+    }
+    offsets_bytes = ((size_t)row_count + 1u) * 8u;
+    index_bytes = offsets_bytes + (size_t)row_count * 32u;
+    if (row_count > 0 && (frames == NULL || lengths == NULL)) {
+        return P1V3_ERR_INTERNAL;
+    }
+    if (data_capacity > 0 && data_out == NULL) return P1V3_ERR_INTERNAL;
+    for (row = 0; row < row_count; row++) {
+        const uint8_t *frame = frames[row];
+        size_t length = lengths[row];
+        int32_t code;
+        if (frame == NULL) {
+            *error_row_out = row;
+            return P1V3_ERR_INTERNAL;
+        }
+        code = p1v3_check_page_row_frame(frame, length);
+        if (code != P1V3_OK) {
+            *error_row_out = row;
+            return code;
+        }
+        if (length > data_capacity - offset) {
+            *error_row_out = row;
+            return P1V3_ERR_LENGTH;
+        }
+        wr_u64_le(index_out + (size_t)row * 8u, (uint64_t)offset);
+        memcpy(data_out + offset, frame, length);
+        {
+            P1v3Sha256 sha;
+            p1v3_sha256_init(&sha);
+            p1v3_sha256_update(&sha, frame, length);
+            p1v3_sha256_final(&sha,
+                              index_out + offsets_bytes + (size_t)row * 32u);
+        }
+        offset += length;
+    }
+    wr_u64_le(index_out + (size_t)row_count * 8u, (uint64_t)offset);
+    *data_crc32_out = offset == 0 ? 0u : p1v3_crc32(data_out, offset);
+    *index_crc32_out = p1v3_crc32(index_out, index_bytes);
+    {
+        P1v3Sha256 sha;
+        p1v3_sha256_init(&sha);
+        if (offset > 0) p1v3_sha256_update(&sha, data_out, offset);
+        p1v3_sha256_update(&sha, index_out, index_bytes);
+        p1v3_sha256_final(&sha, page_sha256_out);
+    }
+    return P1V3_OK;
+}
+
 /* Pass 1: header/layout scan + per-row counts and unknown-text capacity. */
 int32_t p1v3_scan_batch(const uint8_t *const *frames, const size_t *lengths, int32_t batch,
                         uint64_t expected_schema_hash, int32_t *out_entity_counts,
@@ -2782,6 +3025,10 @@ int32_t p1v3_decode_batch_to_dense(
         out_error_row == NULL) {
         return P1V3_ERR_INTERNAL;
     }
+    {
+        int32_t init_code = p1v3_zero_dense_buffers(out, batch, scene_len, action_len);
+        if (init_code != P1V3_OK) return init_code;
+    }
     *out_error_row = -1;
     *out_text_count = 0;
     for (row = 0; row < batch; row++) {
@@ -2843,6 +3090,14 @@ int32_t p1v3_decode_batch_split_to_dense(
         short_scene_len <= 0 || short_action_len <= 0 || long_scene_len <= 0 ||
         long_action_len <= 0 || text_capacity < 0) {
         return P1V3_ERR_INTERNAL;
+    }
+    {
+        int32_t init_code = p1v3_zero_dense_buffers(
+            short_out, short_rows, short_scene_len, short_action_len);
+        if (init_code != P1V3_OK) return init_code;
+        init_code = p1v3_zero_dense_buffers(
+            long_out, long_rows, long_scene_len, long_action_len);
+        if (init_code != P1V3_OK) return init_code;
     }
     *out_error_row = -1;
     *out_short_text_count = 0;
