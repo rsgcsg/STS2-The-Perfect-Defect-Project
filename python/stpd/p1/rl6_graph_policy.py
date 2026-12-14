@@ -93,6 +93,34 @@ R19_SHAPE_ROW_TIERS: tuple[tuple[tuple[int, int], tuple[int, ...]], ...] = (
     ((48, 16), R19_EXTRA_ROW_TIERS),
 )
 
+# R20 native single-GPU-owner plan.  The native gateway decodes actions into a
+# static 8-action bucket (``action_bucket_8=1``) for the primary live shapes:
+# ``(31, 8)`` (66.15%), ``(48, 8)`` (21.08%) and ``(96, 8)`` (6.54%) cover
+# 93.8% of live traffic.  Each shape gets its own small tier list; the total is
+# 34 graphs for the single GPU owner (vs W=8 x 51 = 408 graphs in R19), so
+# startup capture and VRAM stay tiny.  The ``r20_native_a16`` preset is the
+# exact A/B control without the 8-action buckets: the same live rows map <=8
+# actions to 16 instead, for 23 graphs.
+R20_NATIVE_SHAPE_ROW_TIERS: tuple[
+        tuple[tuple[int, int], tuple[int, ...]], ...] = (
+    ((31, 8), (16, 32, 64, 96, 128, 160, 192, 256)),
+    ((48, 8), (16, 32, 64, 96, 128, 192, 256)),
+    ((96, 8), (16, 32, 64, 96, 128)),
+    ((31, 16), (16, 32, 64, 128)),
+    ((48, 16), (16, 32, 64, 128)),
+    ((96, 16), (16, 32, 64)),
+    ((96, 32), (16, 32)),
+    ((128, 32), (16,)),
+)
+R20_NATIVE_A16_SHAPE_ROW_TIERS: tuple[
+        tuple[tuple[int, int], tuple[int, ...]], ...] = (
+    ((31, 16), (16, 32, 64, 96, 128, 160, 192, 256)),
+    ((48, 16), (16, 32, 64, 96, 128, 192, 256)),
+    ((96, 16), (16, 32, 64, 96, 128)),
+    ((96, 32), (16, 32)),
+    ((128, 32), (16,)),
+)
+
 # ``Rl6InferenceRuntime`` accepts ``max_batch_rows`` up to 4096.  A plan tier
 # above that can never be a production batch, so reject it at construction.
 MAX_ROW_TIER = 4096
@@ -498,10 +526,45 @@ def r19_compact_preset() -> CompactGraphPreset:
     )
 
 
+def r20_native_preset() -> CompactGraphPreset:
+    """R20 single-GPU-owner preset with ``actions=8`` primary hot buckets.
+
+    ``(31, 8)`` / ``(48, 8)`` / ``(96, 8)`` carry the eight/nine/five fine row
+    tiers that cover 93.8% of live traffic; the remaining A=16/32 shapes keep
+    the 4/3/2/1-tier control plan.  The exact total is 34 static graphs, under
+    the 64-graph budget.
+    """
+    return CompactGraphPreset(
+        name="r20_native",
+        scene_action=tuple(shape for shape, _tiers in R20_NATIVE_SHAPE_ROW_TIERS),
+        base_row_tiers=R18PLUS_BASE_ROW_TIERS,
+        max_graphs=64,
+        shape_row_tiers=R20_NATIVE_SHAPE_ROW_TIERS,
+    )
+
+
+def r20_native_a16_preset() -> CompactGraphPreset:
+    """R20 A/B control preset without ``actions=8`` (``<=8`` maps to 16).
+
+    Same per-shape row tiers as ``r20_native`` after collapsing the three
+    8-action shapes into their 16-action controls; exact total is 23 graphs.
+    """
+    return CompactGraphPreset(
+        name="r20_native_a16",
+        scene_action=tuple(
+            shape for shape, _tiers in R20_NATIVE_A16_SHAPE_ROW_TIERS),
+        base_row_tiers=R18PLUS_BASE_ROW_TIERS,
+        max_graphs=64,
+        shape_row_tiers=R20_NATIVE_A16_SHAPE_ROW_TIERS,
+    )
+
+
 _PRESET_FACTORIES: dict[str, Callable[[], CompactGraphPreset]] = {
     "production": production_compact_preset,
     "r18plus_compact": r18plus_compact_preset,
     "r19_compact": r19_compact_preset,
+    "r20_native": r20_native_preset,
+    "r20_native_a16": r20_native_a16_preset,
 }
 GRAPH_PRESET_NAMES: tuple[str, ...] = tuple(_PRESET_FACTORIES)
 
@@ -518,7 +581,7 @@ def graph_preset(name: str) -> CompactGraphPreset:
 
 
 def resolve_graph_preset(name: str = "auto", *,
-                         split_scenes: bool) -> CompactGraphPreset:
+                         split_scenes: bool = True) -> CompactGraphPreset:
     """``auto`` picks the split-scene preset exactly when split serving is on."""
     if type(split_scenes) is not bool:
         raise ValueError("rl6_split_scenes_must_be_boolean")

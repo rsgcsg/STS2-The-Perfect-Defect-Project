@@ -216,11 +216,21 @@ class BucketSpec:
         return cls()
 
     @classmethod
-    def tight(cls, *, short_scenes: bool = False) -> BucketSpec:
-        """Finer scene/action buckets eliminating ~40-60% padding waste on real STS2 frames."""
+    def tight(cls, *, short_scenes: bool = False,
+              action_bucket_8: bool = False) -> BucketSpec:
+        """Finer scene/action buckets eliminating ~40-60% padding waste on real STS2 frames.
+
+        ``action_bucket_8`` adds the R20 native action bucket ``8`` so live
+        frames with 1..8 legal actions stop padding to 16 columns.  The default
+        ``False`` keeps the historical ``(16, 32, 64)`` action buckets exactly
+        for every existing caller.
+        """
+        if type(action_bucket_8) is not bool:
+            raise ValueError("rl6_action_bucket_8_must_be_boolean")
         scene = (48, 64, 96, 128, 192, 256)
+        action = (8, 16, 32, 64) if action_bucket_8 else (16, 32, 64)
         # 31 entities plus the global token make a 32-token attention block.
-        return cls(scene=((31,) + scene if short_scenes else scene), action=(16, 32, 64))
+        return cls(scene=((31,) + scene if short_scenes else scene), action=action)
 
     def scene_bucket(self, length: int) -> int:
         """Smallest common bucket >= length; exact length beyond the last bucket."""
