@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import hashlib
 import json
 import math
@@ -73,7 +74,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -126,6 +127,7 @@ from .rl6_sidecar import (
     RL6_SIDECAR_COMMITTED_FIELD,
     RL6_SIDECAR_NEXT_SNAPSHOT_FIELD,
     RL6_SIDECAR_SCHEMA,
+    _LiveDraft,
     encode_binary_sidecar,
     write_binary_sidecar_atomic,
 )
@@ -159,6 +161,10 @@ DEFAULT_PAGE_PACK_ROWS = 4096
 DEFAULT_PAGE_PACK_WAIT_MS = 500.0
 DEFAULT_WRITER_QUEUE_PAGES = 512
 DEFAULT_MAX_EPISODE_BUFFERS = 8192
+# Serving-process GC thresholds: short-lived request/pending drafts are hot, so
+# a 50k/20/20 threshold schedule keeps Gen-2 collections rare instead of
+# freezing the GIL for 1.5 s while scanning millions of temporary objects.
+DEFAULT_SERVING_GC_THRESHOLDS = (50000, 20, 20)
 
 # Complete-checkpoint flags carried in ``CommitAck.next_flags``.  The values are
 # the locked C# ``DirectCommitAck`` constants (bit 0/1/2).
@@ -167,6 +173,19 @@ PROBLEM_SAVE_FLAG = 2
 SAVE_START_FLAG = 4
 NEXT_FLAGS_MASK = HAS_SUCCESSOR_FLAG | PROBLEM_SAVE_FLAG | SAVE_START_FLAG
 WIN_OUTCOME_CLASS = 49
+
+
+@contextlib.contextmanager
+def serving_gc_tuning(
+        thresholds: tuple[int, int, int] = DEFAULT_SERVING_GC_THRESHOLDS
+) -> Iterator[tuple[int, int, int]]:
+    """Temporarily apply the serving GC thresholds and restore them on exit."""
+    previous = gc.get_threshold()
+    gc.set_threshold(*thresholds)
+    try:
+        yield previous
+    finally:
+        gc.set_threshold(*previous)
 
 
 def _parity_tolerance(*, compile_active: bool, use_bf16: bool) -> float:
@@ -261,6 +280,81 @@ class Rl6Decision:
     sidecar_path: str | None = None
 
 
+_Draft = dict[str, Any] | _LiveDraft
+
+
+def _copy_draft(draft: _Draft) -> _Draft:
+    """Shallow copy one mutable draft row without converting live slots to dict."""
+    return replace(draft) if isinstance(draft, _LiveDraft) else dict(draft)
+
+
+def _draft_policy_version(draft: _Draft) -> int:
+    return int(draft.policy_version if isinstance(draft, _LiveDraft)
+               else draft["policy_version"])
+
+
+def _draft_trajectory_key(draft: _Draft) -> str:
+    if isinstance(draft, _LiveDraft):
+        return str(draft.trajectory_id)
+    return str(draft.get("trajectory_id") or draft.get("episode_id") or "")
+
+
+def _draft_committed(draft: _Draft) -> bool:
+    if isinstance(draft, _LiveDraft):
+        return bool(draft.committed)
+    return bool(draft.get(RL6_SIDECAR_COMMITTED_FIELD))
+
+
+def _draft_terminal(draft: _Draft) -> bool:
+    if isinstance(draft, _LiveDraft):
+        return bool(draft.terminal)
+    return bool(draft.get("terminal"))
+
+
+def _json_sidecar_row(draft: _Draft) -> dict[str, Any]:
+    """Defensive JSON-sidecar expansion; live bin rows never take this path."""
+    if not isinstance(draft, _LiveDraft):
+        return dict(draft)
+    return {
+        "action": draft.action,
+        "old_logp": draft.old_logp,
+        "arm": draft.arm,
+        "step": draft.step,
+        "trajectory_id": draft.trajectory_id,
+        "episode_id": draft.trajectory_id,
+        "outcome_probs": draft.outcome_probs,
+        "value": draft.value,
+        "combat": draft.combat,
+        "ascension": draft.ascension,
+        "terminal": draft.terminal,
+        "reward": draft.reward,
+        "outcome_class": draft.outcome_class,
+        "hp_target": draft.hp_target,
+        "hp": draft.hp_target,
+        "boundary_probs": draft.boundary_probs,
+        "action_index": draft.action_index,
+        "behavior_logp": draft.old_logp,
+        "value_logits": (),
+        "policy_version": draft.policy_version,
+        "snapshot_id": draft.snapshot_id,
+        "step_index": draft.step,
+        "receipt_id": draft.receipt_id,
+        "row_index": draft.row_index,
+        "catalog_len": draft.catalog_len,
+        "connection_id": draft.connection_id,
+        "weight": draft.weight,
+        "problem": draft.problem,
+        "save_start": draft.save_start,
+        "natural_problem": draft.natural_problem,
+        "bootstrap_value": draft.bootstrap_value,
+        "bootstrap_successor_snapshot_id": draft.bootstrap_successor_snapshot_id,
+        "next_snapshot_id": draft.next_snapshot_id,
+        "next_flags": draft.next_flags,
+        RL6_SIDECAR_COMMITTED_FIELD: draft.committed,
+        RL6_SIDECAR_COMMIT_STATUS_FIELD: draft.commit_status,
+    }
+
+
 @dataclass(slots=True)
 class _PendingRow:
     frame: bytes
@@ -272,7 +366,7 @@ class _PendingRow:
     reward: float
     outcome_class: int | None
     future: Future[Rl6Decision] | None
-    draft: dict[str, Any] | None = None
+    draft: _Draft | None = None
     connection_id: int = 0
     lightweight: bool = False
     responder: Any = None
@@ -286,7 +380,7 @@ class _PendingCommit:
     """One Decide result awaiting its native CommitAck, keyed by receipt id."""
 
     frame: bytes
-    draft: dict[str, Any]
+    draft: _Draft
     episode_id: str
     step_index: int
     snapshot_id: int
@@ -328,8 +422,8 @@ class _EpisodeBuffer:
     version: int | None = None
     next_step: int | None = None
     base_episode_id: str | None = None
-    ordered: list[tuple[bytes, dict[str, Any]]] = field(default_factory=list)
-    waiting: dict[int, tuple[bytes, dict[str, Any]]] = field(default_factory=dict)
+    ordered: list[tuple[bytes, _Draft]] = field(default_factory=list)
+    waiting: dict[int, tuple[bytes, _Draft]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,7 +436,7 @@ class _PageEmission:
 @dataclass(frozen=True, slots=True)
 class _PageJob:
     frames: tuple[bytes, ...]
-    drafts: tuple[dict[str, Any], ...]
+    drafts: tuple[_Draft, ...]
     policy_version: int
     done: Future[_PageEmission] | None = None
     enqueued_ns: int = 0
@@ -1837,6 +1931,15 @@ class Rl6InferenceRuntime:
         self._probe: Rl6GpuBatch | None = None
         self._stopping = threading.Event()
         self._closed = False
+        # GC pause telemetry is registered only while this runtime is open and
+        # removed in close(), so pytest never accumulates stale callbacks.
+        self._gc_lock = threading.Lock()
+        self._gc_collections = 0
+        self._gc_pause_ms = 0.0
+        self._gc_max_pause_ms = 0.0
+        self._gc_started_ns: int | None = None
+        self._gc_callback = self._gc_pause_callback
+        self._gc_callback_registered = False
         self._queue: queue.Queue[_PendingRow] = queue.Queue(maxsize=queue_capacity)
         # Keep R15's four slots by default.  A local closed loop showed that
         # shrinking this to one moves the same wait into the producer's put
@@ -2016,6 +2119,30 @@ class Rl6InferenceRuntime:
                     target=self._batch_loop, daemon=True,
                     name="rl6-inference-decode")
             self._thread.start()
+        gc.callbacks.append(self._gc_callback)
+        self._gc_callback_registered = True
+
+    def _gc_pause_callback(self, phase: str, _info: dict[str, Any]) -> None:
+        if phase == "start":
+            self._gc_started_ns = time.perf_counter_ns()
+        elif phase == "stop":
+            started = self._gc_started_ns
+            if started is None:
+                return
+            self._gc_started_ns = None
+            elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000.0
+            with self._gc_lock:
+                self._gc_collections += 1
+                self._gc_pause_ms += elapsed_ms
+                if elapsed_ms > self._gc_max_pause_ms:
+                    self._gc_max_pause_ms = elapsed_ms
+
+    def _unregister_gc_callback(self) -> None:
+        if not self._gc_callback_registered:
+            return
+        self._gc_callback_registered = False
+        with contextlib.suppress(ValueError):
+            gc.callbacks.remove(self._gc_callback)
 
     # -- model lifecycle -------------------------------------------------
     def _new_runner(self, model: Rl6MFast) -> CudaGraphBucketRunner:
@@ -3241,51 +3368,81 @@ class Rl6InferenceRuntime:
         episode_id = self._scoped_episode_id(episode_id)
         step_index = int(ack.step_index) if ack.episode_id else (
             ack.step_index if ack.step_index else pending.step_index)
-        draft = pending.draft
-        if (int(ack.ascension) != int(draft.get("ascension", 0))
-                and draft.get("outcome_probs") is not None):
-            probabilities = np.asarray(draft["outcome_probs"], dtype=np.float64)
-            draft["value"] = float(np.dot(
-                probabilities, self._reward_table_np[int(ack.ascension)]))
-        # The pending entry was just popped and nothing else references this
-        # draft, so update it in place.  A per-ack ``dict(draft)`` copy plus a
-        # 20-key temporary dict is ~5 us/row at 55k acks/s for no benefit.
-        draft["terminal"] = ack.terminal
-        draft["reward"] = float(ack.reward)
-        draft["outcome_class"] = int(ack.outcome_class)
-        draft["hp_target"] = float(ack.hp_target)
-        draft["hp"] = float(ack.hp_target)
-        draft["ascension"] = int(ack.ascension)
-        draft["combat"] = bool(ack.combat)
-        draft["problem"] = bool(int(ack.next_flags) & PROBLEM_SAVE_FLAG)
-        draft["save_start"] = bool(int(ack.next_flags) & SAVE_START_FLAG)
-        draft["episode_id"] = episode_id
-        draft["trajectory_id"] = episode_id
-        draft["step_index"] = step_index
-        draft["step"] = step_index
-        draft["receipt_id"] = ack.receipt_id
-        draft["next_snapshot_id"] = int(next_snapshot_id)
-        draft["next_flags"] = int(ack.next_flags if next_flags is None else next_flags)
-        draft[RL6_SIDECAR_COMMITTED_FIELD] = True
-        draft[RL6_SIDECAR_COMMIT_STATUS_FIELD] = int(DirectReceiptStatus.Delivered)
-        # The row's own distribution is never a successor.  A real
-        # boundary/bootstrap is attached only when a later committed row
-        # anchors this one in _flush_episode_locked/_drain_episode_locked.
-        draft["boundary_probs"] = None
-        draft["bootstrap_value"] = None
-        draft["connection_id"] = effective_connection
         greedy = self._connection_is_greedy(effective_connection)
         arm = "greedy" if greedy else "control"
         observation_arm = (greedy
                            and (self.greedy_worker_fraction > 0.0
                                 or self.shard_dir is None))
-        draft["arm"] = arm
+        draft = pending.draft
+        live_draft = isinstance(draft, _LiveDraft)
+        if live_draft:
+            if (int(ack.ascension) != int(draft.ascension)
+                    and draft.outcome_probs is not None):
+                probabilities = np.asarray(draft.outcome_probs, dtype=np.float64)
+                draft.value = float(np.dot(
+                    probabilities, self._reward_table_np[int(ack.ascension)]))
+            # The pending entry was just popped and nothing else references
+            # this row, so update it in place with direct attribute stores.
+            draft.terminal = bool(ack.terminal)
+            draft.reward = float(ack.reward)
+            draft.outcome_class = int(ack.outcome_class)
+            draft.hp_target = float(ack.hp_target)
+            draft.ascension = int(ack.ascension)
+            draft.combat = bool(ack.combat)
+            draft.problem = bool(int(ack.next_flags) & PROBLEM_SAVE_FLAG)
+            draft.save_start = bool(int(ack.next_flags) & SAVE_START_FLAG)
+            draft.trajectory_id = episode_id
+            draft.step = step_index
+            draft.receipt_id = ack.receipt_id
+            draft.next_snapshot_id = int(next_snapshot_id)
+            draft.next_flags = int(
+                ack.next_flags if next_flags is None else next_flags)
+            draft.committed = True
+            draft.commit_status = int(DirectReceiptStatus.Delivered)
+            # The row's own distribution is never a successor.  A real
+            # boundary/bootstrap is attached only when a later committed row
+            # anchors this one in _flush_episode_locked/_drain_episode_locked.
+            draft.boundary_probs = None
+            draft.bootstrap_value = None
+            draft.connection_id = effective_connection
+            draft.arm = arm
+        else:
+            if (int(ack.ascension) != int(draft.get("ascension", 0))
+                    and draft.get("outcome_probs") is not None):
+                probabilities = np.asarray(draft["outcome_probs"], dtype=np.float64)
+                draft["value"] = float(np.dot(
+                    probabilities, self._reward_table_np[int(ack.ascension)]))
+            # The pending entry was just popped and nothing else references this
+            # draft, so update it in place.  A per-ack ``dict(draft)`` copy plus a
+            # 20-key temporary dict is ~5 us/row at 55k acks/s for no benefit.
+            draft["terminal"] = ack.terminal
+            draft["reward"] = float(ack.reward)
+            draft["outcome_class"] = int(ack.outcome_class)
+            draft["hp_target"] = float(ack.hp_target)
+            draft["hp"] = float(ack.hp_target)
+            draft["ascension"] = int(ack.ascension)
+            draft["combat"] = bool(ack.combat)
+            draft["problem"] = bool(int(ack.next_flags) & PROBLEM_SAVE_FLAG)
+            draft["save_start"] = bool(int(ack.next_flags) & SAVE_START_FLAG)
+            draft["episode_id"] = episode_id
+            draft["trajectory_id"] = episode_id
+            draft["step_index"] = step_index
+            draft["step"] = step_index
+            draft["receipt_id"] = ack.receipt_id
+            draft["next_snapshot_id"] = int(next_snapshot_id)
+            draft["next_flags"] = int(ack.next_flags if next_flags is None else next_flags)
+            draft[RL6_SIDECAR_COMMITTED_FIELD] = True
+            draft[RL6_SIDECAR_COMMIT_STATUS_FIELD] = int(DirectReceiptStatus.Delivered)
+            draft["boundary_probs"] = None
+            draft["bootstrap_value"] = None
+            draft["connection_id"] = effective_connection
+            draft["arm"] = arm
         terminal_record: dict[str, Any] | None = None
         if ack.terminal:
             flags = int(ack.next_flags)
             terminal_record = {
                 "t": time.time(),
-                "policy_version": int(draft["policy_version"]),
+                "policy_version": _draft_policy_version(draft),
                 "episode_id": episode_id,
                 "arm": arm,
                 "ascension": int(ack.ascension),
@@ -3318,7 +3475,7 @@ class Rl6InferenceRuntime:
                 episode_id, step_index)
             current = self._episode_buffers.get(effective_episode)
             if (current is not None
-                    and current.version != int(draft["policy_version"])):
+                    and current.version != _draft_policy_version(draft)):
                 # Close the old policy segment *before* choosing the buffer for
                 # this row.  When this arriving row is the exact contiguous
                 # step ``t+1`` successor of the old segment's non-terminal tail,
@@ -3327,10 +3484,12 @@ class Rl6InferenceRuntime:
                 # policy version so pages never mix versions or collide on
                 # trajectory_id.
                 if (current.ordered
-                        and not current.ordered[-1][1].get("terminal")
+                        and not _draft_terminal(current.ordered[-1][1])
                         and current.next_step == step_index
-                        and draft.get("outcome_probs") is not None
-                        and draft.get("value") is not None):
+                        and (draft.outcome_probs is not None if live_draft
+                             else draft.get("outcome_probs") is not None)
+                        and (draft.value is not None if live_draft
+                             else draft.get("value") is not None)):
                     self._annotate_successor_locked(
                         current.ordered, (pending.frame, draft))
                     self._emit_all_locked(current.ordered)
@@ -3340,11 +3499,15 @@ class Rl6InferenceRuntime:
                 self._flush_episode_locked(effective_episode, current, force=True)
                 effective_episode = self._resolve_episode_segment_locked(
                     episode_id, step_index)
-            draft["base_episode_id"] = episode_id
-            draft["episode_id"] = effective_episode
-            draft["trajectory_id"] = effective_episode
+            if live_draft:
+                draft.trajectory_id = effective_episode
+            else:
+                draft["base_episode_id"] = episode_id
+                draft["episode_id"] = effective_episode
+                draft["trajectory_id"] = effective_episode
             admitted = self._append_committed_locked(
-                effective_episode, pending.frame, draft)
+                effective_episode, pending.frame, draft,
+                base_episode_id=episode_id)
         with self._stats_lock:
             self._stats["commits_acked"] += 1
             self._stats["trained_commits_acked"] += 1
@@ -3360,8 +3523,10 @@ class Rl6InferenceRuntime:
                 "arm": arm, "trained": bool(admitted)}
 
     def _append_committed_locked(self, episode_id: str,
-                                 frame: bytes, draft: dict[str, Any]) -> bool:
-        version = int(draft["policy_version"])
+                                 frame: bytes, draft: _Draft, *,
+                                 base_episode_id: str | None = None) -> bool:
+        live_draft = isinstance(draft, _LiveDraft)
+        version = _draft_policy_version(draft)
         buffer = self._episode_buffers.get(episode_id)
         if buffer is not None and buffer.version != version:
             # One page never mixes policy versions: close the old segment
@@ -3369,15 +3534,18 @@ class Rl6InferenceRuntime:
             self._flush_episode_locked(episode_id, buffer, force=True)
             buffer = None
         if buffer is None:
+            if base_episode_id is None:
+                base_episode_id = (
+                    str(draft.trajectory_id) if live_draft
+                    else str(draft.get("base_episode_id", episode_id)))
             buffer = _EpisodeBuffer(
-                version=version,
-                base_episode_id=str(draft.get("base_episode_id", episode_id)))
+                version=version, base_episode_id=base_episode_id)
             self._episode_buffers[episode_id] = buffer
             while len(self._episode_buffers) > self.max_episode_buffers:
                 oldest, evicted = next(iter(self._episode_buffers.items()))
                 self._episode_buffers.pop(oldest, None)
                 self._flush_episode_locked(oldest, evicted, force=True)
-        step = int(draft["step_index"])
+        step = int(draft.step if live_draft else draft["step_index"])
         if buffer.next_step is None:
             buffer.next_step = step
         if step < buffer.next_step or step in buffer.waiting:
@@ -3401,7 +3569,7 @@ class Rl6InferenceRuntime:
             frame, draft = buffer.waiting.pop(buffer.next_step)
             buffer.ordered.append((frame, draft))
             buffer.next_step += 1
-            if bool(draft["terminal"]):
+            if _draft_terminal(draft):
                 # Terminal: the whole contiguous run is a finished episode.
                 self._emit_all_locked(buffer.ordered)
                 buffer.ordered = []
@@ -3434,36 +3602,62 @@ class Rl6InferenceRuntime:
             buffer.ordered = buffer.ordered[chunk_steps:]
 
     def _annotate_successor_locked(
-            self, chunk: list[tuple[bytes, dict[str, Any]]],
-            successor: tuple[bytes, dict[str, Any]]) -> None:
+            self, chunk: list[tuple[bytes, _Draft]],
+            successor: tuple[bytes, _Draft]) -> None:
         """Anchor ``chunk[-1]`` to a real confirmed step ``t+1`` row."""
         if not chunk:  # pragma: no cover - _emit_ready_chunks_locked guards
             raise Rl6InferenceError("page_shape", "empty successor chunk",
                                     fatal=True)
         _successor_frame, anchor = successor
-        probabilities = anchor.get("outcome_probs")
-        value = anchor.get("value")
+        live_anchor = isinstance(anchor, _LiveDraft)
+        probabilities = (anchor.outcome_probs if live_anchor
+                         else anchor.get("outcome_probs"))
+        value = anchor.value if live_anchor else anchor.get("value")
         if probabilities is None or len(probabilities) == 0 or value is None:
             raise Rl6InferenceError(
                 "chunk_anchor_missing",
                 "successor row has no outcome_probs/value to anchor the chunk",
                 fatal=True)
         frame, last = chunk[-1]
-        annotated = dict(last)
-        annotated["boundary_probs"] = (
+        live_last = isinstance(last, _LiveDraft)
+        boundary_probs = (
             probabilities.copy() if isinstance(probabilities, np.ndarray)
             else [float(item) for item in probabilities]
         )
-        annotated["bootstrap_value"] = float(value)
-        anchor_snapshot = int(anchor.get("snapshot_id", 0))
+        bootstrap_value = float(value)
+        anchor_snapshot = int(
+            anchor.snapshot_id if live_anchor else anchor.get("snapshot_id", 0))
+        last_next_snapshot = (
+            last.next_snapshot_id if live_last
+            else last.get("next_snapshot_id"))
+        last_snapshot = (last.snapshot_id if live_last
+                         else last.get("snapshot_id"))
+        successor_witness: int | None = None
         if (anchor_snapshot > 0
-                and anchor_snapshot == annotated.get("next_snapshot_id")
-                and anchor_snapshot != annotated.get("snapshot_id")
-                and int(anchor["step_index"]) == int(last["step_index"]) + 1):
-            annotated["bootstrap_successor_snapshot_id"] = anchor_snapshot
+                and anchor_snapshot == last_next_snapshot
+                and anchor_snapshot != last_snapshot):
+            anchor_step = int(anchor.step if live_anchor
+                              else anchor["step_index"])
+            last_step = int(last.step if live_last else last["step_index"])
+            if anchor_step == last_step + 1:
+                successor_witness = anchor_snapshot
+        if live_last:
+            annotations: dict[str, Any] = {
+                "boundary_probs": boundary_probs,
+                "bootstrap_value": bootstrap_value,
+            }
+            if successor_witness is not None:
+                annotations["bootstrap_successor_snapshot_id"] = successor_witness
+            annotated: _Draft = replace(last, **annotations)
+        else:
+            annotated = dict(last)
+            annotated["boundary_probs"] = boundary_probs
+            annotated["bootstrap_value"] = bootstrap_value
+            if successor_witness is not None:
+                annotated["bootstrap_successor_snapshot_id"] = successor_witness
         chunk[-1] = (frame, annotated)
 
-    def _emit_all_locked(self, rows: list[tuple[bytes, dict[str, Any]]]) -> None:
+    def _emit_all_locked(self, rows: list[tuple[bytes, _Draft]]) -> None:
         """Emit a terminal/incomplete run as-is (no successor annotation)."""
         if not rows:
             return
@@ -3484,7 +3678,7 @@ class Rl6InferenceRuntime:
         before it is dropped.
         """
         terminal_tail = bool(buffer.ordered
-                             and buffer.ordered[-1][1].get("terminal"))
+                             and _draft_terminal(buffer.ordered[-1][1]))
         if buffer.ordered:
             if terminal_tail:
                 self._emit_all_locked(buffer.ordered)
@@ -3572,7 +3766,7 @@ class Rl6InferenceRuntime:
             rows = [buffer.waiting[step] for step in run_steps]
             terminal_index = next(
                 (index for index, (_frame, draft) in enumerate(rows)
-                 if bool(draft.get("terminal"))), None)
+                 if _draft_terminal(draft)), None)
             if terminal_index is not None:
                 # Keep the terminal segment and anything before it; rows after
                 # a terminal step are invalid for the episode.
@@ -3596,13 +3790,16 @@ class Rl6InferenceRuntime:
 
     def _emit_segment_locked(
             self, episode_id: str, first_step: int,
-            rows: list[tuple[bytes, dict[str, Any]]]) -> None:
+            rows: list[tuple[bytes, _Draft]]) -> None:
         """Emit a gapped waiting run under a collision-free segment id."""
         if not rows:
             return
         segment_id = f"{episode_id}#seg{int(first_step):016x}"
-        drafts: list[dict[str, Any]] = []
+        drafts: list[_Draft] = []
         for _frame, draft in rows:
+            if isinstance(draft, _LiveDraft):
+                drafts.append(replace(draft, trajectory_id=segment_id))
+                continue
             copy = dict(draft)
             copy["episode_id"] = segment_id
             copy["trajectory_id"] = segment_id
@@ -3612,12 +3809,13 @@ class Rl6InferenceRuntime:
         self._enqueue_page_locked([frame for frame, _ in rows], drafts)
 
     def _enqueue_page_locked(self, frames: list[bytes],
-                             drafts: list[dict[str, Any]]) -> None:
+                             drafts: list[_Draft]) -> None:
         if self.shard_dir is None or not frames:
             return
-        job = _PageJob(frames=tuple(frames),
-                       drafts=tuple(dict(draft) for draft in drafts),
-                       policy_version=int(drafts[0]["policy_version"]))
+        job = _PageJob(
+            frames=tuple(frames),
+            drafts=tuple(_copy_draft(draft) for draft in drafts),
+            policy_version=_draft_policy_version(drafts[0]))
         self._put_page_job(job)
 
     def _put_page_job(self, job: _PageJob) -> None:
@@ -3657,6 +3855,16 @@ class Rl6InferenceRuntime:
                     deadline = time.perf_counter() + self.max_wait_s
                 collect_started = time.perf_counter()
                 while len(pending) < self.max_batch_rows:
+                    # Drain already-queued rows in a tight loop: one lock
+                    # acquire per row instead of a timeout/perf_counter cycle,
+                    # then block only when the queue is actually empty.
+                    while len(pending) < self.max_batch_rows:
+                        try:
+                            pending.append(self._queue.get_nowait())
+                        except queue.Empty:
+                            break
+                    if len(pending) >= self.max_batch_rows:
+                        break
                     remaining = deadline - time.perf_counter()
                     if remaining <= 0:
                         break
@@ -3752,8 +3960,22 @@ class Rl6InferenceRuntime:
                               else self.max_batch_rows)
                     extended = False
                 collect_started = time.perf_counter()
+                limit = min(target, self.max_batch_rows)
                 while len(pending) < self.max_batch_rows:
                     if len(pending) >= target or self._stopping.is_set():
+                        break
+                    # Drain already-queued rows up to the target/limit before
+                    # paying a clock read and a blocking queue.get cycle.
+                    while len(pending) < limit:
+                        if self._stopping.is_set():
+                            break
+                        try:
+                            pending.append(self._queue.get_nowait())
+                        except queue.Empty:
+                            break
+                    if (len(pending) >= target
+                            or len(pending) >= self.max_batch_rows
+                            or self._stopping.is_set()):
                         break
                     now = time.perf_counter()
                     if self.batch_aggregation == "backlog":
@@ -4628,7 +4850,7 @@ class Rl6InferenceRuntime:
         catalog_lens = batch.action_valid.sum(dim=1).tolist()
         combat_family = int(schema.SceneFamily.COMBAT)
         use_bin_sidecar = self.sidecar_format == "bin"
-        drafts: list[dict[str, Any]] = []
+        drafts: list[_Draft] = []
         for index, item in enumerate(retained):
             hp_target = float(hp_np[index])
             value = float(val_np[index])
@@ -4666,6 +4888,31 @@ class Rl6InferenceRuntime:
                 vlogits_payload = [
                     None if not math.isfinite(v) else float(v) for v in row_logits
                 ]
+            if (use_bin_sidecar and item.lightweight
+                    and item.responder is not None
+                    and self.require_commit_ack):
+                # Live TCP binary-sidecar hot path: a slotted record instead of
+                # an 18-key dict per Decide row.  ``acknowledge_commit`` mutates
+                # these attributes in place and ``encode_binary_sidecar`` reads
+                # them directly; every other path keeps exact dict rows.
+                drafts.append(_LiveDraft(
+                    trajectory_id=item.episode_id,
+                    step=item.step_index,
+                    action=action,
+                    old_logp=logp,
+                    outcome_probs=probs_payload,
+                    value=value,
+                    combat=combat,
+                    ascension=ascension,
+                    policy_version=version,
+                    snapshot_id=item.snapshot_id,
+                    action_index=action,
+                    row_index=index,
+                    catalog_len=catalog_len,
+                    arm="greedy" if greedy_rows[index] else "control",
+                    committed=False,
+                ))
+                continue
             if (use_bin_sidecar and item.lightweight
                     and item.responder is not None):
                 # Compact live-only draft: the binary sidecar writer reads the
@@ -4746,9 +4993,13 @@ class Rl6InferenceRuntime:
             deliveries: list[tuple[Any, ...]] = []
             for index, item in enumerate(retained):
                 if item.responder is not None:
+                    draft = drafts[index]
+                    action_index = (draft.action_index
+                                    if isinstance(draft, _LiveDraft)
+                                    else int(draft["action_index"]))
                     deliveries.append((item.responder,
                                        int(DirectReceiptStatus.Delivered),
-                                       int(drafts[index]["action_index"]),
+                                       action_index,
                                        int(receipt_ids[index]), "",
                                        item.timing))
                 elif item.future is not None and not item.future.done():
@@ -4770,9 +5021,13 @@ class Rl6InferenceRuntime:
         deliveries = []
         for index, item in enumerate(retained):
             if item.responder is not None:
+                draft = drafts[index]
+                action_index = (draft.action_index
+                                if isinstance(draft, _LiveDraft)
+                                else int(draft["action_index"]))
                 deliveries.append((item.responder,
                                    int(DirectReceiptStatus.Delivered),
-                                   int(drafts[index]["action_index"]),
+                                   action_index,
                                    int(receipt_ids[index]), "",
                                    item.timing))
             elif item.future is not None and not item.future.done():
@@ -4805,21 +5060,37 @@ class Rl6InferenceRuntime:
                     self._async_staging.copy_calls)
             self._stats["raw_pack_calls"] = self._raw_pack_calls
 
-    def _decision(self, item: _PendingRow, draft: dict[str, Any],
+    def _decision(self, item: _PendingRow, draft: _Draft,
                   emission: _PageEmission | None) -> Rl6Decision:
+        if isinstance(draft, _LiveDraft):
+            action_index = draft.action_index
+            behavior_logp = draft.old_logp
+            value_logits: tuple[float | None, ...] = ()
+            hp = draft.hp_target
+            policy_version = draft.policy_version
+            receipt_id = draft.receipt_id
+        else:
+            action_index = draft["action_index"]
+            behavior_logp = draft["behavior_logp"]
+            value_logits = tuple(draft["value_logits"])
+            hp = draft["hp"]
+            policy_version = draft["policy_version"]
+            receipt_id = draft["receipt_id"]
         return Rl6Decision(
-            action_index=draft["action_index"],
-            behavior_logp=draft["behavior_logp"],
-            value_logits=tuple(draft["value_logits"]),
-            hp=draft["hp"],
-            policy_version=draft["policy_version"],
+            action_index=action_index,
+            behavior_logp=behavior_logp,
+            value_logits=value_logits,
+            hp=hp,
+            policy_version=policy_version,
             snapshot_id=item.snapshot_id,
             control_token=item.control_token,
             episode_id=item.episode_id,
             step_index=item.step_index,
-            receipt_id=draft["receipt_id"],
-            row_index=draft["row_index"],
-            catalog_len=draft["catalog_len"],
+            receipt_id=receipt_id,
+            row_index=draft.row_index if isinstance(draft, _LiveDraft)
+            else draft["row_index"],
+            catalog_len=draft.catalog_len if isinstance(draft, _LiveDraft)
+            else draft["catalog_len"],
             page_id=None if emission is None else emission.page_id,
             page_path=None if emission is None else str(emission.page_path),
             sidecar_path=None if emission is None else str(emission.sidecar_path))
@@ -5205,7 +5476,7 @@ class Rl6InferenceRuntime:
             item.future.set_exception(Rl6InferenceError(code, detail, fatal=fatal))
 
     # -- immutable shard emission (background writer) --------------------
-    def _emit_page(self, frames: list[bytes], drafts: list[dict[str, Any]],
+    def _emit_page(self, frames: list[bytes], drafts: list[_Draft],
                    policy_version: int) -> _PageEmission | None:
         """Queue one page for the writer; offline scoring waits for its result."""
         if self.shard_dir is None:
@@ -5213,9 +5484,10 @@ class Rl6InferenceRuntime:
         if len(frames) != len(drafts) or not frames:
             raise Rl6InferenceError("page_shape", "frames and drafts disagree", fatal=True)
         done: Future[_PageEmission] = Future()
-        self._put_page_job(_PageJob(frames=tuple(frames),
-                                    drafts=tuple(dict(draft) for draft in drafts),
-                                    policy_version=policy_version, done=done))
+        self._put_page_job(_PageJob(
+            frames=tuple(frames),
+            drafts=tuple(_copy_draft(draft) for draft in drafts),
+            policy_version=policy_version, done=done))
         try:
             return done.result(timeout=self.request_timeout_s + 60.0)
         except Rl6InferenceError:
@@ -5235,7 +5507,7 @@ class Rl6InferenceRuntime:
         trajectory id, or ``page_pack_wait_s`` immediately flushes the buffer.
         """
         buf_frames: list[bytes] = []
-        buf_drafts: list[dict[str, Any]] = []
+        buf_drafts: list[_Draft] = []
         buf_version: int | None = None
         buf_trajectories: set[str] = set()
         buf_deadline: float | None = None
@@ -5313,8 +5585,7 @@ class Rl6InferenceRuntime:
                     except BaseException as error:  # noqa: BLE001
                         self._record_writer_error(error)
                     continue
-                job_trajs = {str(draft.get("trajectory_id") or draft.get("episode_id") or "")
-                             for draft in job.drafts}
+                job_trajs = {_draft_trajectory_key(draft) for draft in job.drafts}
                 if buf_frames and (
                         buf_version != job.policy_version
                         or bool(buf_trajectories & job_trajs)
@@ -5344,6 +5615,10 @@ class Rl6InferenceRuntime:
                     float(self._stats["writer_max_write_ms"]), write_ms)
 
     def _write_page_job(self, job: _PageJob) -> _PageEmission:
+        # Track A integration hook: both write_page calls at the end of this
+        # method intentionally keep (page, temporary_page, fsync=...) until its
+        # verify=False/atomic=False parameters land; wiring them is a one-line
+        # edit per call, never an inspect.signature probe on this writer path.
         if self.shard_dir is None:
             raise Rl6InferenceError("page_flush", "shard dir is not configured", fatal=True)
         self.shard_dir.mkdir(parents=True, exist_ok=True)
@@ -5368,8 +5643,7 @@ class Rl6InferenceRuntime:
                 "schema_hash_u64": schema.SCHEMA_HASH_U64,
                 "encoder_sha_u64": self.encoder_sha_u64,
                 "policy_version": job.policy_version,
-                "committed": all(bool(draft.get(RL6_SIDECAR_COMMITTED_FIELD))
-                                 for draft in job.drafts),
+                "committed": all(_draft_committed(draft) for draft in job.drafts),
             }
             payload = encode_binary_sidecar(
                 meta, job.drafts, outcome_classes=self.config.outcome_classes)
@@ -5389,7 +5663,7 @@ class Rl6InferenceRuntime:
             # on the Decide reply hot path; the sidecar schema stays identical.
             sidecar_rows = []
             for frame, draft in zip(job.frames, job.drafts, strict=True):
-                row_copy = dict(draft)
+                row_copy = _json_sidecar_row(draft)
                 if isinstance(row_copy.get("outcome_probs"), np.ndarray):
                     row_copy["outcome_probs"] = row_copy["outcome_probs"].tolist()
                 if isinstance(row_copy.get("boundary_probs"), np.ndarray):
@@ -5410,8 +5684,8 @@ class Rl6InferenceRuntime:
                 "temperature": self.temperature,
                 "action_selection": self.action_selection,
                 "created_at": time.time(),
-                "committed": all(bool(draft.get(RL6_SIDECAR_COMMITTED_FIELD))
-                                 for draft in sidecar_rows),
+                "committed": all(bool(row.get(RL6_SIDECAR_COMMITTED_FIELD))
+                                 for row in sidecar_rows),
                 "rows": sidecar_rows,
             }
             try:
@@ -5485,6 +5759,10 @@ class Rl6InferenceRuntime:
         snapshot["async_staging_active"] = stager is not None
         if stager is not None:
             snapshot.update(stager.report())
+        with self._gc_lock:
+            snapshot["gc_collections"] = self._gc_collections
+            snapshot["gc_pause_ms"] = self._gc_pause_ms
+            snapshot["gc_max_pause_ms"] = self._gc_max_pause_ms
         with self._async_fetch_pools_lock:
             fetch_pools = tuple(self._async_fetch_pools.values())
         if fetch_pools:
@@ -5530,6 +5808,7 @@ class Rl6InferenceRuntime:
                 return self.stats()
             self._closed = True
             self._stopping.set()
+            self._unregister_gc_callback()
         collector = self._collect_thread
         if collector is not None and collector is not threading.current_thread():
             # The collector drains the request queue and then hands the decoder
@@ -5616,6 +5895,7 @@ __all__ = [
     "DEFAULT_MAX_PENDING_BYTES",
     "DEFAULT_MAX_PENDING_COMMITS",
     "DEFAULT_MAX_WAIT_MS",
+    "DEFAULT_SERVING_GC_THRESHOLDS",
     "DEFAULT_VOCABULARY_PATH",
     "DEFAULT_WRITER_QUEUE_PAGES",
     "LOGPROB_TOLERANCE",
@@ -5624,4 +5904,5 @@ __all__ = [
     "Rl6Decision",
     "Rl6InferenceError",
     "Rl6InferenceRuntime",
+    "serving_gc_tuning",
 ]

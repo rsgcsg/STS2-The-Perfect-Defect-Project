@@ -581,6 +581,14 @@ def _poll_rl6_publications(runtime: Any, publish_dir: str, *,
 
 def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
     """Run an RL6 runtime on a ``DHR1`` Unix or TCP endpoint until SIGTERM/SIGINT."""
+    from .rl6_inference import serving_gc_tuning
+
+    with serving_gc_tuning():
+        return _serve_rl6_dhr1(arguments)
+
+
+def _serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
+    """Serving body behind :func:`serve_rl6_dhr1` (GC thresholds active)."""
     from .rl6_forward import BucketSpec
     from .rl6_inference import Rl6InferenceRuntime
     from .v3.transport import Dhr1TcpServer, Dhr1UnixServer
@@ -741,7 +749,9 @@ def serve_rl6_dhr1(arguments: argparse.Namespace) -> dict[str, Any]:
                    "async_fetch_max_wait_ms", "async_fetch_by_width",
                    "staging_release_event_errors",
                    "staging_release_event_recoveries",
-                   "staging_quarantined_slots")
+                   "staging_quarantined_slots",
+                   # Worker GC pause telemetry (50000/20/20 serving schedule).
+                   "gc_collections", "gc_pause_ms", "gc_max_pause_ms")
 
     async def run() -> tuple[dict[str, int], dict[str, Any]]:
         if endpoint.is_tcp:

@@ -84,6 +84,9 @@ INFERENCE_FLAGS = {"vocab_path": "--vocabulary", "shard_dir": "--shard-dir",
                    "publish_dir": "--publish-dir", "model": "--model",
                    "max_batch_rows": "--max-batch-rows",
                    "max_wait_ms": "--max-wait-ms",
+                   "batch_aggregation": "--batch-aggregation",
+                   "aggregation_target_rows": "--aggregation-target-rows",
+                   "aggregation_max_wait_ms": "--aggregation-max-wait-ms",
                    "episode_chunk_steps": "--episode-chunk-steps",
                    "socket": "--socket",
                    "device": "--device", "poll_interval_s": "--poll-interval-s",
@@ -151,6 +154,8 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
 #: so the R18+ profile can request them, and a planning check warns when the
 #: installed learner parser does not accept a requested flag yet.
 COMPILE_MODES = ("default", "max-autotune-no-cudagraphs")
+# Serving batch-aggregation modes accepted by the DHR1 parser.
+BATCH_AGGREGATION_MODES = ("inline", "overlap", "backlog")
 LEARNER_FLAGS_PENDING_PARSER: dict[str, str] = {
     "--compile-mode": "training CLI adds torch.compile mode selection",
     "--learner-cpu-producer": "training CLI adds the lookahead CPU producer",
@@ -466,6 +471,49 @@ def resolved_compile_modes(rl6: dict[str, Any]) -> tuple[str, str]:
     return inference_mode, learner_mode
 
 
+def batch_aggregation_knobs(
+        rl6: dict[str, Any]) -> tuple[str | None, int | None, float | None]:
+    """Validated ``rl6.batch_aggregation*`` knobs; absent keys stay absent."""
+    mode = rl6.get("batch_aggregation")
+    if mode is not None and (
+            not isinstance(mode, str) or mode not in BATCH_AGGREGATION_MODES):
+        raise Rl6PlanError(
+            f"rl6.batch_aggregation {mode!r}: expected one of "
+            f"{', '.join(BATCH_AGGREGATION_MODES)}")
+    target = rl6.get("aggregation_target_rows")
+    if target is not None and (type(target) is not int or target <= 0):
+        raise Rl6PlanError(
+            f"rl6.aggregation_target_rows must be a positive integer, got {target!r}")
+    wait_ms = rl6.get("aggregation_max_wait_ms")
+    if wait_ms is not None and (
+            isinstance(wait_ms, bool)
+            or not isinstance(wait_ms, (int, float))
+            or not math.isfinite(float(wait_ms))
+            or wait_ms < 0):
+        raise Rl6PlanError(
+            "rl6.aggregation_max_wait_ms must be a non-negative finite "
+            f"number, got {wait_ms!r}")
+    return (
+        None if mode is None else str(mode),
+        None if target is None else int(target),
+        None if wait_ms is None else float(wait_ms),
+    )
+
+
+def batch_aggregation_flags(rl6: dict[str, Any]) -> list[str]:
+    """Emit aggregation flags only when a profile configures them."""
+    mode, target, wait_ms = batch_aggregation_knobs(rl6)
+    flags: list[str] = []
+    if mode is not None:
+        flags += [INFERENCE_FLAGS["batch_aggregation"], mode]
+    if target is not None:
+        flags += [INFERENCE_FLAGS["aggregation_target_rows"], str(target)]
+    if wait_ms is not None:
+        flags += [INFERENCE_FLAGS["aggregation_max_wait_ms"],
+                  str(float(wait_ms))]
+    return flags
+
+
 def inference_probe_flags(rl6: dict[str, Any]) -> list[str]:
     """Optional serving controls shared by dry-run and the started role."""
     flags = ["--compact-graphs"] if rl6.get("compact_graphs") else []
@@ -510,6 +558,7 @@ def inference_probe_flags(rl6: dict[str, Any]) -> list[str]:
                       ("gil_probe_hz", "--gil-probe-hz")):
         if key in rl6:
             flags += [flag, str(rl6[key])]
+    flags += batch_aggregation_flags(rl6)
     return flags
 
 
@@ -1427,6 +1476,14 @@ def job_env(plan: dict[str, Any]) -> str:
             Path(str(site.get("src_dir") or REPO_ROOT)) / "tools" / "friday"
             / "fastchain" / "rl6-100m.toml"),
     }
+    aggregation_mode, aggregation_target, aggregation_wait = (
+        batch_aggregation_knobs(rl6))
+    if aggregation_mode is not None:
+        derived["FC_RL6_BATCH_AGGREGATION"] = aggregation_mode
+    if aggregation_target is not None:
+        derived["FC_RL6_AGGREGATION_TARGET_ROWS"] = aggregation_target
+    if aggregation_wait is not None:
+        derived["FC_RL6_AGGREGATION_MAX_WAIT_MS"] = aggregation_wait
     lines += [f"export {key}={shlex.quote(str(value))}"
               for key, value in derived.items()]
     if "nccl_ib_disable" in rl6:
