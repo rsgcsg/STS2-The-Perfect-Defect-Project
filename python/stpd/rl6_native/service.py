@@ -112,7 +112,7 @@ def create_native_inference_stack(
     reuse_graph_shapes: bool = True,
     share_graph_pool: bool = True,
     max_batch_rows: int = 256,
-    max_scene: int = 128,
+    max_scene: int = 256,
     max_action: int = 64,
     num_slots: int = 4,
     max_inflight_gpu_batches: int = 3,

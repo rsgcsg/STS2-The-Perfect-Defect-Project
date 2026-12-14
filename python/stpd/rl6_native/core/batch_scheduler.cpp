@@ -180,6 +180,8 @@ int32_t BatchScheduler::add_row(const SchedulerRow &row) {
         if (e <= 48) return 48;
         if (e <= 96) return 96;
         if (e <= 128) return 128;
+        if (e <= 192) return 192;
+        if (e <= 256) return 256;
         return e;
     };
     auto action_bucket = [action8](int32_t a) -> int32_t {

@@ -469,6 +469,65 @@ def test_r20_t6_cross_process_ddp_hot_reload_and_cold_resume(tmp_path: Path) -> 
     assert gw["episode_log_rows"] > 0
     assert counters["errors"] == 0
 
+    # 6. Verify Gate 3 measured_system_evidence() & rl6_eval.summarize_rolling()
+    #    consume the live R20 native inference report + C++ episodes.jsonl cleanly!
+    import importlib
+
+    rl6_launch = importlib.import_module("rl6_launch")
+    rl6_eval = importlib.import_module("rl6_eval")
+
+    run_dir = tmp_path / "gate3-run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "rl6-inference-report.json").write_text(
+        json.dumps(final_report), encoding="utf-8")
+    (run_dir / "rl6-window-start").write_text("1000.0\n", encoding="utf-8")
+    (run_dir / "rl6-window-end").write_text("1060.0\n", encoding="utf-8")
+    (run_dir / "learner-summary.json").write_text(
+        json.dumps({
+            "mode": "ppo", "elapsed_seconds": 60.0, "ppo_epochs": 1,
+            "steps": 2, "successful_steps": 2, "rows": 64, "global_rows": 128,
+            "rows_per_step": 64, "world_size": 2, "rank": 0,
+        }),
+        encoding="utf-8",
+    )
+    env_dir = run_dir / "env-n0"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    (env_dir / "rl6-env-resources.json").write_text(
+        json.dumps({
+            "schema": rl6_launch.RL6_ENV_RESOURCE_SCHEMA,
+            "node": 0, "ended_unix": 1060.0,
+            "source": "proc_stat_worker_cpu", "cpu_ms": 500.0, "workers": 16,
+            "pids": list(range(100, 116)),
+            "coverage": {"live_pids": 16, "expected_pids": 16, "ratio": 1.0},
+            "samples": [
+                {"t": 1000.0, "cpu_ms": 0.0, "live_pids": 16, "expected_pids": 16},
+                {"t": 1060.0, "cpu_ms": 500.0, "live_pids": 16, "expected_pids": 16},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "rl6-nic-samples.jsonl").write_text(
+        json.dumps({"t": 1000.0, "interface": "eth0", "rx_bytes": 0, "tx_bytes": 0}) + "\n"
+        + json.dumps({"t": 1060.0, "interface": "eth0", "rx_bytes": 6_000_000,
+                      "tx_bytes": 600_000}) + "\n",
+        encoding="utf-8",
+    )
+    ev = rl6_launch.measured_system_evidence(
+        run_dir, {"inference_workers": 1, "workers_per_core": 16, "env_cores": 1})
+    assert ev["counts"]["commits_acked"] == gw["commit_acks_delivered"]
+    assert ev["trained_commits_acked"] == gw["trained_commits_acked"]
+    assert ev["commit_ack_delivered"] > 0
+    assert ev["env_core_ms"] is not None and ev["env_core_ms"] > 0
+    assert ev["kind"] == "measured_concurrent_1i2t", f"Gate 3 rejected R20 report: {ev}"
+
+    # Verify rl6_eval rolling summary parses C++ EpisodeState episodes.jsonl
+    ep_records = rl6_eval.read_episodes(ep_log)
+    assert len(ep_records) == gw["episode_log_rows"]
+    rolling = rl6_eval.summarize_rolling(ep_records, window_minutes=60.0)
+    assert rolling["arms"]["control"]["games"] == len(ep_records)
+    assert rolling["arms"]["control"]["completed"] == len(ep_records)
+    assert rolling["arms"]["control"]["wins"] == len(ep_records)
+
 
 def test_r20_audit_p0_action8_false_and_weights_startup(tmp_path: Path) -> None:
     """Locks P0-4 (action_bucket_8=False A/B) and P0-5 (--weights v0 startup)."""
@@ -532,3 +591,98 @@ def test_r20_audit_p0_action8_false_and_weights_startup(tmp_path: Path) -> None:
             proc.send_signal(signal.SIGTERM)
             proc.wait(timeout=15.0)
     assert proc.returncode == 0
+
+
+def test_r20_large_scene_gt128_overflow_bucket_and_learner_shm(tmp_path: Path) -> None:
+    """Locks late-game Defect >128-entity frames (seen in R19 production-shapes.jsonl).
+
+    Verifies that a 140-entity observation flows cleanly through the C++17
+    Gateway (dynamic 192-scene overflow bucket, zero refusal) -> SHM ->
+    Rl6ShmChunkSource without crashing or exhausting RL6_MAX_BUCKETS.
+    """
+    vocab = Vocabulary.loads(DEFAULT_VOCABULARY_PATH.read_bytes())
+    frame_140 = encode_observation(_make_obs(140, seed=1401), vocabulary=vocab).wire
+    frame_210 = encode_observation(_make_obs(210, seed=2101), vocabulary=vocab).wire
+
+    shm_path = tmp_path / "r20_big_scene.shm"
+    owner, backend, _pool = create_native_inference_stack(
+        shm_name=str(shm_path),
+        bind_host="127.0.0.1",
+        bind_port=0,
+        vocabulary_path=DEFAULT_VOCABULARY_PATH,
+        model_arch="MFast-192",
+        device="cpu",
+        use_bf16=False,
+        compile_inference=False,
+        action_bucket_8=True,
+        num_io_shards=2,
+        num_decode_workers=0,
+        shm_arena_bytes=32 * 1024 * 1024,
+        chunk_ring_capacity=128,
+        episode_chunk_steps=2,
+        greedy_worker_fraction=0.0,
+    )
+    owner.start()
+    try:
+        port = backend.bound_port()
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10.0)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for step, wire in enumerate((frame_140, frame_210)):
+            sock.sendall(encode_request(wire, snapshot_id=step + 1, control_token=77))
+            hdr = _recv_exact(sock, RESPONSE_HEADER.size)
+            _, _, status, _, _, _, rid, dlen = RESPONSE_HEADER.unpack_from(hdr, 0)
+            if dlen:
+                _recv_exact(sock, dlen)
+            assert status == 1, f"large scene step={step} refused with status={status}"
+            terminal = 1 if step == 1 else 0
+            ack = COMMIT_ACK_STRUCT.pack(
+                rid, 1, terminal, 49 if terminal else 0, 0, 1, 0,
+                1.0 if terminal else 0.0, 65.0, 9001, step,
+                0 if terminal else 1, 0,
+            )
+            sock.sendall(encode_request(
+                ack, snapshot_id=0 if terminal else step + 2,
+                control_token=77, flags=DHR1_MSG_COMMIT_ACK,
+            ))
+            hdr2 = _recv_exact(sock, RESPONSE_HEADER.size)
+            _, _, status2, _, _, _, _, dlen2 = RESPONSE_HEADER.unpack_from(hdr2, 0)
+            if dlen2:
+                _recv_exact(sock, dlen2)
+            assert status2 == 1
+        sock.close()
+
+        rep = owner.report()["runtime"]
+        assert rep["decides_refused"] == 0
+        assert rep["protocol_errors"] == 0
+        assert rep["commits_acked"] == 2
+        assert rep["chunks_published"] >= 1
+
+        src = Rl6ShmChunkSource(
+            str(shm_path),
+            rank=0,
+            world_size=1,
+            microbatch_rows=2,
+            grad_accum_steps=1,
+            step_rows=2,
+            action_bucket_8=True,
+            short_scenes=True,
+            compiled=False,
+            max_policy_lag=6,
+            gather_threads=1,
+            allow_consume_ack=True,
+            pin_memory=False,
+        )
+        try:
+            plan = src.select_step(step=0, current_policy_version=0)
+            assert plan is not None
+            assert plan.total_rows == 2
+            mbs, slot_id, _ = src.build_microbatches(plan)
+            assert len(mbs) == 1
+            assert mbs[0].rows == 2
+            assert mbs[0].batch.scene_len >= 192
+            src.advance_consumed(plan=plan)
+            src.release_slot(slot_id)
+        finally:
+            src.close()
+    finally:
+        owner.stop()

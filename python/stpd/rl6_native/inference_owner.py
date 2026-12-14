@@ -516,7 +516,7 @@ class Rl6StagingPool:
     """``num_slots`` pre-allocated pinned staging slots for ``rl6_gateway_create``."""
 
     def __init__(self, *, num_slots: int = 4, max_batch_rows: int = 256,
-                 max_scene: int = 128, max_action: int = 64,
+                 max_scene: int = 256, max_action: int = 64,
                  device: torch.device | str = "cpu") -> None:
         if type(num_slots) is not int or not 1 <= num_slots <= RL6_MAX_STAGING_SLOTS:
             raise ValueError("rl6_staging_num_slots_out_of_range")
@@ -736,7 +736,7 @@ class Rl6NativeGpuOwner:
         buckets: BucketSpec | None = None,
         plan: CompactGraphPlan | None = None,
         max_batch_rows: int = 256,
-        max_scene: int = 128,
+        max_scene: int = 256,
         max_action: int = 64,
         num_slots: int = 4,
         max_inflight_gpu_batches: int = 3,
@@ -2076,6 +2076,11 @@ class Rl6NativeGpuOwner:
             for key, value in backend_stats.items():
                 if key not in merged:
                     merged[key] = value
+            if "commits_acked" not in merged and "commit_acks_delivered" in backend_stats:
+                merged["commits_acked"] = backend_stats["commit_acks_delivered"]
+        # merge_inference_reports() / measured_system_evidence() read report["runtime"].
+        # Keep owner-only telemetry under report["owner"] and raw backend stats under
+        # report["backend"], while exposing the unified worker counters in report["runtime"].
         worker_stats = {**merged, "worker": 0}
         report: dict[str, Any] = {
             **merged,
@@ -2083,7 +2088,7 @@ class Rl6NativeGpuOwner:
             "role": "rl6_native_gpu_owner",
             "worker": 0,
             "warmup_done": bool(warmed),
-            "runtime": dict(runtime_stats),
+            "runtime": dict(merged),
             "owner": owner_stats,
             "backend": dict(backend_stats)
             if isinstance(backend_stats, Mapping) else backend_stats,
