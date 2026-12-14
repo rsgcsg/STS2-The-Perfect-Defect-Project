@@ -44,6 +44,13 @@ struct PendingReceipt {
 
 class IoShard {
 public:
+    struct ResponseTask {
+        uint64_t conn_id = 0;
+        uint64_t epoch = 0;
+        uint8_t bytes[kDhr1ResponseHeaderBytes]{};
+        bool close_after = false;
+    };
+
     IoShard(Gateway *gateway, uint32_t index);
     ~IoShard();
 
@@ -64,8 +71,11 @@ public:
                               uint16_t action_index,
                               uint64_t receipt_id,
                               bool close_after = false);
+    void push_status_responses(std::vector<ResponseTask> &&tasks);
     bool add_pending(const PendingReceipt &receipt);
     bool add_pending_if_active(const PendingReceipt &receipt);
+    void add_pending_batch_if_active(const std::vector<PendingReceipt> &batch,
+                                     std::vector<uint8_t> &accepted);
     int take_pending(uint64_t receipt_id,
                      uint64_t connection_id,
                      uint64_t connection_epoch,
@@ -90,6 +100,7 @@ private:
         bool want_write = false;
         bool close_after_write = false;
         bool registered = false;
+        uint32_t armed_events = 0;
         uint64_t last_ack_ns = 0;
     };
     struct AcceptTask {
@@ -99,19 +110,14 @@ private:
         uint8_t arm = 0;
         bool is_tcp = false;
     };
-    struct ResponseTask {
-        uint64_t conn_id = 0;
-        uint64_t epoch = 0;
-        uint8_t bytes[kDhr1ResponseHeaderBytes]{};
-        bool close_after = false;
-    };
 
     void run();
     void process_inbox();
     void handle_accept_task(const AcceptTask &task);
     void handle_response_task(const ResponseTask &task);
     void handle_readable(Connection &conn);
-    void flush_outputs();
+    void handle_writable(Connection &conn);
+    void flush_conn_now(Connection &conn);
     void handle_decide(Connection &conn, Dhr1Frame &&frame);
     void handle_commit_ack(Connection &conn, const Dhr1Frame &frame);
     void append_response(Connection &conn,
@@ -133,7 +139,7 @@ private:
 
     std::mutex task_mu_;
     std::deque<AcceptTask> accept_tasks_;
-    std::deque<ResponseTask> response_tasks_;
+    std::vector<ResponseTask> response_tasks_;
 
     std::unordered_map<uint64_t, std::unique_ptr<Connection>> connections_;
     std::unordered_map<int, uint64_t> fd_to_conn_;
@@ -142,6 +148,7 @@ private:
 
     mutable std::mutex pending_mu_;
     std::unordered_map<uint64_t, PendingReceipt> pending_;
+    uint64_t last_expire_ns_ = 0;
 };
 
 class Gateway {
@@ -284,8 +291,12 @@ private:
 
     std::atomic<uint64_t> next_receipt_id_{0};
     std::atomic<uint64_t> next_connection_id_{0};
-    std::mutex step_mu_;
-    std::unordered_map<uint64_t, uint64_t> token_steps_;
+    static constexpr size_t kStepStripes = 16;
+    struct StepStripe {
+        std::mutex mu;
+        std::unordered_map<uint64_t, uint64_t> token_steps;
+    };
+    StepStripe step_stripes_[kStepStripes];
 
     std::deque<DecodeTask> decode_queue_;
     std::mutex decode_mu_;
@@ -295,8 +306,29 @@ private:
     std::vector<std::thread> decode_threads_;
     bool decode_stop_ = false;
 
-    mutable std::mutex stats_mu_;
-    Rl6GatewayStats stats_{};
+    std::atomic<uint64_t> stat_connections_accepted_{0};
+    std::atomic<uint64_t> stat_connections_active_{0};
+    std::atomic<uint64_t> stat_decides_received_{0};
+    std::atomic<uint64_t> stat_decides_delivered_{0};
+    std::atomic<uint64_t> stat_decides_refused_{0};
+    std::atomic<uint64_t> stat_protocol_errors_{0};
+    std::atomic<uint64_t> stat_unknown_text_fallbacks_{0};
+    std::atomic<uint64_t> stat_commit_acks_received_{0};
+    std::atomic<uint64_t> stat_commit_acks_delivered_{0};
+    std::atomic<uint64_t> stat_commit_acks_rejected_{0};
+    std::atomic<uint64_t> stat_trained_commits_acked_{0};
+    std::atomic<uint64_t> stat_greedy_commits_acked_{0};
+    std::atomic<uint64_t> stat_batches_completed_{0};
+    std::atomic<uint64_t> stat_sum_decode_us_{0};
+    std::atomic<uint64_t> stat_sum_commit_ack_us_{0};
+    std::atomic<uint64_t> stat_sum_reply_to_ack_us_{0};
+    std::atomic<uint64_t> stat_timeline_reply_to_ack_count_{0};
+    std::atomic<uint64_t> stat_sum_ack_to_next_decide_us_{0};
+    std::atomic<uint64_t> stat_timeline_ack_to_decide_count_{0};
+    std::atomic<uint64_t> stat_sum_score_reply_us_{0};
+    std::atomic<uint64_t> stat_sum_gpu_wait_us_{0};
+    std::atomic<uint64_t> stat_sum_frame_to_write_us_{0};
+    std::atomic<uint64_t> stat_max_frame_to_write_us_{0};
 
     std::mutex batch_mu_;
     std::unordered_map<uint64_t, ActiveBatch> active_batches_;

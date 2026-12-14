@@ -7,8 +7,6 @@ namespace rl6 {
 
 namespace {
 
-constexpr int64_t kMinWaitNs = 500000; /* 0.5 ms */
-
 struct CanonicalShape {
     int32_t scene;
     int32_t action;
@@ -30,8 +28,8 @@ std::vector<CanonicalShape> canonical_shapes(bool action_bucket_8) {
         };
     }
     return {
-        {31, 16, false, true},
-        {48, 16, false, true},
+        {31, 16, true, false},
+        {48, 16, true, false},
         {96, 16, false, true},
         {96, 32, false, false},
         {128, 32, false, false},
@@ -226,9 +224,16 @@ int32_t BatchScheduler::add_row(const SchedulerRow &row) {
     if (chosen < 0 || chosen >= static_cast<int32_t>(buckets_.size())) {
         return -1;
     }
-    buckets_[static_cast<size_t>(chosen)].rows.push_back(row);
+    Bucket &target_bucket = buckets_[static_cast<size_t>(chosen)];
+    target_bucket.rows.push_back(row);
+    const size_t new_size = target_bucket.rows.size();
     stats_.bucket_count = static_cast<int32_t>(buckets_.size());
-    cv_.notify_all();
+    if (drain_ || new_size == 1 ||
+        static_cast<int32_t>(new_size) == target_bucket.target_rows ||
+        (static_cast<int32_t>(new_size) > target_bucket.target_rows &&
+         static_cast<int32_t>(new_size) == target_bucket.tiers.back())) {
+        cv_.notify_one();
+    }
     return 0;
 }
 
@@ -270,24 +275,16 @@ int32_t BatchScheduler::poll_ready_batch(
             const bool target_reached =
                 static_cast<int32_t>(bucket.rows.size()) >= bucket.target_rows;
             const bool deadline_reached =
-                max_wait_ns == 0 || age >= max_wait_ns;
-            const bool min_wait_reached =
-                drain_ || age >= static_cast<uint64_t>(kMinWaitNs);
-            if (target_reached || deadline_reached || min_wait_reached) {
+                drain_ || max_wait_ns == 0 || age >= max_wait_ns;
+            if (target_reached || deadline_reached) {
                 if (ready_bucket < 0 ||
                     bucket.priority < best_priority) {
                     ready_bucket = static_cast<int32_t>(i);
                     best_priority = bucket.priority;
                 }
             } else {
-                uint64_t wait_ns = static_cast<uint64_t>(kMinWaitNs) - age;
-                if (max_wait_ns > 0 && max_wait_ns < static_cast<uint64_t>(kMinWaitNs)) {
-                    const uint64_t deadline_wait =
-                        max_wait_ns > age ? max_wait_ns - age : 0;
-                    if (deadline_wait < wait_ns) {
-                        wait_ns = deadline_wait;
-                    }
-                }
+                const uint64_t wait_ns =
+                    max_wait_ns > age ? max_wait_ns - age : 0;
                 if (next_wake_ns < 0 ||
                     static_cast<int64_t>(wait_ns) < next_wake_ns) {
                     next_wake_ns = static_cast<int64_t>(wait_ns);
@@ -308,65 +305,80 @@ int32_t BatchScheduler::poll_ready_batch(
                     break;
                 }
             }
-            /* Build compact row views and verify generations. */
+            const int32_t scene_len = bucket.scene_len;
+            const int32_t action_len = bucket.action_len;
+            const int32_t stat_index = bucket.stat_index;
+            const Rl6DenseBatchPtrs slot_ptrs = slots_[slot];
+            slot_busy_[static_cast<size_t>(slot)] = 1;
+            out_rows.clear();
+            out_rows.reserve(static_cast<size_t>(valid_rows));
+            for (int32_t r = 0; r < valid_rows; ++r) {
+                out_rows.push_back(bucket.rows.front());
+                bucket.rows.pop_front();
+            }
+            stats_.batches_dispatched += 1;
+            stats_.total_valid_rows += static_cast<uint64_t>(valid_rows);
+            stats_.total_padded_rows += static_cast<uint64_t>(padded_rows);
+            if (stat_index >= 0 &&
+                stat_index < static_cast<int32_t>(RL6_MAX_BUCKETS)) {
+                stats_.bucket_batch_counts[stat_index] += 1;
+                stats_.bucket_row_counts[stat_index] +=
+                    static_cast<uint64_t>(valid_rows);
+            }
+            stats_.bucket_count = static_cast<int32_t>(buckets_.size());
+            const uint64_t batch_id = ++next_batch_id_;
+            const uint64_t policy_ver =
+                arena_ != nullptr ? arena_->policy_version() : 0;
+            /* Unlock before compact row gather so decode/IO threads never stall. */
+            lock.unlock();
+
             thread_local std::vector<CompactRowView> views;
             views.resize(static_cast<size_t>(valid_rows));
             bool ok = arena_ != nullptr;
             for (int32_t r = 0; r < valid_rows && ok; ++r) {
-                const SchedulerRow &row = bucket.rows[static_cast<size_t>(r)];
+                const SchedulerRow &row = out_rows[static_cast<size_t>(r)];
                 const uint8_t *data = arena_->row_data(row.row_offset);
                 if (data == nullptr ||
-                    !compact_row_view(data, row.total_row_bytes, views[static_cast<size_t>(r)]) ||
-                    views[static_cast<size_t>(r)].meta.generation != row.generation) {
+                    !compact_row_view(data, row.total_row_bytes,
+                                      views[static_cast<size_t>(r)]) ||
+                    views[static_cast<size_t>(r)].meta.generation !=
+                        row.generation) {
                     ok = false;
                 }
             }
             if (!ok) {
+                release_slot(slot);
                 return -1;
             }
             const uint64_t gather_start = monotonic_ns();
             const int32_t gather_status = gather_compact_rows(
                 views.data(), valid_rows, padded_rows,
-                bucket.scene_len, bucket.action_len,
-                slots_[slot]);
+                scene_len, action_len, slot_ptrs);
             const uint64_t gather_end = monotonic_ns();
             if (gather_status != kCompactOk) {
+                release_slot(slot);
                 return -1;
             }
             const uint64_t dispatch_ns = gather_end;
-            slot_busy_[static_cast<size_t>(slot)] = 1;
-            out_rows.clear();
-            out_rows.reserve(static_cast<size_t>(valid_rows));
+            uint64_t batch_queue_wait_us = 0;
             for (int32_t r = 0; r < valid_rows; ++r) {
-                const SchedulerRow &row = bucket.rows[static_cast<size_t>(r)];
+                const SchedulerRow &row = out_rows[static_cast<size_t>(r)];
                 const uint64_t age = dispatch_ns >= row.enqueue_ns
                                          ? dispatch_ns - row.enqueue_ns
                                          : 0;
-                stats_.sum_queue_wait_us += age / 1000ULL;
-                out_rows.push_back(row);
+                batch_queue_wait_us += age / 1000ULL;
             }
-            stats_.sum_gather_us += (gather_end - gather_start) / 1000ULL;
-            bucket.rows.erase(bucket.rows.begin(),
-                              bucket.rows.begin() + valid_rows);
-            stats_.batches_dispatched += 1;
-            stats_.total_valid_rows += static_cast<uint64_t>(valid_rows);
-            stats_.total_padded_rows += static_cast<uint64_t>(padded_rows);
-            if (bucket.stat_index >= 0 &&
-                bucket.stat_index < static_cast<int32_t>(RL6_MAX_BUCKETS)) {
-                stats_.bucket_batch_counts[bucket.stat_index] += 1;
-                stats_.bucket_row_counts[bucket.stat_index] +=
-                    static_cast<uint64_t>(valid_rows);
-            }
-            stats_.bucket_count = static_cast<int32_t>(buckets_.size());
-            const uint64_t batch_id = ++next_batch_id_;
+            sum_queue_wait_us_.fetch_add(batch_queue_wait_us,
+                                         std::memory_order_relaxed);
+            sum_gather_us_.fetch_add((gather_end - gather_start) / 1000ULL,
+                                     std::memory_order_relaxed);
             out_batch.batch_id = batch_id;
             out_batch.slot_index = slot;
-            out_batch.scene_len = bucket.scene_len;
-            out_batch.action_len = bucket.action_len;
+            out_batch.scene_len = scene_len;
+            out_batch.action_len = action_len;
             out_batch.padded_rows = padded_rows;
             out_batch.valid_rows = valid_rows;
-            out_batch.policy_version =
-                arena_ != nullptr ? arena_->policy_version() : 0;
+            out_batch.policy_version = policy_ver;
             if (out_dispatch_ns != nullptr) {
                 *out_dispatch_ns = dispatch_ns;
             }
@@ -436,7 +448,11 @@ uint64_t BatchScheduler::pending_rows() const {
 
 SchedulerStats BatchScheduler::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
-    return stats_;
+    SchedulerStats copy = stats_;
+    copy.sum_queue_wait_us =
+        sum_queue_wait_us_.load(std::memory_order_relaxed);
+    copy.sum_gather_us = sum_gather_us_.load(std::memory_order_relaxed);
+    return copy;
 }
 
 void BatchScheduler::clear() {

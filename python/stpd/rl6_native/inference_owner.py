@@ -758,6 +758,7 @@ class Rl6NativeGpuOwner:
         vocab_digest: str = "",
         weight_loader: Callable[
             [PublishedWeights], Any] | None = None,
+        staging_pool: Rl6StagingPool | None = None,
     ) -> None:
         if backend is None:
             raise ValueError("rl6_owner_backend_required")
@@ -907,12 +908,20 @@ class Rl6NativeGpuOwner:
                 vectorized_copies=self.vectorized_copies)
 
         # Staging pool + width-keyed pinned D2H slots.
-        self.staging_pool = Rl6StagingPool(
-            num_slots=self.num_slots,
-            max_batch_rows=self.max_batch_rows,
-            max_scene=self.max_scene,
-            max_action=self.max_action,
-            device=self.device)
+        if staging_pool is not None:
+            if (staging_pool.num_slots != self.num_slots
+                    or staging_pool.max_batch_rows != self.max_batch_rows
+                    or staging_pool.max_scene != self.max_scene
+                    or staging_pool.max_action != self.max_action):
+                raise ValueError("rl6_owner_staging_pool_shape_mismatch")
+            self.staging_pool = staging_pool
+        else:
+            self.staging_pool = Rl6StagingPool(
+                num_slots=self.num_slots,
+                max_batch_rows=self.max_batch_rows,
+                max_scene=self.max_scene,
+                max_action=self.max_action,
+                device=self.device)
         outcome_classes = (
             RL6_OUTCOME_CLASSES if self.simulated_forward_ms is not None
             else (self.config.outcome_classes

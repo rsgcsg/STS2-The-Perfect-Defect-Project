@@ -91,6 +91,14 @@ private:
         std::vector<RowRef> ordered;
     };
 
+    struct EpisodeStripe {
+        std::mutex mu;
+        std::unordered_map<std::string, EpisodeBuffer> buffers;
+        std::unordered_map<std::string, SegmentInfo> segments;
+        std::unordered_map<std::string, uint64_t> segment_sequence;
+    };
+    static constexpr size_t kEpisodeStripes = 64;
+
     void emit_chunk(const EpisodeBuffer &buffer,
                     const std::vector<RowRef> &rows,
                     uint32_t flags,
@@ -100,11 +108,12 @@ private:
                     uint64_t successor_snapshot_id);
     void emit_terminal_run(EpisodeBuffer &buffer);
     void flush_buffer_force(EpisodeBuffer &buffer);
-    void erase_buffer(const std::string &key);
-    std::string create_continuation_segment(const std::string &base,
+    std::string create_continuation_segment(EpisodeStripe &stripe,
+                                            const std::string &base,
                                             uint64_t step,
                                             uint64_t connection_id);
-    std::string resolve_segment(const std::string &base,
+    std::string resolve_segment(EpisodeStripe &stripe,
+                                const std::string &base,
                                 uint64_t step,
                                 uint64_t connection_id);
     void enqueue_episode_record(const Rl6RowMeta &meta,
@@ -125,10 +134,7 @@ private:
     int32_t audit_sample_modulus_ = 0;
     std::string episode_log_path_;
 
-    std::mutex mu_;
-    std::unordered_map<std::string, EpisodeBuffer> buffers_;
-    std::unordered_map<std::string, SegmentInfo> segments_;
-    std::unordered_map<std::string, uint64_t> segment_sequence_;
+    EpisodeStripe stripes_[kEpisodeStripes];
 
     std::atomic<uint64_t> chunks_published_{0};
     std::atomic<uint64_t> chunk_rows_published_{0};

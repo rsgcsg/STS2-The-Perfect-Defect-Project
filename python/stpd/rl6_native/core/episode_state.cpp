@@ -143,8 +143,9 @@ void EpisodeState::enqueue_line(std::string line) {
 }
 
 void EpisodeState::log_loop() {
+    std::ofstream out;
     while (true) {
-        std::string line;
+        std::vector<std::string> batch;
         {
             std::unique_lock<std::mutex> lock(log_mu_);
             log_cv_.wait(lock, [this] {
@@ -156,23 +157,34 @@ void EpisodeState::log_loop() {
                 }
                 continue;
             }
-            line = std::move(log_queue_.front());
-            log_queue_.erase(log_queue_.begin());
+            batch.swap(log_queue_);
             log_writing_ = true;
         }
-        bool wrote = false;
-        {
-            std::ofstream out(episode_log_path_,
-                              std::ios::out | std::ios::app | std::ios::binary);
-            if (out.good()) {
-                out.write(line.data(), static_cast<std::streamsize>(line.size()));
+        if (!out.is_open() || !out.good()) {
+            out.close();
+            out.clear();
+            out.open(episode_log_path_,
+                     std::ios::out | std::ios::app | std::ios::binary);
+        }
+        uint64_t wrote_count = 0;
+        if (out.good()) {
+            for (const std::string &line : batch) {
+                out.write(line.data(),
+                          static_cast<std::streamsize>(line.size()));
                 out.put('\n');
-                out.flush();
-                wrote = out.good();
+                if (out.good()) {
+                    ++wrote_count;
+                } else {
+                    break;
+                }
+            }
+            out.flush();
+            if (!out.good()) {
+                wrote_count = 0;
             }
         }
-        if (wrote) {
-            episode_log_rows_.fetch_add(1);
+        if (wrote_count > 0) {
+            episode_log_rows_.fetch_add(wrote_count, std::memory_order_relaxed);
         }
         {
             std::lock_guard<std::mutex> lock(log_mu_);
@@ -399,25 +411,27 @@ void EpisodeState::flush_buffer_force(EpisodeBuffer &buffer) {
     buffer.ordered.clear();
 }
 
-std::string EpisodeState::create_continuation_segment(const std::string &base,
+std::string EpisodeState::create_continuation_segment(EpisodeStripe &stripe,
+                                                      const std::string &base,
                                                       uint64_t step,
                                                       uint64_t connection_id) {
-    const uint64_t seq = ++segment_sequence_[base];
+    const uint64_t seq = ++stripe.segment_sequence[base];
     std::string key = base + "-s" + std::to_string(seq);
-    segments_[base] = SegmentInfo{key, step, connection_id};
+    stripe.segments[base] = SegmentInfo{key, step, connection_id};
     return key;
 }
 
-std::string EpisodeState::resolve_segment(const std::string &base,
+std::string EpisodeState::resolve_segment(EpisodeStripe &stripe,
+                                          const std::string &base,
                                           uint64_t step,
                                           uint64_t connection_id) {
-    auto it = segments_.find(base);
-    if (it == segments_.end()) {
-        segments_[base] = SegmentInfo{base, step, connection_id};
+    auto it = stripe.segments.find(base);
+    if (it == stripe.segments.end()) {
+        stripe.segments[base] = SegmentInfo{base, step, connection_id};
         return base;
     }
     if (step < it->second.start_step) {
-        return create_continuation_segment(base, step, connection_id);
+        return create_continuation_segment(stripe, base, step, connection_id);
     }
     return it->second.key;
 }
@@ -512,17 +526,19 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
                                request.now_wall_ns);
     }
 
-    std::lock_guard<std::mutex> lock(mu_);
     const std::string &base = request.base_episode_id;
+    EpisodeStripe &stripe =
+        stripes_[static_cast<size_t>(meta.episode_key) & (kEpisodeStripes - 1)];
+    std::lock_guard<std::mutex> lock(stripe.mu);
     const RowRef ref{request.row_offset, request.generation,
                      request.total_row_bytes};
-    std::string effective = resolve_segment(base, step,
-                                             request.connection_id);
-    auto buffer_it = buffers_.find(effective);
-    if (buffer_it != buffers_.end() &&
+    std::string effective = resolve_segment(stripe, base, step,
+                                            request.connection_id);
+    auto buffer_it = stripe.buffers.find(effective);
+    if (buffer_it != stripe.buffers.end() &&
         buffer_it->second.version != meta.policy_version) {
         EpisodeBuffer old = std::move(buffer_it->second);
-        buffers_.erase(buffer_it);
+        stripe.buffers.erase(buffer_it);
         const bool contiguous =
             old.has_next_step && step == old.next_step;
         bool tail_nonterminal = !old.ordered.empty();
@@ -581,22 +597,22 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
             }
         }
         const std::string new_key = create_continuation_segment(
-            base, step, request.connection_id);
+            stripe, base, step, request.connection_id);
         EpisodeBuffer fresh;
         fresh.key = new_key;
         fresh.base_episode_id = base;
         fresh.version = meta.policy_version;
         fresh.connection_id = request.connection_id;
-        auto inserted = buffers_.emplace(new_key, std::move(fresh));
+        auto inserted = stripe.buffers.emplace(new_key, std::move(fresh));
         effective = new_key;
         buffer_it = inserted.first;
-    } else if (buffer_it == buffers_.end()) {
+    } else if (buffer_it == stripe.buffers.end()) {
         EpisodeBuffer fresh;
         fresh.key = effective;
         fresh.base_episode_id = base;
         fresh.version = meta.policy_version;
         fresh.connection_id = request.connection_id;
-        auto inserted = buffers_.emplace(effective, std::move(fresh));
+        auto inserted = stripe.buffers.emplace(effective, std::move(fresh));
         buffer_it = inserted.first;
     }
     EpisodeBuffer &buffer = buffer_it->second;
@@ -609,8 +625,8 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
         buffer.next_step = step + 1;
         if (request.ack.terminal) {
             emit_terminal_run(buffer);
-            buffers_.erase(effective);
-            segments_.erase(base);
+            stripe.buffers.erase(effective);
+            stripe.segments.erase(base);
         } else {
             while (buffer.ordered.size() >=
                    static_cast<size_t>(chunk_steps_) + 1) {
@@ -642,9 +658,9 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
     } else if (step > buffer.next_step) {
         flush_buffer_force(buffer);
         episode_gaps_.fetch_add(1);
-        buffers_.erase(effective);
+        stripe.buffers.erase(effective);
         const std::string new_key = create_continuation_segment(
-            base, step, request.connection_id);
+            stripe, base, step, request.connection_id);
         EpisodeBuffer fresh;
         fresh.key = new_key;
         fresh.base_episode_id = base;
@@ -653,11 +669,11 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
         fresh.has_next_step = true;
         fresh.next_step = step + 1;
         fresh.ordered.push_back(ref);
-        auto inserted = buffers_.emplace(new_key, std::move(fresh));
+        auto inserted = stripe.buffers.emplace(new_key, std::move(fresh));
         if (request.ack.terminal) {
             emit_terminal_run(inserted.first->second);
-            buffers_.erase(new_key);
-            segments_.erase(base);
+            stripe.buffers.erase(new_key);
+            stripe.segments.erase(base);
         }
     } else {
         /* A late/duplicate step cannot rewind or duplicate a segment. */
@@ -667,46 +683,50 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
 }
 
 void EpisodeState::flush_connection(uint64_t connection_id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    std::vector<std::string> keys;
-    for (const auto &entry : buffers_) {
-        if (entry.second.connection_id == connection_id) {
-            keys.push_back(entry.first);
+    for (EpisodeStripe &stripe : stripes_) {
+        std::lock_guard<std::mutex> lock(stripe.mu);
+        std::vector<std::string> keys;
+        for (const auto &entry : stripe.buffers) {
+            if (entry.second.connection_id == connection_id) {
+                keys.push_back(entry.first);
+            }
         }
-    }
-    for (const std::string &key : keys) {
-        auto it = buffers_.find(key);
-        if (it == buffers_.end()) {
-            continue;
+        for (const std::string &key : keys) {
+            auto it = stripe.buffers.find(key);
+            if (it == stripe.buffers.end()) {
+                continue;
+            }
+            flush_buffer_force(it->second);
+            stripe.buffers.erase(it);
         }
-        flush_buffer_force(it->second);
-        buffers_.erase(it);
-    }
-    for (auto it = segments_.begin(); it != segments_.end();) {
-        if (it->second.connection_id == connection_id) {
-            it = segments_.erase(it);
-        } else {
-            ++it;
+        for (auto it = stripe.segments.begin(); it != stripe.segments.end();) {
+            if (it->second.connection_id == connection_id) {
+                it = stripe.segments.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 }
 
 void EpisodeState::flush_all() {
-    std::lock_guard<std::mutex> lock(mu_);
-    std::vector<std::string> keys;
-    keys.reserve(buffers_.size());
-    for (const auto &entry : buffers_) {
-        keys.push_back(entry.first);
-    }
-    for (const std::string &key : keys) {
-        auto it = buffers_.find(key);
-        if (it == buffers_.end()) {
-            continue;
+    for (EpisodeStripe &stripe : stripes_) {
+        std::lock_guard<std::mutex> lock(stripe.mu);
+        std::vector<std::string> keys;
+        keys.reserve(stripe.buffers.size());
+        for (const auto &entry : stripe.buffers) {
+            keys.push_back(entry.first);
         }
-        flush_buffer_force(it->second);
-        buffers_.erase(it);
+        for (const std::string &key : keys) {
+            auto it = stripe.buffers.find(key);
+            if (it == stripe.buffers.end()) {
+                continue;
+            }
+            flush_buffer_force(it->second);
+            stripe.buffers.erase(it);
+        }
+        stripe.segments.clear();
     }
-    segments_.clear();
 }
 
 } /* namespace rl6 */

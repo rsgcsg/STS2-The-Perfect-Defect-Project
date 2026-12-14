@@ -95,8 +95,8 @@ public:
             timeout.tv_nsec = static_cast<long>(timeout_ms % 1000) * 1000000L;
             timeout_ptr = &timeout;
         }
-        const int capacity = max_events < 64 ? max_events : 64;
-        struct kevent raw[64];
+        const int capacity = max_events < 256 ? max_events : 256;
+        struct kevent raw[256];
         const int result = kevent(kq_, nullptr, 0, raw, capacity, timeout_ptr);
         if (result < 0) {
             if (errno == EINTR) {

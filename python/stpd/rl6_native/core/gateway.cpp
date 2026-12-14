@@ -161,14 +161,43 @@ void IoShard::push_status_response(uint64_t connection_id,
     task.epoch = connection_epoch;
     task.close_after = close_after;
     dhr1_encode_response(task.bytes, status, action_index, receipt_id);
+    bool should_wake = false;
     {
         std::lock_guard<std::mutex> lock(task_mu_);
+        should_wake = response_tasks_.empty();
         response_tasks_.push_back(task);
     }
-    notify();
+    if (should_wake) {
+        notify();
+    }
+}
+
+void IoShard::push_status_responses(std::vector<ResponseTask> &&tasks) {
+    if (tasks.empty()) {
+        return;
+    }
+    bool should_wake = false;
+    {
+        std::lock_guard<std::mutex> lock(task_mu_);
+        should_wake = response_tasks_.empty();
+        if (response_tasks_.empty()) {
+            response_tasks_.swap(tasks);
+        } else {
+            response_tasks_.insert(response_tasks_.end(), tasks.begin(),
+                                   tasks.end());
+        }
+    }
+    if (should_wake) {
+        notify();
+    }
 }
 
 void IoShard::expire_pending_locked(uint64_t now_ns) {
+    constexpr uint64_t kExpireIntervalNs = 1000000000ULL; /* 1 s */
+    if (last_expire_ns_ != 0 && now_ns < last_expire_ns_ + kExpireIntervalNs) {
+        return;
+    }
+    last_expire_ns_ = now_ns;
     for (auto it = pending_.begin(); it != pending_.end();) {
         if (now_ns > it->second.created_ns &&
             now_ns - it->second.created_ns > kPendingTtlNs) {
@@ -225,6 +254,45 @@ bool IoShard::add_pending_if_active(const PendingReceipt &receipt) {
     }
     pending_[receipt.receipt_id] = receipt;
     return true;
+}
+
+void IoShard::add_pending_batch_if_active(
+    const std::vector<PendingReceipt> &batch,
+    std::vector<uint8_t> &accepted) {
+    accepted.assign(batch.size(), 0);
+    if (batch.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(pending_mu_);
+    const uint64_t now = monotonic_ns();
+    expire_pending_locked(now);
+    {
+        std::lock_guard<std::mutex> active_lock(active_mu_);
+        for (size_t i = 0; i < batch.size(); ++i) {
+            auto active = active_epochs_.find(batch[i].connection_id);
+            if (active != active_epochs_.end() &&
+                active->second == batch[i].connection_epoch) {
+                accepted[i] = 1;
+            }
+        }
+    }
+    for (size_t i = 0; i < batch.size(); ++i) {
+        if (!accepted[i]) {
+            continue;
+        }
+        if (pending_.size() >= kMaxPendingReceipts) {
+            auto oldest = pending_.begin();
+            for (auto it = pending_.begin(); it != pending_.end(); ++it) {
+                if (it->second.created_ns < oldest->second.created_ns) {
+                    oldest = it;
+                }
+            }
+            if (oldest != pending_.end()) {
+                pending_.erase(oldest);
+            }
+        }
+        pending_[batch[i].receipt_id] = batch[i];
+    }
 }
 
 int IoShard::take_pending(uint64_t receipt_id,
@@ -289,6 +357,7 @@ void IoShard::handle_accept_task(const AcceptTask &task) {
         return;
     }
     conn->registered = true;
+    conn->armed_events = kPollRead;
     fd_to_conn_[conn->fd] = conn_id;
     connections_[conn_id] = std::move(conn);
     {
@@ -296,8 +365,8 @@ void IoShard::handle_accept_task(const AcceptTask &task) {
         active_epochs_[conn_id] = task.epoch;
     }
     if (gateway_ != nullptr) {
-        std::lock_guard<std::mutex> lock(gateway_->stats_mu_);
-        gateway_->stats_.connections_active += 1;
+        gateway_->stat_connections_active_.fetch_add(1,
+                                                     std::memory_order_relaxed);
     }
 }
 
@@ -313,12 +382,12 @@ void IoShard::handle_response_task(const ResponseTask &task) {
     if (task.close_after) {
         conn.close_after_write = true;
     }
-    update_poll_events(conn);
+    flush_conn_now(conn);
 }
 
 void IoShard::process_inbox() {
     std::deque<AcceptTask> accepts;
-    std::deque<ResponseTask> responses;
+    std::vector<ResponseTask> responses;
     {
         std::lock_guard<std::mutex> lock(task_mu_);
         accepts.swap(accept_tasks_);
@@ -376,29 +445,31 @@ void IoShard::update_poll_events(Connection &conn) {
     if (conn.out_offset < conn.out.size() || conn.want_write) {
         events |= kPollWrite;
     }
-    (void)poll_->mod(conn.fd, events);
+    if (events == conn.armed_events) {
+        return;
+    }
+    if (poll_->mod(conn.fd, events) == 0) {
+        conn.armed_events = events;
+    }
 }
 
-void IoShard::flush_outputs() {
-    std::vector<uint64_t> close_list;
-    for (auto &entry : connections_) {
-        Connection &conn = *entry.second;
-        if (conn.out_offset >= conn.out.size() && !conn.close_after_write) {
-            continue;
-        }
+void IoShard::flush_conn_now(Connection &conn) {
+    const uint64_t conn_id = conn.conn_id;
+    if (conn.out_offset < conn.out.size()) {
         if (!flush_out(conn)) {
-            close_list.push_back(entry.first);
-            continue;
-        }
-        if (conn.close_after_write && conn.out_offset >= conn.out.size()) {
-            close_list.push_back(entry.first);
-        } else {
-            update_poll_events(conn);
+            close_connection(conn_id, true);
+            return;
         }
     }
-    for (uint64_t conn_id : close_list) {
+    if (conn.close_after_write && conn.out_offset >= conn.out.size()) {
         close_connection(conn_id, true);
+        return;
     }
+    update_poll_events(conn);
+}
+
+void IoShard::handle_writable(Connection &conn) {
+    flush_conn_now(conn);
 }
 
 void IoShard::close_connection(uint64_t conn_id, bool flush_tail) {
@@ -439,9 +510,11 @@ void IoShard::close_connection(uint64_t conn_id, bool flush_tail) {
             gateway_->episodes_->flush_connection(conn_id);
         }
         {
-            std::lock_guard<std::mutex> lock(gateway_->stats_mu_);
-            if (gateway_->stats_.connections_active > 0) {
-                gateway_->stats_.connections_active -= 1;
+            uint64_t prev = gateway_->stat_connections_active_.load(
+                std::memory_order_relaxed);
+            while (prev > 0 &&
+                   !gateway_->stat_connections_active_.compare_exchange_weak(
+                       prev, prev - 1, std::memory_order_relaxed)) {
             }
         }
         gateway_->notify_drain();
@@ -591,7 +664,7 @@ void IoShard::handle_readable(Connection &conn) {
                 }
             }
             if (conn.close_after_write) {
-                update_poll_events(conn);
+                flush_conn_now(conn);
                 return;
             }
         } else if (received == 0) {
@@ -608,19 +681,18 @@ void IoShard::handle_readable(Connection &conn) {
             return;
         }
     }
-    update_poll_events(conn);
+    flush_conn_now(conn);
 }
 
 void IoShard::run() {
-    PollEvent events[64];
+    PollEvent events[256];
     while (!stop_requested_.load()) {
         process_inbox();
-        flush_outputs();
         if (stop_requested_.load()) {
             break;
         }
         const int count = poll_ != nullptr
-                              ? poll_->wait(events, 64, 100)
+                              ? poll_->wait(events, 256, 100)
                               : 0;
         if (count < 0) {
             continue;
@@ -653,9 +725,14 @@ void IoShard::run() {
                     continue;
                 }
             }
+            if ((events[i].events & kPollWrite) != 0) {
+                auto write_it = connections_.find(conn_id);
+                if (write_it != connections_.end()) {
+                    handle_writable(*write_it->second);
+                }
+            }
         }
         process_inbox();
-        flush_outputs();
         if (stop_requested_.load()) {
             break;
         }
@@ -703,103 +780,94 @@ Gateway::~Gateway() {
 }
 
 uint64_t Gateway::next_step_for_token(uint64_t control_token) {
-    std::lock_guard<std::mutex> lock(step_mu_);
-    auto it = token_steps_.find(control_token);
-    const uint64_t step = it == token_steps_.end() ? 0 : it->second;
-    if (token_steps_.size() > 4096) {
-        token_steps_.clear();
+    StepStripe &stripe =
+        step_stripes_[static_cast<size_t>(control_token) & (kStepStripes - 1)];
+    std::lock_guard<std::mutex> lock(stripe.mu);
+    auto it = stripe.token_steps.find(control_token);
+    const uint64_t step = it == stripe.token_steps.end() ? 0 : it->second;
+    if (stripe.token_steps.size() > 4096) {
+        stripe.token_steps.clear();
     }
-    token_steps_[control_token] = step + 1;
+    stripe.token_steps[control_token] = step + 1;
     return step;
 }
 
 void Gateway::stat_protocol_error() {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.protocol_errors += 1;
+    stat_protocol_errors_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Gateway::stat_decides_received() {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.decides_received += 1;
+    stat_decides_received_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Gateway::stat_decides_refused() {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.decides_refused += 1;
+    stat_decides_refused_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Gateway::stat_unknown_text_fallback() {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.unknown_text_fallbacks += 1;
+    stat_unknown_text_fallbacks_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Gateway::stat_commit_ack_received() {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.commit_acks_received += 1;
+    stat_commit_acks_received_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Gateway::stat_commit_ack_rejected() {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.commit_acks_rejected += 1;
+    stat_commit_acks_rejected_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Gateway::stat_commit_ack_delivered(bool greedy_observation) {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.commit_acks_delivered += 1;
+    stat_commit_acks_delivered_.fetch_add(1, std::memory_order_relaxed);
     if (greedy_observation) {
-        stats_.greedy_commits_acked += 1;
+        stat_greedy_commits_acked_.fetch_add(1, std::memory_order_relaxed);
     } else {
-        stats_.trained_commits_acked += 1;
+        stat_trained_commits_acked_.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
 void Gateway::stat_decides_delivered() {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.decides_delivered += 1;
+    stat_decides_delivered_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Gateway::add_decode_us(uint64_t us) {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.sum_decode_us += us;
+    stat_sum_decode_us_.fetch_add(us, std::memory_order_relaxed);
 }
 
 void Gateway::add_commit_ack_us(uint64_t us) {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.sum_commit_ack_us += us;
+    stat_sum_commit_ack_us_.fetch_add(us, std::memory_order_relaxed);
 }
 
 void Gateway::add_reply_to_ack_us(uint64_t us) {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.sum_reply_to_ack_us += us;
-    stats_.timeline_reply_to_ack_count += 1;
+    stat_sum_reply_to_ack_us_.fetch_add(us, std::memory_order_relaxed);
+    stat_timeline_reply_to_ack_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Gateway::add_ack_to_next_decide_us(uint64_t us) {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.sum_ack_to_next_decide_us += us;
-    stats_.timeline_ack_to_decide_count += 1;
+    stat_sum_ack_to_next_decide_us_.fetch_add(us, std::memory_order_relaxed);
+    stat_timeline_ack_to_decide_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Gateway::add_score_reply_us(uint64_t us) {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.sum_score_reply_us += us;
+    stat_sum_score_reply_us_.fetch_add(us, std::memory_order_relaxed);
 }
 
 void Gateway::add_gpu_wait_us(uint64_t us) {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.sum_gpu_wait_us += us;
+    stat_sum_gpu_wait_us_.fetch_add(us, std::memory_order_relaxed);
 }
 
 void Gateway::add_frame_to_write_us(uint64_t us) {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_.sum_frame_to_write_us += us;
-    if (us > stats_.max_frame_to_write_us) {
-        stats_.max_frame_to_write_us = us;
+    stat_sum_frame_to_write_us_.fetch_add(us, std::memory_order_relaxed);
+    uint64_t prev = stat_max_frame_to_write_us_.load(std::memory_order_relaxed);
+    while (us > prev &&
+           !stat_max_frame_to_write_us_.compare_exchange_weak(
+               prev, us, std::memory_order_relaxed)) {
     }
 }
 
 void Gateway::notify_drain() {
-    drain_cv_.notify_all();
+    if (drain_started_.load(std::memory_order_relaxed)) {
+        drain_cv_.notify_all();
+    }
 }
 
 CompactDecodeParams Gateway::decode_params() const {
@@ -848,7 +916,7 @@ bool Gateway::setup_listener(std::string &error) {
             close(fd);
             return false;
         }
-        if (listen(fd, 128) != 0) {
+        if (listen(fd, 4096) != 0) {
             error = std::string("rl6_unix_listen_failed:") +
                     std::strerror(errno);
             close(fd);
@@ -896,7 +964,7 @@ bool Gateway::setup_listener(std::string &error) {
             close(fd);
             continue;
         }
-        if (listen(fd, 128) != 0) {
+        if (listen(fd, 4096) != 0) {
             close(fd);
             continue;
         }
@@ -1013,10 +1081,7 @@ void Gateway::accept_loop() {
             const uint32_t shard_index =
                 next_shard % static_cast<uint32_t>(shards_.size());
             ++next_shard;
-            {
-                std::lock_guard<std::mutex> lock(stats_mu_);
-                stats_.connections_accepted += 1;
-            }
+            stat_connections_accepted_.fetch_add(1, std::memory_order_relaxed);
             shards_[shard_index]->push_accept(fd, conn_id, epoch, arm, tcp);
         }
     }
@@ -1061,7 +1126,8 @@ void Gateway::process_decode_task(DecodeTask &&task) {
         return;
     }
     const uint64_t decode_start = monotonic_ns();
-    std::vector<uint8_t> packed;
+    thread_local std::vector<uint8_t> packed;
+    packed.clear();
     CompactDecodeOutcome outcome;
     const int32_t status = decode_one_compact_into_vector(
         task.frame.data(), task.frame.size(), decode_params(), packed, outcome);
@@ -1459,20 +1525,28 @@ int32_t Gateway::complete_batch(uint64_t batch_id,
         notify_drain();
         return -2;
     }
+    const size_t num_shards = shards_.size();
+    std::vector<std::vector<PendingReceipt>> shard_pending(num_shards);
+    std::vector<std::vector<IoShard::ResponseTask>> shard_responses(num_shards);
+    std::vector<std::vector<uint64_t>> shard_received_ns(num_shards);
+    uint64_t batch_refused = 0;
+    const uint64_t score_loop_start = monotonic_ns();
     for (int32_t r = 0; r < valid_rows; ++r) {
         const SchedulerRow &row = active.rows[static_cast<size_t>(r)];
+        const uint32_t sidx = row.source_shard;
         uint8_t *row_data = arena_ ? arena_->row_data(row.row_offset) : nullptr;
         CompactRowView view;
         if (row_data == nullptr ||
             !compact_row_view(row_data, row.total_row_bytes, view) ||
             view.meta.generation != row.generation) {
-            IoShard *shard = this->shard(row.source_shard);
-            if (shard != nullptr) {
-                shard->push_status_response(row.connection_id,
-                                            row.connection_epoch,
-                                            kReceiptEnvCrash, 0, 0);
+            if (sidx < num_shards) {
+                IoShard::ResponseTask resp;
+                resp.conn_id = row.connection_id;
+                resp.epoch = row.connection_epoch;
+                dhr1_encode_response(resp.bytes, kReceiptEnvCrash, 0, 0);
+                shard_responses[sidx].push_back(resp);
             }
-            stat_decides_refused();
+            ++batch_refused;
             continue;
         }
         ScoreRowRequest request;
@@ -1491,19 +1565,15 @@ int32_t Gateway::complete_batch(uint64_t batch_id,
         request.policy_version = active.batch.policy_version;
         request.catalog_len = view.meta.catalog_len;
         ScoreRowResult result;
-        const uint64_t score_start = monotonic_ns();
         scorer_->score(request, result);
-        const uint64_t score_end = monotonic_ns();
-        if (score_end >= score_start) {
-            add_score_reply_us((score_end - score_start) / 1000ULL);
-        }
         if (result.status != 0) {
-            stat_decides_refused();
-            IoShard *shard = this->shard(row.source_shard);
-            if (shard != nullptr) {
-                shard->push_status_response(row.connection_id,
-                                            row.connection_epoch,
-                                            kReceiptNotStarted, 0, 0);
+            ++batch_refused;
+            if (sidx < num_shards) {
+                IoShard::ResponseTask resp;
+                resp.conn_id = row.connection_id;
+                resp.epoch = row.connection_epoch;
+                dhr1_encode_response(resp.bytes, kReceiptNotStarted, 0, 0);
+                shard_responses[sidx].push_back(resp);
             }
             continue;
         }
@@ -1523,8 +1593,7 @@ int32_t Gateway::complete_batch(uint64_t batch_id,
             row_data + sizeof(Rl6RowMeta), view.layout.payload_bytes);
         compact_store_meta(row_data, meta);
 
-        IoShard *shard = this->shard(row.source_shard);
-        if (shard == nullptr) {
+        if (sidx >= num_shards) {
             continue;
         }
         PendingReceipt pending;
@@ -1540,29 +1609,72 @@ int32_t Gateway::complete_batch(uint64_t batch_id,
         pending.arm = row.arm;
         pending.action_index = static_cast<uint16_t>(result.action_index);
         pending.policy_version = active.batch.policy_version;
-        pending.created_ns = monotonic_ns();
-        pending.reply_ns = pending.created_ns;
-        if (!shard->add_pending_if_active(pending)) {
-            continue;
+        shard_pending[sidx].push_back(pending);
+        shard_received_ns[sidx].push_back(row.received_ns);
+    }
+    const uint64_t reply_now = monotonic_ns();
+    if (reply_now >= score_loop_start) {
+        add_score_reply_us((reply_now - score_loop_start) / 1000ULL);
+    }
+    if (batch_refused > 0) {
+        stat_decides_refused_.fetch_add(batch_refused,
+                                        std::memory_order_relaxed);
+    }
+    uint64_t batch_delivered = 0;
+    uint64_t batch_frame_to_write_us = 0;
+    uint64_t batch_max_ftw_us = 0;
+    std::vector<uint8_t> accepted;
+    for (size_t s = 0; s < num_shards; ++s) {
+        auto &pend = shard_pending[s];
+        auto &resps = shard_responses[s];
+        if (!pend.empty()) {
+            for (PendingReceipt &p : pend) {
+                p.created_ns = reply_now;
+                p.reply_ns = reply_now;
+            }
+            shards_[s]->add_pending_batch_if_active(pend, accepted);
+            resps.reserve(resps.size() + pend.size());
+            for (size_t i = 0; i < pend.size(); ++i) {
+                if (!accepted[i]) {
+                    continue;
+                }
+                IoShard::ResponseTask resp;
+                resp.conn_id = pend[i].connection_id;
+                resp.epoch = pend[i].connection_epoch;
+                dhr1_encode_response(resp.bytes, kReceiptDelivered,
+                                     pend[i].action_index, pend[i].receipt_id);
+                resps.push_back(resp);
+                ++batch_delivered;
+                const uint64_t rec_ns = shard_received_ns[s][i];
+                if (reply_now >= rec_ns) {
+                    const uint64_t us = (reply_now - rec_ns) / 1000ULL;
+                    batch_frame_to_write_us += us;
+                    if (us > batch_max_ftw_us) {
+                        batch_max_ftw_us = us;
+                    }
+                }
+            }
         }
-        shard->push_status_response(row.connection_id,
-                                    row.connection_epoch,
-                                    kReceiptDelivered,
-                                    static_cast<uint16_t>(result.action_index),
-                                    row.receipt_id);
-        stat_decides_delivered();
-        const uint64_t now = monotonic_ns();
-        if (now >= row.received_ns) {
-            add_frame_to_write_us((now - row.received_ns) / 1000ULL);
+        if (!resps.empty()) {
+            shards_[s]->push_status_responses(std::move(resps));
+        }
+    }
+    if (batch_delivered > 0) {
+        stat_decides_delivered_.fetch_add(batch_delivered,
+                                          std::memory_order_relaxed);
+        stat_sum_frame_to_write_us_.fetch_add(batch_frame_to_write_us,
+                                              std::memory_order_relaxed);
+        uint64_t prev =
+            stat_max_frame_to_write_us_.load(std::memory_order_relaxed);
+        while (batch_max_ftw_us > prev &&
+               !stat_max_frame_to_write_us_.compare_exchange_weak(
+                   prev, batch_max_ftw_us, std::memory_order_relaxed)) {
         }
     }
     (void)complete_start;
     scheduler_->release_slot(active.batch.slot_index);
     active_batch_count_.fetch_sub(1);
-    {
-        std::lock_guard<std::mutex> lock(stats_mu_);
-        stats_.batches_completed += 1;
-    }
+    stat_batches_completed_.fetch_add(1, std::memory_order_relaxed);
     notify_drain();
     return 0;
 }
@@ -1595,10 +1707,52 @@ int32_t Gateway::fail_batch(uint64_t batch_id, const char *reason) {
 }
 
 void Gateway::get_stats(Rl6GatewayStats &out) const {
-    {
-        std::lock_guard<std::mutex> lock(stats_mu_);
-        out = stats_;
-    }
+    std::memset(&out, 0, sizeof(out));
+    out.connections_accepted =
+        stat_connections_accepted_.load(std::memory_order_relaxed);
+    out.connections_active =
+        stat_connections_active_.load(std::memory_order_relaxed);
+    out.decides_received =
+        stat_decides_received_.load(std::memory_order_relaxed);
+    out.decides_delivered =
+        stat_decides_delivered_.load(std::memory_order_relaxed);
+    out.decides_refused =
+        stat_decides_refused_.load(std::memory_order_relaxed);
+    out.protocol_errors =
+        stat_protocol_errors_.load(std::memory_order_relaxed);
+    out.unknown_text_fallbacks =
+        stat_unknown_text_fallbacks_.load(std::memory_order_relaxed);
+    out.commit_acks_received =
+        stat_commit_acks_received_.load(std::memory_order_relaxed);
+    out.commit_acks_delivered =
+        stat_commit_acks_delivered_.load(std::memory_order_relaxed);
+    out.commit_acks_rejected =
+        stat_commit_acks_rejected_.load(std::memory_order_relaxed);
+    out.trained_commits_acked =
+        stat_trained_commits_acked_.load(std::memory_order_relaxed);
+    out.greedy_commits_acked =
+        stat_greedy_commits_acked_.load(std::memory_order_relaxed);
+    out.batches_completed =
+        stat_batches_completed_.load(std::memory_order_relaxed);
+    out.sum_decode_us = stat_sum_decode_us_.load(std::memory_order_relaxed);
+    out.sum_commit_ack_us =
+        stat_sum_commit_ack_us_.load(std::memory_order_relaxed);
+    out.sum_reply_to_ack_us =
+        stat_sum_reply_to_ack_us_.load(std::memory_order_relaxed);
+    out.timeline_reply_to_ack_count =
+        stat_timeline_reply_to_ack_count_.load(std::memory_order_relaxed);
+    out.sum_ack_to_next_decide_us =
+        stat_sum_ack_to_next_decide_us_.load(std::memory_order_relaxed);
+    out.timeline_ack_to_decide_count =
+        stat_timeline_ack_to_decide_count_.load(std::memory_order_relaxed);
+    out.sum_score_reply_us =
+        stat_sum_score_reply_us_.load(std::memory_order_relaxed);
+    out.sum_gpu_wait_us =
+        stat_sum_gpu_wait_us_.load(std::memory_order_relaxed);
+    out.sum_frame_to_write_us =
+        stat_sum_frame_to_write_us_.load(std::memory_order_relaxed);
+    out.max_frame_to_write_us =
+        stat_max_frame_to_write_us_.load(std::memory_order_relaxed);
     if (arena_) {
         out.policy_version = arena_->policy_version();
         out.backpressure_events = arena_->backpressure_events();
@@ -1633,6 +1787,7 @@ int32_t Gateway::drain_and_stop(int32_t drain_timeout_ms) {
     if (stopped_.load()) {
         return 0;
     }
+    drain_started_.store(true, std::memory_order_release);
     if (arena_) {
         arena_->begin_drain();
     }

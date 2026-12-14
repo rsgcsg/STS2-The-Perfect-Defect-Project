@@ -956,6 +956,7 @@ class Gateway:
         max_rows: int = 256,
         max_scene: int = 256,
         max_action: int = 64,
+        external_slot_ptrs: Sequence[tuple[int, ...]] | None = None,
         **config_overrides: Any,
     ) -> None:
         if config is None:
@@ -969,19 +970,28 @@ class Gateway:
         self.config_bundle = bundle
         self._config = bundle.struct
         self._config_keepalive = bundle.keepalive
+        if external_slot_ptrs is not None:
+            staging_slots = len(external_slot_ptrs)
         if not 1 <= int(staging_slots) <= RL6_MAX_STAGING_SLOTS:
             raise ValueError("staging_slots must be 1..8")
         self.num_staging_slots = int(staging_slots)
         self.max_rows = int(max_rows)
         self.max_scene = int(max_scene)
         self.max_action = int(max_action)
-        self.slots = [
-            _allocate_slot(self.max_rows, self.max_scene, self.max_action)
-            for _ in range(self.num_staging_slots)
-        ]
         self._slot_structs = (Rl6DenseBatchPtrs * self.num_staging_slots)()
-        for i, slot in enumerate(self.slots):
-            self._slot_structs[i] = slot.ptrs
+        if external_slot_ptrs is not None:
+            self.slots: list[StagingSlot] = []
+            for i, ptrs in enumerate(external_slot_ptrs):
+                if len(ptrs) != 20:
+                    raise ValueError("external_slot_ptrs must provide 20 pointers per slot")
+                self._slot_structs[i] = Rl6DenseBatchPtrs(*[int(p) for p in ptrs])
+        else:
+            self.slots = [
+                _allocate_slot(self.max_rows, self.max_scene, self.max_action)
+                for _ in range(self.num_staging_slots)
+            ]
+            for i, slot in enumerate(self.slots):
+                self._slot_structs[i] = slot.ptrs
         err = ctypes.create_string_buffer(512)
         self._handle = lib().rl6_gateway_create(
             ctypes.byref(self._config),
@@ -1056,6 +1066,24 @@ class Gateway:
             int(action_stride),
         ))
         return rc
+
+    def complete_batch_ptrs(
+        self,
+        batch_id: int,
+        scores_ptr: int,
+        outcome_logits_ptr: int,
+        hp_ptr: int,
+        action_stride: int,
+    ) -> int:
+        """Zero-copy pointer handoff for pinned GPU-owner D2H output buffers."""
+        return int(lib().rl6_gateway_complete_batch(
+            self._handle,
+            int(batch_id),
+            ctypes.c_void_p(int(scores_ptr)),
+            ctypes.c_void_p(int(outcome_logits_ptr)),
+            ctypes.c_void_p(int(hp_ptr)),
+            int(action_stride),
+        ))
 
     def fail_batch(self, batch_id: int | Rl6ReadyBatch, reason: str = "") -> int:
         bid = int(batch_id.batch_id if isinstance(batch_id, Rl6ReadyBatch) else batch_id)

@@ -1,8 +1,10 @@
 #ifndef STPD_RL6_NATIVE_BATCH_SCHEDULER_HPP
 #define STPD_RL6_NATIVE_BATCH_SCHEDULER_HPP
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <vector>
 
@@ -87,7 +89,7 @@ private:
         int32_t target_rows = 1;
         double max_wait_ms = 5.0;
         std::vector<int32_t> tiers;
-        std::vector<SchedulerRow> rows;
+        std::deque<SchedulerRow> rows;
     };
 
     void build_canonical_buckets();
@@ -103,6 +105,8 @@ private:
     bool drain_ = false;
     bool stopping_ = false;
     SchedulerStats stats_;
+    std::atomic<uint64_t> sum_queue_wait_us_{0};
+    std::atomic<uint64_t> sum_gather_us_{0};
     int32_t canonical_count_ = 0;
 };
 

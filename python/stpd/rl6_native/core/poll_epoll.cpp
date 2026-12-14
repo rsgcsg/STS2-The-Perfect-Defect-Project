@@ -96,8 +96,8 @@ public:
         if (events == nullptr || max_events <= 0) {
             return 0;
         }
-        const int capacity = max_events < 64 ? max_events : 64;
-        struct epoll_event raw[64];
+        const int capacity = max_events < 256 ? max_events : 256;
+        struct epoll_event raw[256];
         const int result = epoll_wait(epfd_, raw, capacity, timeout_ms);
         if (result < 0) {
             if (errno == EINTR) {
