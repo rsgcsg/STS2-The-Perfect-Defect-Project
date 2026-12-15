@@ -53,7 +53,8 @@ mkdir -p $TMPDIR $TORCHINDUCTOR_CACHE_DIR
 shm_clean() { [ "$(squeue -u $USER -w $(hostname -s) -h -o %i | grep -vc "^$SLURM_JOB_ID$")" = 0 ] && {
   echo "shm cleanup ($1): $(find /dev/shm -maxdepth 1 -user $USER -name 'psm_*' -print -delete | wc -l) blocks";
   find /dev/shm -maxdepth 1 -user $USER -type d -name 'rl6-shards-*' -exec rm -rf {} + 2>/dev/null || true;
-  find /dev/shm -maxdepth 1 -user $USER -type d -name 'rl6-pub-*' -exec rm -rf {} + 2>/dev/null || true; }; }
+  find /dev/shm -maxdepth 1 -user $USER -type d -name 'rl6-pub-*' -exec rm -rf {} + 2>/dev/null || true;
+  find /dev/shm -maxdepth 1 -user $USER -name 'rl6-r20-*' -delete 2>/dev/null || true; }; }
 shm_clean start
 ulimit -n 65536 2>/dev/null || ulimit -n $(ulimit -Hn)
 echo "node=$(hostname -s) start=$(date -Is) job=$SLURM_JOB_ID run=$FC_RUNTAG src=$(cat $FC_SITE_SRC_DIR/REV 2>/dev/null || git -C $FC_SITE_SRC_DIR rev-parse HEAD) cpus=$(taskset -pc $$ | sed 's/.*: //')"
