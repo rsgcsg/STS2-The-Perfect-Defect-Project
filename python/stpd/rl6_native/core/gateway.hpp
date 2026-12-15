@@ -197,7 +197,12 @@ public:
     }
     void stat_protocol_error();
     void stat_decides_received();
-    void stat_decides_refused();
+    void stat_refused_protocol();
+    void stat_refused_unknown_text();
+    void stat_refused_oversize();
+    void stat_refused_backpressure();
+    void stat_refused_scheduler();
+    void stat_refused_scorer(uint64_t count = 1);
     void stat_unknown_text_fallback();
     void stat_commit_ack_rejected();
     void stat_commit_ack_received();
@@ -310,6 +315,12 @@ private:
     std::atomic<uint64_t> stat_decides_received_{0};
     std::atomic<uint64_t> stat_decides_delivered_{0};
     std::atomic<uint64_t> stat_decides_refused_{0};
+    std::atomic<uint64_t> stat_refused_protocol_{0};
+    std::atomic<uint64_t> stat_refused_unknown_text_{0};
+    std::atomic<uint64_t> stat_refused_oversize_{0};
+    std::atomic<uint64_t> stat_refused_backpressure_{0};
+    std::atomic<uint64_t> stat_refused_scheduler_{0};
+    std::atomic<uint64_t> stat_refused_scorer_{0};
     std::atomic<uint64_t> stat_protocol_errors_{0};
     std::atomic<uint64_t> stat_unknown_text_fallbacks_{0};
     std::atomic<uint64_t> stat_commit_acks_received_{0};

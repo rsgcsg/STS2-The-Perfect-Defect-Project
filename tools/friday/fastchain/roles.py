@@ -1210,27 +1210,73 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
     if max_steps_per_episode < 0:
         raise SystemExit(
             f"FC_RL6_MAX_STEPS_PER_EPISODE must be >= 0, got {max_steps_per_episode}")
+    greedy_max_steps = rl6_int(
+        "FC_RL6_GREEDY_MAX_STEPS_PER_EPISODE",
+        int(config.get("greedy_max_steps_per_episode", 1024)))
+    if greedy_max_steps < 0:
+        raise SystemExit(
+            f"FC_RL6_GREEDY_MAX_STEPS_PER_EPISODE must be >= 0, got {greedy_max_steps}")
+    greedy_fraction = rl6_number(
+        "FC_RL6_GREEDY_WORKER_FRACTION",
+        float(config.get("greedy_worker_fraction", 0.0) or 0.0))
+    # Smooth deterministic per-slot greedy assignment across the run so C#
+    # (new_runs_only + greedy_max_steps + greedy save export) and the C++
+    # gateway (RL6_ARM_GREEDY argmax) always agree on the exact same workers.
+    is_greedy = (
+        greedy_fraction > 0.0
+        and int((worker_slot + 1) * greedy_fraction)
+        > int(worker_slot * greedy_fraction)
+    )
+    arm_name = "greedy" if is_greedy else "control"
+    save_starts_share = rl6_number(
+        "FC_RL6_SAVE_STARTS_SHARE",
+        float(config.get("save_starts_share", 0.0) or 0.0))
+    save_pool_dir = (
+        os.environ.get("FC_RL6_SAVE_POOL_DIR")
+        or str(config.get("save_pool_dir") or "")
+        or (str(Path(os.environ.get("TMPDIR") or "/tmp")
+                / f"rl6-save-pool-{RUN.name}")
+            if save_starts_share > 0.0 else "")
+    )
+    greedy_export_dir = (
+        os.environ.get("FC_RL6_SAVE_GREEDY_EXPORT_DIR")
+        or str(config.get("save_greedy_export_dir") or "")
+        or (str(RUN / "rl6-greedy-saves") if save_starts_share > 0.0 else "")
+    )
     env = dict(os.environ)
     env.update({
         "STS2_HEADLESS_DIRECT": "1",
         "STS2_HEADLESS_SHADOW": os.environ.get("FC_RL6_SHADOW_PARITY", "0"),
         "STS2_HEADLESS_DIRECT_SOCKET": socket,
         "STS2_HEADLESS_DIRECT_VOCAB": os.environ["FC_RL6_VOCAB_PATH"],
+        "STS2_HEADLESS_DIRECT_ARM": arm_name,
+        "STS2_HEADLESS_DIRECT_WORKER_SLOT": str(worker_slot),
         "STS2_HEADLESS_DIRECT_MAX_EPISODES": str(
             rl6_int("FC_RL6_DIRECT_MAX_EPISODES", 0)),
         "STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE": str(max_steps_per_episode),
+        "STS2_HEADLESS_DIRECT_GREEDY_MAX_STEPS": str(greedy_max_steps),
         "STS2_HEADLESS_DIRECT_SEED": str(seed),
         "STS2_HEADLESS_DIRECT_ASCENSION": str(ascension),
         "STS2_HEADLESS_DIRECT_CHARACTER": character,
-        "STS2_HEADLESS_DIRECT_SAVE_STARTS_SHARE": str(
-            rl6_number("FC_RL6_SAVE_STARTS_SHARE",
-                       float(config.get("save_starts_share", 0.0) or 0.0))),
+        "STS2_HEADLESS_DIRECT_SAVE_STARTS_SHARE": str(save_starts_share),
         "STS2_HEADLESS_DIRECT_DIED_LATER_WEIGHT": str(
             float(config.get("died_later_weight", 0.5))),
         "STS2_HEADLESS_DIRECT_USES_PER_SAVE": str(
             int(config.get("uses_per_save", 8))),
         "STS2_HEADLESS_DIRECT_SAVE_POOL_MAX": str(
-            int(config.get("save_pool_max", 64))),
+            int(config.get("save_pool_max", 16))),
+        "STS2_HEADLESS_DIRECT_SAVE_ACT_TARGET": str(
+            config.get("save_act_target") or "greedy_cell"),
+        "STS2_HEADLESS_DIRECT_SAVE_ACT_FLOOR": str(
+            float(config.get("save_act_floor", 0.10))),
+        "STS2_HEADLESS_DIRECT_SAVE_GREEDY_SHARE": str(
+            float(config.get("save_greedy_share", 0.25))),
+        "STS2_HEADLESS_DIRECT_SAVE_GREEDY_PROBLEM_SHARE": str(
+            float(config.get("save_greedy_problem_share", 0.35))),
+        "STS2_HEADLESS_DIRECT_SAVE_PROBLEM_ACT_MODE": str(
+            config.get("save_problem_act_mode") or "natural"),
+        "STS2_HEADLESS_DIRECT_SAVE_POOL_DIR": save_pool_dir,
+        "STS2_HEADLESS_DIRECT_GREEDY_EXPORT_DIR": greedy_export_dir,
         "STS2_HEADLESS_DIRECT_TIMEOUT_MS": str(
             rl6_int("FC_RL6_DIRECT_TIMEOUT_MS", int(config.get("direct_timeout_ms", 60000)))),
         "STS2_HEADLESS_FAST_CHAIN": "1",
@@ -1255,7 +1301,8 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
         numa = min(numa_nodes - 1, (cpu * numa_nodes) // max(1, len(cpus)))
         command = ["numactl", f"--cpunodebind={numa}", f"--physcpubind={cpu}", *command]
     print(json.dumps({"rl6_worker": worker, "node": node_index, "cpu": cpu,
-                      "socket": socket, "seed": seed, "ascension": ascension,
+                      "arm": arm_name, "socket": socket, "seed": seed,
+                      "ascension": ascension,
                       "inference_worker": routed_worker,
                       "command": command}), flush=True)
     os.execvpe(command[0], command, env)

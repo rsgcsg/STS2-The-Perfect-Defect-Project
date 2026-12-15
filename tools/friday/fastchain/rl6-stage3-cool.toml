@@ -1,0 +1,33 @@
+# RL6 Stage-3 B4 Soft-Cooling Fork Profile (Defect A0, 1i+2t).
+#
+# Standalone WSD soft-cooling fork inheriting the R20 native + Stage-3 chassis.
+# Start from a strong mainline checkpoint (`--checkpoint ...`) in a separate
+# run directory so mainline checkpoints are never overwritten:
+#   - Initializes both online weights and EMA from the checkpoint's EMA
+#   - Resets AdamW moments and anchors LR warmup (64 steps) at the fork step
+#   - Drops entropy bonus and noncombat barrier to 0.0
+#   - Anchors the policy with forward KL(pi_EMA || pi_theta) (ema_kl = 0.02)
+#   - Enforces symmetric clip = clip_high = 0.20 (no Clip-Higher during cooling)
+#   - Lowers actor/head LR with cosine-like linear tail decay (all tunable)
+schema = "spireagent/friday-fastchain-profile-1"
+base = "rl6-r20.toml"
+
+[knobs]
+
+[rl6]
+init_from_ema = true
+reset_optimizer = true
+warmup_steps = 64
+learning_rate = 1.2e-4
+head_lr = 3.0e-4
+weight_decay = 0.0
+entropy_coef = 0.0
+noncombat_log_barrier = 0.0
+ema_kl = 0.02
+clip = 0.20
+clip_high = 0.20
+ema_decay = 0.997
+decay_mode = "steps"
+decay_start_fraction = 0.0
+decay_min_ratio = 0.1
+decay_steps = 2000

@@ -529,8 +529,7 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
 
     result.accepted = true;
     result.terminal = request.ack.terminal;
-    const bool greedy_observation =
-        meta.arm == RL6_ARM_GREEDY && greedy_worker_fraction_ > 0.0;
+    const bool greedy_observation = meta.arm == RL6_ARM_GREEDY;
     if (greedy_observation) {
         result.greedy_observation = true;
         if (request.ack.terminal) {

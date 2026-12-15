@@ -392,6 +392,14 @@ typedef struct Rl6GatewayStats {
     uint64_t timeline_ack_to_decide_count;
     uint64_t bucket_batch_counts[RL6_MAX_BUCKETS];
     uint64_t bucket_row_counts[RL6_MAX_BUCKETS];
+
+    /* Explicit decides_refused breakdown (sum == decides_refused). */
+    uint64_t refused_protocol;
+    uint64_t refused_unknown_text;
+    uint64_t refused_oversize;
+    uint64_t refused_backpressure;
+    uint64_t refused_scheduler;
+    uint64_t refused_scorer;
 } Rl6GatewayStats;
 
 #ifdef __cplusplus

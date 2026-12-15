@@ -13,11 +13,12 @@
 #   - episode_chunk_steps=32 keeps live pages small enough for a 65k batch
 #   - Node-local /dev/shm shards + /dev/shm hot weights (local_publish); every
 #     500-step full milestone still lands in the persistent publish dir
-#   - Cooling v2.1: actor LR 3.0e-4 with 64 warm-up steps and no decay,
-#     decoupled head_lr 1.2e-3, noncombat_log_barrier 0.005, EMA 0.9995
-#     (early-step bias calibration enabled), target_kl 0.03, clip 0.20
-#   - Pure A0, no distillation; B2 problem rows carry a 1.5 per-row loss
-#     weight in the single fresh epoch (no resampling, no extra memory)
+#   - Cooling v2.1 + true RL5-E2 alignment: actor LR 3.0e-4 with 64 warm-up
+#     steps and no decay, decoupled head_lr 8.0e-4, explicit weight_decay 0.0,
+#     noncombat_log_barrier 0.005, EMA 0.997 (early-step bias calibration on),
+#     target_kl 0.03, B3 Clip-Higher clip=0.20/clip_high=0.26, entropy ln_k
+#   - Pure A0, no distillation; E2 start-sampling B2 (problem_replay_weight=1.0,
+#     node-shared cross-Act save pool + 2% clean new_runs_only greedy arm)
 #
 # One-command dry-run / submit:
 #   launch.py --profile tools/friday/fastchain/rl6-stage3.toml --dry-run
@@ -72,40 +73,48 @@ local_shards = true
 cleanup_consumed_shards = true
 local_publish = true
 
-# --- Stage-3 E2-PPO & Cooling v2.1 (first-principles tuned for B=65536) ----
+# --- Stage-3 E2-PPO & Cooling v2.1 (aligned with true RL5 final E2 + B3) ---
 learning_rate = 3.0e-4
-head_lr = 1.2e-3
+head_lr = 8.0e-4
+weight_decay = 0.0
 warmup_steps = 64
 target_kl = 0.03
 clip = 0.20
+clip_high = 0.26
+entropy_normalization = "ln_k"
 entropy_coef = 0.01
 noncombat_log_barrier = 0.005
+ema_kl = 0.0
 value_coef = 0.2
 terminal_coef = 0.1
 hp_coef = 0.1
 max_grad_norm = 1.0
-ema_decay = 0.9995
+ema_decay = 0.997
 ema_warmup = true
 decay_mode = "none"
 
-# --- Pure A0, no distillation; B2 problem weighting in one fresh pass ------
+# --- Pure A0, no distillation; E2 start-sampling B2 without loss double-weight
 distillation_enabled = false
-problem_replay_weight = 1.5
-replay_problem_weight = 1.5
+problem_replay_weight = 1.0
 
-# --- Native in-process save starts + B2 died-later pool (RL5-E2 semantics) --
+# --- Native E2-grade shared cross-Act B2 save pool --------------------------
 save_starts_share = 0.5
 died_later_weight = 0.5
 uses_per_save = 8
 save_pool_max = 16
+save_act_target = "greedy_cell"
+save_act_floor = 0.10
+save_greedy_share = 0.25
+save_greedy_problem_share = 0.35
+save_problem_act_mode = "natural"
 
-# --- 5% greedy observation arm + rolling episode readout --------------------
-greedy_worker_fraction = 0.05
+# --- 2% clean greedy observation/supply arm + rolling episode readout -------
+greedy_worker_fraction = 0.02
 episode_log = "rl6-episodes.jsonl"
-# A normal run is 300-900 native steps.  4096 is a hard per-episode loop guard:
-# the worker exits "max_steps", resets, and runs the next seed instead of
-# wedging its whole slot on a greedy no-progress cycle.
+# A normal run is 300-900 native steps.  4096 caps control outliers while
+# 1024 prevents early white-paper greedy loops from wasting CPU.
 max_steps_per_episode = 4096
+greedy_max_steps_per_episode = 1024
 
 # --- Long-run checkpoint retention -----------------------------------------
 publish_every = 1

@@ -18,6 +18,11 @@ constexpr uint32_t kDhr1MaxFrameBytes = 1U << 20;
 constexpr uint16_t kDhr1MsgFlagsMask = 0x0003U;
 constexpr uint16_t kDhr1MsgDecide = 0;
 constexpr uint16_t kDhr1MsgCommitAck = 1;
+/* Optional client-declared arm bits in DHR1 request header flags (upper bits).
+ * When neither bit is set (legacy clients), the gateway keeps its connection-id
+ * greedy_worker_fraction assignment. */
+constexpr uint16_t kDhr1FlagGreedyArm = 0x0004U;
+constexpr uint16_t kDhr1FlagControlArm = 0x0008U;
 constexpr uint32_t kCommitAckNextFlagsMask =
     RL6_NEXT_FLAG_HAS_SUCCESSOR | RL6_NEXT_FLAG_PROBLEM_SAVE |
     RL6_NEXT_FLAG_SAVE_START;

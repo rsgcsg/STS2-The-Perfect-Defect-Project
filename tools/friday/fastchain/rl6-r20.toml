@@ -30,14 +30,14 @@ max_batch_rows = 256
 hot_target_rows = 224
 hot_max_wait_ms = 6.0
 cold_max_wait_ms = 16.0
-shm_arena_gib = 6
-chunk_ring_capacity = 262144
+shm_arena_gib = 10
+chunk_ring_capacity = 524288
 audit_sample_modulus = 256
 prefetch_workers = 0
 compile_mode = "default"
 
 # --- R20 env pool & startup budget ------------------------------------------
 workers_per_core = 16
-env_cores = 416
+env_cores = 544
 env_spread_job = true
 ready_timeout_s = 600

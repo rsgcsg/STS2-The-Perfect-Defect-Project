@@ -889,6 +889,10 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "entropy_coef": _num(0),
     "noncombat_log_barrier": _num(0),
     "clip": _num(0, 1),
+    "clip_high": _num(0, 1),
+    "weight_decay": _num(0),
+    "init_from_ema": _bool,
+    "reset_optimizer": _bool,
     "value_coef": _num(0),
     "terminal_coef": _num(0),
     "hp_coef": _num(0),
@@ -1020,12 +1024,20 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "local_publish": _bool,
     "episode_chunk_steps": _int(1, 4096),
     "max_steps_per_episode": _int(0, 1_000_000),
+    "greedy_max_steps_per_episode": _int(0, 1_000_000),
     "greedy_worker_fraction": _num(0, 1),
     "episode_log": _str_or_empty,
     "save_starts_share": _num(0, 1),
     "died_later_weight": _num(0, 1),
     "uses_per_save": _int(1, 1024),
     "save_pool_max": _int(1, 4096),
+    "save_act_target": _choice("fixed", "greedy_cell"),
+    "save_act_floor": _num(0, 1 / 3),
+    "save_greedy_share": _num(0, 1),
+    "save_greedy_problem_share": _num(0, 1),
+    "save_problem_act_mode": _choice("target", "natural"),
+    "save_pool_dir": _str_or_empty,
+    "save_greedy_export_dir": _str_or_empty,
     # RL6 launch plumbing: the one-command `1i+2t` plan.  These are paths and
     # booleans only (never a host, node or credential); site values stay in the
     # site profile.  `teacher_dir` is the distillation input directory the
@@ -1180,6 +1192,12 @@ def _load_rl6_section(path: Path, overrides: list[str],
             and not bool(current.get("reference_is_baseline_only", False)):
         problems.append("rl6.reference_is_baseline_only must stay true: the 100M "
                         "rows/h reference is never the gate")
+    clip_val = float(current.get("clip", 0.20) or 0.20)
+    clip_high_val = float(current.get("clip_high", 0.0) or 0.0)
+    eff_clip_high = clip_high_val if clip_high_val > 0.0 else clip_val
+    if float(current.get("ema_kl", 0.0) or 0.0) > 0.0 and eff_clip_high > clip_val:
+        problems.append("rl6.clip_high > rl6.clip conflicts with rl6.ema_kl > 0 "
+                        "(do not combine B3 Clip-Higher with B4 EMA-KL cooling)")
     knob = {
         "value": current,
         "default": default_section,

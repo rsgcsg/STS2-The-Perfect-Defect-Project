@@ -228,6 +228,12 @@ class Rl6GatewayStats(ctypes.Structure):
         ("timeline_ack_to_decide_count", ctypes.c_uint64),
         ("bucket_batch_counts", ctypes.c_uint64 * 16),
         ("bucket_row_counts", ctypes.c_uint64 * 16),
+        ("refused_protocol", ctypes.c_uint64),
+        ("refused_unknown_text", ctypes.c_uint64),
+        ("refused_oversize", ctypes.c_uint64),
+        ("refused_backpressure", ctypes.c_uint64),
+        ("refused_scheduler", ctypes.c_uint64),
+        ("refused_scorer", ctypes.c_uint64),
     ]
 
 
@@ -258,6 +264,8 @@ class Rl6NativeScoreRow(ctypes.Structure):
 
 # Constants mirrored from abi.h
 RL6_NATIVE_MAGIC = 0x303252364C525053
+RL6_DHR1_FLAG_GREEDY_ARM = 0x0004
+RL6_DHR1_FLAG_CONTROL_ARM = 0x0008
 RL6_NATIVE_ABI_VERSION = 1
 RL6_MAX_CHUNK_ROWS = 32
 RL6_OUTCOME_CLASSES = 53
@@ -1307,6 +1315,8 @@ __all__ = [
     "RL6_CHUNK_FLAG_HAS_BOUNDARY",
     "RL6_CHUNK_FLAG_HAS_SNAPSHOT",
     "RL6_CHUNK_FLAG_TERMINAL",
+    "RL6_DHR1_FLAG_CONTROL_ARM",
+    "RL6_DHR1_FLAG_GREEDY_ARM",
     "RL6_NATIVE_ABI_VERSION",
     "RL6_NATIVE_MAGIC",
     "RL6_OUTCOME_CLASSES",

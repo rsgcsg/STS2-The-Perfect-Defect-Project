@@ -1128,7 +1128,7 @@ new file mode 100644
 index 0000000..dc4eeeb
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectMode.cs
-@@ -0,0 +1,917 @@
+@@ -0,0 +1,793 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Diagnostics;
@@ -1282,8 +1282,10 @@ index 0000000..dc4eeeb
 +    internal static bool CurrentEpisodeIsProblemSave { get; private set; }
 +
 +    private static DirectSavePool? SavePool;
-+    private static readonly List<string> RecentSaves = new();
++    private static bool IsGreedyWorker;
++    private static readonly List<(string Json, int Act)> RecentSaves = new();
 +    private static string? LastPreBattleSave;
++    private static int LastPreBattleAct = 1;
 +    private static int LastCapturedFloor;
 +
 +    internal static int Run(RunSimulator sim)
@@ -1325,7 +1327,13 @@ index 0000000..dc4eeeb
 +
 +        var profile = DirectHostProfile.FromEnvironment();
 +        var bridge = new Sts2NativeBridge(sim, vocab, Shadow, profile);
-+        SavePool = DirectSavePool.FromEnvironment();
++        var armEnv = (Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_ARM") ?? string.Empty).Trim();
++        IsGreedyWorker = string.Equals(armEnv, "greedy", StringComparison.OrdinalIgnoreCase);
++        ushort armFlags = IsGreedyWorker
++            ? DirectBinaryProtocol.GreedyArmFlag
++            : (string.Equals(armEnv, "control", StringComparison.OrdinalIgnoreCase)
++                ? DirectBinaryProtocol.ControlArmFlag : (ushort)0);
++        SavePool = DirectSavePool.FromEnvironment(isGreedyWorker: IsGreedyWorker);
 +        CurrentEpisodeIsSaveStart = false;
 +        CurrentEpisodeIsProblemSave = false;
 +        ClearEpisodeCapture();
@@ -1334,7 +1342,7 @@ index 0000000..dc4eeeb
 +        var timeoutMs = int.TryParse(Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_TIMEOUT_MS"),
 +            NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedTimeout) && parsedTimeout > 0
 +            ? parsedTimeout : 60000;
-+        using var transport = new DirectBinaryTransport(socket, timeoutMs);
++        using var transport = new DirectBinaryTransport(socket, timeoutMs, armFlags);
 +        using var writer = new P1v3WireWriter();
 +        using var session = new DirectHostSession(bridge, transport, writer, vocab,
 +            profile: profile);
@@ -1349,6 +1357,7 @@ index 0000000..dc4eeeb
 +            ["snapshot"] = bridge.SnapshotId,
 +            ["control_token"] = bridge.ControlToken,
 +            ["shadow"] = Shadow,
++            ["arm"] = IsGreedyWorker ? "greedy" : "control",
 +            ["save_starts_share"] = SavePool?.Share ?? 0.0,
 +            ["save_pool"] = SavePool is not null,
 +        });
@@ -1513,6 +1522,7 @@ index 0000000..dc4eeeb
 +    {
 +        RecentSaves.Clear();
 +        LastPreBattleSave = null;
++        LastPreBattleAct = 1;
 +        LastCapturedFloor = 0;
 +    }
 +
@@ -1522,18 +1532,21 @@ index 0000000..dc4eeeb
 +    /// kept in the general ring and the newest one remains the died-later
 +    /// candidate for this episode.
 +    /// </summary>
-+    internal static void CaptureMapBoundary(RunSimulator sim)
++    internal static void CaptureMapBoundary(RunSimulator sim, int act = 0)
 +    {
 +        if (SavePool is null || CurrentEpisodeIsSaveStart) return;
 +        var floor = sim.NativeDirectTotalFloor;
 +        if (floor <= LastCapturedFloor) return;
 +        if (!sim.TryCaptureMapSaveInProcess(out var saveJson)) return;
++        var resolvedAct = act > 0 ? DirectSavePool.ClampAct(act) : DirectSavePool.ActFromFloor(floor);
 +        LastCapturedFloor = floor;
 +        LastPreBattleSave = saveJson;
-+        RecentSaves.Add(saveJson);
++        LastPreBattleAct = resolvedAct;
++        RecentSaves.Add((saveJson, resolvedAct));
 +        if (RecentSaves.Count >= 2)
 +        {
-+            SavePool.AddGeneral(RecentSaves[Random.Shared.Next(RecentSaves.Count)]);
++            var picked = RecentSaves[Random.Shared.Next(RecentSaves.Count)];
++            SavePool.AddGeneral(picked.Json, picked.Act, fromGreedy: IsGreedyWorker);
 +            RecentSaves.Clear();
 +        }
 +    }
@@ -1543,161 +1556,8 @@ index 0000000..dc4eeeb
 +        if (SavePool is null || CurrentEpisodeIsSaveStart) return;
 +        if (bridge.LastCommitFacts.Victory) return;
 +        if (string.IsNullOrEmpty(LastPreBattleSave)) return;
-+        SavePool.PromoteProblem(LastPreBattleSave!);
++        SavePool.PromoteProblem(LastPreBattleSave!, LastPreBattleAct, fromGreedy: IsGreedyWorker);
 +        LastPreBattleSave = null;
-+    }
-+
-+    /// <summary>
-+    /// Process-local native map-save pool.  Enabled only when the share is
-+    /// positive, so the default path allocates nothing and never serializes.
-+    /// Both rings are bounded (<see cref="Max"/> entries each) and every entry
-+    /// carries a remaining-use counter; a zero-use save is dropped.
-+    /// </summary>
-+    private sealed class DirectSavePool
-+    {
-+        internal sealed class Entry
-+        {
-+            internal Entry(string json, int uses, bool problem)
-+            {
-+                Json = json;
-+                RemainingUses = uses;
-+                Problem = problem;
-+            }
-+
-+            internal string Json { get; }
-+            internal int RemainingUses { get; set; }
-+            internal bool Problem { get; }
-+        }
-+
-+        private readonly List<Entry> _general = new();
-+        private readonly List<Entry> _problem = new();
-+        private readonly object _lock = new();
-+
-+        internal double Share { get; }
-+        internal double DiedLaterWeight { get; }
-+        internal int UsesPerSave { get; }
-+        internal int Max { get; }
-+        internal long LoadFailures { get; private set; }
-+        internal int GeneralCount { get { lock (_lock) return _general.Count; } }
-+        internal int ProblemCount { get { lock (_lock) return _problem.Count; } }
-+        internal bool HasAny => GeneralCount + ProblemCount > 0;
-+
-+        private DirectSavePool(double share, double diedLaterWeight,
-+            int usesPerSave, int max)
-+        {
-+            Share = share;
-+            DiedLaterWeight = diedLaterWeight;
-+            UsesPerSave = usesPerSave;
-+            Max = max;
-+        }
-+
-+        internal static DirectSavePool? FromEnvironment()
-+        {
-+            var share = ParseNumber("STS2_HEADLESS_DIRECT_SAVE_STARTS_SHARE", 0.0);
-+            if (share <= 0.0) return null;  // the default path is zero overhead
-+            var died = ParseNumber("STS2_HEADLESS_DIRECT_DIED_LATER_WEIGHT", 0.5);
-+            var uses = ParseInteger("STS2_HEADLESS_DIRECT_USES_PER_SAVE", 8);
-+            var max = ParseInteger("STS2_HEADLESS_DIRECT_SAVE_POOL_MAX", 64);
-+            if (share > 1.0 || died < 0.0 || died > 1.0 || uses < 1 || max < 1)
-+                throw new InvalidOperationException(
-+                    "[direct] invalid save-start pool environment values");
-+            return new DirectSavePool(share, died, uses, max);
-+        }
-+
-+        private static double ParseNumber(string name, double fallback)
-+        {
-+            var text = Environment.GetEnvironmentVariable(name);
-+            if (string.IsNullOrWhiteSpace(text)) return fallback;
-+            if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture,
-+                    out var value) || !double.IsFinite(value) || value < 0.0)
-+                throw new InvalidOperationException($"[direct] {name} must be a non-negative number");
-+            return value;
-+        }
-+
-+        private static int ParseInteger(string name, int fallback)
-+        {
-+            var text = Environment.GetEnvironmentVariable(name);
-+            if (string.IsNullOrWhiteSpace(text)) return fallback;
-+            if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture,
-+                    out var value) || value < 1)
-+                throw new InvalidOperationException($"[direct] {name} must be a positive integer");
-+            return value;
-+        }
-+
-+        internal void AddGeneral(string json)
-+        {
-+            lock (_lock)
-+            {
-+                Add(_general, new Entry(json, UsesPerSave, problem: false));
-+            }
-+        }
-+
-+        internal void PromoteProblem(string json)
-+        {
-+            lock (_lock)
-+            {
-+                Add(_problem, new Entry(json, UsesPerSave, problem: true));
-+            }
-+        }
-+
-+        private void Add(List<Entry> ring, Entry entry)
-+        {
-+            foreach (var existing in ring)
-+            {
-+                if (string.Equals(existing.Json, entry.Json, StringComparison.Ordinal))
-+                    return;
-+            }
-+            ring.Add(entry);
-+            while (ring.Count > Max)
-+                ring.RemoveAt(0);
-+        }
-+
-+        internal bool TryChoose(out Entry entry)
-+        {
-+            entry = null!;
-+            if (Random.Shared.NextDouble() >= Share) return false;
-+            lock (_lock)
-+            {
-+                if (_general.Count == 0 && _problem.Count == 0) return false;
-+                bool wantProblem = _problem.Count > 0
-+                    && (_general.Count == 0
-+                        || Random.Shared.NextDouble() < DiedLaterWeight);
-+                var ring = wantProblem ? _problem : _general;
-+                if (ring.Count == 0) ring = wantProblem ? _general : _problem;
-+                if (ring.Count == 0) return false;
-+                var chosen = ring[^1];
-+                // Remove it for the attempted load, but do not spend a use
-+                // until LoadMapSave has actually succeeded.
-+                ring.RemoveAt(ring.Count - 1);
-+                entry = chosen;
-+                return true;
-+            }
-+        }
-+
-+        internal void RecordLoadSuccess(Entry entry)
-+        {
-+            lock (_lock)
-+            {
-+                entry.RemainingUses--;
-+                if (entry.RemainingUses > 0)
-+                {
-+                    var ring = entry.Problem ? _problem : _general;
-+                    ring.Insert(0, entry);  // keep the remaining uses available
-+                }
-+            }
-+        }
-+
-+        internal void RecordLoadFailure(Entry entry, string detail)
-+        {
-+            lock (_lock)
-+            {
-+                // A refused save costs no use; put it back exactly as it was.
-+                var ring = entry.Problem ? _problem : _general;
-+                ring.Insert(0, entry);
-+                LoadFailures++;
-+            }
-+            Console.Error.WriteLine("[direct] save load failed: " + detail);
-+        }
 +    }
 +
 +    private static int MaxEpisodes()
@@ -1719,6 +1579,18 @@ index 0000000..dc4eeeb
 +
 +    private static int MaxStepsPerEpisode()
 +    {
++        if (IsGreedyWorker)
++        {
++            var greedyText = Environment.GetEnvironmentVariable(
++                "STS2_HEADLESS_DIRECT_GREEDY_MAX_STEPS");
++            if (!string.IsNullOrWhiteSpace(greedyText)
++                && int.TryParse(greedyText, NumberStyles.Integer,
++                    CultureInfo.InvariantCulture, out var greedyCap)
++                && greedyCap >= 0)
++            {
++                return greedyCap;
++            }
++        }
 +        var text = Environment.GetEnvironmentVariable(
 +            "STS2_HEADLESS_DIRECT_MAX_STEPS_PER_EPISODE");
 +        if (string.IsNullOrWhiteSpace(text))
@@ -1757,7 +1629,7 @@ index 0000000..dc4eeeb
 +        // A seeded evaluation list always means clean starts: exact seed order
 +        // is the contract there.  A training generation may draw one pooled
 +        // save; a refused load falls back to a clean start immediately.
-+        if (SeedList == null && SavePool is not null
++        if (!IsGreedyWorker && SeedList == null && SavePool is not null
 +            && SavePool.TryChoose(out var entry))
 +        {
 +            session.ResetEpisode();
@@ -1844,6 +1716,10 @@ index 0000000..dc4eeeb
 +        DirectHostProfile? profile = null, int episode = 1)
 +    {
 +        var facts = bridge.LastCommitFacts;
++        if (IsGreedyWorker && !CurrentEpisodeIsSaveStart)
++            SavePool?.RecordGreedyEpisode(facts.TotalFloor);
++        else if (!IsGreedyWorker)
++            SavePool?.RecordControlEpisode(1, facts.TotalFloor);
 +        WriteJson(new()
 +        {
 +            ["type"] = "direct_exit",
@@ -8305,7 +8181,7 @@ index 0000000..7755de9
 +        long captureStarted = NativeDirectMode.Profile ? Stopwatch.GetTimestamp() : 0;
 +        var capture = _sim.CaptureNativeDirectDecision();
 +        if (string.Equals(capture.Decision, "map_select", StringComparison.Ordinal))
-+            NativeDirectMode.CaptureMapBoundary(_sim);
++            NativeDirectMode.CaptureMapBoundary(_sim, capture.Typed?.Act ?? 0);
 +        _profile?.Add(DirectProfilePhase.Markov, _sim.LastMarkovTicks);
 +        _profile?.Add(DirectProfilePhase.Preview, _sim.LastPreviewTicks);
 +        long projectStarted = NativeDirectMode.Profile ? Stopwatch.GetTimestamp() : 0;

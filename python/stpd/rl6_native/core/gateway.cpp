@@ -562,6 +562,13 @@ void IoShard::handle_decide(Connection &conn, Dhr1Frame &&frame) {
         gateway_->next_step_for_token(frame.header.control_token);
     task.received_ns = now;
     task.source_shard = index_;
+    if (!gateway_->all_greedy_) {
+        if ((frame.header.flags & kDhr1FlagGreedyArm) != 0) {
+            conn.arm = static_cast<uint8_t>(RL6_ARM_GREEDY);
+        } else if ((frame.header.flags & kDhr1FlagControlArm) != 0) {
+            conn.arm = static_cast<uint8_t>(RL6_ARM_CONTROL);
+        }
+    }
     task.arm = conn.arm;
     task.frame = std::move(frame.frame);
     gateway_->enqueue_decode_task(std::move(task));
@@ -646,7 +653,7 @@ void IoShard::handle_readable(Connection &conn) {
                 if (status < 0) {
                     if (gateway_ != nullptr) {
                         gateway_->stat_protocol_error();
-                        gateway_->stat_decides_refused();
+                        gateway_->stat_refused_protocol();
                         if (!close_conn) {
                             gateway_->stat_commit_ack_rejected();
                         }
@@ -801,8 +808,37 @@ void Gateway::stat_decides_received() {
     stat_decides_received_.fetch_add(1, std::memory_order_relaxed);
 }
 
-void Gateway::stat_decides_refused() {
+void Gateway::stat_refused_protocol() {
     stat_decides_refused_.fetch_add(1, std::memory_order_relaxed);
+    stat_refused_protocol_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Gateway::stat_refused_unknown_text() {
+    stat_decides_refused_.fetch_add(1, std::memory_order_relaxed);
+    stat_refused_unknown_text_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Gateway::stat_refused_oversize() {
+    stat_decides_refused_.fetch_add(1, std::memory_order_relaxed);
+    stat_refused_oversize_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Gateway::stat_refused_backpressure() {
+    stat_decides_refused_.fetch_add(1, std::memory_order_relaxed);
+    stat_refused_backpressure_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Gateway::stat_refused_scheduler() {
+    stat_decides_refused_.fetch_add(1, std::memory_order_relaxed);
+    stat_refused_scheduler_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Gateway::stat_refused_scorer(uint64_t count) {
+    if (count == 0) {
+        return;
+    }
+    stat_decides_refused_.fetch_add(count, std::memory_order_relaxed);
+    stat_refused_scorer_.fetch_add(count, std::memory_order_relaxed);
 }
 
 void Gateway::stat_unknown_text_fallback() {
@@ -1139,13 +1175,13 @@ void Gateway::process_decode_task(DecodeTask &&task) {
         if (status == kCompactErrUnknownText ||
             status == kCompactErrPythonFallback) {
             stat_unknown_text_fallback();
-            stat_decides_refused();
+            stat_refused_unknown_text();
             shard->push_status_response(task.connection_id,
                                         task.connection_epoch,
                                         kReceiptNotStarted, 0, 0);
         } else {
             stat_protocol_error();
-            stat_decides_refused();
+            stat_refused_protocol();
             shard->push_status_response(task.connection_id,
                                         task.connection_epoch,
                                         kReceiptEnvCrash, 0, 0);
@@ -1155,7 +1191,7 @@ void Gateway::process_decode_task(DecodeTask &&task) {
     }
     if ((max_scene_ > 0 && outcome.entities > max_scene_) ||
         (max_action_ > 0 && outcome.actions > max_action_)) {
-        stat_decides_refused();
+        stat_refused_oversize();
         shard->push_status_response(task.connection_id,
                                     task.connection_epoch,
                                     kReceiptNotStarted, 0, 0);
@@ -1166,7 +1202,7 @@ void Gateway::process_decode_task(DecodeTask &&task) {
     if ((arena_ != nullptr && arena_->consumer_backpressured()) ||
         (episodes_ != nullptr &&
          episodes_->buffered_rows() >= kMaxHeapBufferedRows)) {
-        stat_decides_refused();
+        stat_refused_backpressure();
         shard->push_status_response(task.connection_id,
                                     task.connection_epoch,
                                     kReceiptNotStarted, 0, 0);
@@ -1217,7 +1253,7 @@ void Gateway::process_decode_task(DecodeTask &&task) {
     row.enqueue_ns = monotonic_ns();
     const int32_t add_status = scheduler_->add_row(row);
     if (add_status != 0) {
-        stat_decides_refused();
+        stat_refused_scheduler();
         shard->push_status_response(task.connection_id,
                                     task.connection_epoch,
                                     kReceiptNotStarted, 0, 0);
@@ -1525,7 +1561,7 @@ int32_t Gateway::complete_batch(uint64_t batch_id,
                                             row.connection_epoch,
                                             status, 0, 0);
             }
-            stat_decides_refused();
+            stat_refused_scorer();
         }
     };
     if (stride < action_len) {
@@ -1630,8 +1666,7 @@ int32_t Gateway::complete_batch(uint64_t batch_id,
         add_score_reply_us((reply_now - score_loop_start) / 1000ULL);
     }
     if (batch_refused > 0) {
-        stat_decides_refused_.fetch_add(batch_refused,
-                                        std::memory_order_relaxed);
+        stat_refused_scorer(batch_refused);
     }
     uint64_t batch_delivered = 0;
     uint64_t batch_frame_to_write_us = 0;
@@ -1711,7 +1746,7 @@ int32_t Gateway::fail_batch(uint64_t batch_id, const char *reason) {
                                         row.connection_epoch,
                                         kReceiptEnvCrash, 0, 0);
         }
-        stat_decides_refused();
+        stat_refused_scorer();
     }
     scheduler_->release_slot(active.batch.slot_index);
     active_batch_count_.fetch_sub(1);
@@ -1731,6 +1766,18 @@ void Gateway::get_stats(Rl6GatewayStats &out) const {
         stat_decides_delivered_.load(std::memory_order_relaxed);
     out.decides_refused =
         stat_decides_refused_.load(std::memory_order_relaxed);
+    out.refused_protocol =
+        stat_refused_protocol_.load(std::memory_order_relaxed);
+    out.refused_unknown_text =
+        stat_refused_unknown_text_.load(std::memory_order_relaxed);
+    out.refused_oversize =
+        stat_refused_oversize_.load(std::memory_order_relaxed);
+    out.refused_backpressure =
+        stat_refused_backpressure_.load(std::memory_order_relaxed);
+    out.refused_scheduler =
+        stat_refused_scheduler_.load(std::memory_order_relaxed);
+    out.refused_scorer =
+        stat_refused_scorer_.load(std::memory_order_relaxed);
     out.protocol_errors =
         stat_protocol_errors_.load(std::memory_order_relaxed);
     out.unknown_text_fallbacks =

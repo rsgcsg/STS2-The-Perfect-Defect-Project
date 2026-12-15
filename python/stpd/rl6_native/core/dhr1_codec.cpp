@@ -96,6 +96,12 @@ bool dhr1_decode_request_header(const uint8_t *bytes,
         error = "dhr1_flags: unsupported DHR1 message flags";
         return false;
     }
+    const uint16_t arm_flags = static_cast<uint16_t>(
+        flags & (kDhr1FlagGreedyArm | kDhr1FlagControlArm));
+    if (arm_flags == (kDhr1FlagGreedyArm | kDhr1FlagControlArm)) {
+        error = "dhr1_flags: conflicting greedy and control arm flags";
+        return false;
+    }
     if (message == kDhr1MsgCommitAck &&
         frame_len != kDhr1CommitAckBytes) {
         error = "dhr1_commit_ack_length: CommitAck frame_len must be 48";

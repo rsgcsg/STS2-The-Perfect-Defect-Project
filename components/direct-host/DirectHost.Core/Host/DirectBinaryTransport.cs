@@ -82,6 +82,7 @@ public sealed class DirectBinaryTransport : IDisposable
     private readonly string _host;
     private readonly int _port;
     private readonly int _timeoutMs;
+    private readonly ushort _armFlags;
     private Socket? _socket;
     private NetworkStream? _stream;
     private byte[] _request = Array.Empty<byte>();
@@ -93,13 +94,18 @@ public sealed class DirectBinaryTransport : IDisposable
     /// (<c>tcp://host:port</c>).  The wire contract is identical on both: the
     /// 32-byte DHR1 header, 48-byte CommitAck and 24-byte response header.
     /// </summary>
-    public DirectBinaryTransport(string endpoint, int timeoutMs = 60000)
+    public DirectBinaryTransport(string endpoint, int timeoutMs = 60000, ushort armFlags = 0)
     {
         if (string.IsNullOrWhiteSpace(endpoint))
         {
             throw new ArgumentException("endpoint is required", nameof(endpoint));
         }
+        if ((armFlags & DirectBinaryProtocol.MessageTypeMask) != 0)
+        {
+            throw new ArgumentException("armFlags must not overlap message type bits", nameof(armFlags));
+        }
         _timeoutMs = timeoutMs;
+        _armFlags = armFlags;
         if (endpoint.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
         {
             var authority = endpoint["tcp://".Length..];
@@ -230,7 +236,7 @@ public sealed class DirectBinaryTransport : IDisposable
         }
         var total = DirectBinaryProtocol.RequestHeaderBytes + frame.Length;
         var request = EnsureRequestBuffer(total);
-        DirectBinaryProtocol.WriteRequest(request, frame, snapshotId, controlToken);
+        DirectBinaryProtocol.WriteRequest(request, frame, snapshotId, controlToken, _armFlags);
         try
         {
             _stream!.Write(request);
@@ -275,7 +281,7 @@ public sealed class DirectBinaryTransport : IDisposable
                     DirectBinaryProtocol.CommitAckPayloadBytes;
         var request = EnsureRequestBuffer(total);
         DirectBinaryProtocol.WriteCommitAckRequest(request, ack, nextSnapshotId,
-            controlToken);
+            controlToken, _armFlags);
         try
         {
             _stream!.Write(request);
@@ -361,13 +367,16 @@ public static class DirectBinaryProtocol
 {
     public static ReadOnlySpan<byte> Magic => "DHR1"u8;
     public const ushort Version = 1;
+    public const ushort MessageTypeMask = 0x0003;
     public const ushort CommitAckFlags = 1;
+    public const ushort GreedyArmFlag = 0x0004;
+    public const ushort ControlArmFlag = 0x0008;
     public const int RequestHeaderBytes = 32;
     public const int ResponseHeaderBytes = 24;
     public const int CommitAckPayloadBytes = 48;
 
     public static void WriteRequest(Span<byte> destination, ReadOnlySpan<byte> frame,
-        ulong snapshotId, ulong controlToken)
+        ulong snapshotId, ulong controlToken, ushort extraFlags = 0)
     {
         if (destination.Length != RequestHeaderBytes + frame.Length)
         {
@@ -376,7 +385,7 @@ public static class DirectBinaryProtocol
         }
         Magic.CopyTo(destination);
         BinaryPrimitives.WriteUInt16LittleEndian(destination[4..], Version);
-        BinaryPrimitives.WriteUInt16LittleEndian(destination[6..], 0);
+        BinaryPrimitives.WriteUInt16LittleEndian(destination[6..], (ushort)(extraFlags & ~MessageTypeMask));
         BinaryPrimitives.WriteUInt32LittleEndian(destination[8..], checked((uint)frame.Length));
         BinaryPrimitives.WriteUInt64LittleEndian(destination[12..], snapshotId);
         BinaryPrimitives.WriteUInt64LittleEndian(destination[20..], controlToken);
@@ -386,11 +395,12 @@ public static class DirectBinaryProtocol
 
     /// <summary>
     /// Write one CommitAck request: the unchanged 32-byte header with
-    /// <c>flags = 1</c> and <c>frame_len = 48</c>, followed by the fixed
+    /// <c>flags = 1 | extraFlags</c> and <c>frame_len = 48</c>, followed by the fixed
     /// little-endian CommitAck payload.
     /// </summary>
     public static void WriteCommitAckRequest(Span<byte> destination,
-        in DirectCommitAck ack, ulong snapshotId, ulong controlToken)
+        in DirectCommitAck ack, ulong snapshotId, ulong controlToken,
+        ushort extraFlags = 0)
     {
         if (destination.Length != RequestHeaderBytes + CommitAckPayloadBytes)
         {
@@ -399,7 +409,7 @@ public static class DirectBinaryProtocol
         }
         Magic.CopyTo(destination);
         BinaryPrimitives.WriteUInt16LittleEndian(destination[4..], Version);
-        BinaryPrimitives.WriteUInt16LittleEndian(destination[6..], CommitAckFlags);
+        BinaryPrimitives.WriteUInt16LittleEndian(destination[6..], (ushort)(CommitAckFlags | (extraFlags & ~MessageTypeMask)));
         BinaryPrimitives.WriteUInt32LittleEndian(destination[8..], CommitAckPayloadBytes);
         BinaryPrimitives.WriteUInt64LittleEndian(destination[12..], snapshotId);
         BinaryPrimitives.WriteUInt64LittleEndian(destination[20..], controlToken);

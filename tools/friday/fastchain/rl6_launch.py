@@ -120,8 +120,14 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "learning_rate": "--learning-rate",
                  "head_lr": "--head-lr",
                  "entropy_coef": "--entropy-coef",
+                 "entropy_normalization": "--entropy-normalization",
                  "noncombat_log_barrier": "--noncombat-log-barrier",
                  "clip": "--clip",
+                 "clip_high": "--clip-high",
+                 "weight_decay": "--weight-decay",
+                 "ema_kl": "--ema-kl",
+                 "init_from_ema": "--init-from-ema",
+                 "reset_optimizer": "--reset-optimizer",
                  "value_coef": "--value-coef",
                  "terminal_coef": "--terminal-coef",
                  "hp_coef": "--hp-coef",
@@ -775,10 +781,18 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
     if max_policy_lag > 0:
         command += [LEARNER_FLAGS["max_policy_lag"], str(max_policy_lag)]
     for key in ("learning_rate", "head_lr", "entropy_coef",
-                "noncombat_log_barrier", "clip", "value_coef",
+                "noncombat_log_barrier", "clip", "clip_high", "weight_decay",
+                "ema_kl", "value_coef",
                 "terminal_coef", "hp_coef", "max_grad_norm", "ema_decay"):
         if key in rl6 and rl6[key] is not None:
             command += [LEARNER_FLAGS[key], _number(rl6[key])]
+    if rl6.get("entropy_normalization"):
+        command += [LEARNER_FLAGS["entropy_normalization"],
+                    str(rl6["entropy_normalization"])]
+    if bool(rl6.get("init_from_ema", False)):
+        command.append(LEARNER_FLAGS["init_from_ema"])
+    if bool(rl6.get("reset_optimizer", False)):
+        command.append(LEARNER_FLAGS["reset_optimizer"])
     problem_weight = rl6.get("problem_replay_weight",
                              rl6.get("replay_problem_weight"))
     if problem_weight is not None:
@@ -1370,8 +1384,10 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "knobs": knobs, "site": dict(site),
     }
     recipe_keys = ("cooling", "entropy_normalization", "entropy_coef",
-                   "noncombat_log_barrier", "clip", "advantage_norm",
-                   "combat_end_kappa", "gae_lambda", "ema_kl", "learning_rate",
+                   "noncombat_log_barrier", "clip", "clip_high", "weight_decay",
+                   "advantage_norm",
+                   "combat_end_kappa", "gae_lambda", "ema_kl", "init_from_ema",
+                   "reset_optimizer", "learning_rate",
                    "head_lr", "head_lr_decoupled", "target_kl", "outcome_classes",
                    "ascensions", "soft_td", "discrete_lambda_targets",
                    "replay_problem_weight", "problem_replay_weight",

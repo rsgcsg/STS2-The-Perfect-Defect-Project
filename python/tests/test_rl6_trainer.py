@@ -29,8 +29,9 @@ from stpd.rl.rl6_trainer import (
 
 SCALAR_KEYS = (
     "loss", "policy_loss", "value_loss", "terminal_loss", "hp_loss",
-    "barrier_loss", "entropy_nats", "entropy_normalized", "approx_kl",
-    "clip_low_fraction", "clip_high_fraction", "outcome_accuracy",
+    "barrier_loss", "ema_kl", "entropy_nats", "entropy_normalized", "approx_kl",
+    "clip_low_fraction", "clip_high_fraction", "rare_clip_high_fraction",
+    "rare_policy_rows", "outcome_accuracy",
     "policy_rows", "combat_top_p_gt_99", "noncombat_top_p_gt_99", "combat_rows",
     "noncombat_rows", "top_p_mean", "catalog_size_mean", "grad_norm",
 )

@@ -4335,6 +4335,11 @@ class Rl6LiveConfig:
     # (31,8)/(48,8)/(96,8) shapes and the six-tier learner grouping.
     shm_name: str | None = None
     action_bucket_8: bool = False
+    # B4 soft-cooling fork controls: warm-start both online weights and EMA
+    # from the restored checkpoint's EMA, and optionally reset AdamW moments
+    # while anchoring LR warmup at the fork step.
+    init_from_ema: bool = False
+    reset_optimizer: bool = False
 
     def __post_init__(self) -> None:
         if self.model_arch not in RL6_MODEL_ARCHES:
@@ -4371,7 +4376,8 @@ class Rl6LiveConfig:
         for name in ("compile_model", "freeze_text_encoder", "async_publish",
                      "pin_memory", "prefetch_h2d", "tight_buckets", "short_scenes",
                      "bf16_allreduce", "cleanup_consumed_shards",
-                     "learner_cpu_producer", "action_bucket_8"):
+                     "learner_cpu_producer", "action_bucket_8",
+                     "init_from_ema", "reset_optimizer"):
             if not isinstance(getattr(self, name), bool):
                 raise Rl6RunnerError(f"rl6_invalid_{name}", repr(getattr(self, name)))
         if self.shm_name is not None and (
@@ -5341,6 +5347,8 @@ class Rl6LiveTrainer:
         self._check_head_lr_uncoupled()
         self.head_lr_at_step_zero = float(self.optimizer.param_groups[1]["lr"])
         self.optimizer_step = 0
+        self._warmup_anchor_step = 0
+        self._cooling_fork_initialized = False
         self.total_rows = 0
         self.policy_version = 0
         self.published_version = -1
@@ -5430,12 +5438,14 @@ class Rl6LiveTrainer:
         build without the fused kernel keeps the exact previous AdamW.
         """
         groups = module.parameter_groups(train.learning_rate, train.head_lr)
+        weight_decay = float(train.weight_decay)
         if device.type == "cuda":
             try:
-                return torch.optim.AdamW(groups, fused=True)
+                return torch.optim.AdamW(
+                    groups, weight_decay=weight_decay, fused=True)
             except (RuntimeError, TypeError, ValueError):
                 pass
-        return torch.optim.AdamW(groups)
+        return torch.optim.AdamW(groups, weight_decay=weight_decay)
 
     def _install_compiled_dispatch(self) -> bool:
         """Compile the module in place, then route only warmed shapes to it.
@@ -5561,11 +5571,18 @@ class Rl6LiveTrainer:
                        "decay_seconds", "decay_head")
 
     def restore(self, checkpoint: Rl6Checkpoint) -> None:
-        # Resume is a training operation: a weights-only inference handoff has
-        # no AdamW moments, so accepting it would silently restart the optimizer
-        # (and previously crashed later with a raw KeyError).  Refuse it here
-        # with one stable code the launcher can report.
-        if (not checkpoint.optimizer_state
+        # Cooling fork (`init_from_ema` / `reset_optimizer`) applies ONLY on
+        # the initial transition from a non-forked checkpoint.  Subsequent
+        # automatic resumes of a cooling chain carry `cooling_fork_initialized`
+        # in `cooling_state` and must take the normal resume path (preserving
+        # online weights, AdamW moments, and the original warmup anchor).
+        already_forked = bool(
+            checkpoint.cooling_state.get("cooling_fork_initialized", False))
+        do_init_from_ema = bool(self.config.init_from_ema and not already_forked)
+        do_reset_optimizer = bool(
+            self.config.reset_optimizer and not already_forked)
+        if not do_reset_optimizer and (
+                not checkpoint.optimizer_state
                 or not checkpoint.optimizer_state.get("param_groups")):
             raise Rl6RunnerError(
                 "rl6_resume_requires_full_checkpoint",
@@ -5575,7 +5592,7 @@ class Rl6LiveTrainer:
         if problems:
             raise Rl6CheckpointError(problems[0], "; ".join(problems))
         cooling = checkpoint.cooling_state.get("config")
-        if cooling is not None:
+        if cooling is not None and not do_reset_optimizer:
             if not isinstance(cooling, dict):
                 raise Rl6CheckpointError("rl6_checkpoint_cooling_config_mismatch")
             current = asdict(self.train_config)
@@ -5585,13 +5602,30 @@ class Rl6LiveTrainer:
                         "rl6_checkpoint_cooling_config_mismatch", name)
         if not self.contract.vocab_digest and checkpoint.vocab_digest:
             self.contract = replace(self.contract, vocab_digest=checkpoint.vocab_digest)
-        self.module.load_state_dict(checkpoint.model_state, strict=True)
-        self.ema.load_state_dict(checkpoint.ema_state, strict=True)
-        self.optimizer.load_state_dict(cast(Any, checkpoint.optimizer_state))
+        if do_init_from_ema:
+            self.module.load_state_dict(checkpoint.ema_state, strict=True)
+            self.ema.load_state_dict(checkpoint.ema_state, strict=True)
+        else:
+            self.module.load_state_dict(checkpoint.model_state, strict=True)
+            self.ema.load_state_dict(checkpoint.ema_state, strict=True)
+        if do_reset_optimizer:
+            self.optimizer = self._build_optimizer(
+                self.module, self.train_config, self.device)
+            self.optimizer.register_step_pre_hook(self._step_pre_hook)
+            self.optimizer.register_step_post_hook(self._step_post_hook)
+            self._warmup_anchor_step = int(checkpoint.optimizer_step)
+        else:
+            self.optimizer.load_state_dict(cast(Any, checkpoint.optimizer_state))
+            self._warmup_anchor_step = int(
+                checkpoint.cooling_state.get("warmup_anchor_step", 0) or 0)
+        self._cooling_fork_initialized = bool(
+            already_forked or do_init_from_ema or do_reset_optimizer)
         # The checkpoint carries the rates it was trained with; this run's
         # recipe (and its Cooling schedule) owns the next step's rates.
         self.optimizer.param_groups[0]["lr"] = float(self.train_config.learning_rate)
         self.optimizer.param_groups[1]["lr"] = float(self.train_config.head_lr)
+        for group in self.optimizer.param_groups:
+            group["weight_decay"] = float(self.train_config.weight_decay)
         self.optimizer_step = checkpoint.optimizer_step
         self.policy_version = checkpoint.policy_version
         self.total_rows = checkpoint.total_rows
@@ -5622,6 +5656,8 @@ class Rl6LiveTrainer:
                 **self.cooling_state,
                 "policy_version": self.policy_version,
                 "optimizer_step": self.optimizer_step,
+                "warmup_anchor_step": self._warmup_anchor_step,
+                "cooling_fork_initialized": self._cooling_fork_initialized,
             },
             metrics=metrics,
         )
@@ -5905,20 +5941,28 @@ class Rl6LiveTrainer:
             with _GcPauseProbe() as gc_probe:
                 if len(moved) > 1:
                     self._prime_static_graph(moved[0].batch)
+                schedule_update = max(
+                    0, self.optimizer_step - self._warmup_anchor_step)
+                ema_anchor = (
+                    self.ema if float(self.train_config.ema_kl_coef) > 0.0
+                    else None)
                 with context:
                     if len(moved) == 1:
                         diagnostics = rl6_ppo_step(
                             self.model, self.optimizer, None, moved[0].batch,
                             moved[0].targets, self.train_config,
-                            update=self.optimizer_step,
+                            update=schedule_update,
                             elapsed_seconds=elapsed_seconds,
+                            ema_anchor=ema_anchor,
                             validate_batch=False, validate_targets=False)
                     else:
                         diagnostics = rl6_ppo_step_accumulated(
                             self.model, self.optimizer, None,
                             [(item.batch, item.targets) for item in moved],
-                            self.train_config, update=self.optimizer_step,
-                            elapsed_seconds=elapsed_seconds, validate_batch=False,
+                            self.train_config, update=schedule_update,
+                            elapsed_seconds=elapsed_seconds,
+                            ema_anchor=ema_anchor,
+                            validate_batch=False,
                             validate_targets=False)
                 self._sync()
             update_ms = (time.perf_counter() - update_began) * 1000.0
@@ -6104,6 +6148,14 @@ class Rl6LiveTrainer:
             "mfu_pct": mfu_percent(self.model_arch, rows_per_second, self.world_size),
             "policy_version": self.policy_version,
             "clip_frac": clip_frac,
+            "clip_low_fraction": float(diagnostics.get("clip_low_fraction", 0.0)),
+            "clip_high_fraction": float(diagnostics.get("clip_high_fraction", 0.0)),
+            "rare_clip_high_fraction": float(
+                diagnostics.get("rare_clip_high_fraction", 0.0)),
+            "rare_policy_rows": int(diagnostics.get("rare_policy_rows", 0)),
+            "ema_kl": float(diagnostics.get("ema_kl", 0.0)),
+            "weight_decay": float(self.train_config.weight_decay),
+            "clip_high": float(self.train_config.effective_clip_high),
             "entropy_ratio": float(diagnostics.get("entropy_normalized", 0.0)),
             "entropy_nats": float(diagnostics.get("entropy_nats", 0.0)),
             "outcome_loss": float(diagnostics.get("value_loss", 0.0))
@@ -9008,6 +9060,9 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         entropy_normalization=rl6.get("entropy_normalization", "ln_k"),
         noncombat_log_barrier_coef=rl6.get("noncombat_log_barrier_coef", 0.005),
         clip=rl6.get("clip", 0.20),
+        clip_high=rl6.get("clip_high", 0.0),
+        weight_decay=rl6.get("weight_decay", 0.0),
+        ema_kl_coef=rl6.get("ema_kl_coef", rl6.get("ema_kl", 0.0)),
         value_coef=rl6.get("value_coef", 0.2),
         terminal_coef=rl6.get("terminal_coef", 0.1),
         hp_coef=rl6.get("hp_coef", 0.1),
@@ -9070,6 +9125,8 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         short_scenes=bool(rl6.get("short_scenes", False)),
         action_bucket_8=bool(rl6.get("action_bucket_8", False)),
         shm_name=shm_name,
+        init_from_ema=bool(rl6.get("init_from_ema", False)),
+        reset_optimizer=bool(rl6.get("reset_optimizer", False)),
         tight_buckets=bool(rl6.get("tight_buckets", False)),
         bf16_allreduce=bool(rl6.get("bf16_allreduce", True)),
         cleanup_consumed_shards=bool(rl6.get("cleanup_consumed_shards", False)),
@@ -9224,8 +9281,12 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
     train = Rl6TrainConfig(
         dataset_rows=args.dataset_rows, microbatch_rows=args.microbatch_rows,
         entropy_coef=args.entropy_coef,
+        entropy_normalization=args.entropy_normalization,
         noncombat_log_barrier_coef=args.noncombat_log_barrier,
         clip=args.clip,
+        clip_high=args.clip_high,
+        weight_decay=args.weight_decay,
+        ema_kl_coef=args.ema_kl,
         value_coef=args.value_coef,
         terminal_coef=args.terminal_coef,
         hp_coef=args.hp_coef,
@@ -9260,6 +9321,8 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         short_scenes=getattr(args, "short_scenes", False),
         action_bucket_8=bool(getattr(args, "action_bucket_8", False)),
         shm_name=(getattr(args, "shm_name", None) or None),
+        init_from_ema=bool(getattr(args, "init_from_ema", False)),
+        reset_optimizer=bool(getattr(args, "reset_optimizer", False)),
         max_policy_lag=int(args.max_policy_lag),
         bf16_allreduce=not bool(args.no_bf16_allreduce),
         cleanup_consumed_shards=bool(args.cleanup_consumed_shards),
@@ -9347,8 +9410,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--learning-rate", type=float, default=3.0e-4)
     parser.add_argument("--head-lr", type=float, default=1.0e-3)
     parser.add_argument("--entropy-coef", type=float, default=0.01)
+    parser.add_argument("--entropy-normalization", choices=("ln_k", "nats"),
+                        default="ln_k")
     parser.add_argument("--noncombat-log-barrier", type=float, default=0.005)
     parser.add_argument("--clip", type=float, default=0.20)
+    parser.add_argument("--clip-high", type=float, default=0.0,
+                        help="B3 upper PPO clip bound (0 = symmetric --clip)")
+    parser.add_argument("--weight-decay", type=float, default=0.0,
+                        help="explicit AdamW weight decay (0.0 matches RL5-E2)")
+    parser.add_argument("--ema-kl", type=float, default=0.0,
+                        help="B4 forward KL(pi_EMA || pi_theta) anchor coefficient")
+    parser.add_argument("--init-from-ema", action="store_true",
+                        help="B4 cooling fork: initialize both model and EMA from "
+                             "checkpoint EMA")
+    parser.add_argument("--reset-optimizer", action="store_true",
+                        help="B4 cooling fork: reset AdamW moments and anchor "
+                             "LR warmup at the restored step")
     parser.add_argument("--value-coef", type=float, default=0.2)
     parser.add_argument("--terminal-coef", type=float, default=0.1)
     parser.add_argument("--hp-coef", type=float, default=0.1)
