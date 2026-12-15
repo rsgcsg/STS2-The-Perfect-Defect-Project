@@ -269,29 +269,18 @@ uint8_t *ShmArena::row_data(uint64_t monotonic_offset) const {
 bool ShmArena::allocate_row(size_t total_row_bytes, RowAllocation &out) {
     const uint64_t length = align64(static_cast<uint64_t>(total_row_bytes));
     if (header_ == nullptr || length == 0 || length > arena_bytes_) {
-        backpressure_events_.fetch_add(1);
+        backpressure_events_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     std::lock_guard<std::mutex> lock(alloc_mu_);
     if (header_ == nullptr) {
         return false;
     }
-    uint64_t safe_tail =
+    const uint64_t safe_tail =
         __atomic_load_n(&header_->arena_safe_tail, __ATOMIC_ACQUIRE);
     const uint64_t cursor = cursor_;
     uint64_t offset = cursor;
     const uint64_t position = cursor % arena_bytes_;
-    // Pins follow a row through decode, scheduling, reply, CommitAck and
-    // episode buffering. Allocation order is monotone, so only the first
-    // surviving pin can lower the consumer watermark. Each expired entry
-    // is removed once, including across laps and out-of-order releases.
-    while (!producer_pins_.empty()) {
-        if (auto oldest = producer_pins_.front().lock()) {
-            safe_tail = std::min(safe_tail, *oldest);
-            break;
-        }
-        producer_pins_.pop_front();
-    }
     const uint64_t live_bytes =
         (cursor >= safe_tail && cursor - safe_tail < arena_bytes_)
             ? cursor - safe_tail
@@ -317,12 +306,10 @@ bool ShmArena::allocate_row(size_t total_row_bytes, RowAllocation &out) {
         }
     }
     if (!fits) {
-        backpressure_events_.fetch_add(1);
+        backpressure_events_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    out.pin = std::make_shared<const uint64_t>(offset);
-    producer_pins_.push_back(out.pin);
-    const uint32_t generation = ++generation_;
+    const uint32_t generation = static_cast<uint32_t>(++generation_);
     cursor_ = offset + length;
     __atomic_store_n(&header_->arena_write_cursor, cursor_, __ATOMIC_RELEASE);
     out.offset = offset;
@@ -343,8 +330,16 @@ bool ShmArena::publish_chunk(Rl6ChunkDescriptor descriptor, uint64_t *out_seq) {
     if (header_ == nullptr) {
         return false;
     }
-    const uint64_t seq =
-        __atomic_load_n(&header_->write_chunk_seq, __ATOMIC_RELAXED) + 1ULL;
+    const uint64_t write_seq =
+        __atomic_load_n(&header_->write_chunk_seq, __ATOMIC_RELAXED);
+    const uint64_t consumed_seq =
+        __atomic_load_n(&header_->consumed_chunk_seq, __ATOMIC_ACQUIRE);
+    if (write_seq >= consumed_seq &&
+        (write_seq - consumed_seq) >= chunk_ring_capacity_) {
+        backpressure_events_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const uint64_t seq = write_seq + 1ULL;
     descriptor.chunk_id = seq;
     descriptor.descriptor_crc32 = chunk_descriptor_crc(descriptor);
     const uint64_t slot = seq & (chunk_ring_capacity_ - 1ULL);
@@ -354,6 +349,131 @@ bool ShmArena::publish_chunk(Rl6ChunkDescriptor descriptor, uint64_t *out_seq) {
     __atomic_store_n(&header_->write_chunk_seq, seq, __ATOMIC_RELEASE);
     if (out_seq != nullptr) {
         *out_seq = seq;
+    }
+    return true;
+}
+
+bool ShmArena::publish_rows_as_chunk(const std::vector<RowBufferPtr> &rows,
+                                     Rl6ChunkDescriptor descriptor,
+                                     bool mark_last_row_bootstrap,
+                                     int32_t audit_sample_modulus,
+                                     uint64_t *out_seq,
+                                     bool *out_audit) {
+    if (out_audit != nullptr) {
+        *out_audit = false;
+    }
+    if (header_ == nullptr || base_ == nullptr) {
+        return false;
+    }
+    const size_t n = rows.size();
+    if (n < 1 || n > RL6_MAX_CHUNK_ROWS) {
+        return false;
+    }
+    uint64_t lengths[RL6_MAX_CHUNK_ROWS]{};
+    uint64_t offsets[RL6_MAX_CHUNK_ROWS]{};
+    for (size_t i = 0; i < n; ++i) {
+        if (!rows[i] || rows[i]->size() < sizeof(Rl6RowMeta)) {
+            return false;
+        }
+        const uint64_t aligned = align64(static_cast<uint64_t>(rows[i]->size()));
+        if (aligned == 0 || aligned > arena_bytes_) {
+            backpressure_events_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        lengths[i] = aligned;
+    }
+    std::lock_guard<std::mutex> alloc_lock(alloc_mu_);
+    std::lock_guard<std::mutex> pub_lock(publish_mu_);
+    if (header_ == nullptr || base_ == nullptr) {
+        return false;
+    }
+    const uint64_t write_seq =
+        __atomic_load_n(&header_->write_chunk_seq, __ATOMIC_RELAXED);
+    const uint64_t consumed_seq =
+        __atomic_load_n(&header_->consumed_chunk_seq, __ATOMIC_ACQUIRE);
+    if (write_seq >= consumed_seq &&
+        (write_seq - consumed_seq) >= chunk_ring_capacity_) {
+        backpressure_events_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const uint64_t safe_tail =
+        __atomic_load_n(&header_->arena_safe_tail, __ATOMIC_ACQUIRE);
+    /* All-or-nothing placement simulation against consumer safe_tail. */
+    uint64_t sim_cursor = cursor_;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t length = lengths[i];
+        const uint64_t pos = sim_cursor % arena_bytes_;
+        const uint64_t live_bytes =
+            (sim_cursor >= safe_tail && sim_cursor - safe_tail < arena_bytes_)
+                ? sim_cursor - safe_tail
+                : (sim_cursor >= safe_tail ? arena_bytes_ + 1 : 0);
+        uint64_t offset = sim_cursor;
+        bool fits = false;
+        if (live_bytes > arena_bytes_) {
+            fits = false;
+        } else if (pos + length <= arena_bytes_) {
+            fits = live_bytes + length <= arena_bytes_;
+        } else {
+            offset = sim_cursor + (arena_bytes_ - pos);
+            if (live_bytes == 0) {
+                fits = length <= arena_bytes_;
+            } else {
+                const uint64_t safe_pos = safe_tail % arena_bytes_;
+                const bool live_wraps =
+                    safe_tail / arena_bytes_ != sim_cursor / arena_bytes_;
+                fits = !live_wraps && length <= safe_pos;
+            }
+        }
+        if (!fits) {
+            backpressure_events_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        offsets[i] = offset;
+        sim_cursor = offset + length;
+    }
+    /* Copy finalized rows sequentially into SHM and stamp monotonic generations. */
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t gen = static_cast<uint32_t>(++generation_);
+        uint8_t *dst = base_ + arena_offset_ + (offsets[i] % arena_bytes_);
+        const size_t raw_size = rows[i]->size();
+        std::memcpy(dst, rows[i]->data(), raw_size);
+        if (lengths[i] > raw_size) {
+            std::memset(dst + raw_size, 0, static_cast<size_t>(lengths[i] - raw_size));
+        }
+        Rl6RowMeta meta{};
+        std::memcpy(&meta, dst, sizeof(Rl6RowMeta));
+        meta.generation = gen;
+        if (mark_last_row_bootstrap && i + 1 == n) {
+            meta.flags = static_cast<uint8_t>(meta.flags | RL6_ROW_FLAG_HAS_BOOTSTRAP);
+        }
+        std::memcpy(dst, &meta, sizeof(Rl6RowMeta));
+        descriptor.row_offsets[i] = offsets[i];
+        descriptor.row_generations[i] = gen;
+        descriptor.row_total_bytes[i] = static_cast<uint32_t>(lengths[i]);
+    }
+    cursor_ = sim_cursor;
+    __atomic_store_n(&header_->arena_write_cursor, cursor_, __ATOMIC_RELEASE);
+
+    const uint64_t seq = write_seq + 1ULL;
+    bool audit = false;
+    if (audit_sample_modulus > 0 &&
+        (seq % static_cast<uint64_t>(audit_sample_modulus)) == 0) {
+        descriptor.flags |= RL6_CHUNK_FLAG_AUDIT_SAMPLED;
+        audit = true;
+    }
+    descriptor.row_count = static_cast<uint32_t>(n);
+    descriptor.chunk_id = seq;
+    descriptor.descriptor_crc32 = chunk_descriptor_crc(descriptor);
+    const uint64_t slot = seq & (chunk_ring_capacity_ - 1ULL);
+    Rl6ChunkDescriptor *slots = reinterpret_cast<Rl6ChunkDescriptor *>(
+        base_ + chunk_ring_offset_);
+    std::memcpy(&slots[slot], &descriptor, sizeof(Rl6ChunkDescriptor));
+    __atomic_store_n(&header_->write_chunk_seq, seq, __ATOMIC_RELEASE);
+    if (out_seq != nullptr) {
+        *out_seq = seq;
+    }
+    if (out_audit != nullptr) {
+        *out_audit = audit;
     }
     return true;
 }
@@ -389,6 +509,28 @@ uint64_t ShmArena::arena_bytes_used() const {
         __atomic_load_n(&header_->arena_safe_tail, __ATOMIC_ACQUIRE);
     const uint64_t used = cursor >= safe ? cursor - safe : 0;
     return used > arena_bytes_ ? arena_bytes_ : used;
+}
+
+bool ShmArena::consumer_backpressured() const {
+    if (header_ == nullptr || arena_bytes_ == 0 || chunk_ring_capacity_ == 0) {
+        return false;
+    }
+    const uint64_t used = arena_bytes_used();
+    /* Leave 10% headroom for in-flight finalized chunks when consumer stalls
+     * (only active on realistic >= 1 MiB production arenas; tiny unit-test
+     * arenas exercise exact publish-time backpressure directly). */
+    if (arena_bytes_ >= (1ULL << 20) && used * 10ULL >= arena_bytes_ * 9ULL) {
+        return true;
+    }
+    const uint64_t write_seq =
+        __atomic_load_n(&header_->write_chunk_seq, __ATOMIC_ACQUIRE);
+    const uint64_t consumed_seq =
+        __atomic_load_n(&header_->consumed_chunk_seq, __ATOMIC_ACQUIRE);
+    if (chunk_ring_capacity_ >= 32 && write_seq >= consumed_seq &&
+        (write_seq - consumed_seq) * 10ULL >= chunk_ring_capacity_ * 9ULL) {
+        return true;
+    }
+    return false;
 }
 
 double ShmArena::utilization_ratio() const {

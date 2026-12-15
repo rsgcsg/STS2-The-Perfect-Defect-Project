@@ -4,10 +4,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "abi.h"
 
@@ -20,10 +20,12 @@ uint64_t fnv1a64(const char *data, size_t length);
 uint64_t monotonic_ns();
 uint64_t wall_ns();
 
-using RowPin = std::shared_ptr<const uint64_t>;
+/* In-flight row payload owned by gateway heap until a chunk is finalized
+ * and written sequentially to SHM. Decouples slow/abandoned connections
+ * from the circular SHM arena (eliminates producer head-of-line blocking). */
+using RowBufferPtr = std::shared_ptr<std::vector<uint8_t>>;
 
 struct RowAllocation {
-    RowPin pin;
     uint64_t offset = 0;          /* monotonic arena byte offset */
     uint32_t generation = 0;      /* monotonic, >= 1 */
     uint32_t total_row_bytes = 0; /* 64-byte aligned */
@@ -48,6 +50,19 @@ public:
 
     bool allocate_row(size_t total_row_bytes, RowAllocation &out);
     bool publish_chunk(Rl6ChunkDescriptor descriptor, uint64_t *out_seq);
+    /*
+     * Atomically reserves space for all finalized chunk rows against consumer
+     * arena_safe_tail & chunk ring capacity, copies rows sequentially into SHM
+     * stamping generation and optional HAS_BOOTSTRAP on the final row, and
+     * publishes the Rl6ChunkDescriptor. All-or-nothing: on consumer backpressure
+     * writes zero bytes and returns false.
+     */
+    bool publish_rows_as_chunk(const std::vector<RowBufferPtr> &rows,
+                               Rl6ChunkDescriptor descriptor,
+                               bool mark_last_row_bootstrap,
+                               int32_t audit_sample_modulus,
+                               uint64_t *out_seq,
+                               bool *out_audit);
 
     Rl6RegionHeader *header() const { return header_; }
     uint8_t *base() const { return base_; }
@@ -60,6 +75,7 @@ public:
     uint64_t policy_version() const;
     void set_policy_version(uint64_t version);
     uint64_t arena_bytes_used() const;
+    bool consumer_backpressured() const;
     uint64_t backpressure_events() const { return backpressure_events_.load(); }
     double utilization_ratio() const;
     void set_state(uint32_t state);
@@ -88,7 +104,6 @@ private:
     std::mutex alloc_mu_;
     uint64_t cursor_ = 0;
     uint64_t generation_ = 0;
-    std::deque<std::weak_ptr<const uint64_t>> producer_pins_;
     std::atomic<uint64_t> backpressure_events_{0};
     std::mutex publish_mu_;
 };

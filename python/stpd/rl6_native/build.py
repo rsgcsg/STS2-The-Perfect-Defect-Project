@@ -55,10 +55,27 @@ def _source_files() -> tuple[list[Path], list[Path], list[Path]]:
     return headers, cpp_sources, c_sources
 
 
+def _compiler_identity(tool: str) -> str:
+    which = shutil.which(tool) or tool
+    resolved = str(Path(which).resolve()) if Path(which).exists() else which
+    try:
+        res = subprocess.run(
+            [which, "--version"], capture_output=True, text=True, check=False, timeout=5)
+        first = (res.stdout or res.stderr or "").splitlines()[:1]
+        ver = first[0].strip() if first else ""
+    except (OSError, subprocess.SubprocessError):
+        ver = ""
+    return f"{resolved}|{ver}"
+
+
 def _compute_build_digest(headers: list[Path], cpp_sources: list[Path],
-                          c_sources: list[Path], *, sanitizer: bool = False) -> str:
+                          c_sources: list[Path], *, sanitizer: bool = False,
+                          compiler_id: str = "") -> str:
     h = hashlib.sha256()
-    h.update(f"platform={sys.platform}|arch={platform.machine()}|san={int(sanitizer)}".encode())
+    h.update(
+        f"platform={sys.platform}|arch={platform.machine()}|san={int(sanitizer)}|cxx={compiler_id}"
+        .encode()
+    )
     for p in (*headers, *cpp_sources, *c_sources):
         h.update(p.name.encode("utf-8"))
         h.update(b"\x00")
@@ -93,15 +110,17 @@ def build_native_library(*, force: bool = False, sanitizer: bool = False) -> Pat
     headers, cpp_sources, c_sources = _source_files()
     if not cpp_sources:
         raise RuntimeError(f"rl6_native_no_cpp_sources_in_{_CORE_DIR}")
-    digest = _compute_build_digest(headers, cpp_sources, c_sources, sanitizer=sanitizer)
+    cc, cxx = _find_compilers()
+    compiler_id = f"{_compiler_identity(cc)}||{_compiler_identity(cxx)}"
+    digest = _compute_build_digest(
+        headers, cpp_sources, c_sources, sanitizer=sanitizer,
+        compiler_id=compiler_id)
     ext = ".dylib" if sys.platform == "darwin" else ".so"
     suffix = "-asan" if sanitizer else ""
     out_dir = _cache_dir()
     target = out_dir / f"libstpd_rl6_native-{digest}{suffix}{ext}"
     if target.is_file() and not force:
         return target
-
-    cc, cxx = _find_compilers()
     with tempfile.TemporaryDirectory(prefix="rl6-native-build-", dir=out_dir) as tmp:
         tmp_path = Path(tmp)
         objs: list[Path] = []

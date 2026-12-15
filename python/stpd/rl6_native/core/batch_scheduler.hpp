@@ -27,10 +27,8 @@ struct SchedulerConfig {
 };
 
 struct SchedulerRow {
-    RowPin pin;
+    RowBufferPtr row_bytes;
     uint64_t receipt_id = 0;
-    uint64_t row_offset = 0;
-    uint32_t generation = 0;
     uint32_t total_row_bytes = 0;
     uint16_t entity_count = 0;
     uint16_t action_count = 0;

@@ -14,18 +14,19 @@ namespace rl6 {
 
 namespace {
 
-bool read_row_meta(ShmArena *arena,
-                   const uint8_t *data,
-                   Rl6RowMeta &meta) {
-    if (arena == nullptr || data == nullptr) {
+bool read_row_meta(const RowBufferPtr &buf, Rl6RowMeta &meta) {
+    if (!buf || buf->size() < sizeof(Rl6RowMeta)) {
         return false;
     }
-    std::memcpy(&meta, data, sizeof(Rl6RowMeta));
+    std::memcpy(&meta, buf->data(), sizeof(Rl6RowMeta));
     return true;
 }
 
-void write_row_meta(uint8_t *data, const Rl6RowMeta &meta) {
-    std::memcpy(data, &meta, sizeof(Rl6RowMeta));
+void write_row_meta(const RowBufferPtr &buf, const Rl6RowMeta &meta) {
+    if (!buf || buf->size() < sizeof(Rl6RowMeta)) {
+        return;
+    }
+    std::memcpy(buf->data(), &meta, sizeof(Rl6RowMeta));
 }
 
 std::string json_escape(const std::string &text) {
@@ -249,7 +250,7 @@ void EpisodeState::enqueue_episode_record(const Rl6RowMeta &meta,
     enqueue_line(std::move(line));
 }
 
-void EpisodeState::emit_chunk(const EpisodeBuffer &buffer,
+bool EpisodeState::emit_chunk(const EpisodeBuffer &buffer,
                               const std::vector<RowRef> &rows,
                               uint32_t flags,
                               bool has_boundary,
@@ -258,12 +259,11 @@ void EpisodeState::emit_chunk(const EpisodeBuffer &buffer,
                               uint64_t successor_snapshot_id) {
     if (arena_ == nullptr || rows.empty() ||
         rows.size() > RL6_MAX_CHUNK_ROWS) {
-        return;
+        return false;
     }
-    const uint8_t *first_data = arena_->row_data(rows[0].offset);
-    Rl6RowMeta first_meta;
-    if (!read_row_meta(arena_, first_data, first_meta)) {
-        return;
+    Rl6RowMeta first_meta{};
+    if (!read_row_meta(rows[0].row_bytes, first_meta)) {
+        return false;
     }
     Rl6ChunkDescriptor desc{};
     desc.episode_key =
@@ -274,6 +274,7 @@ void EpisodeState::emit_chunk(const EpisodeBuffer &buffer,
     desc.successor_snapshot_id = has_boundary ? successor_snapshot_id : 0;
     desc.row_count = static_cast<uint32_t>(rows.size());
     desc.flags = flags & ~static_cast<uint32_t>(RL6_CHUNK_FLAG_HAS_SNAPSHOT);
+    bool mark_last_bootstrap = false;
     if (has_boundary) {
         desc.flags |= RL6_CHUNK_FLAG_HAS_BOUNDARY;
         if (boundary_probs != nullptr) {
@@ -283,17 +284,15 @@ void EpisodeState::emit_chunk(const EpisodeBuffer &buffer,
         desc.bootstrap_value = bootstrap_value;
         /* Mark the last emitted row as bootstrap anchored and only assert
          * HAS_SNAPSHOT when a distinct non-zero successor snapshot exists. */
-        uint8_t *last_data = arena_->row_data(rows.back().offset);
         Rl6RowMeta last_meta{};
-        if (read_row_meta(arena_, last_data, last_meta)) {
+        if (read_row_meta(rows.back().row_bytes, last_meta)) {
             if (successor_snapshot_id != 0 &&
                 successor_snapshot_id != last_meta.snapshot_id) {
                 desc.flags |= RL6_CHUNK_FLAG_HAS_SNAPSHOT;
             } else {
                 desc.successor_snapshot_id = 0;
             }
-            last_meta.flags |= RL6_ROW_FLAG_HAS_BOOTSTRAP;
-            write_row_meta(last_data, last_meta);
+            mark_last_bootstrap = true;
         } else {
             desc.successor_snapshot_id = 0;
         }
@@ -302,11 +301,6 @@ void EpisodeState::emit_chunk(const EpisodeBuffer &buffer,
         desc.bootstrap_value = 0.0f;
     }
     desc.source_shard = first_meta.source_shard;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        desc.row_offsets[i] = rows[i].offset;
-        desc.row_generations[i] = rows[i].generation;
-        desc.row_total_bytes[i] = rows[i].total_row_bytes;
-    }
     {
         const size_t copy_len =
             std::min(buffer.key.size(),
@@ -314,22 +308,28 @@ void EpisodeState::emit_chunk(const EpisodeBuffer &buffer,
         std::memcpy(desc.episode_id, buffer.key.data(), copy_len);
         desc.episode_id[copy_len] = '\0';
     }
-    bool audit = false;
-    if (audit_sample_modulus_ > 0) {
-        const uint64_t next_seq = arena_->write_chunk_seq() + 1ULL;
-        if (next_seq % static_cast<uint64_t>(audit_sample_modulus_) == 0) {
-            desc.flags |= RL6_CHUNK_FLAG_AUDIT_SAMPLED;
-            audit = true;
-        }
+    std::vector<RowBufferPtr> payloads;
+    payloads.reserve(rows.size());
+    for (const RowRef &r : rows) {
+        payloads.push_back(r.row_bytes);
     }
     uint64_t seq = 0;
-    if (arena_->publish_chunk(desc, &seq)) {
-        chunks_published_.fetch_add(1);
-        chunk_rows_published_.fetch_add(rows.size());
+    bool audit = false;
+    if (arena_->publish_rows_as_chunk(payloads, desc, mark_last_bootstrap,
+                                      audit_sample_modulus_, &seq, &audit)) {
+        chunks_published_.fetch_add(1, std::memory_order_relaxed);
+        chunk_rows_published_.fetch_add(rows.size(), std::memory_order_relaxed);
         if (audit) {
-            audit_chunks_emitted_.fetch_add(1);
+            audit_chunks_emitted_.fetch_add(1, std::memory_order_relaxed);
         }
+        return true;
     }
+    /* Consumer backpressure prevented SHM publish: account explicitly so no
+     * dropped rows are ever silent. */
+    episode_gaps_.fetch_add(1, std::memory_order_relaxed);
+    unanchored_tail_rows_dropped_.fetch_add(rows.size(),
+                                            std::memory_order_relaxed);
+    return false;
 }
 
 void EpisodeState::emit_terminal_run(EpisodeBuffer &buffer) {
@@ -337,14 +337,12 @@ void EpisodeState::emit_terminal_run(EpisodeBuffer &buffer) {
         std::vector<RowRef> chunk(buffer.ordered.begin(),
                                   buffer.ordered.begin() + RL6_MAX_CHUNK_ROWS);
         const RowRef &successor = buffer.ordered[RL6_MAX_CHUNK_ROWS];
-        uint8_t *succ_data = arena_->row_data(successor.offset);
         Rl6RowMeta succ_meta{};
         float succ_probs[RL6_OUTCOME_CLASSES]{};
         CompactRowView view;
-        const bool have = read_row_meta(arena_, succ_data, succ_meta) &&
-                          succ_meta.generation == successor.generation &&
-                          compact_row_view(succ_data, successor.total_row_bytes,
-                                           view);
+        const bool have = read_row_meta(successor.row_bytes, succ_meta) &&
+                          compact_row_view(successor.row_bytes->data(),
+                                           successor.total_row_bytes, view);
         if (have) {
             read_outcome_probs(view, succ_probs);
             emit_chunk(buffer, chunk, RL6_CHUNK_FLAG_HAS_BOUNDARY,
@@ -356,10 +354,15 @@ void EpisodeState::emit_terminal_run(EpisodeBuffer &buffer) {
         }
         buffer.ordered.erase(buffer.ordered.begin(),
                              buffer.ordered.begin() + RL6_MAX_CHUNK_ROWS);
+        buffered_rows_.fetch_sub(RL6_MAX_CHUNK_ROWS, std::memory_order_relaxed);
     }
-    std::vector<RowRef> all = buffer.ordered;
-    emit_chunk(buffer, all, RL6_CHUNK_FLAG_TERMINAL, false, nullptr, 0.0f, 0);
+    const size_t rem = buffer.ordered.size();
+    std::vector<RowRef> all = std::move(buffer.ordered);
     buffer.ordered.clear();
+    if (rem > 0) {
+        buffered_rows_.fetch_sub(rem, std::memory_order_relaxed);
+    }
+    emit_chunk(buffer, all, RL6_CHUNK_FLAG_TERMINAL, false, nullptr, 0.0f, 0);
 }
 
 void EpisodeState::flush_buffer_force(EpisodeBuffer &buffer) {
@@ -369,10 +372,8 @@ void EpisodeState::flush_buffer_force(EpisodeBuffer &buffer) {
     /* A terminal tail is emitted as a finished episode; it needs no anchor. */
     {
         const RowRef &tail = buffer.ordered.back();
-        uint8_t *tail_data = arena_->row_data(tail.offset);
         Rl6RowMeta tail_meta{};
-        if (read_row_meta(arena_, tail_data, tail_meta) &&
-            tail_meta.generation == tail.generation &&
+        if (read_row_meta(tail.row_bytes, tail_meta) &&
             (tail_meta.flags & RL6_ROW_FLAG_TERMINAL) != 0) {
             emit_terminal_run(buffer);
             return;
@@ -382,14 +383,13 @@ void EpisodeState::flush_buffer_force(EpisodeBuffer &buffer) {
         const RowRef successor = buffer.ordered.back();
         std::vector<RowRef> chunk(buffer.ordered.begin(),
                                   buffer.ordered.end() - 1);
-        uint8_t *succ_data = arena_->row_data(successor.offset);
         Rl6RowMeta succ_meta{};
         float succ_probs[RL6_OUTCOME_CLASSES]{};
         CompactRowView succ_view;
         const bool have_succ =
-            read_row_meta(arena_, succ_data, succ_meta) &&
-            succ_meta.generation == successor.generation &&
-            compact_row_view(succ_data, successor.total_row_bytes, succ_view);
+            read_row_meta(successor.row_bytes, succ_meta) &&
+            compact_row_view(successor.row_bytes->data(),
+                             successor.total_row_bytes, succ_view);
         if (have_succ) {
             read_outcome_probs(succ_view, succ_probs);
         }
@@ -398,13 +398,12 @@ void EpisodeState::flush_buffer_force(EpisodeBuffer &buffer) {
             std::vector<RowRef> first(chunk.begin(),
                                       chunk.begin() + RL6_MAX_CHUNK_ROWS);
             const RowRef &next = chunk[RL6_MAX_CHUNK_ROWS];
-            uint8_t *next_data = arena_->row_data(next.offset);
             Rl6RowMeta next_meta{};
             float next_probs[RL6_OUTCOME_CLASSES]{};
             CompactRowView next_view;
-            if (read_row_meta(arena_, next_data, next_meta) &&
-                next_meta.generation == next.generation &&
-                compact_row_view(next_data, next.total_row_bytes, next_view)) {
+            if (read_row_meta(next.row_bytes, next_meta) &&
+                compact_row_view(next.row_bytes->data(), next.total_row_bytes,
+                                 next_view)) {
                 read_outcome_probs(next_view, next_probs);
                 emit_chunk(buffer, first, RL6_CHUNK_FLAG_HAS_BOUNDARY,
                            true, next_probs, next_meta.value,
@@ -428,7 +427,11 @@ void EpisodeState::flush_buffer_force(EpisodeBuffer &buffer) {
     } else {
         unanchored_tail_rows_dropped_.fetch_add(1);
     }
+    const size_t cleared = buffer.ordered.size();
     buffer.ordered.clear();
+    if (cleared > 0) {
+        buffered_rows_.fetch_sub(cleared, std::memory_order_relaxed);
+    }
 }
 
 std::string EpisodeState::create_continuation_segment(EpisodeStripe &stripe,
@@ -461,15 +464,12 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
     if (arena_ == nullptr || scorer_ == nullptr) {
         return result;
     }
-    uint8_t *row_data = arena_->row_data(request.row_offset);
-    if (row_data == nullptr) {
+    if (!request.row_bytes || request.row_bytes->size() < sizeof(Rl6RowMeta)) {
         return result;
     }
-    Rl6RowMeta meta;
-    if (!read_row_meta(arena_, row_data, meta)) {
-        return result;
-    }
-    if (meta.generation != request.generation) {
+    uint8_t *row_data = request.row_bytes->data();
+    Rl6RowMeta meta{};
+    if (!read_row_meta(request.row_bytes, meta)) {
         return result;
     }
     if (request.ack.ascension != meta.ascension) {
@@ -525,7 +525,7 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
     meta.flags = flags;
     meta.episode_key = fnv1a64(request.base_episode_id.data(),
                                request.base_episode_id.size());
-    write_row_meta(row_data, meta);
+    write_row_meta(request.row_bytes, meta);
 
     result.accepted = true;
     result.terminal = request.ack.terminal;
@@ -550,8 +550,7 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
     EpisodeStripe &stripe =
         stripes_[static_cast<size_t>(meta.episode_key) & (kEpisodeStripes - 1)];
     std::lock_guard<std::mutex> lock(stripe.mu);
-    const RowRef ref{request.pin, request.row_offset, request.generation,
-                     request.total_row_bytes};
+    const RowRef ref{request.row_bytes, request.total_row_bytes};
     std::string effective = resolve_segment(stripe, base, step,
                                             request.connection_id);
     auto buffer_it = stripe.buffers.find(effective);
@@ -563,9 +562,8 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
             old.has_next_step && step == old.next_step;
         bool tail_nonterminal = !old.ordered.empty();
         if (tail_nonterminal) {
-            uint8_t *tail_data = arena_->row_data(old.ordered.back().offset);
-            Rl6RowMeta tail_meta;
-            if (read_row_meta(arena_, tail_data, tail_meta) &&
+            Rl6RowMeta tail_meta{};
+            if (read_row_meta(old.ordered.back().row_bytes, tail_meta) &&
                 (tail_meta.flags & RL6_ROW_FLAG_TERMINAL) != 0) {
                 tail_nonterminal = false;
             }
@@ -585,14 +583,12 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
                     old.ordered.begin(),
                     old.ordered.begin() + RL6_MAX_CHUNK_ROWS);
                 const RowRef &next = old.ordered[RL6_MAX_CHUNK_ROWS];
-                uint8_t *next_data = arena_->row_data(next.offset);
                 Rl6RowMeta next_meta{};
                 float next_probs[RL6_OUTCOME_CLASSES]{};
                 CompactRowView next_view;
-                if (read_row_meta(arena_, next_data, next_meta) &&
-                    next_meta.generation == next.generation &&
-                    compact_row_view(next_data, next.total_row_bytes,
-                                     next_view)) {
+                if (read_row_meta(next.row_bytes, next_meta) &&
+                    compact_row_view(next.row_bytes->data(),
+                                     next.total_row_bytes, next_view)) {
                     read_outcome_probs(next_view, next_probs);
                     emit_chunk(old, chunk, RL6_CHUNK_FLAG_HAS_BOUNDARY,
                                true, next_probs, next_meta.value,
@@ -604,11 +600,17 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
                 old.ordered.erase(
                     old.ordered.begin(),
                     old.ordered.begin() + RL6_MAX_CHUNK_ROWS);
+                buffered_rows_.fetch_sub(RL6_MAX_CHUNK_ROWS,
+                                         std::memory_order_relaxed);
             }
-            std::vector<RowRef> remaining = old.ordered;
+            const size_t rem = old.ordered.size();
+            std::vector<RowRef> remaining = std::move(old.ordered);
+            old.ordered.clear();
+            if (rem > 0) {
+                buffered_rows_.fetch_sub(rem, std::memory_order_relaxed);
+            }
             emit_chunk(old, remaining, RL6_CHUNK_FLAG_HAS_BOUNDARY,
                        true, arriving_probs, meta.value, meta.snapshot_id);
-            old.ordered.clear();
         } else {
             flush_buffer_force(old);
             if (old.has_next_step && step != old.next_step) {
@@ -641,6 +643,7 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
     }
     if (step == buffer.next_step) {
         buffer.ordered.push_back(ref);
+        buffered_rows_.fetch_add(1, std::memory_order_relaxed);
         buffer.next_step = step + 1;
         if (request.ack.terminal) {
             emit_terminal_run(buffer);
@@ -654,14 +657,12 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
                     buffer.ordered.begin() + chunk_steps_);
                 const RowRef successor =
                     buffer.ordered[static_cast<size_t>(chunk_steps_)];
-                uint8_t *succ_data = arena_->row_data(successor.offset);
                 Rl6RowMeta succ_meta{};
                 float succ_probs[RL6_OUTCOME_CLASSES]{};
                 CompactRowView succ_view;
-                if (read_row_meta(arena_, succ_data, succ_meta) &&
-                    succ_meta.generation == successor.generation &&
-                    compact_row_view(succ_data, successor.total_row_bytes,
-                                     succ_view)) {
+                if (read_row_meta(successor.row_bytes, succ_meta) &&
+                    compact_row_view(successor.row_bytes->data(),
+                                     successor.total_row_bytes, succ_view)) {
                     read_outcome_probs(succ_view, succ_probs);
                     emit_chunk(buffer, chunk, RL6_CHUNK_FLAG_HAS_BOUNDARY,
                                true, succ_probs, succ_meta.value,
@@ -673,6 +674,8 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
                 buffer.ordered.erase(
                     buffer.ordered.begin(),
                     buffer.ordered.begin() + chunk_steps_);
+                buffered_rows_.fetch_sub(static_cast<uint64_t>(chunk_steps_),
+                                         std::memory_order_relaxed);
             }
         }
     } else if (step > buffer.next_step) {
@@ -689,6 +692,7 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
         fresh.has_next_step = true;
         fresh.next_step = step + 1;
         fresh.ordered.push_back(ref);
+        buffered_rows_.fetch_add(1, std::memory_order_relaxed);
         auto inserted = stripe.buffers.emplace(new_key, std::move(fresh));
         if (request.ack.terminal) {
             emit_terminal_run(inserted.first->second);
@@ -700,6 +704,37 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
         episode_gaps_.fetch_add(1);
     }
     return result;
+}
+
+void EpisodeState::abort_episode(const std::string &base_episode_id,
+                                 uint64_t connection_id) {
+    if (base_episode_id.empty()) {
+        return;
+    }
+    const uint64_t key_hash =
+        fnv1a64(base_episode_id.data(), base_episode_id.size());
+    EpisodeStripe &stripe =
+        stripes_[static_cast<size_t>(key_hash) & (kEpisodeStripes - 1)];
+    std::lock_guard<std::mutex> lock(stripe.mu);
+    std::vector<std::string> keys;
+    for (const auto &entry : stripe.buffers) {
+        if (entry.second.base_episode_id == base_episode_id &&
+            entry.second.connection_id == connection_id) {
+            keys.push_back(entry.first);
+        }
+    }
+    for (const std::string &key : keys) {
+        auto buf_it = stripe.buffers.find(key);
+        if (buf_it != stripe.buffers.end()) {
+            flush_buffer_force(buf_it->second);
+            stripe.buffers.erase(buf_it);
+        }
+    }
+    auto seg_it = stripe.segments.find(base_episode_id);
+    if (seg_it != stripe.segments.end() &&
+        seg_it->second.connection_id == connection_id) {
+        stripe.segments.erase(seg_it);
+    }
 }
 
 void EpisodeState::flush_connection(uint64_t connection_id) {

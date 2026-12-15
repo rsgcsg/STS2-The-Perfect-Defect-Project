@@ -19,9 +19,7 @@
 namespace rl6 {
 
 struct CommitRequest {
-    RowPin pin;
-    uint64_t row_offset = 0;
-    uint32_t generation = 0;
+    RowBufferPtr row_bytes;
     uint32_t total_row_bytes = 0;
     uint64_t connection_id = 0;
     uint64_t connection_epoch = 0;
@@ -57,6 +55,8 @@ public:
     EpisodeState &operator=(const EpisodeState &) = delete;
 
     CommitResult apply_commit(const CommitRequest &request);
+    void abort_episode(const std::string &base_episode_id,
+                       uint64_t connection_id);
     void flush_connection(uint64_t connection_id);
     void flush_all();
     void flush_log();
@@ -70,12 +70,13 @@ public:
     uint64_t audit_chunks_emitted() const { return audit_chunks_emitted_.load(); }
     uint64_t episode_log_rows() const { return episode_log_rows_.load(); }
     uint64_t terminal_episodes_logged() const { return log_enqueued_.load(); }
+    uint64_t buffered_rows() const {
+        return buffered_rows_.load(std::memory_order_relaxed);
+    }
 
 private:
     struct RowRef {
-        RowPin pin;
-        uint64_t offset = 0;
-        uint32_t generation = 0;
+        RowBufferPtr row_bytes;
         uint32_t total_row_bytes = 0;
     };
     struct SegmentInfo {
@@ -101,7 +102,7 @@ private:
     };
     static constexpr size_t kEpisodeStripes = 64;
 
-    void emit_chunk(const EpisodeBuffer &buffer,
+    bool emit_chunk(const EpisodeBuffer &buffer,
                     const std::vector<RowRef> &rows,
                     uint32_t flags,
                     bool has_boundary,
@@ -145,6 +146,7 @@ private:
     std::atomic<uint64_t> audit_chunks_emitted_{0};
     std::atomic<uint64_t> episode_log_rows_{0};
     std::atomic<uint64_t> log_enqueued_{0};
+    std::atomic<uint64_t> buffered_rows_{0};
 
     std::mutex log_mu_;
     std::condition_variable log_cv_;

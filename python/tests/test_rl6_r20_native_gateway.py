@@ -1306,24 +1306,206 @@ def test_t4_pending_ttl_and_shm_arena_backpressure(
             lambda: env.gateway.stats_dict()["connections_active"] == 0)
         assert env.stats()["chunks_published"] == 0
 
-    # Tiny arena can hold only one E=16/A=5 compact row -> second Decide hits
-    # backpressure and is refused fail-closed with zero training rows.
+    # Tiny arena can hold only one E=16/A=5 compact row -> in-flight Decides
+    # stay in gateway heap (no producer head-of-line blocking), the first
+    # finalized terminal chunk publishes into SHM, and a second terminal chunk
+    # while the consumer has not advanced hits fail-closed consumer backpressure
+    # without overwriting chunk 1.
     row_size = bridge.compact_layout(16, 5).total_row_bytes
     arena_bytes = ((row_size + 63) // 64) * 64
     with gateway_env(tmp_path / "bp", vocabulary,
-                     shm_arena_bytes=arena_bytes) as env:
+                     shm_arena_bytes=arena_bytes,
+                     chunk_ring_capacity=4) as env:
         client = env.client()
         try:
             first = client.decide(frame, snapshot_id=1, control_token=1)
             assert first.status is T.DirectReceiptStatus.Delivered
+            ack1 = client.ack(
+                first.receipt_id, episode_id=101, step_index=0,
+                terminal=True, outcome_class=49, reward=1.0,
+                control_token=1)
+            assert ack1.status is T.DirectReceiptStatus.Delivered
+            assert env.stats()["chunks_published"] == 1
+
             second = client.decide(frame, snapshot_id=2, control_token=1)
-            assert second.status is T.DirectReceiptStatus.NotStarted
+            assert second.status is T.DirectReceiptStatus.Delivered
+            ack2 = client.ack(
+                second.receipt_id, episode_id=102, step_index=0,
+                terminal=True, outcome_class=49, reward=1.0,
+                control_token=1)
+            assert ack2.status is T.DirectReceiptStatus.Delivered
         finally:
             client.close()
         stats = env.stats()
         assert stats["backpressure_events"] >= 1
-        assert stats["decides_refused"] >= 1
-        assert stats["chunks_published"] == 0
+        assert stats["chunks_published"] == 1
+        assert stats["unanchored_tail_rows_dropped"] >= 1
+        assert stats["episode_gaps"] >= 1
+
+
+def test_r21_decoupled_shm_no_head_of_line_deadlock_across_10_laps(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    """Locks the R20 Step-22 SHM deadlock fix.
+
+    With a tiny 64 KiB SHM arena (holds ~20 rows):
+      1. A slow connection commits step 0 (non-terminal) and stalls for 10+
+         full SHM ring wraps.
+      2. An abandoning connection receives a non-Delivered CommitAck mid-episode
+         and restarts fresh episodes on the same TCP socket.
+      3. Fast connections push 400+ rows across 10+ full SHM laps while a live
+         consumer drains chunks and advances arena_safe_tail & consumed_chunk_seq.
+      4. Zero backpressure, zero Decide refusals, zero corrupt rows, and when
+         the slow connection finally finishes after 10+ laps its buffered rows
+         still publish bit-cleanly with valid CRC32 & generation.
+    """
+    from stpd.rl6_native.learner_source import Rl6ShmChunkSource
+
+    frame = _clean_frame(vocabulary)
+    row_size = ((bridge.compact_layout(16, 5).total_row_bytes + 63) // 64) * 64
+    arena_bytes = 64 * 1024  # ~20 rows -> 400 rows = ~20 full laps!
+    assert arena_bytes >= 8 * row_size
+
+    with gateway_env(
+        tmp_path / "r21_laps",
+        vocabulary,
+        shm_arena_bytes=arena_bytes,
+        chunk_ring_capacity=128,
+        episode_chunk_steps=4,
+        num_io_shards=4,
+        num_decode_workers=0,
+    ) as env:
+        src = Rl6ShmChunkSource(
+            str(env.shm_path),
+            rank=0,
+            world_size=1,
+            microbatch_rows=4,
+            grad_accum_steps=1,
+            step_rows=4,
+            action_bucket_8=True,
+            short_scenes=True,
+            compiled=False,
+            max_policy_lag=6,
+            encoder_sha_u64=0,
+            gather_threads=1,
+            allow_consume_ack=True,
+            pin_memory=False,
+        )
+        try:
+            # 1. Slow connection pins an unfinished episode BEFORE lap 1.
+            slow = env.client()
+            slow_d0 = slow.decide(frame, snapshot_id=10, control_token=9001)
+            assert slow_d0.status is T.DirectReceiptStatus.Delivered
+            slow_a0 = slow.ack(
+                slow_d0.receipt_id, episode_id=9001, step_index=0,
+                terminal=False, next_flags=1, next_snapshot_id=11,
+                control_token=9001)
+            assert slow_a0.status is T.DirectReceiptStatus.Delivered
+
+            # 2. Abandoning connection sends step 0, then non-Delivered ACK on
+            #    step 1 (abandoning episode 8001), then starts episode 8002.
+            abandon = env.client()
+            ab_d0 = abandon.decide(frame, snapshot_id=20, control_token=8001)
+            assert ab_d0.status is T.DirectReceiptStatus.Delivered
+            ab_a0 = abandon.ack(
+                ab_d0.receipt_id, episode_id=8001, step_index=0,
+                terminal=False, next_flags=1, next_snapshot_id=21,
+                control_token=8001)
+            assert ab_a0.status is T.DirectReceiptStatus.Delivered
+            ab_d1 = abandon.decide(frame, snapshot_id=21, control_token=8001)
+            assert ab_d1.status is T.DirectReceiptStatus.Delivered
+            ab_a1 = abandon.ack(
+                ab_d1.receipt_id, episode_id=8001, step_index=1,
+                status=T.DirectReceiptStatus.EnvCrash,
+                terminal=False, next_flags=0, control_token=8001)
+            assert ab_a1.status is T.DirectReceiptStatus.Delivered
+            # Same connection immediately starts and finishes a fresh 4-step episode 8002.
+            for ab_step in range(4):
+                ab_term = ab_step == 3
+                ab_d = abandon.decide(
+                    frame, snapshot_id=30 + ab_step, control_token=8001)
+                assert ab_d.status is T.DirectReceiptStatus.Delivered
+                ab_a = abandon.ack(
+                    ab_d.receipt_id, episode_id=8002, step_index=ab_step,
+                    terminal=ab_term, outcome_class=49 if ab_term else 0,
+                    reward=1.0 if ab_term else 0.0,
+                    next_flags=0 if ab_term else 1,
+                    next_snapshot_id=0 if ab_term else 31 + ab_step,
+                    control_token=8001)
+                assert ab_a.status is T.DirectReceiptStatus.Delivered
+            with env.reader() as py_reader:
+                ab_chunks = py_reader.chunks()
+                assert len(ab_chunks) == 1
+                assert int(ab_chunks[0].row_count) == 4
+                assert "0000000000001f42" in ab_chunks[0].episode_id.decode()
+            ab_plan = src.select_step(step=0, current_policy_version=0)
+            assert ab_plan is not None and ab_plan.total_rows == 4
+            ab_mbs, ab_slot, _ = src.build_microbatches(ab_plan)
+            assert sum(m.rows for m in ab_mbs) == 4
+            src.advance_consumed(plan=ab_plan)
+            src.release_slot(ab_slot)
+
+            # 3. Fast connections drive 100 episodes x 4 steps = 400 rows
+            #    (>15x arena_bytes!) while consumer continuously drains SHM.
+            fast = env.client()
+            total_consumed_chunks = 0
+            total_consumed_rows = 0
+            for ep in range(1, 101):
+                for step in range(4):
+                    term = step == 3
+                    d = fast.decide(frame, snapshot_id=1000 + ep * 10 + step,
+                                    control_token=1)
+                    assert d.status is T.DirectReceiptStatus.Delivered, (
+                        f"Refused at ep={ep} step={step}: {env.stats()}")
+                    a = fast.ack(
+                        d.receipt_id, episode_id=ep, step_index=step,
+                        terminal=term, outcome_class=49 if term else 0,
+                        reward=1.0 if term else 0.0,
+                        next_flags=0 if term else 1,
+                        next_snapshot_id=0 if term else 1000 + ep * 10 + step + 1,
+                        control_token=1)
+                    assert a.status is T.DirectReceiptStatus.Delivered
+                plan = src.select_step(step=ep - 1, current_policy_version=0)
+                assert plan is not None
+                mbs, slot_id, _ = src.build_microbatches(plan)
+                assert sum(m.rows for m in mbs) == 4
+                src.advance_consumed(plan=plan)
+                src.release_slot(slot_id)
+                total_consumed_chunks += plan.derived.chunks_consumed
+                total_consumed_rows += plan.total_rows
+
+            # Confirm we wrapped the SHM arena well over 10 full laps!
+            with env.reader() as py_reader:
+                assert int(py_reader.header.arena_write_cursor) > 10 * arena_bytes
+
+            # 4. Now the 10-lap-old slow connection finishes its episode!
+            slow_d1 = slow.decide(frame, snapshot_id=11, control_token=9001)
+            assert slow_d1.status is T.DirectReceiptStatus.Delivered
+            slow_a1 = slow.ack(
+                slow_d1.receipt_id, episode_id=9001, step_index=1,
+                terminal=True, outcome_class=49, reward=1.0,
+                next_flags=0, control_token=9001)
+            assert slow_a1.status is T.DirectReceiptStatus.Delivered
+
+            # Drain and CRC-verify the slow connection's 2-row terminal chunk!
+            with env.reader() as py_reader:
+                all_chunks = py_reader.chunks()
+                last_desc = all_chunks[-1]
+                assert int(last_desc.row_count) == 2
+                assert int(last_desc.first_step) == 0
+                verified = _verify_chunk(py_reader, last_desc)
+                assert len(verified) == 2
+
+            stats = env.stats()
+            assert stats["backpressure_events"] == 0, stats
+            assert stats["decides_refused"] == 0, stats
+            assert stats["protocol_errors"] == 0, stats
+            assert total_consumed_chunks >= 100
+            assert total_consumed_rows >= 400
+            slow.close()
+            abandon.close()
+            fast.close()
+        finally:
+            src.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1485,21 +1667,29 @@ int main(int argc, char **argv) {
     rl6::RowAllocation second;
     assert(!tiny->allocate_row(6144, second));
     assert(tiny->backpressure_events() == 1);
-    // A consumer watermark cannot release a row still held by a producer.
-    auto pending = alloc.pin;
-    alloc.pin.reset();
+    // Consumer advancing arena_safe_tail immediately frees space across laps
+    // (no producer head-of-line pins exist in decoupled SHM).
     tiny->header()->arena_safe_tail = 6144;
-    assert(!tiny->allocate_row(6144, second));
-    pending.reset();
     assert(tiny->allocate_row(3072, second));
     assert(second.offset == 6144);
     assert(tiny->allocate_row(3072, alloc));
-    tiny->header()->arena_safe_tail = 12288;
-    alloc.pin.reset();
     assert(!tiny->allocate_row(64, alloc));
-    second.pin.reset();
+    tiny->header()->arena_safe_tail = 12288;
     assert(tiny->allocate_row(6144, alloc));
     assert(alloc.offset == 12288);
+    /* Exercise publish_rows_as_chunk under ASan/UBSan across a lap wrap. */
+    tiny->header()->arena_safe_tail = 18432;
+    auto rbuf = std::make_shared<std::vector<uint8_t>>(256, 0);
+    Rl6RowMeta rmeta{};
+    rmeta.snapshot_id = 42;
+    std::memcpy(rbuf->data(), &rmeta, sizeof(Rl6RowMeta));
+    Rl6ChunkDescriptor cdesc{};
+    cdesc.row_count = 1;
+    cdesc.episode_id[0] = 'x';
+    uint64_t pseq = 0;
+    bool paudit = false;
+    assert(tiny->publish_rows_as_chunk({rbuf}, cdesc, true, 1, &pseq, &paudit));
+    assert(pseq == 1 && paudit);
     float table[11 * RL6_OUTCOME_CLASSES];
     for (int i = 0; i < 11 * (int)RL6_OUTCOME_CLASSES; ++i) {
         table[i] = static_cast<float>(i) / 1000.0f;

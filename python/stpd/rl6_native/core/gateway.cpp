@@ -586,8 +586,12 @@ void IoShard::handle_commit_ack(Connection &conn, const Dhr1Frame &frame) {
     if (pending.reply_ns != 0 && now >= pending.reply_ns) {
         gateway_->add_reply_to_ack_us((now - pending.reply_ns) / 1000ULL);
     }
+    const std::string base_episode = make_episode_id(
+        gateway_->page_prefix_, conn.conn_id, ack.episode_id,
+        pending.control_token);
     if (ack.commit_status != kReceiptDelivered) {
         gateway_->stat_commit_ack_rejected();
+        gateway_->episodes_->abort_episode(base_episode, conn.conn_id);
         append_response(conn, kReceiptDelivered, 0, ack.receipt_id);
         gateway_->notify_drain();
         return;
@@ -596,13 +600,8 @@ void IoShard::handle_commit_ack(Connection &conn, const Dhr1Frame &frame) {
         ack.episode_id != 0
             ? ack.step_index
             : (ack.step_index != 0 ? ack.step_index : pending.pending_step);
-    const std::string base_episode = make_episode_id(
-        gateway_->page_prefix_, conn.conn_id, ack.episode_id,
-        pending.control_token);
     CommitRequest request;
-    request.pin = pending.pin;
-    request.row_offset = pending.row_offset;
-    request.generation = pending.generation;
+    request.row_bytes = std::move(pending.row_bytes);
     request.total_row_bytes = pending.total_row_bytes;
     request.connection_id = conn.conn_id;
     request.connection_epoch = conn.epoch;
@@ -1128,11 +1127,10 @@ void Gateway::process_decode_task(DecodeTask &&task) {
         return;
     }
     const uint64_t decode_start = monotonic_ns();
-    thread_local std::vector<uint8_t> packed;
-    packed.clear();
+    auto row_buf = std::make_shared<std::vector<uint8_t>>();
     CompactDecodeOutcome outcome;
     const int32_t status = decode_one_compact_into_vector(
-        task.frame.data(), task.frame.size(), decode_params(), packed, outcome);
+        task.frame.data(), task.frame.size(), decode_params(), *row_buf, outcome);
     const uint64_t decode_end = monotonic_ns();
     if (decode_end >= decode_start) {
         add_decode_us((decode_end - decode_start) / 1000ULL);
@@ -1164,8 +1162,10 @@ void Gateway::process_decode_task(DecodeTask &&task) {
         notify_drain();
         return;
     }
-    RowAllocation allocation;
-    if (!arena_->allocate_row(packed.size(), allocation)) {
+    constexpr uint64_t kMaxHeapBufferedRows = 2000000ULL;
+    if ((arena_ != nullptr && arena_->consumer_backpressured()) ||
+        (episodes_ != nullptr &&
+         episodes_->buffered_rows() >= kMaxHeapBufferedRows)) {
         stat_decides_refused();
         shard->push_status_response(task.connection_id,
                                     task.connection_epoch,
@@ -1173,15 +1173,14 @@ void Gateway::process_decode_task(DecodeTask &&task) {
         notify_drain();
         return;
     }
-    std::memcpy(allocation.data, packed.data(), packed.size());
     const uint64_t receipt_id = next_receipt_id();
-    Rl6RowMeta meta;
-    std::memcpy(&meta, packed.data(), sizeof(Rl6RowMeta));
+    Rl6RowMeta meta{};
+    std::memcpy(&meta, row_buf->data(), sizeof(Rl6RowMeta));
     meta.receipt_id = receipt_id;
     meta.connection_epoch = task.connection_epoch;
     meta.control_token = task.control_token;
     meta.snapshot_id = task.snapshot_id;
-    meta.generation = allocation.generation;
+    meta.generation = 0; /* stamped sequentially on SHM chunk publish */
     meta.source_shard = task.source_shard;
     meta.arm = task.arm;
     meta.policy_version = 0;
@@ -1189,23 +1188,21 @@ void Gateway::process_decode_task(DecodeTask &&task) {
     meta.episode_key = 0;
     meta.flags = 0;
     meta.weight = 0.0f;
-    compact_store_meta(allocation.data, meta);
+    compact_store_meta(row_buf->data(), meta);
     const Rl6CompactLayout layout =
         rl6_compact_layout(outcome.entities, outcome.actions);
     uint32_t prefix_crc = 0xFFFFFFFFU;
     if (layout.off_outcome_probs <= layout.payload_bytes) {
         prefix_crc = crc32_ieee_update(
             0xFFFFFFFFU,
-            allocation.data + sizeof(Rl6RowMeta),
+            row_buf->data() + sizeof(Rl6RowMeta),
             layout.off_outcome_probs);
     }
 
     SchedulerRow row;
     row.receipt_id = receipt_id;
-    row.pin = allocation.pin;
-    row.row_offset = allocation.offset;
-    row.generation = allocation.generation;
-    row.total_row_bytes = allocation.total_row_bytes;
+    row.total_row_bytes = static_cast<uint32_t>(row_buf->size());
+    row.row_bytes = std::move(row_buf);
     row.entity_count = outcome.entities;
     row.action_count = outcome.actions;
     row.connection_id = task.connection_id;
@@ -1547,11 +1544,13 @@ int32_t Gateway::complete_batch(uint64_t batch_id,
     for (int32_t r = 0; r < valid_rows; ++r) {
         const SchedulerRow &row = active.rows[static_cast<size_t>(r)];
         const uint32_t sidx = row.source_shard;
-        uint8_t *row_data = arena_ ? arena_->row_data(row.row_offset) : nullptr;
+        uint8_t *row_data =
+            (row.row_bytes && row.row_bytes->size() >= row.total_row_bytes)
+                ? row.row_bytes->data()
+                : nullptr;
         CompactRowView view;
         if (row_data == nullptr ||
-            !compact_row_view(row_data, row.total_row_bytes, view) ||
-            view.meta.generation != row.generation) {
+            !compact_row_view(row_data, row.total_row_bytes, view)) {
             if (sidx < num_shards) {
                 IoShard::ResponseTask resp;
                 resp.conn_id = row.connection_id;
@@ -1613,9 +1612,7 @@ int32_t Gateway::complete_batch(uint64_t batch_id,
         }
         PendingReceipt pending;
         pending.receipt_id = row.receipt_id;
-        pending.pin = row.pin;
-        pending.row_offset = row.row_offset;
-        pending.generation = row.generation;
+        pending.row_bytes = row.row_bytes;
         pending.total_row_bytes = row.total_row_bytes;
         pending.connection_id = row.connection_id;
         pending.connection_epoch = row.connection_epoch;

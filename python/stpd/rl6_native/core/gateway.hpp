@@ -26,10 +26,8 @@ namespace rl6 {
 class Gateway;
 
 struct PendingReceipt {
-    RowPin pin;
+    RowBufferPtr row_bytes;
     uint64_t receipt_id = 0;
-    uint64_t row_offset = 0;
-    uint32_t generation = 0;
     uint32_t total_row_bytes = 0;
     uint64_t connection_id = 0;
     uint64_t connection_epoch = 0;

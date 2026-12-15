@@ -376,15 +376,16 @@ int32_t BatchScheduler::poll_ready_batch(
 
             thread_local std::vector<CompactRowView> views;
             views.resize(static_cast<size_t>(valid_rows));
-            bool ok = arena_ != nullptr;
+            bool ok = true;
             for (int32_t r = 0; r < valid_rows && ok; ++r) {
                 const SchedulerRow &row = out_rows[static_cast<size_t>(r)];
-                const uint8_t *data = arena_->row_data(row.row_offset);
+                const uint8_t *data =
+                    (row.row_bytes && row.row_bytes->size() >= row.total_row_bytes)
+                        ? row.row_bytes->data()
+                        : nullptr;
                 if (data == nullptr ||
                     !compact_row_view(data, row.total_row_bytes,
-                                      views[static_cast<size_t>(r)]) ||
-                    views[static_cast<size_t>(r)].meta.generation !=
-                        row.generation) {
+                                      views[static_cast<size_t>(r)])) {
                     ok = false;
                 }
             }
