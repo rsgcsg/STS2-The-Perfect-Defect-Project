@@ -6981,10 +6981,18 @@ class Rl6LiveTrainer:
             if local_error is not None:
                 raise Rl6RunnerError(code, local_error)
 
+        use_fast_poll_wire = hasattr(shm_source, "poll_step_wire")
+
         def broadcast_select(step_index: int, policy_version: int
                              ) -> tuple[Any, dict[str, Any] | None]:
             if not distributed:
                 try:
+                    if use_fast_poll_wire:
+                        wire = shm_source.poll_step_wire(
+                            step=step_index, epoch=0, seed=seed,
+                            current_policy_version=int(policy_version))
+                        return None, ({"plan": wire, "error": None}
+                                      if wire is not None else None)
                     plan = shm_source.select_step(
                         step=step_index, epoch=0, seed=seed,
                         current_policy_version=int(policy_version))
@@ -6996,11 +7004,17 @@ class Rl6LiveTrainer:
             local_plan = None
             if self.rank == 0:
                 try:
-                    local_plan = shm_source.select_step(
-                        step=step_index, epoch=0, seed=seed,
-                        current_policy_version=int(policy_version))
-                    if local_plan is not None:
-                        payload["plan"] = shm_source.serialize_plan(local_plan)
+                    if use_fast_poll_wire:
+                        payload["plan"] = shm_source.poll_step_wire(
+                            step=step_index, epoch=0, seed=seed,
+                            current_policy_version=int(policy_version))
+                    else:
+                        local_plan = shm_source.select_step(
+                            step=step_index, epoch=0, seed=seed,
+                            current_policy_version=int(policy_version))
+                        if local_plan is not None:
+                            payload["plan"] = shm_source.serialize_plan(
+                                local_plan)
                 except BaseException as error:  # noqa: BLE001
                     payload["error"] = repr(error)
             box: list[dict[str, Any]] = [payload]
@@ -7020,7 +7034,7 @@ class Rl6LiveTrainer:
             local_error: str | None = None
             handle = None
             try:
-                if self.rank == 0:
+                if local_plan is not None:
                     handle = shm_source.prefetch(local_plan)
                 else:
                     assert payload is not None

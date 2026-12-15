@@ -303,6 +303,8 @@ int32_t BatchScheduler::poll_ready_batch(
         }
         const uint64_t now = monotonic_ns();
         int32_t ready_bucket = -1;
+        int32_t best_tier = -1; /* 2=overdue (>=2x wait), 1=target_reached, 0=deadline */
+        uint64_t best_overdue_age = 0;
         int32_t best_priority = 0;
         int64_t next_wake_ns = -1;
         for (size_t i = 0; i < buckets_.size(); ++i) {
@@ -319,9 +321,23 @@ int32_t BatchScheduler::poll_ready_batch(
             const bool deadline_reached =
                 drain_ || max_wait_ns == 0 || age >= max_wait_ns;
             if (target_reached || deadline_reached) {
-                if (ready_bucket < 0 ||
-                    bucket.priority < best_priority) {
+                const bool overdue =
+                    !drain_ && max_wait_ns > 0 && age >= max_wait_ns * 2ULL;
+                const int32_t tier = overdue ? 2 : (target_reached ? 1 : 0);
+                bool better = (ready_bucket < 0 || tier > best_tier);
+                if (!better && tier == best_tier) {
+                    if (tier == 2) {
+                        better = (age > best_overdue_age ||
+                                  (age == best_overdue_age &&
+                                   bucket.priority < best_priority));
+                    } else {
+                        better = (bucket.priority < best_priority);
+                    }
+                }
+                if (better) {
                     ready_bucket = static_cast<int32_t>(i);
+                    best_tier = tier;
+                    best_overdue_age = age;
                     best_priority = bucket.priority;
                 }
             } else {

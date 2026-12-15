@@ -1762,3 +1762,101 @@ int main(int argc, char **argv) {
     result = subprocess.run([str(binary), str(run_dir)], capture_output=True,
                             text=True, check=False, env=env)
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_r22_scheduler_overdue_cold_bucket_not_starved_by_hot(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    """R22: BatchScheduler serves overdue cold bucket (>= 2x cold_max_wait_ms)
+    ahead of full hot batches so cold buckets cannot starve under heavy load."""
+    hot_frame = _clean_frame(vocabulary, actions=4)
+    cold_frame = _clean_frame(vocabulary, cards=45, enemies=15, actions=12)
+    bundle = bridge.build_gateway_config(
+        shm_name=str(tmp_path / "r22-sched.shm"),
+        shm_arena_bytes=4 << 20,
+        chunk_ring_capacity=64,
+        episode_log_path=str(tmp_path / "r22-ep.jsonl"),
+        bind_host="127.0.0.1",
+        bind_port=0,
+        vocabulary=vocabulary,
+        greedy_worker_fraction=0.0,
+        num_io_shards=2,
+        num_decode_workers=2,
+        max_batch_rows=64,
+        hot_target_rows=4,
+        hot_max_wait_ms=4.0,
+        cold_max_wait_ms=10.0,
+        action_bucket_8=1,
+        episode_chunk_steps=32,
+        audit_sample_modulus=0,
+        sampling_seed=20261206,
+        temperature=1.0,
+        page_prefix="r22",
+    )
+    gateway = bridge.Gateway(
+        bundle, staging_slots=2, max_rows=64, max_scene=128, max_action=32)
+    gateway.start()
+    clients: list[Dhr1Client] = []
+    try:
+        port = gateway.bound_port()
+        cold_client = Dhr1Client(socket.create_connection(("127.0.0.1", port)))
+        clients.append(cold_client)
+        hot_clients = [
+            Dhr1Client(socket.create_connection(("127.0.0.1", port)))
+            for _ in range(4)
+        ]
+        clients.extend(hot_clients)
+
+        # Enqueue 1 cold request and let it age past 2 * cold_max_wait_ms (20 ms)
+        cold_fut = threading.Thread(
+            target=lambda: cold_client.decide(
+                cold_frame, snapshot_id=1, control_token=101),
+            daemon=True)
+        cold_fut.start()
+        assert _wait_until(lambda: gateway.stats().decides_received >= 1)
+        time.sleep(0.030)
+
+        # Now enqueue a full hot batch (4 >= hot_target_rows=4)
+        hot_threads = [
+            threading.Thread(
+                target=lambda c=c, i=i: c.decide(
+                    hot_frame, snapshot_id=10 + i, control_token=200 + i),
+                daemon=True)
+            for i, c in enumerate(hot_clients)
+        ]
+        for t in hot_threads:
+            t.start()
+        assert _wait_until(lambda: gateway.stats().decides_received >= 5)
+
+        first = gateway.poll_batch(timeout_ms=500)
+        assert first is not None
+        assert (first.scene_len, first.action_len) == (96, 16), (
+            f"Expected overdue cold (96,16) first, got "
+            f"({first.scene_len},{first.action_len})")
+        assert first.valid_rows == 1
+        scores = np.zeros((first.padded_rows, first.action_len), dtype=np.float32)
+        logits = _outcome_logits_one_hot(first.padded_rows)
+        hp = np.full((first.padded_rows,), 0.8, dtype=np.float32)
+        gateway.complete_batch(first.batch_id, scores, logits, hp)
+
+        second = gateway.poll_batch(timeout_ms=500)
+        assert second is not None
+        assert (second.scene_len, second.action_len) == (31, 8)
+        assert second.valid_rows == 4
+        scores2 = np.zeros((second.padded_rows, second.action_len), dtype=np.float32)
+        logits2 = _outcome_logits_one_hot(second.padded_rows)
+        hp2 = np.full((second.padded_rows,), 0.8, dtype=np.float32)
+        gateway.complete_batch(second.batch_id, scores2, logits2, hp2)
+
+        cold_fut.join(timeout=2.0)
+        for t in hot_threads:
+            t.join(timeout=2.0)
+        assert not cold_fut.is_alive()
+        assert all(not t.is_alive() for t in hot_threads)
+    finally:
+        for c in clients:
+            with contextlib.suppress(Exception):
+                c.close()
+        with contextlib.suppress(Exception):
+            gateway.drain_and_stop(500)
+        with contextlib.suppress(Exception):
+            gateway.destroy()

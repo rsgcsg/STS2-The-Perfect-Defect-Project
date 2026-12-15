@@ -918,24 +918,34 @@ class Rl6ShmChunkSource:
     def last_plan(self) -> Rl6ShmStepPlan | None:
         return self._last_plan
 
-    def extract_chunks(self, chunks: Sequence[Rl6ShmChunk]
-                       ) -> tuple[Rl6ExtractedRows, float]:
-        """Extract all rows of ``chunks`` in ONE GIL-free C++ call."""
+    def extract_chunks(
+            self, chunks: Sequence[Rl6ShmChunk], *,
+            descriptor_array: Any | None = None
+    ) -> tuple[Rl6ExtractedRows, float]:
+        """Extract all rows of ``chunks`` in ONE GIL-free parallel C++ call."""
         if self._closed:
             raise Rl6RunnerError("rl6_shm_reader_closed")
         if not chunks:
             raise Rl6RunnerError("rl6_shm_empty_chunks")
         total_rows = 0
-        descriptor_array = (Rl6ChunkDescriptor * len(chunks))()
-        for index, chunk in enumerate(chunks):
-            if chunk.row_count < 1 or chunk.row_count > RL6_MAX_CHUNK_ROWS:
-                raise Rl6RunnerError("rl6_shm_chunk_invalid_row_count",
-                                     f"{chunk.seq}:{chunk.row_count}")
-            total_rows += chunk.row_count
-            ctypes.memmove(ctypes.addressof(descriptor_array) +
-                           index * ctypes.sizeof(Rl6ChunkDescriptor),
-                           ctypes.addressof(chunk.descriptor),
-                           ctypes.sizeof(Rl6ChunkDescriptor))
+        if descriptor_array is None:
+            descriptor_array = (Rl6ChunkDescriptor * len(chunks))()
+            desc_size = ctypes.sizeof(Rl6ChunkDescriptor)
+            base_addr = ctypes.addressof(descriptor_array)
+            for index, chunk in enumerate(chunks):
+                if chunk.row_count < 1 or chunk.row_count > RL6_MAX_CHUNK_ROWS:
+                    raise Rl6RunnerError("rl6_shm_chunk_invalid_row_count",
+                                         f"{chunk.seq}:{chunk.row_count}")
+                total_rows += chunk.row_count
+                ctypes.memmove(base_addr + index * desc_size,
+                               ctypes.addressof(chunk.descriptor),
+                               desc_size)
+        else:
+            for chunk in chunks:
+                if chunk.row_count < 1 or chunk.row_count > RL6_MAX_CHUNK_ROWS:
+                    raise Rl6RunnerError("rl6_shm_chunk_invalid_row_count",
+                                         f"{chunk.seq}:{chunk.row_count}")
+                total_rows += chunk.row_count
         extracted = Rl6ExtractedRows(total_rows)
         ptrs = extracted.ptrs()
         began = time.perf_counter()
@@ -967,17 +977,19 @@ class Rl6ShmChunkSource:
         total_rows = extracted.rows
         # Validate every chunk's terminal/boundary contract before deriving.
         boundary_rows: list[np.ndarray] = []
+        boundary_chunk_refs: list[Rl6ShmChunk] = []
         boundary_slots_raw = np.full(total_rows, -1, dtype=np.int64)
         all_bootstrap_value: list[float | None] = [None] * total_rows
         all_has_snapshot = np.zeros(total_rows, dtype=bool)
         row_cursor = 0
-        chunk_of_row = np.empty(total_rows, dtype=np.int64)
-        chunk_labels: list[str] = []
-        for chunk_index, chunk in enumerate(chunks):
+        chunk_seqs = np.empty(total_rows, dtype=np.int64)
+        raw_flags = extracted.flags
+        raw_terminal = (raw_flags & RL6_ROW_FLAG_TERMINAL) != 0
+        for chunk in chunks:
             count = chunk.row_count
             start = row_cursor
             stop = start + count
-            chunk_of_row[start:stop] = chunk_index
+            chunk_seqs[start:stop] = chunk.seq
             descriptor = chunk.descriptor
             terminal = chunk.terminal
             has_boundary = chunk.has_boundary
@@ -989,25 +1001,15 @@ class Rl6ShmChunkSource:
                 raise Rl6RunnerError(
                     "rl6_shm_chunk_missing_boundary",
                     f"{chunk.episode_id}:{chunk.seq}")
-            flags = extracted.flags[start:stop]
-            row_terminal = (flags & RL6_ROW_FLAG_TERMINAL) != 0
-            last_terminal = bool(row_terminal[-1])
-            if last_terminal != terminal:
+            if bool(raw_terminal[stop - 1]) != terminal:
                 raise Rl6RunnerError(
                     "rl6_shm_chunk_terminal_flag_mismatch",
                     f"{chunk.episode_id}:{chunk.seq}")
             if has_boundary:
-                probs = np.ctypeslib.as_array(
-                    descriptor.boundary_probs).astype(np.float32, copy=True)
-                if (probs.shape != (RL6_OUTCOME_CLASSES,)
-                        or not bool(np.isfinite(probs).all())
-                        or float(probs.min()) < 0.0
-                        or abs(float(probs.sum()) - 1.0) > 1e-4):
-                    raise Rl6RunnerError(
-                        "rl6_shm_invalid_boundary_probs",
-                        f"{chunk.episode_id}:{chunk.seq}")
+                probs = np.ctypeslib.as_array(descriptor.boundary_probs)
                 slot = len(boundary_rows)
                 boundary_rows.append(probs)
+                boundary_chunk_refs.append(chunk)
                 boundary_slots_raw[stop - 1] = slot
                 bootstrap = float(descriptor.bootstrap_value)
                 if not math.isfinite(bootstrap):
@@ -1018,15 +1020,26 @@ class Rl6ShmChunkSource:
                 if (bool(chunk.flags & RL6_CHUNK_FLAG_HAS_SNAPSHOT)
                         and int(descriptor.successor_snapshot_id) != 0):
                     all_has_snapshot[stop - 1] = True
-            label = f"shm-{chunk.seq}"
-            chunk_labels.extend([label] * count)
             row_cursor = stop
         if row_cursor != total_rows:
             raise Rl6RunnerError("rl6_shm_row_count_mismatch",
                                  f"{row_cursor}!={total_rows}")
         if boundary_rows:
-            boundary_matrix = np.stack(boundary_rows, axis=0).astype(
-                np.float32, copy=False)
+            boundary_matrix = np.asarray(boundary_rows, dtype=np.float32)
+            if (boundary_matrix.ndim != 2
+                    or boundary_matrix.shape[1] != RL6_OUTCOME_CLASSES
+                    or not bool(np.isfinite(boundary_matrix).all())
+                    or float(boundary_matrix.min()) < 0.0
+                    or float(np.abs(boundary_matrix.sum(axis=1) - 1.0).max()) > 1e-4):
+                for bad_idx, bad_chunk in enumerate(boundary_chunk_refs):
+                    row_p = boundary_matrix[bad_idx]
+                    if (not bool(np.isfinite(row_p).all())
+                            or float(row_p.min()) < 0.0
+                            or abs(float(row_p.sum()) - 1.0) > 1e-4):
+                        raise Rl6RunnerError(
+                            "rl6_shm_invalid_boundary_probs",
+                            f"{bad_chunk.episode_id}:{bad_chunk.seq}")
+                raise Rl6RunnerError("rl6_shm_invalid_boundary_probs")
         else:
             boundary_matrix = np.zeros((0, RL6_OUTCOME_CLASSES),
                                        dtype=np.float32)
@@ -1101,7 +1114,6 @@ class Rl6ShmChunkSource:
         row_trajectory_ids: list[str] = []
         for trajectory, entries in grouped.items():
             row_trajectory_ids.extend([trajectory] * len(entries))
-        chunk_labels_arr = np.asarray(chunk_labels, dtype=object)
         derived = Rl6ShmDerivedStep(
             rows=total_rows, gather=gather,
             trajectory_ids=row_trajectory_ids,
@@ -1120,7 +1132,7 @@ class Rl6ShmChunkSource:
             next_snapshot_ids=arr_next_snapshot,
             row_offsets=arr_row_offsets,
             row_generations=arr_row_generations,
-            chunk_labels=chunk_labels_arr[gather],
+            chunk_labels=chunk_seqs[gather],
             advantage_stats=dict(advantage_stats),
             sample_weights=(
                 np.where(arr_problem, self.problem_replay_weight, 1.0)
@@ -1234,16 +1246,11 @@ class Rl6ShmChunkSource:
                 break
         return write_seq, state, len(chunks)
 
-    def select_step(self, *, step: int, epoch: int = 0, seed: int = 1,
-                    current_policy_version: int | None = None,
-                    required_rows: int | None = None,
-                    allow_idle_poll: bool = True) -> Rl6ShmStepPlan | None:
-        """Poll/store fresh chunks, derive and build one exact step plan.
-
-        Rank 0 only in a distributed run.  Returns ``None`` when fewer than the
-        required exact step rows are available yet.  Stale chunks outside the
-        freshness window are dropped and counted before any PPO row is selected.
-        """
+    def _poll_fresh_chunks(
+            self, *, current_policy_version: int | None = None,
+            required_rows: int | None = None
+    ) -> tuple[tuple[Rl6ShmChunk, ...], int, int, float, int, int] | None:
+        """Poll fresh chunks up to ``required_rows`` without running derive."""
         if self._closed:
             raise Rl6RunnerError("rl6_shm_reader_closed")
         if current_policy_version is None:
@@ -1254,7 +1261,6 @@ class Rl6ShmChunkSource:
         if required <= 0:
             raise Rl6RunnerError("rl6_shm_invalid_required_rows", repr(required))
         stale_counter = [0]
-        # Re-check buffered fresh rows against the caller's current version.
         if self._pending_fresh:
             kept: list[Rl6ShmChunk] = []
             for chunk in self._pending_fresh:
@@ -1273,7 +1279,6 @@ class Rl6ShmChunkSource:
                             "shm_stale_chunks_dropped", 0)) + stale_counter[0]
                 stale_counter[0] = 0
         poll_started = self._diagnostics["shm_poll_ms"]
-        # Poll until enough fresh rows are buffered (or the ring has no more).
         while self._pending_rows < required:
             write_seq, state, polled = self._consume_poll_into_pending(
                 current_policy_version=current_policy_version,
@@ -1284,8 +1289,6 @@ class Rl6ShmChunkSource:
             if self._pending_rows >= required:
                 break
             if polled == 0 or self._next_poll_seq > write_seq:
-                # No descriptors left to examine; leave fresh pending rows
-                # buffered for the next poll and account stale drops now.
                 if stale_counter[0]:
                     self._add_diag(stale=stale_counter[0])
                     with self._diag_lock:
@@ -1302,6 +1305,66 @@ class Rl6ShmChunkSource:
         self._pending_rows = 0
         self._add_diag(stale=stale_dropped)
         self._add_diag(chunks=len(chunks))
+        consumed_seq = self._next_poll_seq - 1
+        consumed_rows_end = self._examined_max_end
+        return (chunks, int(consumed_seq), int(consumed_rows_end),
+                float(poll_ms), int(stale_dropped), int(required))
+
+    def poll_step_wire(
+            self, *, step: int, epoch: int = 0, seed: int = 1,
+            current_policy_version: int | None = None,
+            required_rows: int | None = None
+    ) -> dict[str, Any] | None:
+        """Fast (~5 ms) Rank-0 poll that packs raw descriptors for async prefetch.
+
+        Skips synchronous ``extract_chunks`` / ``derive_step`` / ``_group_rows``
+        on the training thread so BOTH Rank 0 and Rank > 0 run derive+gather in
+        their background prefetch threads concurrently with ``step_ppo()``.
+        """
+        polled = self._poll_fresh_chunks(
+            current_policy_version=current_policy_version,
+            required_rows=required_rows)
+        if polled is None:
+            return None
+        (chunks, consumed_seq, consumed_rows_end, poll_ms, stale_dropped,
+         required) = polled
+        descriptors_blob = b"".join(
+            descriptor_bytes(chunk.descriptor) for chunk in chunks)
+        fresh_seqs_bytes = np.asarray(
+            [int(chunk.seq) for chunk in chunks], dtype=np.uint64).tobytes()
+        return {
+            "step": int(step),
+            "epoch": int(epoch),
+            "seed": int(seed),
+            "consumed_seq": int(consumed_seq),
+            "consumed_rows_end": int(consumed_rows_end),
+            "chunk_count": len(chunks),
+            "descriptors_blob": descriptors_blob,
+            "fresh_seqs_bytes": fresh_seqs_bytes,
+            "poll_ms": float(poll_ms),
+            "stale_dropped": int(stale_dropped),
+            "required_rows": int(required),
+            "from_poll_wire": True,
+        }
+
+    def select_step(self, *, step: int, epoch: int = 0, seed: int = 1,
+                    current_policy_version: int | None = None,
+                    required_rows: int | None = None,
+                    allow_idle_poll: bool = True) -> Rl6ShmStepPlan | None:
+        """Poll/store fresh chunks, derive and build one exact step plan.
+
+        Rank 0 only in a distributed run.  Returns ``None`` when fewer than the
+        required exact step rows are available yet.  Stale chunks outside the
+        freshness window are dropped and counted before any PPO row is selected.
+        """
+        del allow_idle_poll
+        polled = self._poll_fresh_chunks(
+            current_policy_version=current_policy_version,
+            required_rows=required_rows)
+        if polled is None:
+            return None
+        (chunks, consumed_seq, consumed_rows_end, poll_ms, stale_dropped,
+         required) = polled
         extracted, extract_ms = self.extract_chunks(chunks)
         derived, derive_elapsed = self.derive_step(chunks, extracted)
         derived.stale_chunks_dropped = int(stale_dropped)
@@ -1312,8 +1375,6 @@ class Rl6ShmChunkSource:
                         and bool(derived.problem.any()))
         loss_problem_weight = (self.problem_replay_weight if problem_rows
                                else 1.0)
-        consumed_seq = self._next_poll_seq - 1
-        consumed_rows_end = self._examined_max_end
         plan = Rl6ShmStepPlan(
             step=int(step), epoch=int(epoch), seed=int(seed),
             rank=self.rank, world_size=self.world_size, chunks=chunks,
@@ -1348,31 +1409,60 @@ class Rl6ShmChunkSource:
             "seed": int(plan.seed),
             "consumed_seq": int(plan.consumed_seq),
             "consumed_rows_end": int(plan.consumed_rows_end),
-            "fresh_seqs": list(plan.fresh_seqs),
-            "descriptors": [descriptor_bytes(chunk.descriptor)
-                            for chunk in plan.chunks],
+            "chunk_count": len(plan.chunks),
+            "descriptors_blob": b"".join(
+                descriptor_bytes(chunk.descriptor) for chunk in plan.chunks),
+            "fresh_seqs_bytes": np.asarray(
+                [int(seq) for seq in plan.fresh_seqs],
+                dtype=np.uint64).tobytes(),
             "advantage_stats": dict(plan.advantage_stats),
         }
 
     def rebuild_plan_from_wire(self, payload: dict[str, Any], *,
                                expected_step: int | None = None
                                ) -> Rl6ShmStepPlan:
-        """Rank>0 counterpart: rebuild the identical selection from descriptors."""
-        descriptors = payload.get("descriptors") or []
-        if not descriptors:
-            raise Rl6RunnerError("rl6_shm_empty_wire_plan")
-        fresh_seqs = [int(seq) for seq in payload.get("fresh_seqs") or []]
+        """Rebuild the deterministic step plan from broadcast descriptors."""
+        descriptor_array: Any | None = None
         chunks: list[Rl6ShmChunk] = []
-        for index, raw in enumerate(descriptors):
-            descriptor = descriptor_from_bytes(bytes(raw))
-            episode_id = descriptor_episode_id(descriptor)
-            if not episode_id:
-                episode_id = f"chunk-{descriptor.chunk_id or index + 1}"
-            seq = (fresh_seqs[index] if index < len(fresh_seqs)
-                   else int(descriptor.chunk_id))
-            chunks.append(Rl6ShmChunk(seq=seq, descriptor=descriptor,
-                                      episode_id=episode_id))
-        extracted, extract_ms = self.extract_chunks(chunks)
+        blob = payload.get("descriptors_blob")
+        if blob is not None:
+            desc_size = ctypes.sizeof(Rl6ChunkDescriptor)
+            blob_bytes = bytes(blob)
+            count = int(payload.get("chunk_count") or (len(blob_bytes) // desc_size))
+            if count <= 0 or len(blob_bytes) != count * desc_size:
+                raise Rl6RunnerError("rl6_shm_empty_wire_plan")
+            descriptor_array = (Rl6ChunkDescriptor * count).from_buffer_copy(
+                blob_bytes)
+            seqs_raw = payload.get("fresh_seqs_bytes")
+            fresh_seqs_arr = (
+                np.frombuffer(seqs_raw, dtype=np.uint64)
+                if seqs_raw is not None else None)
+            for index in range(count):
+                descriptor = descriptor_array[index]
+                episode_id = descriptor_episode_id(descriptor)
+                if not episode_id:
+                    episode_id = f"chunk-{descriptor.chunk_id or index + 1}"
+                seq = (int(fresh_seqs_arr[index])
+                       if fresh_seqs_arr is not None and index < len(fresh_seqs_arr)
+                       else int(descriptor.chunk_id))
+                chunks.append(Rl6ShmChunk(seq=seq, descriptor=descriptor,
+                                          episode_id=episode_id))
+        else:
+            descriptors = payload.get("descriptors") or []
+            if not descriptors:
+                raise Rl6RunnerError("rl6_shm_empty_wire_plan")
+            fresh_seqs = [int(seq) for seq in payload.get("fresh_seqs") or []]
+            for index, raw in enumerate(descriptors):
+                descriptor = descriptor_from_bytes(bytes(raw))
+                episode_id = descriptor_episode_id(descriptor)
+                if not episode_id:
+                    episode_id = f"chunk-{descriptor.chunk_id or index + 1}"
+                seq = (fresh_seqs[index] if index < len(fresh_seqs)
+                       else int(descriptor.chunk_id))
+                chunks.append(Rl6ShmChunk(seq=seq, descriptor=descriptor,
+                                          episode_id=episode_id))
+        extracted, extract_ms = self.extract_chunks(
+            chunks, descriptor_array=descriptor_array)
         derived, derive_elapsed = self.derive_step(chunks, extracted)
         step = int(payload["step"])
         epoch = int(payload.get("epoch", 0))
@@ -1380,13 +1470,18 @@ class Rl6ShmChunkSource:
         if expected_step is not None and step != int(expected_step):
             raise Rl6RunnerError("rl6_shm_wire_step_mismatch",
                                  f"{step}!={expected_step}")
+        required_rows = int(payload.get("required_rows") or self.step_rows_global)
         groups, shapes, dropped_tail_rows, local_len, use_balanced = (
             self._group_rows(derived, seed=seed, step=step, epoch=epoch,
-                             required_rows=self.step_rows_global))
+                             required_rows=required_rows))
         problem_rows = (not math.isclose(self.problem_replay_weight, 1.0)
                         and bool(derived.problem.any()))
         loss_problem_weight = (self.problem_replay_weight if problem_rows
                                else 1.0)
+        is_rank0_wire = (self.rank == 0 and bool(payload.get("from_poll_wire")))
+        poll_ms = float(payload.get("poll_ms", 0.0)) if is_rank0_wire else 0.0
+        stale_dropped = int(payload.get("stale_dropped", 0)) if is_rank0_wire else 0
+        derived.stale_chunks_dropped = stale_dropped
         plan = Rl6ShmStepPlan(
             step=step, epoch=epoch, seed=seed, rank=self.rank,
             world_size=self.world_size, chunks=tuple(chunks), derived=derived,
@@ -1400,16 +1495,18 @@ class Rl6ShmChunkSource:
             consumed_rows_end=int(payload.get("consumed_rows_end", 0)),
             advantage_stats=dict(derived.advantage_stats),
             fresh_seqs=tuple(chunk.seq for chunk in chunks),
-            poll_ms=0.0,
+            poll_ms=poll_ms,
             derive_ms=float(extract_ms + derive_elapsed),
-            stale_dropped=0)
-        self._next_poll_seq = max(self._next_poll_seq,
-                                  plan.consumed_seq + 1)
-        self._add_diag(chunks=len(chunks))
+            stale_dropped=stale_dropped)
+        if not is_rank0_wire:
+            self._next_poll_seq = max(self._next_poll_seq,
+                                      plan.consumed_seq + 1)
+            self._add_diag(chunks=len(chunks))
         self._last_plan = plan
         self._record_step_stats(
-            poll_ms=0.0, derive_ms=float(extract_ms + derive_elapsed),
-            gather_ms=0.0, chunks=len(chunks), stale=0, shapes=shapes)
+            poll_ms=poll_ms, derive_ms=float(extract_ms + derive_elapsed),
+            gather_ms=0.0, chunks=len(chunks), stale=stale_dropped,
+            shapes=shapes)
         return plan
 
     def validate_plan_freshness(self, plan: Rl6ShmStepPlan,
@@ -1545,10 +1642,9 @@ class Rl6ShmChunkSource:
             outcome_soft=soft,
             sample_weights=sample_weights,
         )
-        labels = tuple(str(label) for label in derived.chunk_labels[idx])
         return (Rl6TrainingBatch(
             batch=batch, targets=targets, rows=rows, decode_ms=0.0,
-            page_ids=labels, pin_memory=self.pin_memory,
+            page_ids=(), pin_memory=self.pin_memory,
             pin_ms=0.0, pool_slot=None), gather_ms)
 
     def build_microbatches(self, plan: Rl6ShmStepPlan, *,

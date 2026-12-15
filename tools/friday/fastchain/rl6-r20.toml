@@ -27,11 +27,11 @@ short_scenes = true
 
 # --- R20 SHM batch scheduler / learner source -------------------------------
 max_batch_rows = 256
-hot_target_rows = 192
-hot_max_wait_ms = 2.5
-cold_max_wait_ms = 5.0
+hot_target_rows = 224
+hot_max_wait_ms = 6.0
+cold_max_wait_ms = 16.0
 shm_arena_gib = 6
-chunk_ring_capacity = 65536
+chunk_ring_capacity = 262144
 audit_sample_modulus = 256
 prefetch_workers = 0
 compile_mode = "default"

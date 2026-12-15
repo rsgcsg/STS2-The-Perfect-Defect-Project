@@ -522,6 +522,7 @@ extern "C" int32_t rl6_shm_reader_extract_chunk_rows(
         return fail(reader, RL6_SHM_ERR_INVALID,
                     "rl6_shm_reader_extract_output_pointer_missing");
     }
+    std::vector<int64_t> chunk_base_out(static_cast<size_t>(num_chunks), 0);
     uint64_t total_rows = 0;
     for (int32_t c = 0; c < num_chunks; ++c) {
         if (chunks[c].row_count < 1 ||
@@ -530,11 +531,7 @@ extern "C" int32_t rl6_shm_reader_extract_chunk_rows(
                         "rl6_shm_reader_extract_bad_row_count:" +
                             std::to_string(c));
         }
-        if (chunks[c].descriptor_crc32 != descriptor_crc(chunks[c])) {
-            return fail(reader, RL6_SHM_ERR_CORRUPT_CHUNK,
-                        "rl6_shm_reader_extract_bad_descriptor_crc:" +
-                            std::to_string(c));
-        }
+        chunk_base_out[static_cast<size_t>(c)] = static_cast<int64_t>(total_rows);
         total_rows += chunks[c].row_count;
     }
     if (total_rows == 0 ||
@@ -543,90 +540,163 @@ extern "C" int32_t rl6_shm_reader_extract_chunk_rows(
                     "rl6_shm_reader_extract_row_total_invalid");
     }
     const uint64_t arena_bytes = reader->arena_bytes;
-    int64_t out_index = 0;
-    for (int32_t c = 0; c < num_chunks; ++c) {
-        const Rl6ChunkDescriptor &chunk = chunks[c];
-        for (uint32_t r = 0; r < chunk.row_count; ++r) {
-            const uint64_t monotonic_offset = chunk.row_offsets[r];
-            const uint64_t byte_pos = monotonic_offset % arena_bytes;
-            const uint32_t row_total = chunk.row_total_bytes[r];
-            if (byte_pos > arena_bytes ||
-                row_total < sizeof(Rl6RowMeta) ||
-                row_total > arena_bytes - byte_pos) {
-                return fail(reader, RL6_SHM_ERR_CORRUPT_ROW,
-                            "rl6_shm_reader_extract_row_out_of_bounds:" +
-                                std::to_string(c) + ":" + std::to_string(r));
+    int32_t threads = 1;
+    if (total_rows >= 256 && num_chunks >= 4) {
+        constexpr int32_t kExtractThreads = 8;
+        threads = num_chunks < kExtractThreads ? num_chunks : kExtractThreads;
+    }
+    std::atomic<int32_t> first_error{RL6_SHM_OK};
+    std::atomic<bool> stop{false};
+    std::mutex error_mu;
+    std::string error_message;
+    auto record_error = [&](int32_t code, const std::string &msg) {
+        bool expected = false;
+        if (stop.compare_exchange_strong(expected, true,
+                                         std::memory_order_acq_rel)) {
+            first_error.store(code, std::memory_order_release);
+            std::lock_guard<std::mutex> lock(error_mu);
+            if (error_message.empty()) {
+                error_message = msg;
             }
-            const uint8_t *row = reader->arena + byte_pos;
-            Rl6RowMeta meta {};
-            std::memcpy(&meta, row, sizeof(meta));
-            if (meta.entity_count < 1 || meta.action_count < 1) {
-                return fail(reader, RL6_SHM_ERR_CORRUPT_ROW,
-                            "rl6_shm_reader_extract_empty_row_shape:" +
-                                std::to_string(c) + ":" + std::to_string(r));
-            }
-            const Rl6CompactLayout layout =
-                rl6_compact_layout(meta.entity_count, meta.action_count);
-            if (meta.payload_bytes != layout.payload_bytes ||
-                static_cast<uint64_t>(row_total) !=
-                    static_cast<uint64_t>(layout.total_row_bytes)) {
-                return fail(reader, RL6_SHM_ERR_CORRUPT_ROW,
-                            "rl6_shm_reader_extract_row_layout_mismatch:" +
-                                std::to_string(c) + ":" + std::to_string(r));
-            }
-            if (meta.generation != chunk.row_generations[r]) {
-                return fail(reader, RL6_SHM_ERR_MISMATCH,
-                            "rl6_shm_reader_extract_generation_mismatch:" +
-                                std::to_string(c) + ":" + std::to_string(r));
-            }
-            if ((meta.flags & RL6_ROW_FLAG_COMMITTED) == 0) {
-                return fail(reader, RL6_SHM_ERR_CORRUPT_ROW,
-                            "rl6_shm_reader_extract_row_not_committed:" +
-                                std::to_string(c) + ":" + std::to_string(r));
-            }
-            if (meta.outcome_class >= RL6_OUTCOME_CLASSES ||
-                meta.ascension > 10) {
-                return fail(reader, RL6_SHM_ERR_CORRUPT_ROW,
-                            "rl6_shm_reader_extract_row_enum_invalid:" +
-                                std::to_string(c) + ":" + std::to_string(r));
-            }
-            const uint8_t *payload = row + sizeof(Rl6RowMeta);
-            if (shm_crc32_ieee(payload, layout.payload_bytes) !=
-                meta.payload_crc32) {
-                return fail(reader, RL6_SHM_ERR_CORRUPT_ROW,
-                            "rl6_shm_reader_extract_payload_crc_mismatch:" +
-                                std::to_string(c) + ":" + std::to_string(r));
-            }
-            const size_t i = static_cast<size_t>(out_index);
-            out_ptrs->step[i] = static_cast<int64_t>(meta.step_index);
-            out_ptrs->action[i] = static_cast<int64_t>(meta.action_index);
-            out_ptrs->old_logp[i] = meta.old_logp;
-            out_ptrs->reward[i] = meta.reward;
-            out_ptrs->value[i] = meta.value;
-            out_ptrs->hp_target[i] = meta.hp_target;
-            out_ptrs->weight[i] = meta.weight;
-            out_ptrs->outcome_class[i] =
-                static_cast<int64_t>(meta.outcome_class);
-            out_ptrs->ascension[i] = static_cast<int64_t>(meta.ascension);
-            out_ptrs->policy_version[i] =
-                static_cast<int64_t>(meta.policy_version);
-            out_ptrs->flags[i] = static_cast<int64_t>(meta.flags);
-            out_ptrs->entity_count[i] =
-                static_cast<int64_t>(meta.entity_count);
-            out_ptrs->action_count[i] =
-                static_cast<int64_t>(meta.action_count);
-            out_ptrs->snapshot_id[i] =
-                static_cast<int64_t>(meta.snapshot_id);
-            out_ptrs->next_snapshot_id[i] =
-                static_cast<int64_t>(meta.next_snapshot_id);
-            std::memcpy(out_ptrs->outcome_probs + i * RL6_OUTCOME_CLASSES,
-                        payload + layout.off_outcome_probs,
-                        RL6_OUTCOME_CLASSES * sizeof(float));
-            out_ptrs->row_offsets[i] =
-                static_cast<int64_t>(monotonic_offset);
-            out_ptrs->row_generations[i] = chunk.row_generations[r];
-            ++out_index;
         }
+    };
+    auto worker = [&](int32_t c_begin, int32_t c_end) {
+        for (int32_t c = c_begin; c < c_end; ++c) {
+            if (stop.load(std::memory_order_relaxed)) {
+                return;
+            }
+            const Rl6ChunkDescriptor &chunk = chunks[c];
+            if (chunk.descriptor_crc32 != descriptor_crc(chunk)) {
+                record_error(RL6_SHM_ERR_CORRUPT_CHUNK,
+                             "rl6_shm_reader_extract_bad_descriptor_crc:" +
+                                 std::to_string(c));
+                return;
+            }
+            int64_t out_index = chunk_base_out[static_cast<size_t>(c)];
+            for (uint32_t r = 0; r < chunk.row_count; ++r) {
+                const uint64_t monotonic_offset = chunk.row_offsets[r];
+                const uint64_t byte_pos = monotonic_offset % arena_bytes;
+                const uint32_t row_total = chunk.row_total_bytes[r];
+                if (byte_pos > arena_bytes ||
+                    row_total < sizeof(Rl6RowMeta) ||
+                    row_total > arena_bytes - byte_pos) {
+                    record_error(RL6_SHM_ERR_CORRUPT_ROW,
+                                 "rl6_shm_reader_extract_row_out_of_bounds:" +
+                                     std::to_string(c) + ":" +
+                                     std::to_string(r));
+                    return;
+                }
+                const uint8_t *row = reader->arena + byte_pos;
+                Rl6RowMeta meta {};
+                std::memcpy(&meta, row, sizeof(meta));
+                if (meta.entity_count < 1 || meta.action_count < 1) {
+                    record_error(RL6_SHM_ERR_CORRUPT_ROW,
+                                 "rl6_shm_reader_extract_empty_row_shape:" +
+                                     std::to_string(c) + ":" +
+                                     std::to_string(r));
+                    return;
+                }
+                const Rl6CompactLayout layout =
+                    rl6_compact_layout(meta.entity_count, meta.action_count);
+                if (meta.payload_bytes != layout.payload_bytes ||
+                    static_cast<uint64_t>(row_total) !=
+                        static_cast<uint64_t>(layout.total_row_bytes)) {
+                    record_error(
+                        RL6_SHM_ERR_CORRUPT_ROW,
+                        "rl6_shm_reader_extract_row_layout_mismatch:" +
+                            std::to_string(c) + ":" + std::to_string(r));
+                    return;
+                }
+                if (meta.generation != chunk.row_generations[r]) {
+                    record_error(RL6_SHM_ERR_MISMATCH,
+                                 "rl6_shm_reader_extract_generation_mismatch:" +
+                                     std::to_string(c) + ":" +
+                                     std::to_string(r));
+                    return;
+                }
+                if ((meta.flags & RL6_ROW_FLAG_COMMITTED) == 0) {
+                    record_error(RL6_SHM_ERR_CORRUPT_ROW,
+                                 "rl6_shm_reader_extract_row_not_committed:" +
+                                     std::to_string(c) + ":" +
+                                     std::to_string(r));
+                    return;
+                }
+                if (meta.outcome_class >= RL6_OUTCOME_CLASSES ||
+                    meta.ascension > 10) {
+                    record_error(RL6_SHM_ERR_CORRUPT_ROW,
+                                 "rl6_shm_reader_extract_row_enum_invalid:" +
+                                     std::to_string(c) + ":" +
+                                     std::to_string(r));
+                    return;
+                }
+                const uint8_t *payload = row + sizeof(Rl6RowMeta);
+                if (shm_crc32_ieee(payload, layout.payload_bytes) !=
+                    meta.payload_crc32) {
+                    record_error(
+                        RL6_SHM_ERR_CORRUPT_ROW,
+                        "rl6_shm_reader_extract_payload_crc_mismatch:" +
+                            std::to_string(c) + ":" + std::to_string(r));
+                    return;
+                }
+                const size_t i = static_cast<size_t>(out_index);
+                out_ptrs->step[i] = static_cast<int64_t>(meta.step_index);
+                out_ptrs->action[i] = static_cast<int64_t>(meta.action_index);
+                out_ptrs->old_logp[i] = meta.old_logp;
+                out_ptrs->reward[i] = meta.reward;
+                out_ptrs->value[i] = meta.value;
+                out_ptrs->hp_target[i] = meta.hp_target;
+                out_ptrs->weight[i] = meta.weight;
+                out_ptrs->outcome_class[i] =
+                    static_cast<int64_t>(meta.outcome_class);
+                out_ptrs->ascension[i] = static_cast<int64_t>(meta.ascension);
+                out_ptrs->policy_version[i] =
+                    static_cast<int64_t>(meta.policy_version);
+                out_ptrs->flags[i] = static_cast<int64_t>(meta.flags);
+                out_ptrs->entity_count[i] =
+                    static_cast<int64_t>(meta.entity_count);
+                out_ptrs->action_count[i] =
+                    static_cast<int64_t>(meta.action_count);
+                out_ptrs->snapshot_id[i] =
+                    static_cast<int64_t>(meta.snapshot_id);
+                out_ptrs->next_snapshot_id[i] =
+                    static_cast<int64_t>(meta.next_snapshot_id);
+                std::memcpy(out_ptrs->outcome_probs + i * RL6_OUTCOME_CLASSES,
+                            payload + layout.off_outcome_probs,
+                            RL6_OUTCOME_CLASSES * sizeof(float));
+                out_ptrs->row_offsets[i] =
+                    static_cast<int64_t>(monotonic_offset);
+                out_ptrs->row_generations[i] = chunk.row_generations[r];
+                ++out_index;
+            }
+        }
+    };
+    if (threads <= 1) {
+        worker(0, num_chunks);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(threads - 1));
+        for (int32_t t = 0; t < threads; ++t) {
+            const int32_t c_begin = static_cast<int32_t>(
+                (static_cast<int64_t>(num_chunks) * t) / threads);
+            const int32_t c_end = static_cast<int32_t>(
+                (static_cast<int64_t>(num_chunks) * (t + 1)) / threads);
+            if (t == threads - 1) {
+                worker(c_begin, c_end);
+            } else {
+                workers.emplace_back(worker, c_begin, c_end);
+            }
+        }
+        for (std::thread &thread : workers) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    }
+    const int32_t err = first_error.load(std::memory_order_acquire);
+    if (err != RL6_SHM_OK) {
+        return fail(reader, err,
+                    error_message.empty() ? "rl6_shm_reader_extract_failed"
+                                          : error_message);
     }
     return static_cast<int32_t>(total_rows);
 }

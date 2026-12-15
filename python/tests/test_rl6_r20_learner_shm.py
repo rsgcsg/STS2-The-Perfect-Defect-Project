@@ -1500,3 +1500,103 @@ def test_module_entry_uses_same_batch_class_as_shm(monkeypatch: pytest.MonkeyPat
     with pytest.raises(SystemExit) as exit_info:
         runpy.run_path(rl6_runner.__file__, run_name="__main__")
     assert exit_info.value.code == 73
+
+
+def test_r22_poll_step_wire_parallel_extract_parity_and_corrupt_crc(
+        tmp_path: Path) -> None:
+    """R22: fast poll_step_wire + 8-thread parallel extract matches select_step
+    bit-identically across rank 0 and rank 1, and fails closed on corrupt CRC."""
+    probs = np.asarray(fixture_outcome_distribution(), dtype=np.float32)
+    boundary = np.asarray(fixture_outcome_distribution(bias=2), dtype=np.float32)
+    path = tmp_path / "r22-wire-shm"
+    region = SyntheticShmRegion(path, max_policy_lag=4, capacity=256,
+                                arena_bytes=16 << 20)
+    # 2 stale chunks (v=0 when current=6, lag=6 > 4) + 36 fresh chunks (432 rows >= 256)
+    for idx in range(2):
+        rows = [
+            {"entities": 6, "actions": 4, "problem": False,
+             "outcome_class": 49 if r == 7 else 0, "terminal": r == 7,
+             "outcome_probs": probs}
+            for r in range(8)
+        ]
+        publish_spec_chunk(region, {
+            "episode": f"stale-{idx}", "terminal": True,
+            "policy_version": 0, "start_step": 0, "rows": rows,
+        }, probs, boundary)
+    for idx in range(36):
+        is_term = (idx % 2 == 0)
+        rows = [
+            {"entities": 6 if idx % 3 else 18, "actions": 4 if idx % 4 else 10,
+             "problem": (r == 0 and idx % 5 == 0),
+             "outcome_class": 49 if (is_term and r == 11) else 0,
+             "terminal": (is_term and r == 11),
+             "outcome_probs": probs}
+            for r in range(12)
+        ]
+        spec: dict[str, object] = {
+            "episode": f"fresh-{idx}", "terminal": is_term,
+            "policy_version": 5, "start_step": 0, "rows": rows,
+        }
+        if not is_term:
+            spec["bootstrap_value"] = 0.25
+            spec["has_snapshot"] = True
+            spec["successor_snapshot_id"] = 9000 + idx
+        publish_spec_chunk(region, spec, probs, boundary)
+
+    ref_r0 = ls.Rl6ShmChunkSource(
+        str(path), rank=0, world_size=2, microbatch_rows=16,
+        grad_accum_steps=8, pin_memory=False, max_policy_lag=4)
+    fast_r0 = ls.Rl6ShmChunkSource(
+        str(path), rank=0, world_size=2, microbatch_rows=16,
+        grad_accum_steps=8, pin_memory=False, max_policy_lag=4)
+    fast_r1 = ls.Rl6ShmChunkSource(
+        str(path), rank=1, world_size=2, microbatch_rows=16,
+        grad_accum_steps=8, pin_memory=False, max_policy_lag=4)
+    try:
+        ref_plan = ref_r0.select_step(
+            step=7, epoch=0, seed=123, current_policy_version=6,
+            required_rows=256)
+        assert ref_plan is not None
+        assert ref_plan.stale_dropped == 2
+
+        wire = fast_r0.poll_step_wire(
+            step=7, epoch=0, seed=123, current_policy_version=6,
+            required_rows=256)
+        assert wire is not None
+        assert wire["stale_dropped"] == 2
+        assert isinstance(wire["descriptors_blob"], bytes)
+        assert isinstance(wire["fresh_seqs_bytes"], bytes)
+
+        h0 = fast_r0.prefetch(None, wire_payload=wire)
+        h1 = fast_r1.prefetch(None, wire_payload=wire)
+        b0 = fast_r0.complete_prefetch(h0)
+        b1 = fast_r1.complete_prefetch(h1)
+        p0 = h0.plan
+        p1 = h1.plan
+        assert p0 is not None and p1 is not None
+        assert p0.stale_dropped == 2
+        assert p1.stale_dropped == 0  # rank > 0 must not double-count rank 0 poll stale drops
+        assert p0.consumed_seq == ref_plan.consumed_seq == p1.consumed_seq
+        assert p0.consumed_rows_end == ref_plan.consumed_rows_end == p1.consumed_rows_end
+        assert p0.microbatch_shapes == ref_plan.microbatch_shapes
+        assert p0.groups == ref_plan.groups
+        assert np.array_equal(p0.derived.advantages, ref_plan.derived.advantages)
+        assert np.array_equal(p1.derived.advantages, ref_plan.derived.advantages)
+        assert np.array_equal(p0.derived.outcome_soft, ref_plan.derived.outcome_soft)
+        assert np.array_equal(p0.derived.hp_targets, ref_plan.derived.hp_targets)
+        assert p0.advantage_stats == ref_plan.advantage_stats == p1.advantage_stats
+        assert len(b0) == 8 and len(b1) == 8
+        fast_r0.release_slot(h0.slot_id)
+        fast_r1.release_slot(h1.slot_id)
+
+        # Corrupt one row payload byte inside parallel extract range; verify fail-closed
+        bad_offset = int(p0.derived.row_offsets[200]) % region.arena_bytes
+        payload_byte = region.arena_offset + bad_offset + ctypes.sizeof(ls.Rl6RowMeta) + 8
+        region.buf[payload_byte] ^= 0xFF
+        region._flush()
+        with pytest.raises(Rl6RunnerError, match="rl6_shm_extract_failed"):
+            fast_r0.rebuild_plan_from_wire(wire)
+    finally:
+        ref_r0.close()
+        fast_r0.close()
+        fast_r1.close()
