@@ -180,7 +180,8 @@ bool dhr1_decode_commit_ack(const uint8_t *bytes,
 void dhr1_encode_response(uint8_t out[kDhr1ResponseHeaderBytes],
                           uint8_t status,
                           uint16_t action_index,
-                          uint64_t receipt_id) {
+                          uint64_t receipt_id,
+                          uint32_t detail_length) {
     out[0] = 'D';
     out[1] = 'H';
     out[2] = 'R';
@@ -191,7 +192,7 @@ void dhr1_encode_response(uint8_t out[kDhr1ResponseHeaderBytes],
     write_u16(out + 8, action_index);
     write_u16(out + 10, 0);
     write_u64(out + 12, receipt_id);
-    write_u32(out + 20, 0);
+    write_u32(out + 20, detail_length);
 }
 
 void Dhr1StreamParser::append(const uint8_t *data, size_t length) {

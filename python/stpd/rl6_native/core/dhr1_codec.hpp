@@ -72,7 +72,8 @@ bool dhr1_decode_commit_ack(const uint8_t *bytes,
 void dhr1_encode_response(uint8_t out[kDhr1ResponseHeaderBytes],
                           uint8_t status,
                           uint16_t action_index,
-                          uint64_t receipt_id);
+                          uint64_t receipt_id,
+                          uint32_t detail_length = 0);
 
 /*
  * Incremental DHR1 stream parser.  Safely handles byte-by-byte fragmented

@@ -196,7 +196,13 @@ def _legacy_loss_state(model: Rl6MFast, batch: Rl6GpuBatch,
         labeled_rows = labeled.sum().float()
         domain = _legacy_policy_diagnostics(probability, valid, weights, policy_rows,
                                             noncombat)
+    # Preserve the legacy reductions while comparing the same diagnostics.
+    assert config.ema_kl_coef == 0 and config.effective_clip_high == config.clip
+    rare = (targets.old_logp.detach().exp() < .10) & policy_mask
     return _PpoLossState(
+        ema_kl=scores.new_zeros(()),
+        rare_clipped_high=(clipped_high & rare).sum().float(),
+        rare_policy_rows=rare.sum().float(),
         loss=loss, policy_component=policy_component, policy_loss=policy_loss,
         value_loss=value_loss, terminal_loss=terminal_loss, hp_loss=hp_loss,
         barrier=barrier, entropy_nats=entropy_nats,
@@ -288,6 +294,9 @@ def _legacy_accumulated(
             "barrier": state.barrier * policy_scale,
             "entropy_nats": state.entropy_nats * policy_scale,
             "entropy_normalized": state.entropy_normalized * policy_scale,
+            "ema_kl": state.ema_kl * policy_scale,
+            "rare_clipped_high": state.rare_clipped_high,
+            "rare_policy_rows": state.rare_policy_rows,
             "approx_kl": state.approx_kl,
             "clipped_low": state.clipped_low,
             "clipped_high": state.clipped_high,
@@ -335,6 +344,9 @@ def _legacy_accumulated(
     domain = {name[len("domain_"):]: value
               for name, value in accumulation.items() if name.startswith("domain_")}
     state = _PpoLossState(
+        ema_kl=accumulation["ema_kl"],
+        rare_clipped_high=accumulation["rare_clipped_high"],
+        rare_policy_rows=accumulation["rare_policy_rows"],
         loss=torch.stack(losses).sum(),
         policy_component=accumulation["policy_component"],
         policy_loss=accumulation["policy_loss"], value_loss=accumulation["value_loss"],

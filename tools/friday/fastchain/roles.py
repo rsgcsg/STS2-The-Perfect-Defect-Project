@@ -1350,6 +1350,7 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
         attempt += 1
         child_env = dict(os.environ)
         child_env["FC_RL6_WORKER_ATTEMPT"] = str(attempt)
+        started = time.monotonic()
         child = subprocess.Popen(command, env=child_env)
         current[:] = [child]
         rl6_launch.write_json_atomic(pid_path, {
@@ -1386,7 +1387,11 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
         print(json.dumps({"rl6_worker_supervisor_restart": {
             "node": node_index, "slot": worker, "exit_code": code,
             "restart": restarts + 1, "max_restarts": max_restarts}}), flush=True)
-        if stop.wait(min(30.0, backoff * attempt)):
+        # Charge elapsed healthy runtime against the retry delay. Keep the
+        # attempt cap and the full backoff for immediate startup failures.
+        elapsed = time.monotonic() - started
+        delay = min(30.0, backoff * attempt)
+        if elapsed < delay and stop.wait(delay - elapsed):
             break
     rl6_launch.write_json_atomic(pid_path, {
         "schema": "spireagent/friday-fastchain-rl6-worker-pid-1",

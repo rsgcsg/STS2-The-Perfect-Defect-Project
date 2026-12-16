@@ -234,6 +234,10 @@ class Rl6GatewayStats(ctypes.Structure):
         ("refused_backpressure", ctypes.c_uint64),
         ("refused_scheduler", ctypes.c_uint64),
         ("refused_scorer", ctypes.c_uint64),
+        ("refused_oversize_entities", ctypes.c_uint64),
+        ("refused_oversize_actions", ctypes.c_uint64),
+        ("max_entity_count", ctypes.c_uint64),
+        ("max_action_count", ctypes.c_uint64),
     ]
 
 

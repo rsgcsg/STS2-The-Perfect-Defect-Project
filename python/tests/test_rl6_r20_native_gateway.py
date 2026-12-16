@@ -1860,3 +1860,306 @@ def test_r22_scheduler_overdue_cold_bucket_not_starved_by_hot(
             gateway.drain_and_stop(500)
         with contextlib.suppress(Exception):
             gateway.destroy()
+
+
+# ---------------------------------------------------------------------------
+# R24: permanent oversize is non-retryable and transient refusals stay retryable
+
+
+_REFUSAL_BREAKDOWN_KEYS = (
+    "refused_protocol",
+    "refused_unknown_text",
+    "refused_oversize",
+    "refused_backpressure",
+    "refused_scheduler",
+    "refused_scorer",
+)
+
+
+def _decoded_shape(vocabulary: Vocabulary, frame: bytes) -> tuple[int, int]:
+    status, result = bridge.decode_one_compact_result(
+        frame, vocabulary=vocabulary)
+    assert status == 0, (status, result.p1v3_error)
+    return int(result.entities), int(result.actions)
+
+
+def _assert_no_rows_admitted(env: GatewayEnv) -> None:
+    assert env.stats()["chunks_published"] == 0
+    assert env.stats()["chunk_rows_published"] == 0
+    assert env.stats()["trained_commits_acked"] == 0
+    assert env.stats()["episode_log_rows"] == 0
+    assert env.stats()["batches_dispatched"] == 0
+    assert env.stats()["total_valid_rows_forwarded"] == 0
+    assert env.gpu.completed == []
+    assert not env.log_path.exists() or env.log_path.read_text(
+        encoding="utf-8") == ""
+    with env.reader() as reader:
+        assert int(reader.header.write_chunk_seq) == 0
+        assert reader.chunks() == []
+
+
+def test_r24_oversize_entities_aborts_session_nonretryable(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    legal = _clean_frame(vocabulary)
+    oversized = _clean_frame(vocabulary, cards=80, actions=5)
+    legal_entities, legal_actions = _decoded_shape(vocabulary, legal)
+    entities, actions = _decoded_shape(vocabulary, oversized)
+    assert legal_entities <= 48 and legal_actions <= 8
+    assert entities > 48 and actions <= 8
+    with gateway_env(tmp_path, vocabulary, max_scene=48,
+                     max_action=8) as env:
+        client = env.client()
+        try:
+            reply = client.decide(oversized, snapshot_id=101,
+                                  control_token=7)
+            assert reply.status is T.DirectReceiptStatus.EnvCrash
+            assert reply.action_index == 0
+            assert reply.receipt_id == 0
+            assert not reply.is_retryable
+            assert "rl6_oversize_entities" in reply.detail
+            assert f"entities={entities}" in reply.detail
+            assert "max_scene=48" in reply.detail
+            assert "rl6_oversize_actions" not in reply.detail
+            # The permanent failure aborts this DHR1 session/connection.
+            with pytest.raises((OSError, T.Dhr1ProtocolError, EOFError)):
+                client.decide(oversized, snapshot_id=102, control_token=7)
+        finally:
+            client.close()
+        assert _wait_until(
+            lambda: env.stats()["connections_active"] == 0)
+        stats = env.stats()
+        assert stats["decides_received"] == 1
+        assert stats["decides_delivered"] == 0
+        assert stats["decides_refused"] == 1
+        assert stats["refused_oversize"] == 1
+        assert stats["refused_oversize_entities"] == 1
+        assert stats["refused_oversize_actions"] == 0
+        assert sum(stats[key] for key in _REFUSAL_BREAKDOWN_KEYS
+                   ) == stats["decides_refused"]
+        assert stats["protocol_errors"] == 0
+        assert stats["max_entity_count"] == entities
+        assert stats["max_action_count"] == actions
+        _assert_no_rows_admitted(env)
+
+        # Only the oversize session is aborted; another session still trains a
+        # legal frame without clamping or fabricating a terminal row.
+        healthy = env.client()
+        try:
+            decision = healthy.decide(legal, snapshot_id=201,
+                                      control_token=8)
+            assert decision.status is T.DirectReceiptStatus.Delivered
+            ack = healthy.ack(
+                decision.receipt_id, episode_id=0x24, step_index=0,
+                terminal=True, outcome_class=49, reward=1.0, hp_target=12.0,
+                control_token=8)
+            assert ack.status is T.DirectReceiptStatus.Delivered
+        finally:
+            healthy.close()
+        assert _wait_until(
+            lambda: env.stats()["chunk_rows_published"] == 1)
+        after = env.stats()
+        assert after["refused_oversize"] == 1
+        assert after["refused_oversize_entities"] == 1
+        assert after["refused_oversize_actions"] == 0
+        assert sum(after[key] for key in _REFUSAL_BREAKDOWN_KEYS
+                   ) == after["decides_refused"]
+        assert after["trained_commits_acked"] == 1
+        assert after["max_entity_count"] == entities
+        assert after["max_action_count"] == actions
+
+
+def test_r24_oversize_actions_aborts_session_nonretryable(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    oversized = _clean_frame(vocabulary, actions=12)
+    entities, actions = _decoded_shape(vocabulary, oversized)
+    assert entities <= 48 and actions > 8
+    with gateway_env(tmp_path, vocabulary, max_scene=48,
+                     max_action=8) as env:
+        client = env.client()
+        try:
+            reply = client.decide(oversized, snapshot_id=301,
+                                  control_token=9)
+            assert reply.status is T.DirectReceiptStatus.EnvCrash
+            assert not reply.is_retryable
+            assert "rl6_oversize_actions" in reply.detail
+            assert f"actions={actions}" in reply.detail
+            assert "max_action=8" in reply.detail
+            assert "rl6_oversize_entities" not in reply.detail
+        finally:
+            client.close()
+        stats = env.stats()
+        assert stats["decides_received"] == 1
+        assert stats["decides_refused"] == 1
+        assert stats["refused_oversize"] == 1
+        assert stats["refused_oversize_entities"] == 0
+        assert stats["refused_oversize_actions"] == 1
+        assert sum(stats[key] for key in _REFUSAL_BREAKDOWN_KEYS
+                   ) == stats["decides_refused"]
+        assert stats["max_entity_count"] == entities
+        assert stats["max_action_count"] == actions
+        _assert_no_rows_admitted(env)
+
+
+def test_r24_oversize_both_dimensions_counted_and_aborts(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    oversized = _clean_frame(vocabulary, cards=80, actions=12)
+    entities, actions = _decoded_shape(vocabulary, oversized)
+    assert entities > 48 and actions > 8
+    with gateway_env(tmp_path, vocabulary, max_scene=48,
+                     max_action=8) as env:
+        client = env.client()
+        try:
+            reply = client.decide(oversized, snapshot_id=401,
+                                  control_token=10)
+            assert reply.status is T.DirectReceiptStatus.EnvCrash
+            assert not reply.is_retryable
+            assert "rl6_oversize_entities" in reply.detail
+            assert "rl6_oversize_actions" in reply.detail
+        finally:
+            client.close()
+        stats = env.stats()
+        assert stats["decides_refused"] == 1
+        assert stats["refused_oversize"] == 1
+        assert stats["refused_oversize_entities"] == 1
+        assert stats["refused_oversize_actions"] == 1
+        assert sum(stats[key] for key in _REFUSAL_BREAKDOWN_KEYS
+                   ) == stats["decides_refused"]
+        assert stats["max_entity_count"] == entities
+        assert stats["max_action_count"] == actions
+        _assert_no_rows_admitted(env)
+
+
+def test_r24_padded_shape_oversize_is_permanent_not_scheduler_retry(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    frame = _clean_frame(vocabulary)
+    entities, actions = _decoded_shape(vocabulary, frame)
+    assert entities <= 16 and actions <= 8
+    with gateway_env(tmp_path, vocabulary, max_scene=16,
+                     max_action=8) as env:
+        client = env.client()
+        try:
+            reply = client.decide(frame, snapshot_id=451,
+                                  control_token=13)
+            assert reply.status is T.DirectReceiptStatus.EnvCrash
+            assert not reply.is_retryable
+            assert "rl6_oversize_entities" in reply.detail
+            assert "padded_scene=31" in reply.detail
+        finally:
+            client.close()
+        stats = env.stats()
+        assert stats["decides_refused"] == 1
+        assert stats["refused_oversize"] == 1
+        assert stats["refused_oversize_entities"] == 1
+        assert stats["refused_oversize_actions"] == 0
+        assert stats["refused_scheduler"] == 0
+        assert sum(stats[key] for key in _REFUSAL_BREAKDOWN_KEYS
+                   ) == stats["decides_refused"]
+        assert stats["max_entity_count"] == entities
+        assert stats["max_action_count"] == actions
+        _assert_no_rows_admitted(env)
+
+
+def test_r24_legal_boundary_shape_delivered_without_truncation(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    frame = _clean_frame(vocabulary, actions=8)
+    entities, actions = _decoded_shape(vocabulary, frame)
+    assert entities <= 48 and actions == 8
+    with gateway_env(tmp_path, vocabulary, max_scene=48,
+                     max_action=8) as env:
+        client = env.client()
+        try:
+            decision = client.decide(frame, snapshot_id=501,
+                                     control_token=11)
+            assert decision.status is T.DirectReceiptStatus.Delivered
+            assert 0 <= decision.action_index < actions
+            ack = client.ack(
+                decision.receipt_id, episode_id=0x25, step_index=0,
+                terminal=True, outcome_class=49, reward=1.0, hp_target=15.0,
+                control_token=11)
+            assert ack.status is T.DirectReceiptStatus.Delivered
+        finally:
+            client.close()
+        assert _wait_until(
+            lambda: env.stats()["chunk_rows_published"] == 1)
+        stats = env.stats()
+        assert stats["refused_oversize"] == 0
+        assert sum(stats[key] for key in _REFUSAL_BREAKDOWN_KEYS
+                   ) == stats["decides_refused"]
+        assert stats["trained_commits_acked"] == 1
+        assert stats["max_entity_count"] == entities
+        assert stats["max_action_count"] == actions
+        with env.reader() as reader:
+            chunks = reader.chunks()
+            assert len(chunks) == 1
+            rows = _verify_chunk(reader, chunks[0])
+            assert len(rows) == 1
+            row = rows[0]
+            assert int(row["meta"].entity_count) == entities
+            assert int(row["meta"].action_count) == actions
+            assert int(row["meta"].catalog_len) == actions
+            assert len(row["action_valid"]) == actions
+            assert bool(np.all(row["action_valid"]))
+            assert int(row["meta"].flags) & bridge.RL6_ROW_FLAG_TERMINAL
+
+
+def test_r24_transient_backpressure_stays_retryable_not_aborted(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    frame = _clean_frame(vocabulary)
+    entities, actions = _decoded_shape(vocabulary, frame)
+    row_bytes = bridge.compact_layout(entities, actions).total_row_bytes
+    with gateway_env(
+            tmp_path, vocabulary,
+            shm_arena_bytes=64 * row_bytes,
+            chunk_ring_capacity=32,
+            episode_chunk_steps=1) as env:
+        client = env.client()
+        try:
+            for index in range(29):
+                decision = client.decide(
+                    frame, snapshot_id=1000 + index, control_token=12)
+                assert decision.status is T.DirectReceiptStatus.Delivered
+                ack = client.ack(
+                    decision.receipt_id, episode_id=0x100 + index,
+                    step_index=0, terminal=True, outcome_class=49,
+                    reward=1.0, hp_target=20.0, control_token=12)
+                assert ack.status is T.DirectReceiptStatus.Delivered
+            assert _wait_until(
+                lambda: env.stats()["chunks_published"] == 29)
+            refused = client.decide(frame, snapshot_id=2000,
+                                    control_token=12)
+            assert refused.status is T.DirectReceiptStatus.NotStarted
+            assert refused.is_retryable
+            assert refused.detail == ""
+            stats = env.stats()
+            assert stats["refused_backpressure"] == 1
+            assert stats["refused_oversize"] == 0
+            assert stats["refused_oversize_entities"] == 0
+            assert stats["refused_oversize_actions"] == 0
+            assert sum(stats[key] for key in _REFUSAL_BREAKDOWN_KEYS
+                       ) == stats["decides_refused"]
+            assert stats["chunks_published"] == 29
+            assert stats["max_entity_count"] == entities
+            assert stats["max_action_count"] == actions
+
+            # Simulate the consumer catching up: the same connection retries.
+            with env.reader(writable=True) as reader:
+                write_seq = int(reader.header.write_chunk_seq)
+                reader.header.consumed_chunk_seq = write_seq
+                reader.header.arena_safe_tail = int(
+                    reader.header.arena_write_cursor)
+            retry = client.decide(frame, snapshot_id=2001,
+                                  control_token=12)
+            assert retry.status is T.DirectReceiptStatus.Delivered
+            ack = client.ack(
+                retry.receipt_id, episode_id=0x999, step_index=0,
+                terminal=True, outcome_class=49, reward=1.0,
+                hp_target=20.0, control_token=12)
+            assert ack.status is T.DirectReceiptStatus.Delivered
+            after = env.stats()
+            assert after["refused_backpressure"] == 1
+            assert after["refused_oversize"] == 0
+            assert after["chunks_published"] == 30
+            assert sum(after[key] for key in _REFUSAL_BREAKDOWN_KEYS
+                       ) == after["decides_refused"]
+        finally:
+            client.close()

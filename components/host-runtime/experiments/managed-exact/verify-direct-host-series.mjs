@@ -97,7 +97,20 @@ for (const required of ["IsHealthBarVisible", "ShowsNumbers()",
 if (/^\+.*ApplyAction\s*\(/mu.test(patch)) {
   fail("stack additions contain a bare ApplyAction call");
 }
-console.log("[direct-series] fairness and contract guards present");
+for (const guard of [
+  "_rewardWait is { IsSet: false }",
+  "ClearPublishedRewardOptionsLocked",
+  "original native Skip binding completes callback without republishing or duplicate resolution",
+  "resolved card reward is not republished or pending before callback finally",
+  "cancellation unpublishes pending reward before callback finally",
+  "TestRewardPublication",
+  "exact Managed reward publication checks passed"
+]) {
+  if (!additions.includes(guard)) {
+    fail(`card reward publication guard missing: ${guard}`);
+  }
+}
+console.log("[direct-series] fairness, contract and reward publication guards present");
 
 const upstream = process.env.STS2_CLI_BASE;
 if (upstream) {

@@ -1231,6 +1231,8 @@ def test_r20_benchmark_calibration_and_steady_window_helper() -> None:
 def test_prefetch_background_gather_and_cpu_trainer_run_live(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     admission = tmp_path / "admit"
+    window = tmp_path / "window"
+    monkeypatch.setenv("FC_RL6_WINDOW_START_FILE", str(window))
     monkeypatch.setenv("FC_RL6_SHM_ADMISSION_FILE", str(admission))
     probs = np.asarray(fixture_outcome_distribution(), dtype=np.float32)
     boundary = np.asarray(fixture_outcome_distribution(bias=1),
@@ -1266,12 +1268,17 @@ def test_prefetch_background_gather_and_cpu_trainer_run_live(
     try:
         summary = trainer.run_live(
             shard_root=None, vocabulary=vocabulary, steps=1,
-            wall_seconds=None, seed=1, fresh_only=True, no_wrap=True)
+            wall_seconds=None, seed=1, fresh_only=True, no_wrap=True,
+            step_metrics_dir=tmp_path)
     finally:
         trainer.close()
     assert summary["steps"] == 1
     assert summary["r20_native"] is True
     assert admission.is_file()
+    metrics = json.loads((tmp_path / "rl6-steps-rank0.jsonl").read_text())
+    assert 0 < float(window.read_text()) <= metrics["t"]
+    for key in ("weight_decay", "clip_high", "rare_policy_rows", "rare_clip_high_fraction"):
+        assert metrics[key] == summary["last"][key]
     assert summary["shm_name"] == str(path)
     assert summary["shm_chunks_consumed"] == 1
     assert summary["shm_stale_chunks_dropped"] == 0

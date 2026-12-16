@@ -83,6 +83,45 @@ std::string make_episode_id(const std::string &prefix,
            hex_lower(control_token, 16);
 }
 
+std::string make_oversize_detail(uint16_t entities,
+                                 uint16_t actions,
+                                 int32_t max_scene,
+                                 int32_t max_action,
+                                 int32_t padded_scene,
+                                 int32_t padded_action,
+                                 bool entity_oversize,
+                                 bool action_oversize) {
+    std::string detail;
+    if (entity_oversize) {
+        detail = "rl6_oversize_entities: entities=" +
+                 std::to_string(entities) +
+                 " max_scene=" + std::to_string(max_scene);
+        if (static_cast<int32_t>(entities) <= max_scene) {
+            detail += " padded_scene=" + std::to_string(padded_scene);
+        }
+    }
+    if (action_oversize) {
+        if (!detail.empty()) {
+            detail += "; ";
+        }
+        detail += "rl6_oversize_actions: actions=" +
+                  std::to_string(actions) +
+                  " max_action=" + std::to_string(max_action);
+        if (static_cast<int32_t>(actions) <= max_action) {
+            detail += " padded_action=" + std::to_string(padded_action);
+        }
+    }
+    return detail;
+}
+
+void update_atomic_max(std::atomic<uint64_t> &target, uint64_t value) {
+    uint64_t previous = target.load(std::memory_order_relaxed);
+    while (value > previous &&
+           !target.compare_exchange_weak(previous, value,
+                                         std::memory_order_relaxed)) {
+    }
+}
+
 } /* namespace */
 
 /* ------------------------------ IoShard ------------------------------ */
@@ -156,12 +195,15 @@ void IoShard::push_status_response(uint64_t connection_id,
                                    uint8_t status,
                                    uint16_t action_index,
                                    uint64_t receipt_id,
-                                   bool close_after) {
+                                   bool close_after,
+                                   const std::string &detail) {
     ResponseTask task;
     task.conn_id = connection_id;
     task.epoch = connection_epoch;
     task.close_after = close_after;
-    dhr1_encode_response(task.bytes, status, action_index, receipt_id);
+    task.detail = detail;
+    dhr1_encode_response(task.bytes, status, action_index, receipt_id,
+                         static_cast<uint32_t>(detail.size()));
     bool should_wake = false;
     {
         std::lock_guard<std::mutex> lock(task_mu_);
@@ -380,6 +422,10 @@ void IoShard::handle_response_task(const ResponseTask &task) {
     Connection &conn = *it->second;
     conn.out.insert(conn.out.end(), task.bytes,
                     task.bytes + kDhr1ResponseHeaderBytes);
+    if (!task.detail.empty()) {
+        conn.out.insert(conn.out.end(), task.detail.begin(),
+                        task.detail.end());
+    }
     if (task.close_after) {
         conn.close_after_write = true;
     }
@@ -818,9 +864,18 @@ void Gateway::stat_refused_unknown_text() {
     stat_refused_unknown_text_.fetch_add(1, std::memory_order_relaxed);
 }
 
-void Gateway::stat_refused_oversize() {
+void Gateway::stat_refused_oversize(bool entities_oversize,
+                                    bool actions_oversize) {
     stat_decides_refused_.fetch_add(1, std::memory_order_relaxed);
     stat_refused_oversize_.fetch_add(1, std::memory_order_relaxed);
+    if (entities_oversize) {
+        stat_refused_oversize_entities_.fetch_add(
+            1, std::memory_order_relaxed);
+    }
+    if (actions_oversize) {
+        stat_refused_oversize_actions_.fetch_add(
+            1, std::memory_order_relaxed);
+    }
 }
 
 void Gateway::stat_refused_backpressure() {
@@ -839,6 +894,13 @@ void Gateway::stat_refused_scorer(uint64_t count) {
     }
     stat_decides_refused_.fetch_add(count, std::memory_order_relaxed);
     stat_refused_scorer_.fetch_add(count, std::memory_order_relaxed);
+}
+
+void Gateway::stat_observed_shape(uint32_t entities, uint32_t actions) {
+    update_atomic_max(stat_max_entity_count_,
+                      static_cast<uint64_t>(entities));
+    update_atomic_max(stat_max_action_count_,
+                      static_cast<uint64_t>(actions));
 }
 
 void Gateway::stat_unknown_text_fallback() {
@@ -1189,12 +1251,29 @@ void Gateway::process_decode_task(DecodeTask &&task) {
         notify_drain();
         return;
     }
-    if ((max_scene_ > 0 && outcome.entities > max_scene_) ||
-        (max_action_ > 0 && outcome.actions > max_action_)) {
-        stat_refused_oversize();
+    stat_observed_shape(outcome.entities, outcome.actions);
+    int32_t padded_scene = static_cast<int32_t>(outcome.entities);
+    int32_t padded_action = static_cast<int32_t>(outcome.actions);
+    if (scheduler_ != nullptr) {
+        scheduler_->bucket_shape(outcome.entities, outcome.actions,
+                                 padded_scene, padded_action);
+    }
+    const bool entities_oversize =
+        max_scene_ > 0 &&
+        (static_cast<int32_t>(outcome.entities) > max_scene_ ||
+         padded_scene > max_scene_);
+    const bool actions_oversize =
+        max_action_ > 0 &&
+        (static_cast<int32_t>(outcome.actions) > max_action_ ||
+         padded_action > max_action_);
+    if (entities_oversize || actions_oversize) {
+        stat_refused_oversize(entities_oversize, actions_oversize);
+        const std::string detail = make_oversize_detail(
+            outcome.entities, outcome.actions, max_scene_, max_action_,
+            padded_scene, padded_action, entities_oversize, actions_oversize);
         shard->push_status_response(task.connection_id,
                                     task.connection_epoch,
-                                    kReceiptNotStarted, 0, 0);
+                                    kReceiptEnvCrash, 0, 0, true, detail);
         notify_drain();
         return;
     }
@@ -1778,6 +1857,14 @@ void Gateway::get_stats(Rl6GatewayStats &out) const {
         stat_refused_scheduler_.load(std::memory_order_relaxed);
     out.refused_scorer =
         stat_refused_scorer_.load(std::memory_order_relaxed);
+    out.refused_oversize_entities =
+        stat_refused_oversize_entities_.load(std::memory_order_relaxed);
+    out.refused_oversize_actions =
+        stat_refused_oversize_actions_.load(std::memory_order_relaxed);
+    out.max_entity_count =
+        stat_max_entity_count_.load(std::memory_order_relaxed);
+    out.max_action_count =
+        stat_max_action_count_.load(std::memory_order_relaxed);
     out.protocol_errors =
         stat_protocol_errors_.load(std::memory_order_relaxed);
     out.unknown_text_fallbacks =

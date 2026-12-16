@@ -783,7 +783,7 @@ def test_stage3_65k_profile_episode_chunk_and_launch_plumbing(tmp_path: Path):
 
     cfg = Rl6TrainConfig(
         dataset_rows=65536, microbatch_rows=2048, learning_rate=3.0e-4,
-        head_lr=1.2e-3, warmup_steps=64, decay_mode="none")
+        head_lr=8.0e-4, warmup_steps=64, decay_mode="none")
     assert cfg.dataset_rows == 65536
 
     sys.path.insert(0, str(FASTCHAIN))
@@ -808,22 +808,22 @@ def test_stage3_65k_profile_episode_chunk_and_launch_plumbing(tmp_path: Path):
     assert rl6["poll_seconds"] == pytest.approx(0.15)
     assert rl6["max_policy_lag"] == 6
     assert rl6["learning_rate"] == pytest.approx(3.0e-4)
-    assert rl6["head_lr"] == pytest.approx(1.2e-3)
+    assert rl6["head_lr"] == pytest.approx(8.0e-4)
     assert rl6["warmup_steps"] == 64
     assert rl6["decay_mode"] == "none"
-    assert rl6["ema_decay"] == pytest.approx(0.9995)
+    assert rl6["ema_decay"] == pytest.approx(0.997)
     assert rl6["noncombat_log_barrier"] == pytest.approx(0.005)
     assert rl6["local_shards"] is True
     assert rl6["cleanup_consumed_shards"] is True
     assert rl6["local_publish"] is True
     assert rl6["bf16_allreduce"] is True
     assert rl6["distillation_enabled"] is False
-    assert rl6["replay_problem_weight"] == pytest.approx(1.5)
-    assert rl6["problem_replay_weight"] == pytest.approx(1.5)
+    assert rl6["replay_problem_weight"] == pytest.approx(2.0)
+    assert rl6["problem_replay_weight"] == pytest.approx(1.0)
     assert rl6["save_starts_share"] == pytest.approx(0.5)
     assert rl6["died_later_weight"] == pytest.approx(0.5)
     assert rl6["uses_per_save"] == 8
-    assert rl6["greedy_worker_fraction"] == pytest.approx(0.05)
+    assert rl6["greedy_worker_fraction"] == pytest.approx(0.02)
     assert rl6["episode_log"] == "rl6-episodes.jsonl"
     assert rl6["milestone_every"] == 500
     assert rl6["keep_recent"] == 8

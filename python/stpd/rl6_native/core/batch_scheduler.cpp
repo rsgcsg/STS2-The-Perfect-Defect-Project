@@ -82,6 +82,30 @@ std::vector<int32_t> tier_list(const CanonicalShape &shape, bool action_bucket_8
     return {16, 32};
 }
 
+int32_t scene_bucket_for(int32_t e) {
+    if (e <= 31) return 31;
+    if (e <= 48) return 48;
+    if (e <= 96) return 96;
+    if (e <= 128) return 128;
+    if (e <= 192) return 192;
+    if (e <= 256) return 256;
+    return e;
+}
+
+int32_t action_bucket_for(int32_t a, bool action8) {
+    if (action8) {
+        if (a <= 8) return 8;
+        if (a <= 16) return 16;
+        if (a <= 32) return 32;
+        if (a <= 64) return 64;
+        return a;
+    }
+    if (a <= 16) return 16;
+    if (a <= 32) return 32;
+    if (a <= 64) return 64;
+    return a;
+}
+
 std::vector<int32_t> filter_tiers(const std::vector<int32_t> &base,
                                   int32_t max_batch_rows,
                                   int32_t max_rows) {
@@ -164,6 +188,15 @@ void BatchScheduler::build_canonical_buckets() {
     canonical_count_ = static_cast<int32_t>(buckets_.size());
 }
 
+void BatchScheduler::bucket_shape(int32_t entity_count,
+                                  int32_t action_count,
+                                  int32_t &scene_len,
+                                  int32_t &action_len) const {
+    scene_len = scene_bucket_for(entity_count);
+    action_len = action_bucket_for(action_count,
+                                   config_.action_bucket_8 != 0);
+}
+
 int32_t BatchScheduler::add_row(const SchedulerRow &row) {
     if (row.entity_count < 1 || row.action_count < 1) {
         return -1;
@@ -175,30 +208,9 @@ int32_t BatchScheduler::add_row(const SchedulerRow &row) {
         return -2;
     }
     const bool action8 = config_.action_bucket_8 != 0;
-    auto scene_bucket = [](int32_t e) -> int32_t {
-        if (e <= 31) return 31;
-        if (e <= 48) return 48;
-        if (e <= 96) return 96;
-        if (e <= 128) return 128;
-        if (e <= 192) return 192;
-        if (e <= 256) return 256;
-        return e;
-    };
-    auto action_bucket = [action8](int32_t a) -> int32_t {
-        if (action8) {
-            if (a <= 8) return 8;
-            if (a <= 16) return 16;
-            if (a <= 32) return 32;
-            if (a <= 64) return 64;
-            return a;
-        }
-        if (a <= 16) return 16;
-        if (a <= 32) return 32;
-        if (a <= 64) return 64;
-        return a;
-    };
-    const int32_t scene = scene_bucket(static_cast<int32_t>(row.entity_count));
-    const int32_t action = action_bucket(static_cast<int32_t>(row.action_count));
+    const int32_t scene = scene_bucket_for(static_cast<int32_t>(row.entity_count));
+    const int32_t action = action_bucket_for(
+        static_cast<int32_t>(row.action_count), action8);
     if ((config_.max_scene > 0 && scene > config_.max_scene) ||
         (config_.max_action > 0 && action > config_.max_action)) {
         return -2;

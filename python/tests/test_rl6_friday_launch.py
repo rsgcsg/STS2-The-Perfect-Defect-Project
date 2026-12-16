@@ -736,6 +736,18 @@ def test_measured_evidence_wires_proc_and_sys_files_into_the_benchmark(tmp_path)
     config = {"env_cores": 304, "workers_per_node": 8}
     evidence = rl6_launch.measured_system_evidence(run, config)
     assert evidence["kind"] == "measured_concurrent_1i2t"
+    unplanned = rl6_launch.measured_system_evidence(run, dict(config, r20_native=True))
+    assert unplanned["env_coverage_complete"] is False
+    plan_file = run / "plan.json"
+    original = plan_file.read_text() if plan_file.exists() else None
+    plan_file.write_text(json.dumps({"env_nodes": 3, "wall_seconds": 100}))
+    missing = rl6_launch.measured_system_evidence(run, config)
+    assert missing["kind"] != "measured_concurrent_1i2t"
+    assert missing["env_coverage_complete"] is False
+    if original is None:
+        plan_file.unlink()
+    else:
+        plan_file.write_text(original)
     assert evidence["ppo_epochs"] == 4
     assert evidence["committed_rows_per_second"] == pytest.approx(0.95)
     assert evidence["env_core_ms"] == pytest.approx(100.0)
@@ -2144,3 +2156,13 @@ def test_gpu_sh_has_valid_syntax_and_no_removed_ip_scalar() -> None:
     assert 'rl6_alive "$IP"' not in text
     assert "rl6_all_inf_alive()" in text
     assert 'if ! rl6_all_inf_alive || [ -e "$RUN/STOP" ]' in text
+
+
+def test_gpu_sh_propagates_failed_post_window_benchmark(tmp_path: Path) -> None:
+    stub = _GPU_ROLES_STUB.replace(
+        'if role == "rl6-benchmark":', 'if role == "rl6-benchmark":\n    raise SystemExit(3)')
+    out = _run_gpu_rl6_branch(
+        tmp_path, 1, mps_works=False, roles_stub=stub,
+        extra_env={"FC_RL6_BENCHMARK": "1"})
+    assert out.returncode == 7, (out.stdout + out.stderr)[-4000:]
+    assert "learner_rc=0 inference_rc=0 benchmark_rc=3" in out.stdout

@@ -178,7 +178,11 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     if [ "${MPS:-0}" = 1 ]; then echo quit | nvidia-cuda-mps-control >/dev/null 2>&1 || true; fi
     if [ "${R20:-0}" = 1 ] && [ -n "${R20_SHM_NAME:-}" ]; then rm -f -- "$R20_SHM_NAME" 2>/dev/null || true; fi
     [ -n "${RL6_LOCAL_SHARD_DIR:-}" ] && rm -rf "$RL6_LOCAL_SHARD_DIR"
-    [ -n "${RL6_LOCAL_PUBLISH_DIR:-}" ] && rm -rf "$RL6_LOCAL_PUBLISH_DIR"; }
+    [ -n "${RL6_LOCAL_PUBLISH_DIR:-}" ] && rm -rf "$RL6_LOCAL_PUBLISH_DIR"
+    if [ "${R20:-0}" = 1 ]; then
+      find /dev/shm -maxdepth 1 -user "$USER" \( -name 'rl6-*' -o -name 'psm_*' \) -print >"$RUN/shm-after.log" && echo checked >"$RUN/shm-checked.log"
+    fi
+    return "$rc"; }
   trap rl6_cleanup EXIT
   # A preemption / time-limit SIGTERM must not throw the learning window away:
   # the learner installs its own SIGTERM handler, writes the final full
@@ -323,6 +327,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   # R20 has a bounded SHM ring and cannot accumulate rollouts while
   # both learner ranks compile. Rank zero admits workers after warmup.
   if [ "$R20" = 1 ]; then
+    export FC_RL6_WINDOW_START_FILE="$RUN/rl6-window-start"
     export FC_RL6_SHM_ADMISSION_FILE="$FC_RL6_READY_FILE"
   else
     echo "$(date -Is)" > "$FC_RL6_READY_FILE"
@@ -493,6 +498,7 @@ print(fresh)
   [ $LRC = 0 ] || RC=6
   if [ $RC = 0 ] && [ $IRC != 0 ]; then RC=5; fi
   if [ $RC = 0 ] && [ -s $RUN/learner-report.json ] && ! $PY -c "import json,sys; sys.exit(json.load(open(sys.argv[1])).get('failure') is not None)" $RUN/learner-report.json; then RC=6; fi
+  if [ "$RC" = 0 ] && [ "$BRC" != 0 ]; then RC=7; fi
   echo "end=$(date -Is) rc=$RC learner_rc=$LRC inference_rc=$IRC benchmark_rc=$BRC"
   if [ "${MPS:-0}" = 1 ]; then echo quit | nvidia-cuda-mps-control >/dev/null 2>&1 || true; MPS=0; fi
   rm -rf $TMPDIR

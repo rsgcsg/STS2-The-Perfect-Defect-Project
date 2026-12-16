@@ -400,6 +400,16 @@ typedef struct Rl6GatewayStats {
     uint64_t refused_backpressure;
     uint64_t refused_scheduler;
     uint64_t refused_scorer;
+
+    /* R24: dimension breakdown of refused_oversize.  Every oversize refusal
+     * increments refused_oversize once; each exceeded dimension increments its
+     * sub-counter (a row over both limits increments both). */
+    uint64_t refused_oversize_entities;
+    uint64_t refused_oversize_actions;
+
+    /* R24: largest decoded shape observed (including refused oversize rows). */
+    uint64_t max_entity_count;
+    uint64_t max_action_count;
 } Rl6GatewayStats;
 
 #ifdef __cplusplus

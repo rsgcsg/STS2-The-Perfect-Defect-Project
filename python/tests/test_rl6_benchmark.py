@@ -346,3 +346,150 @@ def test_benchmark_cli_ncu_unavailable_reason_reaches_gate3(tmp_path):
     # A CPU projection is still refused even with the counter waiver.
     assert gate3["admission"]["admitted"] is False
     assert gate3["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
+
+
+def _gate3_markdown(benchmark, gate3: dict) -> str:
+    return benchmark._render_markdown({
+        "schema": benchmark.BENCHMARK_SCHEMA,
+        "generated_at": "2026-01-01T00:00:00+00:00",
+        "mode": "all",
+        "device": "cuda",
+        "model_arch": ARCH,
+        "targets": {
+            "target_roofline_pct": gate3["target_roofline_pct"],
+            "reference_rows_per_hour": gate3["reference_rows_per_hour"],
+        },
+        "gates": {"gate3_roofline": gate3},
+    })
+
+
+def test_gate3_r23b_partial_coverage_never_reports_isolated_bucket_as_system():
+    """R23b trap: coverage shortfall refused the gate, yet the isolated 31x8
+    small-bucket rate (450M/h) was printed as the system successful speed,
+    producing a fake 115% CPU utilisation and core-addition advice.  The system
+    rate must come from successful optimizer TD rows in the window; the
+    isolated bucket rate is only a separately-labelled projection, the CPU
+    denominator uses the measured /proc core-ms and cores, and no unadmitted
+    report can trigger supply sizing."""
+    benchmark = _benchmark()
+    bucket_rate = 450_000_000.0 / 3600.0
+    td_rate = 60_000_000.0 / 3600.0
+    inference, training = _gates(bucket_rate, 0.60, hbm_admitted=False)
+    evidence = {
+        **_evidence(td_rate, rows=60_000_000, core_ms=2.0, cores=544),
+        "kind": "projected_measured_partial",
+        "env_coverage_ratio": 0.42,
+        "env_coverage_ratio_steady": 0.42,
+        "env_coverage_ratio_overall": 0.42,
+        "env_coverage_complete": False,
+        "env_coverage_samples": 17,
+    }
+    profile = {**_profile(), "env_cores": 544.0}
+    report = benchmark.run_system_gate(
+        inference=inference, training=training, profile=profile,
+        evidence=evidence, ncu_unavailable_reason="ERR_NVGPUCTRPERM")
+    assert report["passed"] is False
+    assert report["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
+    assert report["admission"]["admitted"] is False
+    assert any("coverage" in reason for reason in report["admission"]["reasons"])
+    # The real successful optimizer-step TD rate, not the isolated bucket rate.
+    assert report["system_rows_per_hour"] == pytest.approx(60_000_000.0)
+    assert report["system_rows_per_hour_measured"] is True
+    assert report["system_rows_per_hour_admitted"] is False
+    assert report["system_rows_per_hour_source"] == (
+        "measured_successful_optimizer_td_rows_not_admitted")
+    assert report["projected_system_rows_per_hour"] == pytest.approx(
+        450_000_000.0)
+    assert report["projected_system_rows_per_hour"] != pytest.approx(
+        report["system_rows_per_hour"])
+    # Measured /proc denominator (544 cores / 2.0 ms) -> 6.13%, never the
+    # profile-target 5.0 ms denominator that produced the fake 115%.
+    expected_cpu = 100.0 * td_rate / (544.0 / (2.0 / 1000.0))
+    assert report["env_cpu_util_pct"] == pytest.approx(expected_cpu)
+    assert report["env_cpu_util_measured"] is True
+    assert report["env_cpu_util_admitted"] is False
+    assert report["env_cpu_util_pct"] != pytest.approx(115.0, abs=1.0)
+    assert report["bounds"]["env_cpu"]["evidence"] == (
+        "measured_env_core_ms_unadmitted")
+    assert report["bounds"]["env_cpu"]["capacity_rows_per_second"] == (
+        pytest.approx(544.0 / (2.0 / 1000.0)))
+    assert report["hardware_roofline_measured"] is False
+    assert report["reference_cleared"] is False
+    assert report["cpu_starving_gpu"] is False
+    assert report["cpu_starvation"]["detected"] is False
+    assert report["cpu_starvation"]["additional_fast_cores_ceil"] is None
+    assert report["cpu_starvation"]["target_env_core_ms_at_current_cores"] is None
+    markdown = _gate3_markdown(benchmark, report)
+    assert "### CPU_STARVING_GPU" not in markdown
+    assert "Additional fast cores needed" not in markdown
+    assert "450,000,000 rows/h" not in markdown
+    assert "115.0%" not in markdown
+    assert "projected isolated-gate estimate" in markdown
+    assert "NOT admitted" in markdown
+
+
+def test_gate3_partial_coverage_refuses_measured_evidence_and_missing_fields():
+    benchmark = _benchmark()
+    rate = 180_000_000.0 / 3600.0
+    inference, training = _gates(rate, 0.83, hbm_admitted=False)
+    evidence = {
+        **_evidence(rate, rows=180_000_000),
+        "env_coverage_ratio": 0.81,
+        "env_coverage_ratio_steady": 0.81,
+        "env_coverage_complete": False,
+        "env_coverage_samples": 5,
+    }
+    report = benchmark.run_system_gate(
+        inference=inference, training=training, profile=_profile(),
+        evidence=evidence, ncu_unavailable_reason="ERR_NVGPUCTRPERM")
+    assert report["passed"] is False
+    assert report["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
+    assert report["admission"]["admitted"] is False
+    assert report["admission"]["env_coverage_ratio"] == pytest.approx(0.81)
+    assert report["admission"]["env_coverage_ok"] is False
+    assert any("coverage" in reason for reason in report["admission"]["reasons"])
+
+    # Missing system evidence never becomes a system measurement: the isolated
+    # CUDA gate rates are reported only as a projection, with no measured CPU
+    # supply claim and no advice based on them.
+    missing = benchmark.run_system_gate(
+        inference=inference, training=training, profile=_profile(),
+        ncu_unavailable_reason="ERR_NVGPUCTRPERM")
+    assert missing["passed"] is False
+    assert missing["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
+    assert missing["system_rows_per_hour"] is None
+    assert missing["system_rows_per_hour_measured"] is False
+    assert missing["system_rows_per_hour_source"] == "unmeasured"
+    assert missing["projected_system_rows_per_hour"] == pytest.approx(
+        180_000_000.0)
+    assert missing["env_cpu_util_pct"] is None
+    assert missing["projected_env_cpu_util_pct"] is not None
+    assert missing["cpu_starving_gpu"] is False
+    assert missing["cpu_starvation"]["additional_fast_cores_ceil"] is None
+    assert "successful_optimizer_td_rows" in missing["admission"]["missing"]
+    assert "env_core_ms" in missing["admission"]["missing"]
+    markdown = _gate3_markdown(benchmark, missing)
+    assert "### CPU_STARVING_GPU" not in markdown
+    assert "Additional fast cores needed" not in markdown
+
+
+def test_gate3_admitted_cpu_utilisation_uses_measured_cores_and_core_ms():
+    """A measured run must compute the CPU denominator from /proc evidence,
+    not from profile env_cores / target_env_core_ms."""
+    benchmark = _benchmark()
+    rate = 180_000_000.0 / 3600.0
+    inference, training = _gates(rate, 0.83, hbm_admitted=True)
+    evidence = _evidence(rate, rows=180_000_000, core_ms=2.0, cores=64)
+    profile = {**_profile(), "env_cores": 1000.0, "target_env_core_ms": 5.0}
+    report = benchmark.run_system_gate(
+        inference=inference, training=training, profile=profile,
+        evidence=evidence)
+    assert report["passed"] is True
+    assert report["verdict"] == "ADMITTED"
+    expected_cpu = 100.0 * rate / (64.0 / (2.0 / 1000.0))
+    assert report["env_cpu_util_pct"] == pytest.approx(expected_cpu)
+    assert report["bounds"]["env_cpu"]["capacity_rows_per_second"] == (
+        pytest.approx(64.0 / (2.0 / 1000.0)))
+    assert report["bounds"]["env_cpu"]["evidence"] == "measured_env_core_ms"
+    assert report["env_cpu_util_measured"] is True
+    assert report["env_cpu_util_admitted"] is True

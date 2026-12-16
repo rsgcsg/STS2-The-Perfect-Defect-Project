@@ -7183,6 +7183,9 @@ class Rl6LiveTrainer:
                 if distributed:
                     torch.distributed.barrier()
                 if self.rank == 0:
+                    # Do not charge learner compilation to the concurrent window.
+                    if window_start := os.environ.get("FC_RL6_WINDOW_START_FILE"):
+                        Path(window_start).write_text(f"{time.time()}\n", encoding="utf-8")
                     Path(admission).write_text("ready\n", encoding="utf-8")
             began = time.monotonic()
             while step < max_steps:
@@ -7327,6 +7330,10 @@ class Rl6LiveTrainer:
                         "shm_microbatch_shapes": telemetry[
                             "shm_microbatch_shapes"],
                         "shm_rank_skew_ms": telemetry["shm_rank_skew_ms"],
+                        "weight_decay": telemetry["weight_decay"],
+                        "clip_high": telemetry["clip_high"],
+                        "rare_clip_high_fraction": telemetry["rare_clip_high_fraction"],
+                        "rare_policy_rows": telemetry["rare_policy_rows"],
                         "shm_prefetched_next": telemetry[
                             "shm_prefetched_next"],
                         "plan_step": telemetry["plan_step"],

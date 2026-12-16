@@ -1,3 +1,113 @@
+diff --git a/native-tests/Program.cs b/native-tests/Program.cs
+index 4eff354..1639939 100644
+--- a/native-tests/Program.cs
++++ b/native-tests/Program.cs
+@@ -173,7 +173,7 @@ internal static class Program
+             object captured = captureType.GetMethod("Capture", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null,
+                 new object?[] { owner, completion.Task, "combat_pile", currentPrefs,
+                     new CardModel[] { card }, Array.Empty<CardModel>(), false, true, false, false, false,
+-                    (Func<CardModel, bool>)(_ => true), null, 0, null, false, PileType.Discard })!;
++                    (Func<CardModel, bool>)(_ => true), null, 0, null, false, PileType.Discard, null })!;
+             var facts = (Dictionary<string, object?>)captured.GetType().GetProperty("Facts")!.GetValue(captured)!;
+             var request = (Dictionary<string, object?>)facts["selector_request"]!;
+             Check((int)request["displayed_holder_count"]! == 1,
+@@ -291,7 +291,15 @@ internal static class Program
+             Set(reward,"_cards",new List<CardCreationResult>(original));
+             Check(!(bool)selectorType.GetMethod("ResolveAlternative")!.Invoke(selector,new object[]{reference})!,"replaced actual native parent list refuses before synchronization");
+             Set(reward,"_cards",original);
+-            Check((bool)selectorType.GetMethod("ResolveAlternative")!.Invoke(selector,new object[]{reference})!,"original native Skip binding completes callback");
++            var gate=selectorType.GetField("_selectionGate",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(selector)!;
++            var pendingReward=selectorType.GetProperty("HasPendingReward")!;
++            lock(gate)
++            {
++                bool resolved=(bool)selectorType.GetMethod("ResolveAlternative")!.Invoke(selector,new object[]{reference})!;
++                Check(resolved&&current.GetValue(selector)==null&&!(bool)pendingReward.GetValue(selector)!
++                    &&!(bool)selectorType.GetMethod("ResolveAlternative")!.Invoke(selector,new object[]{reference})!,
++                    "original native Skip binding completes callback without republishing or duplicate resolution");
++            }
+             Check(!operation.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult(),"native Skip returns false without claiming reward completion");
+             Check(current.GetValue(selector)==null,"completed native reward callback releases parent observation");
+         }
+@@ -299,6 +307,71 @@ internal static class Program
+         Console.WriteLine($"{checks-before} exact native card parent checks passed");
+     }
+ 
++    private static void TestRewardPublication()
++    {
++        int before=checks;
++        var card=ModelDb.Card<MegaCrit.Sts2.Core.Models.Cards.StrikeIronclad>().ToMutable();
++        Type selectorType=typeof(NativeCardRewardAlternativePreview).Assembly.GetType("Sts2Headless.RunSimulator+HeadlessCardSelector")!;
++        object selector=Activator.CreateInstance(selectorType)!;
++        var rewardMethod=selectorType.GetMethods(BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic)
++            .SingleOrDefault(method=>method.Name=="GetSelectedCardReward")
++            ?? typeof(ICardSelector).GetMethods(BindingFlags.Instance|BindingFlags.Public)
++                .Single(method=>method.Name=="GetSelectedCardReward");
++        var current=selectorType.GetProperty("CurrentRewardOptions")!;
++        var pendingReward=selectorType.GetProperty("HasPendingReward")!;
++        var gate=selectorType.GetField("_selectionGate",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(selector)!;
++        var identityType=typeof(NativeCardRewardAlternativePreview).Assembly.GetType("Sts2Headless.NativeObjectIdentity")!;
++        string Ref(object value)=>(string)identityType.GetMethod("Get",BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic)!
++            .Invoke(null,new object[]{value})!;
++        Task<object> Start(List<CardCreationResult> cards,List<CardRewardAlternative> alternatives)=>
++            Task.Run(()=>rewardMethod.Invoke(selector,new object?[]{cards,alternatives})!);
++        object Observe(Task<object> operation)
++        {
++            object? observed=null;
++            SpinWait.SpinUntil(()=>(observed=current.GetValue(selector))!=null||operation.IsCompleted,TimeSpan.FromSeconds(2));
++            Check(observed!=null&&!operation.IsCompleted,"direct native card reward callback must publish pending options");
++            return observed!;
++        }
++        try
++        {
++            var cards=new List<CardCreationResult>{new(card)};
++            var operation=Start(cards,new List<CardRewardAlternative>());
++            Observe(operation);
++            lock(gate)
++            {
++                Check((bool)selectorType.GetMethod("ResolveReward")!.Invoke(selector,new object?[]{Ref(cards.Single())})!
++                    &&current.GetValue(selector)==null&&!(bool)pendingReward.GetValue(selector)!,
++                    "resolved card reward is not republished or pending before callback finally");
++                Check(!(bool)selectorType.GetMethod("ResolveReward")!.Invoke(selector,new object?[]{Ref(cards.Single())})!,
++                    "resolved card reward refuses a duplicate binding");
++            }
++            var result=operation.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
++            var field=result.GetType().GetField("card",BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic);
++            var property=result.GetType().GetProperty("card",BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic);
++            object? selected=field!=null?field.GetValue(result):property?.GetValue(result);
++            Check(ReferenceEquals(selected,card)&&current.GetValue(selector)==null,
++                "resolved native card reward returns the original card and releases observation");
++
++            var cancelCards=new List<CardCreationResult>{new(card)};
++            var canceledOperation=Start(cancelCards,new List<CardRewardAlternative>());
++            Observe(canceledOperation);
++            lock(gate)
++            {
++                selectorType.GetMethod("CancelAllPending")!.Invoke(selector,null);
++                Check(current.GetValue(selector)==null&&!(bool)pendingReward.GetValue(selector)!,
++                    "cancellation unpublishes pending reward before callback finally");
++            }
++            bool canceled=false;
++            try { canceledOperation.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult(); }
++            catch(TargetInvocationException error) when(error.InnerException is OperationCanceledException) { canceled=true; }
++            catch(OperationCanceledException) { canceled=true; }
++            Check(canceled&&current.GetValue(selector)==null,
++                "canceled native card reward ends canceled without selecting a card");
++        }
++        finally { selectorType.GetMethod("CancelAllPending")!.Invoke(selector,null); }
++        Console.WriteLine($"{checks-before} exact Managed reward publication checks passed");
++    }
++
+     private static void TestRelic()
+     {
+         int before=checks;
+@@ -374,6 +447,7 @@ internal static class Program
+             Check(!Complete(pending,selector,Ref(first),false),"late completion after teardown refuses");
+             Console.WriteLine($"{checks-before} exact native relic command checks passed");
+             TestCardReward(player, run, synchronizer);
++            TestRewardPublication();
+         }
+         finally {binding.Dispose();synchronizer.Dispose();SaveManager.ClearInstanceForTesting();Set(manager,"<State>k__BackingField",null);}
+     }
 diff --git a/scripts/link-direct-host-core.sh b/scripts/link-direct-host-core.sh
 new file mode 100755
 index 0000000..001792f
@@ -7384,7 +7494,109 @@ index 22c69d3..f5d01e7 100644
  
          return ctx;
      }
-@@ -4959,6 +5335,18 @@ public class RunSimulator
+@@ -4795,8 +5171,12 @@
+             else CancelPending();
+             lock (_selectionGate)
+             {
+-                _rewardCanceled = true;
+-                _rewardWait?.Set();
++                if (_rewardWait is { IsSet: false })
++                {
++                    _rewardCanceled = true;
++                    ClearPublishedRewardOptionsLocked();
++                    _rewardWait.Set();
++                }
+             }
+         }
+ 
+@@ -4866,57 +5246,81 @@
+             }
+         }
+ 
+-        public bool HasPendingReward { get { lock (_selectionGate) return PendingRewardCards != null && _rewardWait != null; } }
++        public bool HasPendingReward
++        {
++            get
++            {
++                lock (_selectionGate)
++                    return PendingRewardCards != null && PendingRewardAlternatives != null
++                        && _rewardWait is { IsSet: false } && !_rewardCanceled;
++            }
++        }
+ 
+         public (IReadOnlyList<MegaCrit.Sts2.Core.Entities.Cards.CardCreationResult> Cards,
+             IReadOnlyList<CardRewardAlternative> Alternatives, CardReward? Parent, string ParentStatus)? CurrentRewardOptions
+         {
+             get
+             {
+                 lock (_selectionGate)
+                 {
+-                    if (_rewardWait == null || PendingRewardCards == null || PendingRewardAlternatives == null)
++                    if (_rewardWait == null || _rewardWait.IsSet || _rewardCanceled
++                        || PendingRewardCards == null || PendingRewardAlternatives == null)
+                         return null;
+                     bool exactParent = RewardChoicesCurrent() && _rewardParent != null && _originalRewardOptions != null
+                         && NativeCardRewardSelectionObservation.MatchesNativeOptions(_rewardParent, _originalRewardOptions)
+                         && PendingRewardCards.SequenceEqual(_originalRewardOptions, ReferenceEqualityComparer.Instance);
+                     return (PendingRewardCards.ToArray(), PendingRewardAlternatives.ToArray(),
+                         exactParent ? _rewardParent : null,
+                         exactParent || _rewardParent == null ? _rewardParentStatus : "parent_options_mismatch");
+                 }
+             }
+         }
+ 
+-        private bool RewardChoicesCurrent() => _originalRewardOptions != null && _originalRewardAlternatives != null
++        private bool RewardChoicesCurrent() => _rewardWait is { IsSet: false } && !_rewardCanceled
++            && _originalRewardOptions != null && _originalRewardAlternatives != null
+             && PendingRewardCards != null && PendingRewardAlternatives != null
+             && PendingRewardCards.SequenceEqual(_originalRewardOptions, ReferenceEqualityComparer.Instance)
+             && PendingRewardAlternatives.SequenceEqual(_originalRewardAlternatives, ReferenceEqualityComparer.Instance)
+             && (_rewardParent == null ? _rewardParentStatus == "parent_not_bound"
+                 : NativeCardRewardSelectionObservation.MatchesNativeOptions(_rewardParent, _originalRewardOptions));
++
++        private void ClearPublishedRewardOptionsLocked()
++        {
++            PendingRewardCards = null;
++            _originalRewardOptions = null;
++            _originalRewardAlternatives = null;
++            _rewardParent = null;
++            _rewardParentStatus = "parent_not_bound";
++            PendingRewardAlternatives = null;
++        }
+ 
+         public bool ResolveReward(object? expectedIdentity)
+         {
+             lock (_selectionGate)
+             {
+                 var option = PendingRewardCards?.SingleOrDefault(candidate =>
+                     NativeObjectIdentity.Matches(candidate, expectedIdentity));
+-                if (option == null || _rewardWait == null || _rewardWait.IsSet || !RewardChoicesCurrent()) return false;
++                if (option == null || _rewardWait == null || _rewardWait.IsSet || _rewardCanceled
++                    || !RewardChoicesCurrent()) return false;
+                 _rewardSelection = new MegaCrit.Sts2.Core.TestSupport.CardRewardSelection { card = option.Card };
++                ClearPublishedRewardOptionsLocked();
+                 _rewardWait.Set();
+                 return true;
+             }
+         }
+ 
+         public bool ResolveAlternative(object? expectedIdentity)
+         {
+             lock (_selectionGate)
+             {
+                 var alternative = PendingRewardAlternatives?.SingleOrDefault(candidate =>
+                     NativeObjectIdentity.Matches(candidate, expectedIdentity));
+-                if (alternative == null || _rewardWait == null || _rewardWait.IsSet || !RewardChoicesCurrent()) return false;
++                if (alternative == null || _rewardWait == null || _rewardWait.IsSet || _rewardCanceled
++                    || !RewardChoicesCurrent()) return false;
+                 _rewardSelection = new MegaCrit.Sts2.Core.TestSupport.CardRewardSelection { alternative = alternative };
++                ClearPublishedRewardOptionsLocked();
+                 _rewardWait.Set();
+                 return true;
+             }
+         }
+     }
+@@ -4959,6 +5363,18 @@ public class RunSimulator
                  System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
                  ?? throw new MissingMethodException(typeof(LocManager).FullName, "LoadLocFormatters");
              loadFormatters.Invoke(instance, null);
@@ -7403,7 +7615,7 @@ index 22c69d3..f5d01e7 100644
              SetNativeLocalizationLanguage("en");
  
              var harmony = new Harmony("sts2headless.presentationpatch");
-@@ -5379,7 +5767,7 @@ public class RunSimulator
+@@ -5379,7 +5795,7 @@ public class RunSimulator
              _pendingBundleTcs?.TrySetCanceled();
              _pendingBundle = null;
              _syncCtx.Pump();
@@ -7412,7 +7624,7 @@ index 22c69d3..f5d01e7 100644
          }
          _cardSelector.CancelAllPending();
          _rewardsSelector.CancelAllPending();
-@@ -5399,7 +5787,7 @@ public class RunSimulator
+@@ -5399,7 +5815,7 @@ public class RunSimulator
          for (int i = 0; i < 5000 && executor.IsRunning; i++)
          {
              _syncCtx.Pump();
@@ -7421,7 +7633,7 @@ index 22c69d3..f5d01e7 100644
          }
          if (executor.IsRunning)
              throw new TimeoutException("The previous run ActionExecutor did not stop during cleanup.");
-@@ -5421,9 +5809,657 @@ public class RunSimulator
+@@ -5421,9 +5837,657 @@ public class RunSimulator
          _combatHandlersAttached = false;
      }
  

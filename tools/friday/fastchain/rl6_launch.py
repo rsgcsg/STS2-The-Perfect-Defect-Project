@@ -3439,9 +3439,24 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
         if type(value) not in (int, float) or not math.isfinite(float(value)) or value <= 0:
             presence = False
             break
+    # Missing node files cannot establish full coverage, even when every
+    # surviving node reports all its workers.
+    plan_file = run / "plan.json"
+    if rl6.get("r20_native") and not plan_file.is_file():
+        evidence["env_coverage_complete"] = False
+    if plan_file.exists():
+        plan = json.loads(plan_file.read_text())
+        expected = plan.get("env_nodes")
+        if rl6.get("r20_native") and expected is None:
+            evidence["env_coverage_complete"] = False
+        if expected is not None:
+            evidence["expected_env_nodes"] = expected
+            observed = {node["node"] for node in env_resources["nodes"]}
+            if observed != set(range(expected)):
+                evidence["env_coverage_complete"] = False
     real_sources = bool(
         window and successful_td_per_s is not None and commit_ack_per_s is not None
-        and env_resources.get("source") and env_resources.get("complete")
+        and env_resources.get("source") and evidence["env_coverage_complete"]
         and nic and evidence["nic_counter_source"] == "sysfs_delta")
     if presence and real_sources:
         evidence["kind"] = "measured_concurrent_1i2t"

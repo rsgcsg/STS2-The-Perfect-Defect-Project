@@ -47,6 +47,7 @@ public:
         uint64_t conn_id = 0;
         uint64_t epoch = 0;
         uint8_t bytes[kDhr1ResponseHeaderBytes]{};
+        std::string detail;
         bool close_after = false;
     };
 
@@ -69,7 +70,8 @@ public:
                               uint8_t status,
                               uint16_t action_index,
                               uint64_t receipt_id,
-                              bool close_after = false);
+                              bool close_after = false,
+                              const std::string &detail = "");
     void push_status_responses(std::vector<ResponseTask> &&tasks);
     bool add_pending(const PendingReceipt &receipt);
     bool add_pending_if_active(const PendingReceipt &receipt);
@@ -199,10 +201,11 @@ public:
     void stat_decides_received();
     void stat_refused_protocol();
     void stat_refused_unknown_text();
-    void stat_refused_oversize();
+    void stat_refused_oversize(bool entities_oversize, bool actions_oversize);
     void stat_refused_backpressure();
     void stat_refused_scheduler();
     void stat_refused_scorer(uint64_t count = 1);
+    void stat_observed_shape(uint32_t entities, uint32_t actions);
     void stat_unknown_text_fallback();
     void stat_commit_ack_rejected();
     void stat_commit_ack_received();
@@ -318,9 +321,13 @@ private:
     std::atomic<uint64_t> stat_refused_protocol_{0};
     std::atomic<uint64_t> stat_refused_unknown_text_{0};
     std::atomic<uint64_t> stat_refused_oversize_{0};
+    std::atomic<uint64_t> stat_refused_oversize_entities_{0};
+    std::atomic<uint64_t> stat_refused_oversize_actions_{0};
     std::atomic<uint64_t> stat_refused_backpressure_{0};
     std::atomic<uint64_t> stat_refused_scheduler_{0};
     std::atomic<uint64_t> stat_refused_scorer_{0};
+    std::atomic<uint64_t> stat_max_entity_count_{0};
+    std::atomic<uint64_t> stat_max_action_count_{0};
     std::atomic<uint64_t> stat_protocol_errors_{0};
     std::atomic<uint64_t> stat_unknown_text_fallbacks_{0};
     std::atomic<uint64_t> stat_commit_acks_received_{0};

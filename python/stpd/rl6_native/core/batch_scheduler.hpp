@@ -63,6 +63,11 @@ public:
                    const SchedulerConfig &config);
 
     int32_t add_row(const SchedulerRow &row);
+    /* Padded scene/action widths that would be used for this raw shape. */
+    void bucket_shape(int32_t entity_count,
+                      int32_t action_count,
+                      int32_t &scene_len,
+                      int32_t &action_len) const;
     /*
      * Returns 1 and fills `out_batch`/`out_rows` when a batch is ready,
      * 0 on timeout, -2 when stopped, -1 on internal error.
