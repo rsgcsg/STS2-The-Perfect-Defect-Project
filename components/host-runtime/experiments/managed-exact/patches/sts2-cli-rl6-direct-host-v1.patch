@@ -1235,10 +1235,10 @@ index 0000000..969322a
 +}
 diff --git a/src/Sts2Headless/NativeDirectMode.cs b/src/Sts2Headless/NativeDirectMode.cs
 new file mode 100644
-index 0000000..dc4eeeb
+index 0000000..bb7d37c
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectMode.cs
-@@ -0,0 +1,793 @@
+@@ -0,0 +1,800 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Diagnostics;
@@ -1613,7 +1613,7 @@ index 0000000..dc4eeeb
 +    }
 +
 +    private static void WriteEpisode(Sts2NativeBridge bridge, int episode,
-+        string? seed, bool saveStart, bool problem)
++        string? seed, bool saveStart, bool problem, DirectSavePool.Entry? loaded = null)
 +    {
 +        WriteJson(new()
 +        {
@@ -1625,6 +1625,9 @@ index 0000000..dc4eeeb
 +            ["control_token"] = bridge.ControlToken,
 +            ["save_start"] = saveStart,
 +            ["problem"] = problem,
++            ["save_id"] = loaded?.SaveId,
++            ["save_act"] = loaded?.Act,
++            ["save_from_greedy"] = loaded?.FromGreedy,
 +        });
 +    }
 +
@@ -1657,6 +1660,8 @@ index 0000000..dc4eeeb
 +        {
 +            var picked = RecentSaves[Random.Shared.Next(RecentSaves.Count)];
 +            SavePool.AddGeneral(picked.Json, picked.Act, fromGreedy: IsGreedyWorker);
++            if (IsGreedyWorker) WriteJson(new() { ["type"] = "greedy_save_source",
++                ["save_id"] = DirectSavePool.ComputeSaveId(picked.Json) });
 +            RecentSaves.Clear();
 +        }
 +    }
@@ -1667,6 +1672,8 @@ index 0000000..dc4eeeb
 +        if (bridge.LastCommitFacts.Victory) return;
 +        if (string.IsNullOrEmpty(LastPreBattleSave)) return;
 +        SavePool.PromoteProblem(LastPreBattleSave!, LastPreBattleAct, fromGreedy: IsGreedyWorker);
++        if (IsGreedyWorker) WriteJson(new() { ["type"] = "greedy_save_source",
++            ["save_id"] = DirectSavePool.ComputeSaveId(LastPreBattleSave!) });
 +        LastPreBattleSave = null;
 +    }
 +
@@ -1754,7 +1761,7 @@ index 0000000..dc4eeeb
 +                CurrentEpisodeIsSaveStart = true;
 +                CurrentEpisodeIsProblemSave = entry.Problem;
 +                ClearEpisodeCapture();
-+                WriteEpisode(bridge, episode, null, true, entry.Problem);
++                WriteEpisode(bridge, episode, null, true, entry.Problem, entry);
 +                episodeSeed = null;
 +                return true;
 +            }
