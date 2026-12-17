@@ -1238,7 +1238,7 @@ new file mode 100644
 index 0000000..bb7d37c
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectMode.cs
-@@ -0,0 +1,800 @@
+@@ -0,0 +1,806 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Diagnostics;
@@ -1543,6 +1543,11 @@ index 0000000..bb7d37c
 +            catch (DirectHost.Core.Host.DirectHostEnvCrashException error)
 +            {
 +                WriteJson(new() { ["type"] = "direct_exit", ["status"] = "env_crash",
++                    ["unix_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
++                    ["decision"] = bridge.LastDecision, ["actions"] = bridge.LastActionCount,
++                    ["catalog_digest"] = bridge.LastCatalogDigest, ["steps"] = bridge.StepIndex,
++                    ["episode_id"] = bridge.EpisodeId, ["seed"] = currentSeed,
++                    ["save_start"] = CurrentEpisodeIsSaveStart,
 +                    ["detail"] = error.Message, ["profile"] = profile?.Report().ToJsonObject() });
 +                return 4;
 +            }
@@ -1627,6 +1632,7 @@ index 0000000..bb7d37c
 +            ["problem"] = problem,
 +            ["save_id"] = loaded?.SaveId,
 +            ["save_act"] = loaded?.Act,
++            ["loaded_floor"] = bridge.LoadedFloor,
 +            ["save_from_greedy"] = loaded?.FromGreedy,
 +        });
 +    }
@@ -1836,7 +1842,7 @@ index 0000000..bb7d37c
 +        if (IsGreedyWorker && !CurrentEpisodeIsSaveStart)
 +            SavePool?.RecordGreedyEpisode(facts.TotalFloor);
 +        else if (!IsGreedyWorker)
-+            SavePool?.RecordControlEpisode(1, facts.TotalFloor);
++            SavePool?.RecordControlEpisode(bridge.LoadedFloor + 1, facts.TotalFloor);
 +        WriteJson(new()
 +        {
 +            ["type"] = "direct_exit",
@@ -8317,7 +8323,7 @@ new file mode 100644
 index 0000000..7755de9
 --- /dev/null
 +++ b/src/Sts2Headless/Sts2NativeBridge.cs
-@@ -0,0 +1,606 @@
+@@ -0,0 +1,609 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Buffers.Binary;
@@ -8384,6 +8390,7 @@ index 0000000..7755de9
 +    internal NativeDirectCommitFacts LastCommitFacts => _lastFacts;
 +    internal ulong EpisodeId => _episode;
 +    internal ulong StepIndex => _stepIndex;
++    internal int LoadedFloor { get; private set; }
 +    public string LastLoadSaveError { get; private set; } = string.Empty;
 +    public bool IsTerminal => _sim.IsNativeDirectTerminal;
 +    public bool EpisodeIsSaveStart => NativeDirectMode.CurrentEpisodeIsSaveStart;
@@ -8704,6 +8711,7 @@ index 0000000..7755de9
 +        _history.Clear();
 +        _lastFacts = NativeDirectCommitFacts.None(false);
 +        _stepIndex = 0;
++        LoadedFloor = _sim.NativeDirectTotalFloor;
 +        return true;
 +    }
 +
@@ -8719,6 +8727,7 @@ index 0000000..7755de9
 +        _history.Clear();
 +        _lastFacts = NativeDirectCommitFacts.None(false);
 +        _stepIndex = 0;
++        LoadedFloor = 0;
 +    }
 +
 +    internal bool StartRunInProcess(string character, int ascension, string? seed,

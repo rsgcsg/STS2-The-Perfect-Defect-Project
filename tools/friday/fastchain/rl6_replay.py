@@ -1,0 +1,198 @@
+"""Independent mixed-shape PPO calibration. Fixtures never enter live training."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import tempfile
+import time
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
+
+import torch
+from stpd.p1.rl6_forward import BucketSpec
+from stpd.rl.rl6_hardware import current
+from stpd.rl.rl6_runner import (
+    Rl6LiveTrainer,
+    build_parser,
+    ppo_live_config,
+    write_fixture_run,
+)
+
+
+def trace(root: Path):
+    ranks = [
+        [
+            json.loads(line)
+            for line in (root / f"rl6-steps-rank{rank}.jsonl").read_text().splitlines()
+        ]
+        for rank in range(2)
+    ]
+    paired = []
+    last = 0
+    for index, (a, b) in enumerate(zip(*ranks, strict=True), 1):
+        if any(
+            type(r["stepped"]) is not bool
+            or type(r["kl_gate_triggered"]) is not bool
+            or r["stepped"] == r["kl_gate_triggered"]
+            for r in (a, b)
+        ):
+            raise ValueError("invalid optimizer outcome")
+        if a["step"] != index or any(
+            a[k] != b[k]
+            for k in ("step", "policy_version", "stepped", "kl_gate_triggered")
+        ):
+            raise ValueError(f"unpaired step {index}")
+        if any(not math.isfinite(rec["t"]) for rec in (a, b)):
+            raise ValueError("nonfinite timestamp")
+        end = max(a["t"], b["t"])
+        if not math.isfinite(end) or end <= last:
+            raise ValueError("invalid completion time")
+        last = end
+        if index == 1:
+            warm = end + 120
+        if end < warm:
+            continue
+        if not paired:
+            start = end
+        pair = []
+        for rec in (a, b):
+            shapes = [
+                tuple(map(int, label.split("x")))
+                for label in rec["shm_microbatch_shapes"]
+            ]
+            if (
+                len(shapes) != 16
+                or rec["rows"] != 32768
+                or any(
+                    s not in (31, 48, 64, 96, 128) or n not in (8, 16, 32, 64)
+                    for s, n in shapes
+                )
+            ):
+                raise ValueError("unexpected bucket or accumulation")
+            pair.append(shapes)
+        paired.append(pair)
+    if len(paired) < 2 or last - start < 720:
+        raise ValueError("need 720 seconds after warm-up")
+    return paired[1:]
+
+
+def recipe(plan):
+    (learner,) = (role for role in plan["roles"] if role["role"] == "rl6-learner")
+    command = learner["command"]
+    args = build_parser().parse_args(command[command.index("stpd.rl.rl6_runner") + 1 :])
+    cfg = ppo_live_config(args)
+    if (cfg.train.microbatch_rows, cfg.grad_accum_steps, cfg.model_arch) != (
+        2048,
+        16,
+        "mfast_192",
+    ):
+        raise ValueError("trace requires 2048 x 16 x 2 MFast-192")
+    return replace(cfg, publish_dir=None, milestone_dir=None)
+
+
+def run(plan, pairs, root):
+    cfg = recipe(plan)
+    if cfg.world_size != 2 or torch.cuda.device_count() != 2:
+        raise ValueError("expose only the two learner GPUs to torchrun")
+    gpu = torch.cuda.get_device_properties(cfg.rank)
+    current().check(gpu.name, gpu.total_memory)
+    fixture = write_fixture_run(root, rows=4096, page_size=64)
+    dataset = fixture.dataset()
+    indices = dataset.rank_indices(cfg.rank, 2)[:2048]
+    if len(indices) != 2048:
+        raise ValueError("incomplete fixture")
+    trainer = Rl6LiveTrainer(cfg, vocabulary=fixture.vocabulary)
+    try:
+        if cfg.compile_model:
+            trainer.warmup_compile()
+        elapsed = 0.0
+        updates = 0
+        seen = set()
+        # First exposure of every paired shape sequence that adds a new bucket
+        # is warm-up only. Both ranks use the same global sequence of calls.
+        warm = []
+        for pair in pairs:
+            keys = {(r, shape) for r in (0, 1) for shape in pair[r]}
+            if keys - seen:
+                warm.append(pair)
+                seen.update(keys)
+        for i, pair in enumerate(warm + pairs):
+            batches = []
+            for s, n in pair[cfg.rank]:
+                dataset.bucket_spec = BucketSpec(scene=(s,), action=(n,))
+                batch = dataset.batch(
+                    indices, pin_memory=True, pinned_pool=trainer.pinned_pool
+                )
+                if (batch.batch.scene_len, batch.batch.action_len) != (s, n):
+                    raise ValueError("fixture shape mismatch")
+                batches.append(batch)
+            torch.cuda.synchronize(trainer.device)
+            torch.distributed.barrier()
+            start = time.perf_counter()
+            stats = trainer.step_ppo(batches, publish=False)
+            torch.cuda.synchronize(trainer.device)
+            dt = torch.tensor(
+                time.perf_counter() - start, device=trainer.device, dtype=torch.float64
+            )
+            torch.distributed.all_reduce(dt, op=torch.distributed.ReduceOp.MAX)
+            if i >= len(warm):
+                elapsed += dt.item()
+                updates += int(stats["stepped"])
+        return {
+            "seconds": elapsed,
+            "warmup_steps": len(warm),
+            "device_name": gpu.name,
+            "total_bytes": gpu.total_memory,
+            "successful_updates": updates,
+            "attempted_rows_h": len(pairs) * 65536 * 3600 / elapsed,
+            "successful_fixture_rows_h": updates * 65536 * 3600 / elapsed,
+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(trainer.device),
+        }
+    finally:
+        trainer.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--plan", required=True, type=Path)
+    parser.add_argument("--execute", action="store_true")
+    args = parser.parse_args()
+    pairs = trace(args.source)
+    plan = json.loads(args.plan.read_text())
+    cfg = recipe(plan)
+    os.environ.setdefault("FC_RL6_HARDWARE", plan["rl6"]["hardware"])
+    if (
+        plan["rl6"]["hardware"] != current().name
+        or not plan["checks"]
+        or not all(c["ok"] for c in plan["checks"])
+    ):
+        raise ValueError("invalid target plan")
+    counts = Counter(f"{s}x{a}" for p in pairs for shapes in p for s, a in shapes)
+    result = {
+        "device": current().name,
+        "model": cfg.model_arch,
+        "steps": len(pairs),
+        "buckets": counts,
+        "trace_sha256": hashlib.sha256(json.dumps(pairs).encode()).hexdigest(),
+        "plan_sha256": hashlib.sha256(args.plan.read_bytes()).hexdigest(),
+        "evidence": "trace_only",
+        "phase2_released": False,
+    }
+    if args.execute:
+        with tempfile.TemporaryDirectory() as tmp:
+            result.update(
+                run(plan, pairs, Path(tmp)),
+                evidence="fixture_h2d_and_update",
+                rank=int(os.environ["RANK"]),
+            )
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

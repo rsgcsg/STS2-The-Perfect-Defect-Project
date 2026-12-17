@@ -1265,6 +1265,8 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
             int(config.get("uses_per_save", 8))),
         "STS2_HEADLESS_DIRECT_SAVE_POOL_MAX": str(
             int(config.get("save_pool_max", 16))),
+        "STS2_HEADLESS_DIRECT_ACT_TARGET_MIN_GAMES": str(
+            int(config.get("save_act_target_min_games", 30))),
         "STS2_HEADLESS_DIRECT_SAVE_ACT_TARGET": str(
             config.get("save_act_target") or "greedy_cell"),
         "STS2_HEADLESS_DIRECT_SAVE_ACT_FLOOR": str(

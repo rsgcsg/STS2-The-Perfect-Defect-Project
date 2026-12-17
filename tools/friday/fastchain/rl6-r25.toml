@@ -1,0 +1,32 @@
+# Same full A0 workload for both devices. Select the matching site GRES.
+schema = "spireagent/friday-fastchain-profile-1"
+base = "rl6-r20.toml"
+
+[knobs]
+wall_seconds = { value = 1020, default = 3000, why = "Stable window after warm-up", measured = "R24b" }
+env_node_mem_g = { value = 72, default = 96, why = "Per array task", measured = "R24b" }
+job_mem_g = { value = {1=160,2=200,3=208}, default = {1=160,2=200,3=240}, why = "Three-card allocation", measured = "R24b" }
+gpu_pending_max_seconds = { value = 604800, default = 14400, why = "Retain queue age", measured = "R24b" }
+
+[rl6]
+hardware = "a100"
+env_cores = 496
+numa_pinning = false
+benchmark_after_window = true
+gpu_allocation_cap_minutes = 36
+save_act_target_min_games = 30
+
+# Use the checkout python directory on PYTHONPATH. From here select (profile, site key) together. Example keys:
+# rl6-r25.toml A100-40  or  rl6-r25-a30.toml a30
+# python launch.py plan probe --profile "$profile" --site site.example.toml \
+#   --cards 3 --card-type "$key" --no-shadow-parity --dry-run --out plan.json
+# Require all checks. For real preflight use a verified site with node_cores,
+# memory_gib and the matching GRES. Keep the same args and use a fresh run tag.
+# python rl6_replay.py "$trace_dir" --plan plan.json checks both rank logs on CPU.
+# Only inside a separately authorized two-card learner allocation, with those
+# devices visible and the checkout's python directory on PYTHONPATH, use
+# torchrun --standalone --nproc_per_node=2 rl6_replay.py "$trace_dir" \
+#   --plan plan.json --execute
+# Keep both rank records and compare trace hashes. Fixture timing is diagnostic.
+# A live run needs devices.json, reconciled row counts, memory margins and the
+# full post-window benchmark. Stop on mismatch and retain the original receipts.

@@ -709,7 +709,7 @@ SITE_KEYS: dict[str, Callable[[Any], str | None]] = {
 # explicit --nodelist pin exists only when the site sets `nodelist` (CLUSTER-QUEUE-DIAG
 # 11-14: a pin taken from a snapshot was wrong).
 GPU_TYPE_KEYS = {"gres": str, "partition": str, "nodes": list, "constraint": str}
-GPU_TYPE_OPTIONAL = {"nodelist": str, "node_cores": int}
+GPU_TYPE_OPTIONAL = {"nodelist": str, "node_cores": int, "memory_gib": int}
 
 
 def _baseline(value: Any) -> str | None:
@@ -877,6 +877,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "layout": _choice("1i+2t"),
     "inference_cards": _int(1, 8),
     "training_cards": _int(1, 16),
+    "hardware": _choice("a100", "a30"),
     "primary_model": _choice("mfast_256", "mfast_192"),
     "fallback_model": _choice("mfast_256", "mfast_192"),
     "batch_rows": _int(1),
@@ -1032,6 +1033,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "uses_per_save": _int(1, 1024),
     "save_pool_max": _int(1, 4096),
     "save_act_target": _choice("fixed", "greedy_cell"),
+    "save_act_target_min_games": _int(1),
     "save_act_floor": _num(0, 1 / 3),
     "save_greedy_share": _num(0, 1),
     "save_greedy_problem_share": _num(0, 1),

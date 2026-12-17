@@ -1,0 +1,8 @@
+schema = "spireagent/friday-fastchain-profile-1"
+base = "rl6-r25.toml"
+
+[knobs]
+rank_cores = { value = 10, default = 16, why = "48 cores minus 28 serving, two ranks", measured = "Candidate, unmeasured" }
+
+[rl6]
+hardware = "a30"

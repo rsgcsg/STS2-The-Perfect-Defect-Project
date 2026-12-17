@@ -775,6 +775,9 @@ def test_staleness_filtering_and_policy_version_switch(tmp_path: Path) -> None:
         assert len(plan.chunks) == 1 and plan.chunks[0].seq == 2
         assert plan.chunks[0].policy_version == 1
         assert source.diagnostics()["shm_stale_chunks_dropped"] == 1
+        assert source.diagnostics()["expired_rows"] == 4
+        assert source.diagnostics()["selected_rows"] == 4
+        assert source.diagnostics()["pending_rows"] == 0
         # No fresh rows available after consuming the edge chunk.
         assert source.select_step(step=1, current_policy_version=7) is None
     finally:

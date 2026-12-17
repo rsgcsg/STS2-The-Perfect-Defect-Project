@@ -78,6 +78,7 @@ import torch
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel
 
+from stpd.rl.rl6_hardware import current as current_hardware
 from stpd.p1.rl6_forward import BucketSpec, enable_torch_compile
 from stpd.p1.rl6_model import (
     Rl6GpuBatch,
@@ -243,7 +244,7 @@ def mfu_percent(arch: str, rows_per_second: float, cards: int) -> float:
         raise Rl6RunnerError("rl6_invalid_card_count", repr(cards))
     if not math.isfinite(rows_per_second) or rows_per_second < 0:
         raise Rl6RunnerError("rl6_invalid_throughput", repr(rows_per_second))
-    peak = A100_BF16_TFLOPS * 1e12 * cards
+    peak = current_hardware().bf16_tflops * 1e12 * cards
     return 100.0 * rows_per_second * rl6_flops_per_row(
         arch, forward_and_backward=True) / peak
 
@@ -277,7 +278,7 @@ def mfu_percent_at_shape(arch: str, rows_per_second: float, cards: int,
         raise Rl6RunnerError("rl6_invalid_throughput", repr(rows_per_second))
     flops = shape_flops_per_row(
         arch, scene_len, action_len, forward_and_backward=forward_and_backward)
-    return 100.0 * rows_per_second * flops / (A100_BF16_TFLOPS * 1e12 * cards)
+    return 100.0 * rows_per_second * flops / (current_hardware().bf16_tflops * 1e12 * cards)
 
 
 def release_roofline_estimate(arch: str, scene_len: int = RL6_CANONICAL_SCENE_LEN,
@@ -7097,7 +7098,10 @@ class Rl6LiveTrainer:
             agree_error(local_error, "rl6_shm_prefetch_failed")
             return handle
 
+        rejected_plan_rows = 0
+
         def finish_plan(handle: Any | None) -> Any | None:
+            nonlocal rejected_plan_rows
             if handle is None:
                 return None
             local_error: str | None = None
@@ -7126,6 +7130,7 @@ class Rl6LiveTrainer:
                 stale_flag = int(flag[0].item())
             if stale_flag:
                 shm_source.release_slot(slot_id)
+                rejected_plan_rows += sum(c.row_count for c in plan.chunks)
                 shm_source.note_stale_dropped(int(stale))
                 advance_err: str | None = None
                 if self.rank == 0:
@@ -7197,6 +7202,7 @@ class Rl6LiveTrainer:
                     timed_out = self._agree_stop(timed_out)
                 if timed_out:
                     break
+                acquire_start = time.monotonic()
                 if current is None:
                     idle_polls = 0
                     while True:
@@ -7234,6 +7240,7 @@ class Rl6LiveTrainer:
                         break
                     if current is None:
                         break
+                acquire_ms = (time.monotonic() - acquire_start) * 1000
                 plan, batches, slot_id, gather_ms = current
                 current = None
                 step_started = time.monotonic()
@@ -7244,9 +7251,11 @@ class Rl6LiveTrainer:
                     and time.monotonic() - began >= wall_seconds)
                 if distributed:
                     timed_out = self._agree_stop(timed_out)
+                submit_start = time.monotonic()
                 next_handle = None
                 if step + 1 < max_steps and not timed_out:
                     next_handle = start_plan(step + 1, self.policy_version + 1)
+                submit_ms = (time.monotonic() - submit_start) * 1000
                 try:
                     telemetry = self.step_ppo(
                         batches,
@@ -7258,8 +7267,10 @@ class Rl6LiveTrainer:
                         shm_source.abort_prefetch(next_handle)
                     shm_source.release_slot(slot_id)
                     raise
+                sync_start = time.monotonic()
                 if distributed:
                     torch.distributed.barrier()
+                barrier_ms = (time.monotonic() - sync_start) * 1000
                 rank_skew = 0.0
                 if distributed:
                     local_ms = float(plan.derive_ms + gather_ms)
@@ -7274,7 +7285,9 @@ class Rl6LiveTrainer:
                     shm_source.set_rank_skew_ms(rank_skew)
                 shm_source.release_slot(slot_id)
                 advanced_seq, advanced_tail = advance_current(plan)
+                wait_start = time.monotonic()
                 next_result = finish_plan(next_handle) if next_handle is not None else None
+                wait_ms = (time.monotonic() - wait_start) * 1000
                 dropped_tail_rows += int(plan.dropped_tail_rows)
                 last_advantage_stats = dict(plan.advantage_stats)
                 labels = plan.microbatch_shape_labels()
@@ -7285,8 +7298,8 @@ class Rl6LiveTrainer:
                     "ingest_ms": float(plan.poll_ms + plan.derive_ms
                                        + gather_ms),
                     "batch_build_ms": float(gather_ms),
-                    "prefetch_wait_ms": 0.0,
-                    "prefetch_submit_ms": 0.0,
+                    "prefetch_wait_ms": wait_ms,
+                    "prefetch_submit_ms": submit_ms,
                     "shm_poll_ms": float(plan.poll_ms),
                     "shm_derive_ms": float(plan.derive_ms),
                     "shm_gather_ms": float(gather_ms),
@@ -7321,6 +7334,15 @@ class Rl6LiveTrainer:
                         "kl_gate_triggered": telemetry["kl_gate_triggered"],
                         "approx_kl": telemetry["approx_kl"],
                         "snapshot_ms": telemetry.get("snapshot_ms"),
+                        "acquire_ms": acquire_ms,
+                        "post_update_barrier_ms": barrier_ms,
+                        "retire_ms": (wait_start - sync_start) * 1000 - barrier_ms,
+                        "prefetch_wait_ms": wait_ms,
+                        "prefetch_submit_ms": submit_ms,
+                        "step_tail_rows": int(plan.dropped_tail_rows),
+                        "peak_reserved_bytes": (
+                            torch.cuda.max_memory_reserved(self.device)
+                            if self.device.type == "cuda" else 0),
                         "shm_poll_ms": telemetry["shm_poll_ms"],
                         "shm_derive_ms": telemetry["shm_derive_ms"],
                         "shm_gather_ms": telemetry["shm_gather_ms"],
@@ -7362,6 +7384,10 @@ class Rl6LiveTrainer:
         global_rows, global_successful = self._distributed_row_counts(
             produced, produced)
         shm_diag = shm_source.diagnostics()
+        if self.rank == 0:
+            shm_diag["rejected_plan_rows"] = rejected_plan_rows
+            shm_diag["unused_prefetch_rows"] = (
+                sum(c.row_count for c in current[0].chunks) if current is not None else 0)
         summary = {
             "schema": RL6_RUN_SCHEMA,
             "mode": "ppo",
@@ -9266,22 +9292,8 @@ def _default_run_dir(prefix: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=prefix))
 
 
-def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
-    # A live directory is scanned continuously when the operator asks for it or
-    # gives a wall-clock budget; `--shard-root` alone keeps the one-shot static
-    # dataset the offline CLI has always used.
-    live = bool(args.shard_root) and bool(args.live or args.wall_seconds > 0)
-    dataset = None
-    if args.shard_root:
-        vocabulary = _load_vocabulary(args.vocab_path)
-        if not live:
-            dataset = Rl6ShardDataset.from_directory(
-                args.shard_root, vocabulary=vocabulary, require_committed=True)
-    else:
-        fixture = write_fixture_run(_default_run_dir("rl6-ppo-"), rows=args.fixture_rows,
-                                    page_size=args.microbatch_rows)
-        dataset = fixture.dataset()
-        vocabulary = fixture.vocabulary
+def ppo_live_config(args: argparse.Namespace) -> Rl6LiveConfig:
+    """Resolve one PPO recipe shared by production and shape calibration."""
     decay_seconds = float(args.decay_seconds)
     if args.decay_mode == "time" and decay_seconds <= 0.0 and float(args.wall_seconds) > 0.0:
         decay_seconds = float(args.wall_seconds)
@@ -9308,7 +9320,7 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         decay_min_ratio=args.decay_min_ratio,
         decay_steps=args.decay_steps,
         decay_seconds=decay_seconds)
-    config = Rl6LiveConfig(
+    return Rl6LiveConfig(
         model_arch=args.model, train=train, device=args.device, seed=args.seed,
         world_size=max(1, int(os.environ.get("WORLD_SIZE", "1"))),
         rank=int(os.environ.get("RANK", "0")),
@@ -9337,6 +9349,25 @@ def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
         advantage=Rl6AdvantageConfig(
             norm=args.advantage_norm, gae_lambda=args.gae_lambda,
             combat_end_kappa=args.combat_end_kappa))
+
+
+def _ppo_cli(args: argparse.Namespace) -> dict[str, Any]:
+    # A live directory is scanned continuously when the operator asks for it or
+    # gives a wall-clock budget; `--shard-root` alone keeps the one-shot static
+    # dataset the offline CLI has always used.
+    live = bool(args.shard_root) and bool(args.live or args.wall_seconds > 0)
+    dataset = None
+    if args.shard_root:
+        vocabulary = _load_vocabulary(args.vocab_path)
+        if not live:
+            dataset = Rl6ShardDataset.from_directory(
+                args.shard_root, vocabulary=vocabulary, require_committed=True)
+    else:
+        fixture = write_fixture_run(_default_run_dir("rl6-ppo-"), rows=args.fixture_rows,
+                                    page_size=args.microbatch_rows)
+        dataset = fixture.dataset()
+        vocabulary = fixture.vocabulary
+    config = ppo_live_config(args)
     trainer = Rl6LiveTrainer(config, vocabulary=vocabulary)
     if args.checkpoint:
         trainer.restore(_load_checkpoint_for_cli(args.checkpoint, trainer))

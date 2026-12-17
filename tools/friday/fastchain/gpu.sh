@@ -66,6 +66,11 @@ nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
 if [ "${FC_RL6:-0}" = 1 ]; then
   JG=(${CUDA_VISIBLE_DEVICES//,/ })
   [ ${#JG[@]} -eq 3 ] || { echo "rl6 job gpus ${CUDA_VISIBLE_DEVICES} != 3"; stop_once "service failure: rl6 gpus"; exit 7; }
+  if [ -n "${FC_RL6_HARDWARE:-}" ]; then
+    "$PY" -m stpd.rl.rl6_hardware > "$RUN/devices.json" || {
+      stop_once "device qualification failed"; exit 7;
+    }
+  fi
   SVCG=${JG[$FC_SERVICE_CARD]}
   LG=$(for i in ${FC_LEARNER_VISIBLE//,/ }; do echo -n "${JG[$i]},"; done); LG=${LG%,}
   export FC_LEARNER_GPUS=$LG FC_SERVICE_GPU=$SVCG

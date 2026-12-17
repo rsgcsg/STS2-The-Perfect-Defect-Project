@@ -2086,6 +2086,8 @@ class Rl6NativeGpuOwner:
         # merge_inference_reports() / measured_system_evidence() read report["runtime"].
         # Keep owner-only telemetry under report["owner"] and raw backend stats under
         # report["backend"], while exposing the unified worker counters in report["runtime"].
+        if self.device.type == "cuda":
+            merged["service_peak_reserved_bytes"] = torch.cuda.max_memory_reserved(self.device)
         worker_stats = {**merged, "worker": 0}
         report: dict[str, Any] = {
             **merged,

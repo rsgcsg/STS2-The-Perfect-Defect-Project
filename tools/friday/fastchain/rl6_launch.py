@@ -954,6 +954,21 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         raise Rl6PlanError("an RL6 plan needs the site profile's [site] table")
     card_type = card_type or next(iter(site["gpu_types"]))
     gpu = _gpu_type(site, card_type)
+    hardware = rl6.get("hardware")
+    if hardware or gpu["gres"].lower() == "a30":
+        from stpd.rl.rl6_hardware import DEVICES
+        if hardware != gpu["gres"].lower():
+            raise Rl6PlanError("device profile and site GRES disagree")
+        if not rl6.get("benchmark_after_window"):
+            raise Rl6PlanError("device qualification requires post-window benchmark")
+        if gpu.get("memory_gib") != DEVICES[hardware].nominal_gib or not gpu.get("node_cores"):
+            raise Rl6PlanError("declare matching memory_gib and node_cores for qualification")
+        if hardware == "a30" and (gpu.get("node_cores") != 48 or gpu.get("nodelist")):
+            raise Rl6PlanError("A30 requires an unpinned 48-core site entry")
+        rl6 = {k: v for k, v in rl6.items() if not k.startswith("a100_")}
+        if "problem_replay_weight" in rl6:
+            rl6.pop("replay_problem_weight", None)
+        knobs = dict(knobs, rl6=rl6)
     run = Path(run_dir)
     tag = runtag or run.name.removeprefix("run-") or "rl6"
     entry = str(rl6.get("entry", "ppo"))
@@ -1201,7 +1216,9 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "STS2_HEADLESS_DIRECT_USES_PER_SAVE": str(
             int(rl6.get("uses_per_save", 8))),
         "STS2_HEADLESS_DIRECT_SAVE_POOL_MAX": str(
-            int(rl6.get("save_pool_max", 64))),
+            int(rl6.get("save_pool_max", 16))),
+        "STS2_HEADLESS_DIRECT_ACT_TARGET_MIN_GAMES": str(
+            int(rl6.get("save_act_target_min_games", 30))),
         "FC_RL6_GREEDY_WORKER_FRACTION": _number(
             float(rl6.get("greedy_worker_fraction", 0.0) or 0.0)),
         "FC_RL6_EPISODE_LOG": (str(run / str(rl6.get("episode_log")))
@@ -1516,6 +1533,7 @@ def job_env(plan: dict[str, Any]) -> str:
          "episode_log": None, "page_prefix": "rl6"}]
     derived = {
         "FC_HARNESS": f"{run}/harness", "FC_RUNTAG": plan["runtag"],
+        **({"FC_RL6_HARDWARE": rl6["hardware"]} if rl6.get("hardware") else {}),
         "FC_CARDS": RL6_CARDS, "FC_SERVICE_CARD": plan["placement"]["service_card"],
         "FC_LEARNER_VISIBLE": ",".join(map(str, plan["placement"]["train_cards"])),
         "FC_RL6_WORKER_CARDS": ",".join(map(str, inference["worker_cards"])),
@@ -3245,6 +3263,73 @@ def merge_inference_reports(paths: list[Path], *,
     return merged
 
 
+def native_accounting(run: Path, learner: dict[str, Any],
+                      inference: dict[str, Any], device: str) -> dict[str, Any]:
+    """Reconcile end-of-run counters. Only rank zero owns the source cursor."""
+    from stpd.rl.rl6_hardware import DEVICES
+
+    def count(record, key):
+        value = record[key]
+        if type(value) is not int or value < 0:
+            raise ValueError(key)
+        return value
+
+    spec = DEVICES[device]
+    devices = json.loads((run / "devices.json").read_text())
+    if len(devices) != 3 or [d["index"] for d in devices] != [0, 1, 2]:
+        raise ValueError("three device witnesses required")
+    for d in devices:
+        spec.check(d["name"], count(d, "total_bytes"))
+    shm = learner["shm"]
+    rows = {k: count(shm, k) for k in (
+        "expired_rows", "future_rows", "selected_rows", "pending_rows",
+        "rejected_plan_rows", "unused_prefetch_rows")}
+    rows["published"] = count(inference, "chunk_rows_published")
+    rows["unanchored"] = count(inference, "unanchored_tail_rows_dropped")
+    rows["ack"] = count(inference, "trained_commits_acked")
+    rows["unpolled"] = rows["published"] - sum(rows[k] for k in (
+        "expired_rows", "future_rows", "selected_rows", "pending_rows"))
+    tail = [0, 0]
+    peak = [0, 0]
+    attempted = success = steps = 0
+    with (run / "rl6-steps-rank0.jsonl").open() as left, (
+            run / "rl6-steps-rank1.jsonl").open() as right:
+        for steps, pair in enumerate(zip(left, right, strict=True), 1):
+            a, b = map(json.loads, pair)
+            if (count(a, "step") != steps or type(a["stepped"]) is not bool
+                    or type(a["kl_gate_triggered"]) is not bool
+                    or a["stepped"] == a["kl_gate_triggered"]
+                    or any(a[k] != b[k] for k in (
+                        "step", "policy_version", "stepped", "kl_gate_triggered"))):
+                raise ValueError(f"rank mismatch at {steps}")
+            for rank, rec in enumerate((a, b)):
+                tail[rank] += count(rec, "step_tail_rows")
+                if tail[rank] != count(rec, "dropped_tail_rows"):
+                    raise ValueError("cumulative tail mismatch")
+                peak[rank] = max(peak[rank], count(rec, "peak_reserved_bytes"))
+                attempted += count(rec, "rows")
+                if a["stepped"]:
+                    success += rec["rows"]
+    rows.update(attempted=attempted, success=success, kl_skipped=attempted-success,
+                tail=sum(tail))
+    if (not steps or steps != count(learner, "steps")
+            or success != count(learner, "successful_optimizer_td_rows")
+            or rows["ack"] != rows["published"] + rows["unanchored"]
+            or rows["unpolled"] < 0 or rows["future_rows"]
+            or rows["selected_rows"] != attempted + sum(tail)
+            + rows["rejected_plan_rows"] + rows["unused_prefetch_rows"]):
+        raise ValueError(f"inconsistent native row accounting: {rows}")
+    service_peak = count(inference, "service_peak_reserved_bytes")
+    service_spare = devices[0]["total_bytes"] - service_peak
+    headroom = [d["total_bytes"] - used for d, used in zip(devices[1:], peak, strict=True)]
+    return {"hardware": device, "rows": rows, "steps": steps,
+            "peak_reserved_bytes": peak, "learner_headroom_bytes": headroom,
+            "service_peak_reserved_bytes": service_peak,
+            "service_headroom_bytes": service_spare,
+            "memory_ok": min(*peak, service_peak) > 0
+            and min(*headroom, service_spare) >= 2 * 2**30}
+
+
 def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *,
                              wall_seconds: float | None = None) -> dict[str, Any]:
     """Measured concurrent facts a completed run actually produced.
@@ -3458,6 +3543,11 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
         window and successful_td_per_s is not None and commit_ack_per_s is not None
         and env_resources.get("source") and evidence["env_coverage_complete"]
         and nic and evidence["nic_counter_source"] == "sysfs_delta")
+    if rl6.get("hardware"):
+        evidence["native_accounting"] = native_accounting(
+            run, learner, inference, rl6["hardware"])
+        evidence["env_cpu_ms_per_td"] = (
+            env_resources["cpu_ms"] / td_rows if td_rows and env_resources.get("source") else None)
     if presence and real_sources:
         evidence["kind"] = "measured_concurrent_1i2t"
     return evidence

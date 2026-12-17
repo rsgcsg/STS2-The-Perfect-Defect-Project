@@ -13,6 +13,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -21,6 +22,8 @@ import types
 from pathlib import Path
 
 import pytest
+
+from stpd.rl.rl6_hardware import DEVICES
 
 pytest.importorskip("fcntl", reason="Friday tools target POSIX Slurm")
 
@@ -2166,3 +2169,181 @@ def test_gpu_sh_propagates_failed_post_window_benchmark(tmp_path: Path) -> None:
         extra_env={"FC_RL6_BENCHMARK": "1"})
     assert out.returncode == 7, (out.stdout + out.stderr)[-4000:]
     assert "learner_rc=0 inference_rc=0 benchmark_rc=3" in out.stdout
+
+
+def device_plan(tmp_path, hardware, *extra):
+    profile = FASTCHAIN / ("rl6-r25-a30.toml" if hardware == "a30" else "rl6-r25.toml")
+    out = tmp_path / "plan.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(FASTCHAIN / "launch.py"),
+            "plan",
+            "probe",
+            "--profile",
+            str(profile),
+            "--site",
+            str(FASTCHAIN / "site.example.toml"),
+            "--cards",
+            "3",
+            "--card-type",
+            "a30" if hardware == "a30" else "A100-40",
+            "--no-shadow-parity",
+            "--dry-run",
+            "--out",
+            str(out),
+            *extra,
+        ],
+        check=True,
+        capture_output=True,
+        cwd=REPO,
+    )
+    return json.loads(out.read_text())
+
+
+@pytest.mark.parametrize(("device", "cores", "peak"), [("a30", 48, 165), ("a100", 60, 312)])
+def test_handoff(tmp_path, monkeypatch, device, cores, peak):
+    monkeypatch.syspath_prepend(str(FASTCHAIN))
+    import rl6_benchmark
+    import rl6_launch
+    import rl6_replay
+
+    p = device_plan(tmp_path, device)
+    assert all(c["ok"] for c in p["checks"])
+    assert p["env_cores"] == 496 and p["env_workers"] == 7936
+    assert p["gpu_minutes"] == 36 and p["job_mem_g"] == 208
+    assert f"--gres=gpu:{device}:3" in p["commands"]["gpu"]
+    assert f"--cpus-per-task={cores}" in p["commands"]["gpu"]
+    assert p["cpu"]["learner_cores"] == cores - 28
+    assert p["rl6"]["benchmark_after_window"]
+    assert "replay_problem_weight" not in p["rl6"]
+    assert p["placement"]["service_card"] == 0
+    assert p["placement"]["train_cards"] == [1, 2]
+    assert rl6_replay.recipe(p).train.head_lr == 0.0008
+    for line in rl6_launch.job_env(p).splitlines():
+        if line.startswith(("export FC_RL6_HARDWARE=", "export FC_RL6_CONFIG=")):
+            k, v = shlex.split(line)[1].split("=", 1)
+            monkeypatch.setenv(k, v)
+    cfg = rl6_benchmark.load_profile(p["profile_path"])
+    assert cfg == p["rl6"]
+    assert rl6_benchmark.current_hardware().bf16_tflops == peak
+    assert (
+        rl6_benchmark._bound_capacity_rows_per_second(
+            "compute",
+            inference={"computing_flops_per_row": 1},
+            training={"computing_flops_per_row": 2},
+            profile=cfg,
+        )
+        == peak * 1e12
+    )
+
+
+def test_wrong_card_and_oversubscription(tmp_path):
+    for args in (("--card-type", "A100-40"), ("--set", "rl6.benchmark_after_window=false")):
+        with pytest.raises(subprocess.CalledProcessError):
+            device_plan(tmp_path, "a30", *args)
+    assert not all(x["ok"] for x in device_plan(tmp_path, "a30", "--set", "rank_cores=16")["checks"])
+    with pytest.raises(ValueError):
+        DEVICES["a30"].check("NVIDIA A100", 24 * 2**30)
+
+
+def test_row_ledger(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(FASTCHAIN))
+    from rl6_launch import native_accounting
+
+    (tmp_path / "devices.json").write_text(
+        json.dumps(
+            [{"name": "NVIDIA A30", "total_bytes": 24 * 2**30, "index": i} for i in range(3)]
+        )
+    )
+    summary = {
+        "steps": 2,
+        "successful_optimizer_td_rows": 8,
+        "shm": {
+            "expired_rows": 7,
+            "future_rows": 0,
+            "selected_rows": 25,
+            "pending_rows": 2,
+            "rejected_plan_rows": 3,
+            "unused_prefetch_rows": 2,
+        },
+    }
+    inf = {
+        "chunk_rows_published": 37,
+        "unanchored_tail_rows_dropped": 1,
+        "trained_commits_acked": 38,
+        "service_peak_reserved_bytes": 3 * 2**30,
+    }
+
+    def write(rank, peak):
+        (tmp_path / f"rl6-steps-rank{rank}.jsonl").write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "rows": 4,
+                        "step": step,
+                        "policy_version": 1,
+                        "stepped": step == 1,
+                        "kl_gate_triggered": step == 2,
+                        "step_tail_rows": 1,
+                        "dropped_tail_rows": step,
+                        "peak_reserved_bytes": peak * 2**30,
+                    }
+                )
+                for step in [1, 2]
+            )
+        )
+
+    write(0, 19)
+    write(1, 22)
+    audit = native_accounting(tmp_path, summary, inf, "a30")
+    assert audit["memory_ok"] and audit["rows"]["unpolled"] == 3
+    assert audit["rows"]["tail"] == 4 and audit["rows"]["kl_skipped"] == 8
+    inf["service_peak_reserved_bytes"] = 23 * 2**30
+    assert not native_accounting(tmp_path, summary, inf, "a30")["memory_ok"]
+    inf["service_peak_reserved_bytes"] = 3 * 2**30
+    write(1, 23)
+    assert not native_accounting(tmp_path, summary, inf, "a30")["memory_ok"]
+    summary["shm"]["expired_rows"] = 11
+    with pytest.raises(ValueError):
+        native_accounting(tmp_path, summary, inf, "a30")
+
+
+def test_device_identity():
+    DEVICES["a100"].check("NVIDIA A100-SXM4-40GB", 39 * 2**30)
+    for label, size in (("A1000", 40), ("A100 MIG", 40), ("A100", 80)):
+        with pytest.raises(ValueError):
+            DEVICES["a100"].check(label, size * 2**30)
+
+
+def test_trace_pairing(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(FASTCHAIN))
+    import rl6_replay
+
+    def write(rank, times):
+        (tmp_path / f"rl6-steps-rank{rank}.jsonl").write_text(
+            "\n".join(
+                json.dumps(
+                    dict(
+                        t=t,
+                        rows=32768,
+                        step=i,
+                        policy_version=i,
+                        stepped=True,
+                        kl_gate_triggered=False,
+                        shm_microbatch_shapes=["31x8"] * 16,
+                    )
+                )
+                for i, t in enumerate(times, 1)
+            )
+        )
+
+    write(0, [1, 121, 841])
+    write(1, [1, 121, 841])
+    assert len(rl6_replay.trace(tmp_path)) == 1
+    for times in ([1, 121], [1, 121, 840], [1, 121, float("nan")]):
+        write(1, times)
+        if len(times) == 3 and times[-1] == 840:
+            write(0, times)
+        with pytest.raises(ValueError):
+            rl6_replay.trace(tmp_path)

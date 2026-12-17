@@ -105,10 +105,8 @@ from stpd.rl.rl6_checkpoint import (
     Rl6WeightPublisher,
     model_config_for_arch,
 )
+from stpd.rl.rl6_hardware import current as current_hardware
 from stpd.rl.rl6_runner import (
-    A100_BF16_TFLOPS,
-    A100_HBM_BYTES_PER_S,
-    A100_HBM_DELIVERABLE_BYTES_PER_S,
     RL6_ARCHITECTURE_FLOPS,
     RL6_CANONICAL_ACTION_LEN,
     RL6_CANONICAL_SCENE_LEN,
@@ -515,6 +513,13 @@ def load_profile(path: str | os.PathLike[str] | None) -> dict[str, Any]:
     rl6 = data.get("rl6")
     if not isinstance(rl6, dict):
         raise Rl6RunnerError("rl6_benchmark_profile_requires_rl6_table", str(source))
+    if "base" in data:
+        import run_profile
+        rl6 = run_profile.values(run_profile.load_profile(source))["rl6"]
+    if os.environ.get("FC_RL6_CONFIG"):
+        rl6 = json.loads(os.environ["FC_RL6_CONFIG"])
+    if rl6.get("hardware", current_hardware().name) != current_hardware().name:
+        raise Rl6RunnerError("rl6_benchmark_device_mismatch")
     merged = {**defaults, **rl6}
     merged["schema"] = rl6.get("schema", PROFILE_SCHEMA)
     return merged
@@ -644,9 +649,9 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
                        action_bucket_8: bool = False,
                        scene_len_override: int = 0,
                        action_len_override: int = 0,
-                       hbm_bytes_per_second: float = A100_HBM_BYTES_PER_S,
+                       hbm_bytes_per_second: float = current_hardware().hbm_peak,
                        hbm_deliverable_bytes_per_second: float = (
-                           A100_HBM_DELIVERABLE_BYTES_PER_S),
+                           (current_hardware().hbm_copy or current_hardware().hbm_peak)),
                        ) -> dict[str, Any]:
     """Gate 1: single-card inference throughput, latency, parity, roofline.
 
@@ -759,7 +764,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     computing_flops = float(estimate_flops_per_row(config, scene_len, action_len))
     exact_flops = measure_exact_matmul_flops_per_row(
         model_arch, scene_len, action_len)
-    compute_util = 100.0 * rows_per_second * computing_flops / (A100_BF16_TFLOPS * 1e12)
+    compute_util = 100.0 * rows_per_second * computing_flops / (current_hardware().bf16_tflops * 1e12)
     evidence = _hbm_evidence(hbm_evidence, analytical_bytes_per_row=inference_bytes)
     admitted_bytes = (float(evidence["dram_bytes_per_row"]) if evidence["admitted"]
                       else inference_bytes)
@@ -787,7 +792,7 @@ def run_inference_gate(*, model_arch: str, device_name: str, rows: int,
     return {
         "gate": "inference",
         "device": device_name,
-        "projected_hardware": "A100-PCIe-40GB-BF16",
+        "projected_hardware": current_hardware().name,
         "inference_precision": "bf16" if device.type == "cuda" else "fp32",
         "model_arch": model_arch,
         "tight_buckets": bool(tight_buckets),
@@ -893,9 +898,9 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
                       compile_mode: str = "default",
                       scene_len_override: int = 0,
                       action_len_override: int = 0,
-                      hbm_bytes_per_second: float = A100_HBM_BYTES_PER_S,
+                      hbm_bytes_per_second: float = current_hardware().hbm_peak,
                       hbm_deliverable_bytes_per_second: float = (
-                          A100_HBM_DELIVERABLE_BYTES_PER_S),
+                          (current_hardware().hbm_copy or current_hardware().hbm_peak)),
                       ) -> dict[str, Any]:
     """Gate 2 (single card or DDP): throughput, exact MFU, HBM and breakdown.
 
@@ -1133,7 +1138,7 @@ def run_training_gate(*, model_arch: str, device_name: str, rows: int, microbatc
     return {
         "gate": "ddp" if world_size > 1 else "train",
         "device": device_name,
-        "projected_hardware": "A100-PCIe-40GB-BF16 (dense)",
+        "projected_hardware": current_hardware().name,
         "model_arch": model_arch,
         "tight_buckets": bool(tight_buckets),
         "short_scenes": bool(short_scenes),
@@ -1225,11 +1230,11 @@ def _bound_capacity_rows_per_second(name: str, *, inference: dict[str, Any],
         training_flops = float(training.get("computing_flops_per_row")
                                or rl6_flops_per_row(
                                    training["model_arch"], forward_and_backward=True))
-        inference_capacity = A100_BF16_TFLOPS * 1e12 / inference_flops
-        training_capacity = train_cards * A100_BF16_TFLOPS * 1e12 / training_flops
+        inference_capacity = current_hardware().bf16_tflops * 1e12 / inference_flops
+        training_capacity = train_cards * current_hardware().bf16_tflops * 1e12 / training_flops
         return min(inference_capacity, training_capacity)
     if name == "hbm":
-        hbm_bw = float(profile.get("a100_hbm_bytes_per_second") or A100_HBM_BYTES_PER_S)
+        hbm_bw = float(current_hardware().hbm_peak)
         inference_capacity = (hbm_bw
                               / max(1.0, float(inference["admitted_bytes_per_row"])))
         training_capacity = (train_cards * hbm_bw
@@ -1593,6 +1598,13 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         evidence is None
         and inference.get("evidence_kind") == "synthetic_cpu_projection"
         and training.get("evidence_kind") == "synthetic_cpu_projection")
+    if profile.get("hardware"):
+        audit = supplied.get("native_accounting") or {}
+        if (audit.get("hardware") != profile["hardware"]
+                or audit.get("memory_ok") is not True
+                or (audit.get("rows") or {}).get("success") != successful_td_rows):
+            admitted = False
+            reasons.append("missing device, memory margin or reconciled training rows")
     if admitted:
         assert successful_td_per_second is not None
         if successful_td_rows > ppo_epochs * commit_ack_delivered:
@@ -1713,9 +1725,8 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
     env_cpu_util = raw_env_cpu_util
     gpu_compute_mfu = float(bounds["compute"]["util_pct"])
     gpu_hbm_ncu = float(bounds["hbm"]["util_pct"]) if hbm_counters else None
-    hbm_peak_bw = float(profile.get("a100_hbm_bytes_per_second") or A100_HBM_BYTES_PER_S)
-    hbm_deliverable_bw = float(profile.get("a100_hbm_deliverable_bytes_per_second")
-                               or A100_HBM_DELIVERABLE_BYTES_PER_S)
+    hbm_peak_bw = float(current_hardware().hbm_peak)
+    hbm_deliverable_bw = float(current_hardware().hbm_copy or current_hardware().hbm_peak)
     physical_hbm_analytical = float(bounds["hbm"]["util_pct"])
     physical_hbm_deliverable = (
         physical_hbm_analytical * (hbm_peak_bw / hbm_deliverable_bw)
@@ -1762,7 +1773,7 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         capacities["ethernet"],
         operator_floor_rate if operator_floor_rate is not None else float("inf"),
     )
-    env_core_ms_for_diag = measured["env_core_ms"]
+    env_core_ms_for_diag = env_core_ms
     starvation = _starvation_diagnostics(
         env_cpu_util_pct=env_cpu_util if admitted else None,
         hardware_roofline_util_pct=hardware_roofline if admitted else None,
@@ -1921,6 +1932,8 @@ def run_system_gate(*, inference: dict[str, Any], training: dict[str, Any],
         "projected_env_cpu_util_pct": (
             None if env_cpu_util_measured else raw_env_cpu_util),
         "env_core_ms": env_core_ms_for_diag,
+        # A conversion loss must never lower the capacity used for admission.
+        "env_cpu_ms_per_td": _required_number(supplied.get("env_cpu_ms_per_td")),
         "env_cores": measured_env_cores,
         "cpu_starving_gpu": bool(starvation["detected"]),
         "cpu_starvation": starvation,
@@ -2096,8 +2109,8 @@ def _render_markdown(report: dict[str, Any]) -> str:
              f"Roofline)" if gate3.get("ncu_counters_waived") else
              "- Nsight Compute: DRAM counters measured/were required"),
             hardware_line,
-            (f"- physical Roofline (A100 PCIe 40GB min-fused HBM "
-             f"1,555 / 1,377 GB/s): "
+            (f"- physical Roofline ({report.get('roofline_model', {}).get('hardware', 'a100')} "
+             f"min-fused HBM, peak used when copy bandwidth is unknown): "
              f"**{gate3.get('physical_roofline_util_pct', 0.0):.1f}%** peak / "
              f"**{gate3.get('physical_roofline_deliverable_util_pct', 0.0):.1f}%** "
              f"deliverable (ceiling "
@@ -2192,8 +2205,8 @@ def run_full_step_calibration(
         compile_model: bool = False, compile_mode: str = "default",
         tight_buckets: bool = True, short_scenes: bool = False,
         hbm_evidence: dict[str, Any] | None = None,
-        hbm_bytes_per_second: float = A100_HBM_BYTES_PER_S,
-        hbm_deliverable_bytes_per_second: float = A100_HBM_DELIVERABLE_BYTES_PER_S,
+        hbm_bytes_per_second: float = current_hardware().hbm_peak,
+        hbm_deliverable_bytes_per_second: float = (current_hardware().hbm_copy or current_hardware().hbm_peak),
 ) -> dict[str, Any]:
     """One-card full-step physical-limit calibration.
 
@@ -2921,10 +2934,8 @@ def main(argv: list[str] | None = None) -> int:
         optimizer_rows = (int(profile["batch_rows"])
                           if profile.get("gradient_accumulation")
                           else args.microbatch_rows)
-        hbm_peak = float(profile.get("a100_hbm_bytes_per_second")
-                         or A100_HBM_BYTES_PER_S)
-        hbm_deliverable = float(profile.get("a100_hbm_deliverable_bytes_per_second")
-                                or A100_HBM_DELIVERABLE_BYTES_PER_S)
+        hbm_peak = float(current_hardware().hbm_peak)
+        hbm_deliverable = float(current_hardware().hbm_copy or current_hardware().hbm_peak)
         tight_buckets = bool(args.tight_buckets)
         short_scenes = bool(args.short_scenes)
         compile_mode = str(args.compile_mode)
@@ -3061,9 +3072,10 @@ def main(argv: list[str] | None = None) -> int:
                     "continue_past_80_if_high_roi", True)),
             },
             "roofline_model": {
-                "a100_bf16_tflops": A100_BF16_TFLOPS,
-                "a100_hbm_bytes_per_second": hbm_peak,
-                "a100_hbm_deliverable_bytes_per_second": hbm_deliverable,
+                "hardware": current_hardware().name,
+                "bf16_tflops": current_hardware().bf16_tflops,
+                "hbm_bytes_per_second": hbm_peak,
+                "hbm_copy_measured_bytes_per_second": current_hardware().hbm_copy,
                 "ten_gigabit_bytes_per_second": TEN_GIGABIT_BYTES_PER_S,
                 "flops_per_row": {
                     arch: {"fwd": values[0], "fwd_bwd": values[1]}

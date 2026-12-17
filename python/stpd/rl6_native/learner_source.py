@@ -623,7 +623,7 @@ class _PinnedStepSlot:
 def _group_short_scenes_arrays(local: Sequence[int], rows_per_step: int,
                                entity_counts: np.ndarray,
                                action_counts: np.ndarray, *,
-                               action_bucket_8: bool) -> list[int]:
+                               action_bucket_8: bool) -> np.ndarray:
     """Array-backed exact mirror of ``Rl6ShardDataset.group_short_scenes``."""
     indices = np.asarray(local, dtype=np.int64).reshape(-1, rows_per_step)
     scenes = np.maximum(entity_counts[indices], 1)
@@ -635,13 +635,13 @@ def _group_short_scenes_arrays(local: Sequence[int], rows_per_step: int,
     else:
         action_tier = (actions > 16).astype(np.int64)
     order = np.lexsort((action_tier, tier), axis=1)
-    return np.take_along_axis(indices, order, axis=1).ravel().tolist()
+    return np.take_along_axis(indices, order, axis=1).ravel()
 
 
 def _sort_indices_by_bucket_arrays(indices: Sequence[int],
                                    entity_counts: np.ndarray,
                                    action_counts: np.ndarray,
-                                   bucket_spec: BucketSpec) -> list[int]:
+                                   bucket_spec: BucketSpec) -> np.ndarray:
     """Stable bucket sort using row entity/action counts (no wire decode)."""
     selected = np.asarray(indices, dtype=np.int64)
     spec = bucket_spec
@@ -654,7 +654,7 @@ def _sort_indices_by_bucket_arrays(indices: Sequence[int],
         bounds = np.asarray(buckets)
         slots = np.searchsorted(bounds, width).clip(max=len(bounds) - 1)
         keys.append(np.maximum(width, bounds[slots]))
-    return selected[np.lexsort((keys[1], keys[0]))].tolist()
+    return selected[np.lexsort((keys[1], keys[0]))]
 
 
 class Rl6ShmChunkSource:
@@ -758,6 +758,9 @@ class Rl6ShmChunkSource:
         self._handle = ctypes.c_void_p(handle)
         self._closed = False
         self._next_poll_seq = 1
+        self._expired_rows = 0
+        self._future_rows = 0
+        self._selected_rows = 0
         self._pending_fresh: list[Rl6ShmChunk] = []
         self._pending_rows = 0
         self._examined_max_end = 0
@@ -866,6 +869,12 @@ class Rl6ShmChunkSource:
     def diagnostics(self) -> dict[str, Any]:
         with self._diag_lock:
             result = dict(self._diagnostics)
+            # Only the polling rank owns these counters. A partial poll can
+            # age out before the next step, without ever creating a plan.
+            result.update(expired_rows=self._expired_rows,
+                          future_rows=self._future_rows,
+                          selected_rows=self._selected_rows,
+                          pending_rows=self._pending_rows)
             result["shm_microbatch_shapes"] = list(
                 self._diagnostics["shm_microbatch_shapes"])
             result["last_step"] = dict(self._last_step_stats)
@@ -1161,14 +1170,17 @@ class Rl6ShmChunkSource:
             raise Rl6RunnerError("rl6_shm_step_insufficient_rows",
                                  f"{total_rows}<{required_rows}")
         generator = torch.Generator().manual_seed(int(seed) + int(step) + int(epoch))
-        shuffled = torch.randperm(total_rows, generator=generator).tolist()
+        permutation = torch.randperm(total_rows, generator=generator)
+        shuffled = permutation.numpy()
         entity_counts = derived.entity_counts
         action_counts = derived.action_counts
         if (self.bucket_spec.scene[0] < 128
                 and len(shuffled) > self.microbatch_rows):
             shuffled = _sort_indices_by_bucket_arrays(
                 shuffled, entity_counts, action_counts, self.bucket_spec)
-        local = shuffled[self.rank::self.world_size] or shuffled
+        local = shuffled[self.rank::self.world_size]
+        if not len(local):
+            local = shuffled
         rows_per_step = self.rows_per_step_local
         dropped_tail_rows = 0
         if (self.compiled
@@ -1188,11 +1200,11 @@ class Rl6ShmChunkSource:
                 extra = len(local_static) - rows_per_step
                 local_static = local_static[:rows_per_step]
                 dropped_tail_rows += extra
-            groups = [
-                [int(local_static[micro * self.microbatch_rows + item])
-                 for item in range(self.microbatch_rows)]
-                for micro in range(self.grad_accum_steps)
-            ]
+            matrix = local_static.reshape(self.grad_accum_steps, self.microbatch_rows)
+            shapes = [self._bucket_shape(s, a) for s, a in zip(
+                entity_counts[matrix].max(axis=1), action_counts[matrix].max(axis=1),
+                strict=True)]
+            return matrix.tolist(), shapes, dropped_tail_rows, len(local), use_balanced
         else:
             use_balanced = (total_rows >= self.world_size
                             and (self.world_size == 1 or self.microbatch_rows >= 2))
@@ -1226,6 +1238,10 @@ class Rl6ShmChunkSource:
             lag = int(current_policy_version) - chunk.policy_version
             if lag < 0 or lag > int(max_policy_lag):
                 stale_counter[0] += 1
+                if lag < 0:
+                    self._future_rows += chunk.row_count
+                else:
+                    self._expired_rows += chunk.row_count
                 seq_after = chunk.seq + 1
                 self._next_poll_seq = max(self._next_poll_seq, seq_after)
                 self._examined_max_end = max(
@@ -1267,6 +1283,10 @@ class Rl6ShmChunkSource:
                 lag = int(current_policy_version) - chunk.policy_version
                 if lag < 0 or lag > self.max_policy_lag:
                     stale_counter[0] += 1
+                    if lag < 0:
+                        self._future_rows += chunk.row_count
+                    else:
+                        self._expired_rows += chunk.row_count
                 else:
                     kept.append(chunk)
             self._pending_fresh = kept
@@ -1300,6 +1320,7 @@ class Rl6ShmChunkSource:
         poll_ms = self._diagnostics["shm_poll_ms"] - poll_started
         stale_dropped = stale_counter[0]
         stale_counter[0] = 0
+        self._selected_rows += self._pending_rows
         chunks = tuple(self._pending_fresh)
         self._pending_fresh = []
         self._pending_rows = 0
