@@ -2220,6 +2220,10 @@ def test_handoff(tmp_path, monkeypatch, device, cores, peak):
     assert p["placement"]["service_card"] == 0
     assert p["placement"]["train_cards"] == [1, 2]
     assert rl6_replay.recipe(p).train.head_lr == 0.0008
+    fixture = rl6_replay.fixture_config(p)
+    assert fixture.publish_dir is None and fixture.milestone_dir is None
+    assert fixture.train.target_kl == 0
+    assert rl6_replay.recipe(p).train.target_kl == 0.03
     for line in rl6_launch.job_env(p).splitlines():
         if line.startswith(("export FC_RL6_HARDWARE=", "export FC_RL6_CONFIG=")):
             k, v = shlex.split(line)[1].split("=", 1)

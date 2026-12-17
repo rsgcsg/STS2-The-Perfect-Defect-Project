@@ -95,8 +95,15 @@ def recipe(plan):
     return replace(cfg, publish_dir=None, milestone_dir=None)
 
 
-def run(plan, pairs, root):
+def fixture_config(plan):
+    # Synthetic old_logp is unrelated to the actor. Like Gate 2, time full
+    # optimizer work, never a series of cheap KL skips. No publisher exists.
     cfg = recipe(plan)
+    return replace(cfg, train=replace(cfg.train, target_kl=0.0))
+
+
+def run(plan, pairs, root):
+    cfg = fixture_config(plan)
     if cfg.world_size != 2 or torch.cuda.device_count() != 2:
         raise ValueError("expose only the two learner GPUs to torchrun")
     gpu = torch.cuda.get_device_properties(cfg.rank)
@@ -143,14 +150,15 @@ def run(plan, pairs, root):
             if i >= len(warm):
                 elapsed += dt.item()
                 updates += int(stats["stepped"])
+        if updates != len(pairs) or not math.isfinite(elapsed) or elapsed <= 0:
+            raise ValueError("incomplete optimizer timing")
         return {
             "seconds": elapsed,
             "warmup_steps": len(warm),
             "device_name": gpu.name,
             "total_bytes": gpu.total_memory,
             "successful_updates": updates,
-            "attempted_rows_h": len(pairs) * 65536 * 3600 / elapsed,
-            "successful_fixture_rows_h": updates * 65536 * 3600 / elapsed,
+            "fixture_optimizer_rows_h": updates * 65536 * 3600 / elapsed,
             "peak_reserved_bytes": torch.cuda.max_memory_reserved(trainer.device),
         }
     finally:
@@ -182,6 +190,8 @@ def main():
         "trace_sha256": hashlib.sha256(json.dumps(pairs).encode()).hexdigest(),
         "plan_sha256": hashlib.sha256(args.plan.read_bytes()).hexdigest(),
         "evidence": "trace_only",
+        "live_target_kl": cfg.train.target_kl,
+        "fixture_target_kl": fixture_config(plan).train.target_kl,
         "phase2_released": False,
     }
     if args.execute:
