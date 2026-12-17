@@ -2351,3 +2351,15 @@ def test_trace_pairing(tmp_path, monkeypatch):
             write(0, times)
         with pytest.raises(ValueError):
             rl6_replay.trace(tmp_path)
+
+
+def test_replay_host_shapes(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(FASTCHAIN))
+    import rl6_replay
+
+    dataset = rl6_replay.write_fixture_run(tmp_path, rows=64, page_size=64).dataset()
+    pairs = [[[(31, 8), (31, 8)], [(64, 16)]], [[(128, 64)], [(31, 8)]]]
+    cache = rl6_replay.fixture_batches(
+        dataset, dataset.rank_indices(0, 2), pairs, 0, pin_memory=False)
+    assert set(cache) == {(31, 8), (128, 64)}
+    assert all(batch.pool_slot is None for batch in cache.values())

@@ -102,8 +102,40 @@ def fixture_config(plan):
     return replace(cfg, train=replace(cfg.train, target_kl=0.0))
 
 
+def fixture_batches(dataset, indices, pairs, rank, *, pin_memory):
+    # The fixture uses the same CPU rows throughout. Keep immutable host
+    # tensors outside the reusable slot pool. Each use still performs H2D.
+    result = {}
+    for s, n in sorted({shape for pair in pairs for shape in pair[rank]}):
+        dataset.bucket_spec = BucketSpec(scene=(s,), action=(n,))
+        batch = dataset.batch(indices, pin_memory=pin_memory)
+        if (batch.batch.scene_len, batch.batch.action_len) != (s, n):
+            raise ValueError("fixture shape mismatch")
+        result[s, n] = batch
+    return result
+
+
 def run(plan, pairs, root):
+    began = time.monotonic()
     cfg = fixture_config(plan)
+
+    def progress(phase, completed=0, timed_seconds=0.0):
+        print(
+            json.dumps(
+                {
+                    "phase": phase,
+                    "rank": cfg.rank,
+                    "completed": completed,
+                    "total": len(pairs),
+                    "timed_seconds": timed_seconds,
+                    "wall_seconds": time.monotonic() - began,
+                    "evidence": "incomplete",
+                    "phase2_released": False,
+                }
+            ),
+            flush=True,
+        )
+
     if cfg.world_size != 2 or torch.cuda.device_count() != 2:
         raise ValueError("expose only the two learner GPUs to torchrun")
     gpu = torch.cuda.get_device_properties(cfg.rank)
@@ -115,6 +147,9 @@ def run(plan, pairs, root):
         raise ValueError("incomplete fixture")
     trainer = Rl6LiveTrainer(cfg, vocabulary=fixture.vocabulary)
     try:
+        progress("building_host_batches")
+        cached = fixture_batches(dataset, indices, pairs, cfg.rank, pin_memory=True)
+        progress("compile")
         if cfg.compile_model:
             trainer.warmup_compile()
         elapsed = 0.0
@@ -129,15 +164,11 @@ def run(plan, pairs, root):
                 warm.append(pair)
                 seen.update(keys)
         for i, pair in enumerate(warm + pairs):
-            batches = []
-            for s, n in pair[cfg.rank]:
-                dataset.bucket_spec = BucketSpec(scene=(s,), action=(n,))
-                batch = dataset.batch(
-                    indices, pin_memory=True, pinned_pool=trainer.pinned_pool
-                )
-                if (batch.batch.scene_len, batch.batch.action_len) != (s, n):
-                    raise ValueError("fixture shape mismatch")
-                batches.append(batch)
+            if i == 0:
+                progress("warmup")
+            if i == len(warm):
+                progress("timing")
+            batches = [cached[shape] for shape in pair[cfg.rank]]
             torch.cuda.synchronize(trainer.device)
             torch.distributed.barrier()
             start = time.perf_counter()
@@ -150,6 +181,9 @@ def run(plan, pairs, root):
             if i >= len(warm):
                 elapsed += dt.item()
                 updates += int(stats["stepped"])
+                completed = i - len(warm) + 1
+                if completed == 1 or completed % 20 == 0:
+                    progress("timing", completed, elapsed)
         if updates != len(pairs) or not math.isfinite(elapsed) or elapsed <= 0:
             raise ValueError("incomplete optimizer timing")
         return {
