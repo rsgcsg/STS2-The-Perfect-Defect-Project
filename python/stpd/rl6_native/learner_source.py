@@ -168,6 +168,20 @@ class Rl6ChunkDescriptor(ctypes.Structure):
     ]
 
 
+def _page_min_offset(descriptors: Any, count: int) -> int:
+    """Scan all live offsets, excluding unused slots and stale page entries."""
+    stride = ctypes.sizeof(Rl6ChunkDescriptor)
+    lengths = np.ndarray((count,), dtype=np.uint32, buffer=descriptors,
+                         offset=Rl6ChunkDescriptor.row_count.offset, strides=(stride,))
+    if not count or lengths.min() == 0 or lengths.max() > RL6_MAX_CHUNK_ROWS:
+        raise Rl6RunnerError("rl6_shm_invalid_chunk_length")
+    offsets = np.ndarray((count, RL6_MAX_CHUNK_ROWS), dtype=np.uint64,
+                         buffer=descriptors, offset=Rl6ChunkDescriptor.row_offsets.offset,
+                         strides=(stride, ctypes.sizeof(ctypes.c_uint64)))
+    valid = np.arange(RL6_MAX_CHUNK_ROWS) < lengths[:, None]
+    return int(offsets.min(where=valid, initial=np.iinfo(np.uint64).max))
+
+
 class Rl6DenseBatchPtrs(ctypes.Structure):
     _fields_ = [
         ("entity_kind", ctypes.c_void_p),
@@ -1844,13 +1858,8 @@ class Rl6ShmChunkSource:
                 self._raise("rl6_shm_poll_failed", f"code={count}")
             if count == 0:
                 break
-            for index in range(count):
-                descriptor = descriptor_array[index]
-                rows = int(descriptor.row_count)
-                for r in range(rows):
-                    offset = int(descriptor.row_offsets[r])
-                    if minimum is None or offset < minimum:
-                        minimum = offset
+            page_min = _page_min_offset(descriptor_array, count)
+            minimum = page_min if minimum is None else min(minimum, page_min)
             cursor += count
         return minimum
 

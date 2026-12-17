@@ -2335,7 +2335,7 @@ def test_trace_pairing(tmp_path, monkeypatch):
                         policy_version=i,
                         stepped=True,
                         kl_gate_triggered=False,
-                        shm_microbatch_shapes=["31x8"] * 16,
+                        shm_microbatch_shapes=["31x8"] * 15 + ["192x32"],
                     )
                 )
                 for i, t in enumerate(times, 1)

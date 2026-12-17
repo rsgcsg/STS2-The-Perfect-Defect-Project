@@ -1610,3 +1610,18 @@ def test_r22_poll_step_wire_parallel_extract_parity_and_corrupt_crc(
         ref_r0.close()
         fast_r0.close()
         fast_r1.close()
+
+
+def test_unconsumed_page_min_masks_unused_rows_and_descriptors():
+    page = (ls.Rl6ChunkDescriptor * 3)()
+    page[0].row_count = 1
+    page[0].row_offsets[0] = 2**63 + 50
+    page[1].row_count = 32
+    page[1].row_offsets[:] = [2**63 + 90] * 31 + [2**63 + 7]
+    assert ls._page_min_offset(page, 2) == 2**63 + 7
+    page[1].row_offsets[18] = 0
+    assert ls._page_min_offset(page, 2) == 0
+    for invalid in (0, 33):
+        page[1].row_count = invalid
+        with pytest.raises(Rl6RunnerError, match="invalid_chunk_length"):
+            ls._page_min_offset(page, 2)

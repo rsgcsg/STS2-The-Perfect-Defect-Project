@@ -32,6 +32,7 @@ def trace(root: Path):
         ]
         for rank in range(2)
     ]
+    buckets = BucketSpec.tight(short_scenes=True, action_bucket_8=True)
     paired = []
     last = 0
     for index, (a, b) in enumerate(zip(*ranks, strict=True), 1):
@@ -69,7 +70,7 @@ def trace(root: Path):
                 len(shapes) != 16
                 or rec["rows"] != 32768
                 or any(
-                    s not in (31, 48, 64, 96, 128) or n not in (8, 16, 32, 64)
+                    s not in buckets.scene or n not in buckets.action
                     for s, n in shapes
                 )
             ):
