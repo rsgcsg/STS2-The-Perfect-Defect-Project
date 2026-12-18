@@ -2246,7 +2246,8 @@ def test_wrong_card_and_oversubscription(tmp_path):
     for args in (("--card-type", "A100-40"), ("--set", "rl6.benchmark_after_window=false")):
         with pytest.raises(subprocess.CalledProcessError):
             device_plan(tmp_path, "a30", *args)
-    assert not all(x["ok"] for x in device_plan(tmp_path, "a30", "--set", "rank_cores=16")["checks"])
+    assert not all(x["ok"] for x in
+                   device_plan(tmp_path, "a30", "--set", "rank_cores=16")["checks"])
     with pytest.raises(ValueError):
         DEVICES["a30"].check("NVIDIA A100", 24 * 2**30)
 
@@ -2324,7 +2325,7 @@ def test_trace_pairing(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(FASTCHAIN))
     import rl6_replay
 
-    def write(rank, times):
+    def write(rank, times, shape="192x32"):
         (tmp_path / f"rl6-steps-rank{rank}.jsonl").write_text(
             "\n".join(
                 json.dumps(
@@ -2335,7 +2336,7 @@ def test_trace_pairing(tmp_path, monkeypatch):
                         policy_version=i,
                         stepped=True,
                         kl_gate_triggered=False,
-                        shm_microbatch_shapes=["31x8"] * 15 + ["192x32"],
+                        shm_microbatch_shapes=["31x8"] * 15 + [shape],
                     )
                 )
                 for i, t in enumerate(times, 1)
@@ -2345,6 +2346,12 @@ def test_trace_pairing(tmp_path, monkeypatch):
     write(0, [1, 121, 841])
     write(1, [1, 121, 841])
     assert len(rl6_replay.trace(tmp_path)) == 1
+    write(1, [1, 121, 841], "48x242")
+    assert rl6_replay.trace(tmp_path)[0][1][-1] == (48, 242)
+    for invalid in ("48x257", "48x63"):
+        write(1, [1, 121, 841], invalid)
+        with pytest.raises(ValueError, match="unexpected bucket"):
+            rl6_replay.trace(tmp_path)
     for times in ([1, 121], [1, 121, 840], [1, 121, float("nan")]):
         write(1, times)
         if len(times) == 3 and times[-1] == 840:
@@ -2358,8 +2365,8 @@ def test_replay_host_shapes(tmp_path, monkeypatch):
     import rl6_replay
 
     dataset = rl6_replay.write_fixture_run(tmp_path, rows=64, page_size=64).dataset()
-    pairs = [[[(31, 8), (31, 8)], [(64, 16)]], [[(128, 64)], [(31, 8)]]]
+    pairs = [[[(31, 8), (31, 8)], [(64, 16)]], [[(128, 64), (48, 242)], [(31, 8)]]]
     cache = rl6_replay.fixture_batches(
         dataset, dataset.rank_indices(0, 2), pairs, 0, pin_memory=False)
-    assert set(cache) == {(31, 8), (128, 64)}
+    assert set(cache) == {(31, 8), (128, 64), (48, 242)}
     assert all(batch.pool_slot is None for batch in cache.values())

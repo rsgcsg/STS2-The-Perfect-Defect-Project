@@ -94,6 +94,11 @@ class NativeGatewayBackend:
         self.gateway.destroy()
 
 
+# The 11 x 11 crystal board exposes two choices per tile. Exact widths
+# beyond the graph buckets use the existing eager path.
+NATIVE_ACTION_CAPACITY = 256
+
+
 def create_native_inference_stack(
     *,
     shm_name: str,
@@ -113,7 +118,7 @@ def create_native_inference_stack(
     share_graph_pool: bool = True,
     max_batch_rows: int = 256,
     max_scene: int = 256,
-    max_action: int = 64,
+    max_action: int = NATIVE_ACTION_CAPACITY,
     num_slots: int = 4,
     max_inflight_gpu_batches: int = 3,
     num_io_shards: int = 8,

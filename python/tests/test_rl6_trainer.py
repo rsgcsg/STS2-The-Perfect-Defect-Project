@@ -213,13 +213,15 @@ def test_grad_accumulation_matches_single_step_and_counts_one_step(fixture_run):
     assert count_single.total_rows == count_accumulated.total_rows == 8
 
 
-def test_weighted_grad_accumulation_matches_one_global_weighted_mean(fixture_run):
+@pytest.mark.parametrize("scene,action", [(192, 32), (48, 242)])
+def test_weighted_grad_accumulation_matches_one_global_weighted_mean(
+        fixture_run, scene, action):
     """Two microbatches with a heavily uneven problem-row share must accumulate
     to the same gradient as one big batch's exact global weighted mean."""
     single, accumulated = _pair(fixture_run)
     from stpd.rl.rl6_runner import BucketSpec, _bounded_ppo_items
     dataset = fixture_run.dataset()
-    dataset.bucket_spec = BucketSpec(scene=(192,))
+    dataset.bucket_spec = BucketSpec(scene=(scene,), action=(action,))
     prepared = _consistent_batch(single, dataset, list(range(8)))
     # First half is all ordinary rows, second half is all B2 problem rows.
     weights = torch.tensor([1.0, 1.0, 1.0, 1.0, 10.0, 10.0, 10.0, 10.0],

@@ -22,6 +22,7 @@ from stpd.rl.rl6_runner import (
     ppo_live_config,
     write_fixture_run,
 )
+from stpd.rl6_native.service import NATIVE_ACTION_CAPACITY
 
 
 def trace(root: Path):
@@ -70,7 +71,8 @@ def trace(root: Path):
                 len(shapes) != 16
                 or rec["rows"] != 32768
                 or any(
-                    s not in buckets.scene or n not in buckets.action
+                    s not in buckets.scene or (n not in buckets.action
+                        and not buckets.action[-1] < n <= NATIVE_ACTION_CAPACITY)
                     for s, n in shapes
                 )
             ):

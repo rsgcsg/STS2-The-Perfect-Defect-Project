@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
@@ -593,7 +594,9 @@ def test_r20_audit_p0_action8_false_and_weights_startup(tmp_path: Path) -> None:
     assert proc.returncode == 0
 
 
-def test_r20_large_scene_gt128_overflow_bucket_and_learner_shm(tmp_path: Path) -> None:
+@pytest.mark.parametrize("wide", [False, True])
+def test_r20_large_scene_gt128_overflow_bucket_and_learner_shm(
+        tmp_path: Path, wide: bool) -> None:
     """Locks late-game Defect >128-entity frames (seen in R19 production-shapes.jsonl).
 
     Verifies that a 140-entity observation flows cleanly through the C++17
@@ -601,7 +604,10 @@ def test_r20_large_scene_gt128_overflow_bucket_and_learner_shm(tmp_path: Path) -
     Rl6ShmChunkSource without crashing or exhausting RL6_MAX_BUCKETS.
     """
     vocab = Vocabulary.loads(DEFAULT_VOCABULARY_PATH.read_bytes())
-    frame_140 = encode_observation(_make_obs(140, seed=1401), vocabulary=vocab).wire
+    obs = _make_obs(140, seed=1401)
+    if wide:
+        obs["catalog"] = [dict(obs["catalog"][i % 4], choice_id=f"a{i}") for i in range(242)]
+    frame_140 = encode_observation(obs, vocabulary=vocab).wire
     frame_210 = encode_observation(_make_obs(210, seed=2101), vocabulary=vocab).wire
 
     shm_path = tmp_path / "r20_big_scene.shm"
@@ -680,6 +686,9 @@ def test_r20_large_scene_gt128_overflow_bucket_and_learner_shm(tmp_path: Path) -
             assert len(mbs) == 1
             assert mbs[0].rows == 2
             assert mbs[0].batch.scene_len >= 192
+            if wide:
+                assert mbs[0].batch.action_len == 242
+                assert sorted(mbs[0].batch.action_valid.sum(1).tolist()) == [4, 242]
             src.advance_consumed(plan=plan)
             src.release_slot(slot_id)
         finally:

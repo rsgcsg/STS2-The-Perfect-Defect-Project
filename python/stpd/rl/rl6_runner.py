@@ -5323,19 +5323,22 @@ _LONG_SCENE_ROWS = 1024
 def _bounded_ppo_items(
         moved: Sequence[Rl6TrainingBatch], limit: int
 ) -> list[tuple[Rl6GpuBatch, Rl6PpoTargets]]:
-    """Split dense long scenes after transfer. Keep a single PPO reduction."""
+    """Split dense long scenes and wide catalogs after transfer. Keep a single PPO reduction."""
     items = []
     for item in moved:
         batch = item.batch
-        if (batch.scene_len <= 128 or item.rows <= limit
+        wide = batch.action_len > 64
+        # Bound the number of action tokens by a 1024 x 64 slice.
+        slice_rows = min(limit, 256) if wide else limit
+        if ((batch.scene_len <= 128 and not wide) or item.rows <= slice_rows
                 or any(x is not None for x in (
                     batch.text_ids, batch.text_valid, batch.text_owner))):
             items.append((batch, item.targets))
             continue
-        for start in range(0, item.rows, limit):
-            def cut(obj, start=start):
+        for start in range(0, item.rows, slice_rows):
+            def cut(obj, start=start, stop=start + slice_rows):
                 return replace(obj, **{
-                    name: tensor[start:start + limit]
+                    name: tensor[start:stop]
                     for name, tensor in vars(obj).items() if tensor is not None})
             items.append((cut(batch), cut(item.targets)))
     return items
