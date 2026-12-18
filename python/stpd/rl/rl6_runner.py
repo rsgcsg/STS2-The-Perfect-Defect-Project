@@ -7434,6 +7434,13 @@ class Rl6LiveTrainer:
                         next_result)
                     current = (next_plan, next_batches, next_slot,
                                next_gather)
+            # No further SHM rows can be consumed. Let the workers drain
+            # during the final checkpoint and distributed teardown. The job
+            # wrapper still owns STOP, exit codes and the full wall window.
+            if self.rank == 0 and (drain := os.environ.get("FC_RL6_SHM_DRAIN_FILE")):
+                with (contextlib.suppress(FileExistsError),
+                      Path(drain).open("x", encoding="utf-8") as stream):
+                    stream.write(f"{time.time()}\n")
             checkpoint_started = time.monotonic()
             final_full = self._ensure_final_full_checkpoint()
             final_checkpoint_seconds = time.monotonic() - checkpoint_started

@@ -1273,6 +1273,15 @@ def test_prefetch_background_gather_and_cpu_trainer_run_live(
                                      combat_end_kappa=0.5))
     vocabulary = fixture_vocabulary()
     trainer = Rl6LiveTrainer(config, vocabulary=vocabulary)
+    drain = tmp_path / "DRAIN"
+    monkeypatch.setenv("FC_RL6_SHM_DRAIN_FILE", str(drain))
+    checkpoint = trainer._ensure_final_full_checkpoint
+
+    def checkpoint_after_drain():
+        assert drain.is_file()
+        return checkpoint()
+
+    monkeypatch.setattr(trainer, "_ensure_final_full_checkpoint", checkpoint_after_drain)
     try:
         summary = trainer.run_live(
             shard_root=None, vocabulary=vocabulary, steps=1,
@@ -1284,6 +1293,7 @@ def test_prefetch_background_gather_and_cpu_trainer_run_live(
     assert summary["r20_native"] is True
     assert admission.is_file()
     metrics = json.loads((tmp_path / "rl6-steps-rank0.jsonl").read_text())
+    assert float(drain.read_text()) >= metrics["t"]
     assert gc.get_threshold() == previous
     assert gc.callbacks == callbacks
     assert metrics["gc_threshold"] == [max(7000, previous[0]), previous[1], max(60, previous[2])]

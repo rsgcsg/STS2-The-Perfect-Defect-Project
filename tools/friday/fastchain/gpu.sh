@@ -334,6 +334,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   if [ "$R20" = 1 ]; then
     export FC_RL6_WINDOW_START_FILE="$RUN/rl6-window-start"
     export FC_RL6_SHM_ADMISSION_FILE="$FC_RL6_READY_FILE"
+    export FC_RL6_SHM_DRAIN_FILE="$RUN/DRAIN"
   else
     echo "$(date -Is)" > "$FC_RL6_READY_FILE"
   fi
