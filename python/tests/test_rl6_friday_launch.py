@@ -747,6 +747,24 @@ def test_measured_evidence_wires_proc_and_sys_files_into_the_benchmark(tmp_path)
     missing = rl6_launch.measured_system_evidence(run, config)
     assert missing["kind"] != "measured_concurrent_1i2t"
     assert missing["env_coverage_complete"] is False
+    assert missing["env_resource_reads"][-1]["missing"] == [1, 2]
+    # A temporarily unreadable summary must not be merged across attempts.
+    from unittest.mock import patch
+    plan_file.write_text(json.dumps({"env_nodes": 1, "wall_seconds": 100}))
+    path = run / "env-n0" / "rl6-env-resources.json"
+    body = path.read_text()
+    path.write_text("{")
+    with patch.object(rl6_launch.time, "sleep", side_effect=lambda _: path.write_text(body)):
+        recovered = rl6_launch.measured_system_evidence(run, dict(config, r20_native=True))
+    first, last = recovered["env_resource_reads"]
+    assert first["errors"] == {"env-n0": "JSONDecodeError"}
+    assert last == {"missing": [], "observed": [0], "errors": {}}
+    assert recovered["env_coverage_complete"]
+    plan_file.write_text(json.dumps({"env_nodes": 3, "wall_seconds": 100}))
+    with patch.object(rl6_launch.time, "sleep"):
+        absent = rl6_launch.measured_system_evidence(run, dict(config, r20_native=True))
+    assert len(absent["env_resource_reads"]) == 3
+    assert not absent["env_coverage_complete"]
     if original is None:
         plan_file.unlink()
     else:
@@ -1089,6 +1107,10 @@ def test_proc_group_cpu_sampler_is_injectable_and_windowed(tmp_path):
     assert len(stream.read_text().splitlines()) >= 2
     assert rl6_launch._resource_samples(
         {"samples_path": str(stream)}, tmp_path / "resource.json")
+    assert rl6_launch._resource_samples(
+        {"samples_path": stream.name}, stream.parent / "resource.json"
+    ) == rl6_launch._resource_samples(
+        {"samples_path": str(stream)}, stream.parent / "resource.json")
     measured = rl6_launch.env_cpu_ms_in_window(summary, 101.5, 102.5)
     assert measured is not None and measured["cpu_ms"] > 0.0
 

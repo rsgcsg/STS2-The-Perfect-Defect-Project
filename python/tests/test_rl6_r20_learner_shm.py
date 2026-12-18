@@ -1233,6 +1233,11 @@ def test_r20_benchmark_calibration_and_steady_window_helper() -> None:
 
 def test_prefetch_background_gather_and_cpu_trainer_run_live(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import gc
+
+    previous = gc.get_threshold()
+    callbacks = list(gc.callbacks)
+    monkeypatch.setenv("FC_RL6_SHM_GC_BATCH", "1")
     admission = tmp_path / "admit"
     window = tmp_path / "window"
     monkeypatch.setenv("FC_RL6_WINDOW_START_FILE", str(window))
@@ -1279,6 +1284,12 @@ def test_prefetch_background_gather_and_cpu_trainer_run_live(
     assert summary["r20_native"] is True
     assert admission.is_file()
     metrics = json.loads((tmp_path / "rl6-steps-rank0.jsonl").read_text())
+    assert gc.get_threshold() == previous
+    assert gc.callbacks == callbacks
+    assert metrics["gc_threshold"] == [max(7000, previous[0]), *previous[1:]]
+    assert len(metrics["gc_collections"]) == len(gc.get_stats())
+    assert metrics["gc_step_ms"] >= metrics["gc_update_ms"] >= 0
+    assert metrics["h2d_ms"] >= 0 and metrics["h2d_issue_ms"] >= 0
     assert 0 < float(window.read_text()) <= metrics["t"]
     for key in ("weight_decay", "clip_high", "rare_policy_rows", "rare_clip_high_fraction"):
         assert metrics[key] == summary["last"][key]

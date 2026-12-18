@@ -1455,6 +1455,7 @@ def rl6_env_sampler(node_index: int, pid_source: Path, output: Path) -> int:
     samples_path = output.with_name("rl6-env-samples.jsonl")
 
     def publish(snapshot: dict[str, Any]) -> None:
+        snapshot["samples_path"] = samples_path.name
         snapshot["node"] = node_index
         snapshot["source"] = "proc_stat_worker_cpu"
         snapshot["samples_count"] = len(snapshot.get("samples") or [])
@@ -1469,11 +1470,7 @@ def rl6_env_sampler(node_index: int, pid_source: Path, output: Path) -> int:
         stop=stop, on_sample=publish, sample_path=samples_path,
         pid_provider=provider, expected_pids=expected if dynamic else None,
         end_on_empty=not dynamic)
-    summary["node"] = node_index
-    summary["source"] = "proc_stat_worker_cpu"
-    summary["samples_count"] = len(summary.get("samples") or [])
-    summary["samples"] = list(summary.get("samples") or [])[-8:]
-    rl6_launch.write_json_atomic(output, summary)
+    publish(summary)
     print(json.dumps({"rl6_env_sampler_done": {
         "node": node_index, "cpu_ms": summary.get("cpu_ms"),
         "pids": len(summary.get("pids") or []),

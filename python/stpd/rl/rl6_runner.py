@@ -7216,6 +7216,8 @@ class Rl6LiveTrainer:
         final_full: dict[str, Any] | None = None
         last_advantage_stats: dict[str, Any] | None = None
         current: tuple[Any, list[Rl6TrainingBatch], int, float] | None = None
+        previous_gc = gc.get_threshold()
+        step_probe = _GcPauseProbe()
         try:
             if self.compiled and self.device.type == "cuda":
                 self.warmup_compile()
@@ -7229,8 +7231,16 @@ class Rl6LiveTrainer:
                     if window_start := os.environ.get("FC_RL6_WINDOW_START_FILE"):
                         Path(window_start).write_text(f"{time.time()}\n", encoding="utf-8")
                     Path(admission).write_text("ready\n", encoding="utf-8")
+            # The trainer and prefetch thread share one interpreter. Keep
+            # cyclic collection enabled and restore caller policy on exit.
+            if os.environ.get("FC_RL6_SHM_GC_BATCH") == "1" and previous_gc[0]:
+                gc.set_threshold(max(7000, previous_gc[0]), *previous_gc[1:])
+            if metrics is not None:
+                step_probe.__enter__()
             began = time.monotonic()
             while step < max_steps:
+                step_probe.pause_ms = 0.0
+                gc_before = gc.get_stats() if metrics is not None else None
                 elapsed = time.monotonic() - began
                 timed_out = bool(stop_event is not None and stop_event.is_set())
                 timed_out = timed_out or (wall_seconds is not None
@@ -7360,7 +7370,16 @@ class Rl6LiveTrainer:
                 })
                 history.append(telemetry)
                 if metrics is not None:
+                    assert gc_before is not None
                     metrics.write(json.dumps({
+                        "gc_threshold": gc.get_threshold(),
+                        "gc_collections": [after["collections"] - before["collections"]
+                                           for before, after in zip(
+                                               gc_before, gc.get_stats(), strict=True)],
+                        "gc_step_ms": step_probe.pause_ms,
+                        "gc_update_ms": telemetry["gc_pause_ms"],
+                        "h2d_ms": telemetry["h2d_ms"],
+                        "h2d_issue_ms": telemetry["h2d_issue_ms"],
                         "t": time.time(), "step": step + 1,
                         "rows": telemetry["rows"],
                         "stepped": telemetry["stepped"],
@@ -7413,7 +7432,10 @@ class Rl6LiveTrainer:
             final_full = self._ensure_final_full_checkpoint()
             final_checkpoint_seconds = time.monotonic() - checkpoint_started
         finally:
+            if gc.get_threshold() != previous_gc:
+                gc.set_threshold(*previous_gc)
             if metrics is not None:
+                step_probe.__exit__()
                 metrics.close()
             if owns_source:
                 shm_source.close()

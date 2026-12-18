@@ -2858,12 +2858,15 @@ def aggregate_env_resources(run: str | os.PathLike[str], start: float,
     """Sum per-node /proc worker CPU over the steady window (latest node wins)."""
     root = Path(run)
     newest: dict[int, tuple[float, Path, dict[str, Any]]] = {}
+    read_errors: dict[str, str] = {}
     for path in sorted(root.glob("env-n*/rl6-env-resources.json")):
         try:
             value = json.loads(path.read_text())
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            read_errors[path.parent.name] = type(exc).__name__
             continue
         if not isinstance(value, dict) or value.get("schema") != RL6_ENV_RESOURCE_SCHEMA:
+            read_errors[path.parent.name] = "invalid_schema"
             continue
         node = value.get("node")
         if not isinstance(node, int):
@@ -2945,6 +2948,7 @@ def aggregate_env_resources(run: str | os.PathLike[str], start: float,
         complete = (bool(nodes) and all(node["cpu_ms"] is not None for node in nodes)
                     and (coverage_ratio is None or coverage_ratio >= 0.99))
     return {"cpu_ms": total_ms, "nodes": nodes, "workers": workers,
+            "read_errors": read_errors,
             "source": "proc_stat_worker_cpu" if total_ms > 0 else None,
             "coverage_ratio": coverage_ratio,
             "coverage_ratio_steady": coverage_ratio,
@@ -3452,10 +3456,26 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
                                 if commit_ack_per_s is not None else None)
     td_conversion_ratio = (float(td_rows) / commits
                            if td_rows is not None and commits else None)
-    env_resources = aggregate_env_resources(
-        run, window["start_unix"], window["end_unix"]) if window else {
-            "cpu_ms": 0.0, "nodes": [], "workers": 0, "source": None,
-            "complete": False}
+    plan_file = run / "plan.json"
+    expected = (json.loads(plan_file.read_text()).get("env_nodes")
+                if plan_file.is_file() else None)
+    env_reads = []
+    if window:
+        # A fresh mtime on the GPU node does not guarantee every file can
+        # already be opened. Retry missing IDs only, never low coverage.
+        for attempt in range(3):
+            env_resources = aggregate_env_resources(
+                run, window["start_unix"], window["end_unix"])
+            observed = {node["node"] for node in env_resources["nodes"]}
+            missing = sorted(set(range(expected)) - observed) if expected is not None else []
+            env_reads.append({"missing": missing, "observed": sorted(observed),
+                              "errors": env_resources.get("read_errors", {})})
+            if not missing or attempt == 2 or not rl6.get("r20_native"):
+                break
+            time.sleep(1)
+    else:
+        env_resources = {"cpu_ms": 0.0, "nodes": [], "workers": 0, "source": None,
+                         "complete": False}
     # Env CPU is spent by both arms, so this one ratio keeps the total CommitAck
     # denominator rather than silently attributing the observation arm's work to
     # the training arm.
@@ -3550,19 +3570,14 @@ def measured_system_evidence(run: str | os.PathLike[str], rl6: dict[str, Any], *
             break
     # Missing node files cannot establish full coverage, even when every
     # surviving node reports all its workers.
-    plan_file = run / "plan.json"
-    if rl6.get("r20_native") and not plan_file.is_file():
-        evidence["env_coverage_complete"] = False
-    if plan_file.exists():
-        plan = json.loads(plan_file.read_text())
-        expected = plan.get("env_nodes")
-        if rl6.get("r20_native") and expected is None:
+    evidence["env_resource_reads"] = env_reads
+    if expected is None:
+        if rl6.get("r20_native"):
             evidence["env_coverage_complete"] = False
-        if expected is not None:
-            evidence["expected_env_nodes"] = expected
-            observed = {node["node"] for node in env_resources["nodes"]}
-            if observed != set(range(expected)):
-                evidence["env_coverage_complete"] = False
+    else:
+        evidence["expected_env_nodes"] = expected
+        if not env_reads or env_reads[-1]["observed"] != list(range(expected)):
+            evidence["env_coverage_complete"] = False
     real_sources = bool(
         window and successful_td_per_s is not None and commit_ack_per_s is not None
         and env_resources.get("source") and evidence["env_coverage_complete"]
