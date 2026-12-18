@@ -2072,6 +2072,9 @@ def test_gpu_sh_waits_for_fresh_post_window_env_resources(
     # Hold the fresh snapshot back for longer than the old fixed `sleep 2`, so
     # an existence-only check would start the benchmark before this write.
     time.sleep(2.5)
+    # Workers must already be draining while the last sample is pending.
+    # Capture here, assert after reaping the subprocess.
+    stopped = (run / "STOP").is_file()
     fresh = run / "env-n0" / "rl6-env-resources.json"
     fresh.write_text(json.dumps({"coverage": {"live_pids": 1}}))
     written_at = time.time()
@@ -2082,6 +2085,7 @@ def test_gpu_sh_waits_for_fresh_post_window_env_resources(
         output, _ = process.communicate()
         pytest.fail(f"gpu.sh did not finish after the fresh env file:\n"
                     f"{output[-4000:]}")
+    assert stopped, "workers still producing with no learner during resource wait"
     assert process.returncode == 0, output[-4000:]
     assert "rl6 post-window env resources: fresh=1 active=1" in output
     assert "rl6 post-window benchmark start" in output

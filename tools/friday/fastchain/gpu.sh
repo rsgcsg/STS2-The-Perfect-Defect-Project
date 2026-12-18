@@ -432,6 +432,9 @@ print(active)
     done ) & IWATCH=$!; BG+=($IWATCH)
   wait $LP; LRC=$?; kill $IWATCH 2>/dev/null
   date +%s.%N > "$RUN/rl6-window-end"
+  # No learner remains to retire shared memory. Drain workers now, while
+  # their samplers flush and inference can still complete in-flight requests.
+  stop_once "gpu job end"
   # Env nodes flush one /proc snapshot about every 0.5 s.  A fixed `sleep 2`
   # raced NFS on the ninth run and the benchmark sampled only 9/10 node files.
   # Poll up to 15 s for post-window snapshots: stop when every node that was
@@ -478,7 +481,6 @@ print(fresh)
   echo "rl6 post-window env resources: fresh=$ENV_FRESH active=${TARGET_ENV_NODES:-0} start=${ACTIVE_ENV_NODES:-0} waited=${ENV_WAIT}s $(date -Is)"
   kill -TERM $NS 2>/dev/null; wait $NS 2>/dev/null
   echo "rl6 learner exit=$LRC $(date -Is)"
-  stop_once "gpu job end"
   kill -TERM "${IPIDS[@]}" 2>/dev/null
   KILLED=0; IRC=0
   for pid in "${IPIDS[@]}"; do
