@@ -7388,6 +7388,7 @@ class Rl6LiveTrainer:
                             "shm_stale_chunks_dropped"],
                         "shm_microbatch_shapes": telemetry[
                             "shm_microbatch_shapes"],
+                        "shm_microbatch_rows": [len(group) for group in plan.groups],
                         "shm_rank_skew_ms": telemetry["shm_rank_skew_ms"],
                         "weight_decay": telemetry["weight_decay"],
                         "clip_high": telemetry["clip_high"],

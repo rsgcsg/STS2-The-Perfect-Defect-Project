@@ -58,6 +58,7 @@ RL6_NATIVE_MAGIC = 0x303252364C525053
 RL6_NATIVE_ABI_VERSION = 1
 RL6_OUTCOME_CLASSES = OUTCOME_CLASSES
 RL6_MAX_CHUNK_ROWS = 32
+WIDE_TAIL_ROWS = 128
 RL6_ENTITY_NUM_DIM = 28
 RL6_GLOBAL_NUM_DIM = 14
 RL6_ACTION_NUM_DIM = 15
@@ -776,7 +777,7 @@ class Rl6ShmChunkSource:
         self._expired_rows = 0
         self._future_rows = 0
         self._selected_rows = 0
-        self._pending_fresh: list[Rl6ShmChunk] = []
+        self._pending_fresh: list[tuple[bytes, bytes]] = []
         self._pending_rows = 0
         self._examined_max_end = 0
         self._last_consumed_seq = 0
@@ -907,9 +908,24 @@ class Rl6ShmChunkSource:
                     max_chunks: int = 4096
                     ) -> tuple[list[Rl6ShmChunk], int, int]:
         """Poll descriptors; returns ``(chunks, write_seq, state)``."""
+        start = self._next_poll_seq if from_seq is None else int(from_seq)
+        count, write, state = self._poll_page(start, max_chunks)
+        chunks: list[Rl6ShmChunk] = []
+        base_seq = max(1, int(start))
+        for index in range(count):
+            descriptor = Rl6ChunkDescriptor.from_buffer_copy(
+                self._poll_buffers[index])
+            seq = base_seq + index
+            episode_id = descriptor_episode_id(descriptor)
+            if not episode_id:
+                episode_id = f"chunk-{descriptor.chunk_id or seq}"
+            chunks.append(Rl6ShmChunk(seq=seq, descriptor=descriptor,
+                                      episode_id=episode_id))
+        return chunks, write, state
+
+    def _poll_page(self, start: int, max_chunks: int) -> tuple[int, int, int]:
         if self._closed:
             raise Rl6RunnerError("rl6_shm_reader_closed")
-        start = self._next_poll_seq if from_seq is None else int(from_seq)
         if max_chunks <= 0 or max_chunks > 4096:
             raise Rl6RunnerError("rl6_shm_invalid_poll_max_chunks",
                                  repr(max_chunks))
@@ -925,18 +941,7 @@ class Rl6ShmChunkSource:
         if count < 0:
             self._raise("rl6_shm_poll_failed", f"code={count}")
         self._add_diag(poll_ms=elapsed_ms)
-        chunks: list[Rl6ShmChunk] = []
-        base_seq = max(1, int(start))
-        for index in range(count):
-            descriptor = Rl6ChunkDescriptor.from_buffer_copy(
-                self._poll_buffers[index])
-            seq = base_seq + index
-            episode_id = descriptor_episode_id(descriptor)
-            if not episode_id:
-                episode_id = f"chunk-{descriptor.chunk_id or seq}"
-            chunks.append(Rl6ShmChunk(seq=seq, descriptor=descriptor,
-                                      episode_id=episode_id))
-        return chunks, int(out_write.value), int(out_state.value)
+        return count, int(out_write.value), int(out_state.value)
 
     @property
     def last_plan(self) -> Rl6ShmStepPlan | None:
@@ -1219,7 +1224,23 @@ class Rl6ShmChunkSource:
             shapes = [self._bucket_shape(s, a) for s, a in zip(
                 entity_counts[matrix].max(axis=1), action_counts[matrix].max(axis=1),
                 strict=True)]
-            return matrix.tolist(), shapes, dropped_tail_rows, len(local), use_balanced
+            # In bucket order a handful of wide catalogs at the end can
+            # force all 2048 rows through a 192 x 242 eager forward. Split
+            # before allocating or gathering. Never reorder or drop rows.
+            groups = []
+            packed_shapes = []
+            for group, shape in zip(matrix, shapes, strict=True):
+                if (self.grad_accum_steps > 1 and shape[1] > 64
+                        and len(group) > WIDE_TAIL_ROWS
+                        and action_counts[group[:-WIDE_TAIL_ROWS]].max() <= 64):
+                    for part in (group[:-WIDE_TAIL_ROWS], group[-WIDE_TAIL_ROWS:]):
+                        groups.append(part.tolist())
+                        packed_shapes.append(self._bucket_shape(
+                            entity_counts[part].max(), action_counts[part].max()))
+                else:
+                    groups.append(group.tolist())
+                    packed_shapes.append(shape)
+            return groups, packed_shapes, dropped_tail_rows, len(local), use_balanced
         else:
             use_balanced = (total_rows >= self.world_size
                             and (self.world_size == 1 or self.microbatch_rows >= 2))
@@ -1242,46 +1263,54 @@ class Rl6ShmChunkSource:
                                self.bucket_spec.action[0]))
         return groups, shapes, dropped_tail_rows, len(local), use_balanced
 
-    def _consume_poll_into_pending(
-            self, *, current_policy_version: int, max_policy_lag: int,
-            required_rows: int, stale_counter: list[int]
-            ) -> tuple[int, int, int]:
-        """Poll and append fresh chunks; returns ``(write_seq, state, polled)``."""
-        chunks, write_seq, state = self.poll_chunks(self._next_poll_seq, 4096)
-        cursor = self._next_poll_seq
-        for chunk in chunks:
-            lag = int(current_policy_version) - chunk.policy_version
-            if lag < 0 or lag > int(max_policy_lag):
-                stale_counter[0] += 1
-                if lag < 0:
-                    self._future_rows += chunk.row_count
-                else:
-                    self._expired_rows += chunk.row_count
-                seq_after = chunk.seq + 1
-                self._next_poll_seq = max(self._next_poll_seq, seq_after)
-                self._examined_max_end = max(
-                    self._examined_max_end,
-                    _chunk_rows_end(chunk.descriptor))
-                cursor = seq_after
-                continue
-            self._pending_fresh.append(chunk)
-            self._pending_rows += chunk.row_count
-            cursor = chunk.seq + 1
-            self._next_poll_seq = max(self._next_poll_seq, cursor)
+    def _keep_page(self, page: np.ndarray, seqs: np.ndarray, *,
+                   required: int | None = None) -> int:
+        """Keep complete chunks in publication order, copying only the live prefix."""
+        lengths = page["row_count"]
+        versions = page["policy_version"]
+        current = self.current_policy_version
+        expired = versions < max(0, current - self.max_policy_lag)
+        future = versions > current
+        fresh = ~(expired | future)
+        if required is not None:
+            total = np.cumsum(lengths * fresh)
+            count = min(len(page), int(total.searchsorted(required)) + 1)
+            page, lengths = page[:count], lengths[:count]
+            expired, future, fresh = expired[:count], future[:count], fresh[:count]
+            if lengths.min() == 0 or lengths.max() > RL6_MAX_CHUNK_ROWS:
+                raise Rl6RunnerError("rl6_shm_invalid_chunk_length")
+            # Retire every examined chunk, including stale ones. The last
+            # published row need not be the furthest into the arena.
+            live = np.arange(RL6_MAX_CHUNK_ROWS) < lengths[:, None]
+            offsets = page["row_offsets"]
+            ends = offsets + page["row_total_bytes"]
+            if np.any((ends < offsets) & live):
+                raise Rl6RunnerError("rl6_shm_row_end_overflow")
             self._examined_max_end = max(
-                self._examined_max_end,
-                _chunk_rows_end(chunk.descriptor))
-            if self._pending_rows >= int(required_rows):
-                # Stop consuming from this poll; remaining descriptors stay in
-                # the ring at self._next_poll_seq.
-                break
-        return write_seq, state, len(chunks)
+                self._examined_max_end, int(ends.max(where=live, initial=0)))
+            self._next_poll_seq += count
+        self._expired_rows += int(lengths[expired].sum())
+        self._future_rows += int(lengths[future].sum())
+        indices = np.flatnonzero(fresh)
+        if len(indices):
+            # Copy raw records (including CRC and padding) before the next poll.
+            raw = page.view(np.uint8).reshape(len(page), -1)
+            self._pending_fresh.append((raw[indices].tobytes(), seqs[indices].tobytes()))
+            self._pending_rows += int(lengths[indices].sum())
+        return len(page) - len(indices)
 
-    def _poll_fresh_chunks(
-            self, *, current_policy_version: int | None = None,
+    def _record_partial_stale(self, count: int) -> None:
+        if count:
+            self.note_stale_dropped(count)
+            with self._diag_lock:
+                self._last_step_stats["shm_stale_chunks_dropped"] += count
+
+    def poll_step_wire(
+            self, *, step: int, epoch: int = 0, seed: int = 1,
+            current_policy_version: int | None = None,
             required_rows: int | None = None
-    ) -> tuple[tuple[Rl6ShmChunk, ...], int, int, float, int, int] | None:
-        """Poll fresh chunks up to ``required_rows`` without running derive."""
+    ) -> dict[str, Any] | None:
+        """Select whole chunks and pack them without per-row Python work."""
         if self._closed:
             raise Rl6RunnerError("rl6_shm_reader_closed")
         if current_policy_version is None:
@@ -1291,90 +1320,42 @@ class Rl6ShmChunkSource:
                     else int(required_rows))
         if required <= 0:
             raise Rl6RunnerError("rl6_shm_invalid_required_rows", repr(required))
-        stale_counter = [0]
-        if self._pending_fresh:
-            kept: list[Rl6ShmChunk] = []
-            for chunk in self._pending_fresh:
-                lag = int(current_policy_version) - chunk.policy_version
-                if lag < 0 or lag > self.max_policy_lag:
-                    stale_counter[0] += 1
-                    if lag < 0:
-                        self._future_rows += chunk.row_count
-                    else:
-                        self._expired_rows += chunk.row_count
-                else:
-                    kept.append(chunk)
-            self._pending_fresh = kept
-            self._pending_rows = sum(chunk.row_count for chunk in kept)
-            if stale_counter[0]:
-                self._add_diag(stale=stale_counter[0])
-                with self._diag_lock:
-                    self._last_step_stats["shm_stale_chunks_dropped"] = int(
-                        self._last_step_stats.get(
-                            "shm_stale_chunks_dropped", 0)) + stale_counter[0]
-                stale_counter[0] = 0
+        pending, self._pending_fresh = self._pending_fresh, []
+        self._pending_rows = 0
+        for blob, seqs in pending:
+            dropped = self._keep_page(np.frombuffer(blob, dtype=Rl6ChunkDescriptor),
+                                      np.frombuffer(seqs, dtype=np.uint64))
+            self._record_partial_stale(dropped)
         poll_started = self._diagnostics["shm_poll_ms"]
+        stale_dropped = 0
         while self._pending_rows < required:
-            write_seq, state, polled = self._consume_poll_into_pending(
-                current_policy_version=current_policy_version,
-                max_policy_lag=self.max_policy_lag,
-                required_rows=required,
-                stale_counter=stale_counter)
-            del state
-            if self._pending_rows >= required:
-                break
-            if polled == 0 or self._next_poll_seq > write_seq:
-                if stale_counter[0]:
-                    self._add_diag(stale=stale_counter[0])
-                    with self._diag_lock:
-                        self._last_step_stats["shm_stale_chunks_dropped"] = int(
-                            self._last_step_stats.get(
-                                "shm_stale_chunks_dropped", 0)) + stale_counter[0]
-                    stale_counter[0] = 0
+            start = self._next_poll_seq
+            count, write_seq, _ = self._poll_page(start, 4096)
+            if count:
+                page = np.frombuffer(self._poll_buffers, dtype=Rl6ChunkDescriptor, count=count)
+                seqs = np.arange(count, dtype=np.uint64) + np.uint64(start)
+                stale_dropped += self._keep_page(
+                    page, seqs, required=required - self._pending_rows)
+            if self._pending_rows < required and (not count or self._next_poll_seq > write_seq):
+                self._record_partial_stale(stale_dropped)
                 return None
         poll_ms = self._diagnostics["shm_poll_ms"] - poll_started
-        stale_dropped = stale_counter[0]
-        stale_counter[0] = 0
+        descriptors_blob = b"".join(block for block, _ in self._pending_fresh)
+        fresh_seqs_bytes = b"".join(seqs for _, seqs in self._pending_fresh)
+        chunk_count = len(fresh_seqs_bytes) // 8
         self._selected_rows += self._pending_rows
-        chunks = tuple(self._pending_fresh)
-        self._pending_fresh = []
         self._pending_rows = 0
-        self._add_diag(stale=stale_dropped)
-        self._add_diag(chunks=len(chunks))
+        self._pending_fresh.clear()
+        self._add_diag(chunks=chunk_count, stale=stale_dropped)
         consumed_seq = self._next_poll_seq - 1
         consumed_rows_end = self._examined_max_end
-        return (chunks, int(consumed_seq), int(consumed_rows_end),
-                float(poll_ms), int(stale_dropped), int(required))
-
-    def poll_step_wire(
-            self, *, step: int, epoch: int = 0, seed: int = 1,
-            current_policy_version: int | None = None,
-            required_rows: int | None = None
-    ) -> dict[str, Any] | None:
-        """Fast (~5 ms) Rank-0 poll that packs raw descriptors for async prefetch.
-
-        Skips synchronous ``extract_chunks`` / ``derive_step`` / ``_group_rows``
-        on the training thread so BOTH Rank 0 and Rank > 0 run derive+gather in
-        their background prefetch threads concurrently with ``step_ppo()``.
-        """
-        polled = self._poll_fresh_chunks(
-            current_policy_version=current_policy_version,
-            required_rows=required_rows)
-        if polled is None:
-            return None
-        (chunks, consumed_seq, consumed_rows_end, poll_ms, stale_dropped,
-         required) = polled
-        descriptors_blob = b"".join(
-            descriptor_bytes(chunk.descriptor) for chunk in chunks)
-        fresh_seqs_bytes = np.asarray(
-            [int(chunk.seq) for chunk in chunks], dtype=np.uint64).tobytes()
         return {
             "step": int(step),
             "epoch": int(epoch),
             "seed": int(seed),
             "consumed_seq": int(consumed_seq),
             "consumed_rows_end": int(consumed_rows_end),
-            "chunk_count": len(chunks),
+            "chunk_count": chunk_count,
             "descriptors_blob": descriptors_blob,
             "fresh_seqs_bytes": fresh_seqs_bytes,
             "poll_ms": float(poll_ms),
@@ -1394,47 +1375,10 @@ class Rl6ShmChunkSource:
         freshness window are dropped and counted before any PPO row is selected.
         """
         del allow_idle_poll
-        polled = self._poll_fresh_chunks(
-            current_policy_version=current_policy_version,
-            required_rows=required_rows)
-        if polled is None:
-            return None
-        (chunks, consumed_seq, consumed_rows_end, poll_ms, stale_dropped,
-         required) = polled
-        extracted, extract_ms = self.extract_chunks(chunks)
-        derived, derive_elapsed = self.derive_step(chunks, extracted)
-        derived.stale_chunks_dropped = int(stale_dropped)
-        groups, shapes, dropped_tail_rows, local_len, use_balanced = (
-            self._group_rows(derived, seed=seed, step=step, epoch=epoch,
-                             required_rows=required))
-        problem_rows = (not math.isclose(self.problem_replay_weight, 1.0)
-                        and bool(derived.problem.any()))
-        loss_problem_weight = (self.problem_replay_weight if problem_rows
-                               else 1.0)
-        plan = Rl6ShmStepPlan(
-            step=int(step), epoch=int(epoch), seed=int(seed),
-            rank=self.rank, world_size=self.world_size, chunks=chunks,
-            derived=derived, groups=tuple(tuple(int(i) for i in group)
-                                          for group in groups),
-            microbatch_shapes=tuple(shapes),
-            dropped_tail_rows=int(dropped_tail_rows),
-            local_len=int(local_len), use_balanced=bool(use_balanced),
-            loss_problem_weight=float(loss_problem_weight),
-            has_problem_rows=False,
-            consumed_seq=int(consumed_seq),
-            consumed_rows_end=int(consumed_rows_end),
-            advantage_stats=dict(derived.advantage_stats),
-            fresh_seqs=tuple(chunk.seq for chunk in chunks),
-            poll_ms=float(poll_ms),
-            derive_ms=float(extract_ms + derive_elapsed),
-            stale_dropped=int(stale_dropped))
-        self._last_plan = plan
-        self._record_step_stats(
-            poll_ms=float(poll_ms),
-            derive_ms=float(extract_ms + derive_elapsed),
-            gather_ms=0.0, chunks=len(chunks), stale=stale_dropped,
-            shapes=shapes)
-        return plan
+        wire = self.poll_step_wire(step=step, epoch=epoch, seed=seed,
+                                   current_policy_version=current_policy_version,
+                                   required_rows=required_rows)
+        return None if wire is None else self.rebuild_plan_from_wire(wire)
 
     # -- wire broadcast -------------------------------------------------
     def serialize_plan(self, plan: Rl6ShmStepPlan) -> dict[str, Any]:
@@ -1973,16 +1917,6 @@ def _shape_counts(labels: Sequence[str]) -> dict[str, int]:
     for label in labels:
         counts[label] = counts.get(label, 0) + 1
     return dict(sorted(counts.items()))
-
-
-def _chunk_rows_end(descriptor: Rl6ChunkDescriptor) -> int:
-    highest = 0
-    for index in range(int(descriptor.row_count)):
-        end = (int(descriptor.row_offsets[index]) +
-               int(descriptor.row_total_bytes[index]))
-        if end > highest:
-            highest = end
-    return highest
 
 
 __all__ = [

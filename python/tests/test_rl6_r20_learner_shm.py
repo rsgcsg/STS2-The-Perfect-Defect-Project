@@ -1637,3 +1637,70 @@ def test_unconsumed_page_min_masks_unused_rows_and_descriptors():
         page[1].row_count = invalid
         with pytest.raises(Rl6RunnerError, match="invalid_chunk_length"):
             ls._page_min_offset(page, 2)
+
+
+def test_poll_preserves_page_boundary_and_ages_partial_chunks(tmp_path, monkeypatch):
+    path = tmp_path / "partial-shm"
+    region = SyntheticShmRegion(path, arena_bytes=65536, capacity=8192, max_policy_lag=4)
+    # Publish in one write. Deliberately disorder the row offsets, leave junk
+    # in unused slots, and place the largest live end in an expired chunk.
+    monkeypatch.setattr(region, "_flush", lambda: None)
+    expected = []
+    for seq in range(1, 4101):
+        d = ls.Rl6ChunkDescriptor()
+        d.row_count = 2
+        d.policy_version = {1: 0, 2: 11, 4099: 6}.get(seq, 10)
+        d.row_offsets[0] = 2**60 if seq == 1 else seq
+        d.row_offsets[1] = 2**61 if seq == 4099 else seq + 10
+        d.row_offsets[2] = 2**64 - 1
+        d.row_total_bytes[0] = 101
+        d.row_total_bytes[1] = 50
+        region.publish_chunk(d)
+        if 3 <= seq <= 4098:
+            expected.append(ls.descriptor_bytes(d))
+    path.write_bytes(region.buf)
+    with ls.Rl6ShmChunkSource(
+            str(path), rank=0, world_size=1, microbatch_rows=4, grad_accum_steps=1,
+            max_policy_lag=4, pin_memory=False) as src:
+        first = src.poll_step_wire(step=0, current_policy_version=10, required_rows=8191)
+        assert first["consumed_seq"] == 4098
+        assert first["consumed_rows_end"] == 2**60 + 101
+        assert first["descriptors_blob"] == b"".join(expected)
+        assert first["stale_dropped"] == 2
+        assert src.poll_step_wire(step=1, current_policy_version=10, required_rows=5) is None
+        assert src.diagnostics()["pending_rows"] == 4
+        last = src.poll_step_wire(step=1, current_policy_version=11, required_rows=2)
+        assert last["consumed_seq"] == 4100
+        assert last["consumed_rows_end"] == 2**61 + 50
+        assert np.frombuffer(last["fresh_seqs_bytes"], dtype=np.uint64).tolist() == [4100]
+        stats = src.diagnostics()
+        assert stats["pending_rows"] == 0
+        assert stats["selected_rows"] == 8194
+        assert stats["expired_rows"] == 4
+        assert stats["future_rows"] == 2
+        assert stats["shm_stale_chunks_dropped"] == 3
+
+
+def test_wide_tail_keeps_row_order_and_only_pads_last_slice(tmp_path):
+    path = tmp_path / "wide-group"
+    _simple_region(path)
+    with ls.Rl6ShmChunkSource(
+            str(path), rank=0, world_size=1, microbatch_rows=2048, grad_accum_steps=2,
+            compiled=True, short_scenes=True, action_bucket_8=True, pin_memory=False) as src:
+        scenes = np.full(4096, 85)
+        actions = np.full(4096, 16)
+        scenes[-1], actions[-1] = 177, 242
+        data = ls.Rl6ShmDerivedStep(rows=4096, entity_counts=scenes, action_counts=actions)
+        groups, shapes, dropped, local, _ = src._group_rows(
+            data, seed=0, step=0, epoch=0, required_rows=4096)
+        assert (dropped, local) == (0, 4096)
+        assert list(map(len, groups)) == [2048, 1920, 128]
+        assert shapes == [(96, 16), (96, 16), (192, 242)]
+        actions[-1] = 64
+        regular, *_ = src._group_rows(data, seed=0, step=0, epoch=0, required_rows=4096)
+        assert groups[0] == regular[0]
+        assert groups[1] + groups[2] == regular[1]
+        actions[-129:] = 242
+        dense, shapes, *_ = src._group_rows(data, seed=0, step=0, epoch=0, required_rows=4096)
+        assert list(map(len, dense)) == [2048, 2048]
+        assert shapes[-1] == (192, 242)

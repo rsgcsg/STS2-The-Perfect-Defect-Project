@@ -22,6 +22,7 @@ from stpd.rl.rl6_runner import (
     ppo_live_config,
     write_fixture_run,
 )
+from stpd.rl6_native.learner_source import WIDE_TAIL_ROWS
 from stpd.rl6_native.service import NATIVE_ACTION_CAPACITY
 
 
@@ -68,8 +69,7 @@ def trace(root: Path):
                 for label in rec["shm_microbatch_shapes"]
             ]
             if (
-                len(shapes) != 16
-                or rec["rows"] != 32768
+                rec["rows"] != 32768
                 or any(
                     s not in buckets.scene or (n not in buckets.action
                         and not buckets.action[-1] < n <= NATIVE_ACTION_CAPACITY)
@@ -77,7 +77,26 @@ def trace(root: Path):
                 )
             ):
                 raise ValueError("unexpected bucket or accumulation")
-            pair.append(shapes)
+            # Older traces had exactly 16 full groups. Preserve their digest.
+            sizes = rec.get("shm_microbatch_rows", [2048] * 16)
+            if (not isinstance(sizes, list) or len(sizes) != len(shapes)
+                    or any(type(n) is not int for n in sizes) or sum(sizes) != rec["rows"]):
+                raise ValueError("unexpected group sizes")
+            entries = []
+            remaining = 0
+            for (s, a), rows in zip(shapes, sizes, strict=True):
+                if remaining:
+                    if rows != remaining or a <= 64:
+                        raise ValueError("invalid wide tail")
+                    remaining = 0
+                elif rows == 2048 - WIDE_TAIL_ROWS and a <= 64:
+                    remaining = WIDE_TAIL_ROWS
+                elif rows != 2048:
+                    raise ValueError("invalid group size")
+                entries.append((s, a) if rows == 2048 else (s, a, rows))
+            if remaining:
+                raise ValueError("missing wide tail")
+            pair.append(entries)
         paired.append(pair)
     if len(paired) < 2 or last - start < 720:
         raise ValueError("need 720 seconds after warm-up")
@@ -109,12 +128,16 @@ def fixture_batches(dataset, indices, pairs, rank, *, pin_memory):
     # The fixture uses the same CPU rows throughout. Keep immutable host
     # tensors outside the reusable slot pool. Each use still performs H2D.
     result = {}
-    for s, n in sorted({shape for pair in pairs for shape in pair[rank]}):
+    for shape in sorted({shape for pair in pairs for shape in pair[rank]}):
+        s, n = shape[:2]
+        selected = indices if len(shape) == 2 else indices[:shape[2]]
+        if len(shape) == 3 and len(selected) != shape[2]:
+            raise ValueError("incomplete fixture group")
         dataset.bucket_spec = BucketSpec(scene=(s,), action=(n,))
-        batch = dataset.batch(indices, pin_memory=pin_memory)
+        batch = dataset.batch(selected, pin_memory=pin_memory)
         if (batch.batch.scene_len, batch.batch.action_len) != (s, n):
             raise ValueError("fixture shape mismatch")
-        result[s, n] = batch
+        result[shape] = batch
     return result
 
 
@@ -218,7 +241,7 @@ def main():
         or not all(c["ok"] for c in plan["checks"])
     ):
         raise ValueError("invalid target plan")
-    counts = Counter(f"{s}x{a}" for p in pairs for shapes in p for s, a in shapes)
+    counts = Counter("x".join(map(str, shape)) for p in pairs for shapes in p for shape in shapes)
     result = {
         "device": current().name,
         "model": cfg.model_arch,

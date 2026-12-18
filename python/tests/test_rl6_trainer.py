@@ -229,6 +229,13 @@ def test_weighted_grad_accumulation_matches_one_global_weighted_mean(
     prepared = replace(prepared, targets=replace(
         prepared.targets, sample_weights=weights))
     microbatches = _bounded_ppo_items([prepared], 4)
+    if action == 242:
+        # The same four rows gathered without wide padding must contribute
+        # the same gradient as they did inside the original wide tensor.
+        dataset.bucket_spec = BucketSpec(scene=(scene,), action=(16,))
+        narrow = dataset.batch(list(range(4))).batch
+        assert narrow.action_len == 16
+        microbatches[0] = (narrow, microbatches[0][1])
     assert [targets.sample_weights.tolist() for _, targets in microbatches] == [
         [1.0, 1.0, 1.0, 1.0], [10.0, 10.0, 10.0, 10.0]]
 
