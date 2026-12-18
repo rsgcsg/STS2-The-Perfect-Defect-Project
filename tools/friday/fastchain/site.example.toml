@@ -44,6 +44,9 @@ shared_fs_prefixes = ["/scratch", "/home", "/data"]
 # never names an address).  tcp_bind is the GPU node's listen address,
 # tcp_host is the address env nodes dial.  Absent = the profile's unix default.
 # rl6_transport = "tcp"
+# For unpinned jobs set both addresses to "allocated-gpu". The GPU node
+# must resolve its hostname to an IPv4 address reachable by all workers.
+# Check rl6-gpu-ipv4 in the shared run directory if startup fails.
 # rl6_tcp_bind = "GPU-NODE-PRIVATE-ADDR"
 # rl6_tcp_host = "GPU-NODE-DIAL-ADDR"
 # rl6_tcp_port = 7000

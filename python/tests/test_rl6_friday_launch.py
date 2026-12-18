@@ -2385,3 +2385,17 @@ def test_replay_host_shapes(tmp_path, monkeypatch):
         dataset, dataset.rank_indices(0, 2), pairs, 0, pin_memory=False)
     assert set(cache) == {(31, 8), (128, 64), (48, 242)}
     assert all(batch.pool_slot is None for batch in cache.values())
+
+
+def test_allocated_gpu_endpoint(tmp_path, monkeypatch):
+    resolve = rl6_launch.allocated_endpoint
+    base = "tcp://allocated-gpu:7000"
+    assert resolve("/tmp/test.sock", tmp_path, owner=False) == "/tmp/test.sock"
+    with pytest.raises(FileNotFoundError):
+        resolve(base, tmp_path, owner=False)
+    monkeypatch.setattr("socket.gethostbyname", lambda _: "192.0.2.1")
+    assert resolve(base, tmp_path, owner=True) == "tcp://192.0.2.1:7000"
+    monkeypatch.setattr("socket.gethostbyname", lambda _: "127.0.0.1")
+    assert resolve(base, tmp_path, owner=False) == "tcp://192.0.2.1:7000"
+    with pytest.raises(rl6_launch.Rl6PlanError):
+        resolve(base, tmp_path, owner=True)

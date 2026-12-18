@@ -407,6 +407,28 @@ def r20_inference_config(rl6: dict[str, Any]) -> dict[str, Any]:
     return forwarded
 
 
+def allocated_endpoint(base: str, run: Path, *, owner: bool) -> str:
+    """Publish the allocated GPU host before readiness, read it after readiness."""
+    import socket
+
+    prefix = "tcp://allocated-gpu:"
+    if not base.startswith(prefix):
+        return base
+    path = run / "rl6-gpu-ipv4"
+    if owner:
+        address = socket.gethostbyname(socket.gethostname())
+    else:
+        address = path.read_text().strip()
+    ip = ipaddress.IPv4Address(address)
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+        raise Rl6PlanError("allocated GPU needs a routable unicast IPv4 address")
+    if owner:
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(str(ip))
+        tmp.replace(path)
+    return _tcp_uri(str(ip), int(base[len(prefix):]))
+
+
 def inference_worker_endpoint(base: str, worker: int, *,
                               transport: str) -> str:
     """Deterministic per-worker DHR1 endpoint; worker 0 keeps ``base``."""
@@ -995,6 +1017,8 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         if not tcp_bind:
             raise Rl6PlanError("rl6.transport=tcp requires rl6.tcp_bind (the GPU-side "
                                "listen address; a site value, never committed)")
+        if tcp_host and (tcp_bind == "allocated-gpu") != (tcp_host == "allocated-gpu"):
+            raise Rl6PlanError("allocated-gpu must be used for both TCP addresses")
         if not tcp_host:
             try:
                 wildcard = ipaddress.ip_address(tcp_bind.strip("[]")).is_unspecified

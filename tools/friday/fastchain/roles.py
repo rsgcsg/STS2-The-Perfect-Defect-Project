@@ -796,7 +796,8 @@ def rl6_inference() -> int:
     transport = str(os.environ.get("FC_RL6_TRANSPORT")
                     or config.get("transport", "unix"))
     endpoint = rl6_launch.inference_worker_endpoint(
-        os.environ["FC_RL6_SOCKET"], worker, transport=transport)
+        rl6_launch.allocated_endpoint(os.environ["FC_RL6_SOCKET"], RUN, owner=True),
+        worker, transport=transport)
     listening = (os.environ.get("FC_RL6_LISTENING_FILE")
                  or str(artifact["listening_file"]))
     report = (os.environ.get("FC_RL6_REPORT_FILE")
@@ -1160,6 +1161,7 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
     with contextlib.suppress(OSError, AttributeError):
         os.sched_setaffinity(0, {cpu})
     rl6_launch = importlib.import_module("rl6_launch")
+    socket = rl6_launch.allocated_endpoint(socket, RUN, owner=False)
     format_rl6_worker_seed = rl6_launch.format_rl6_worker_seed
 
     workers = max(1, rl6_int("FC_RL6_ENV_WORKERS_PER_NODE", 1))
