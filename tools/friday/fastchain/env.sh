@@ -30,6 +30,12 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   source $H/gpu_job.sh
   echo "rl6 direct-env array=${SLURM_ARRAY_JOB_ID:-none}_${SLURM_ARRAY_TASK_ID:-none} nodeidx=$NODEIDX start=$(date -Is) workers=$FC_RL6_ENV_WORKERS_PER_NODE transport=$FC_RL6_TRANSPORT"
   READY_FILE=${FC_RL6_READY_FILE:-$RUN/rl6-inference-ready}
+  # Reopen the existing file even when new directory entries are stale.
+  rl6_draining() {
+    local state
+    [ -e "$RUN/DRAIN" ] || [ -e "$RUN/STOP" ] ||
+      { IFS= read -r state 2>/dev/null < "$READY_FILE" && [ "$state" = drain ]; }
+  }
   JOINED=0
   for i in $(seq 1 $FC_WAIT_N); do
     [ -e "$READY_FILE" ] && { JOINED=1; break; }
@@ -41,7 +47,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     sleep 5
   done
   [ $JOINED = 1 ] || { echo "rl6 inference not ready after the join wait $(date -Is)"; exit 2; }
-  [ -e $RUN/STOP ] || [ -e $RUN/DRAIN ] && { echo "gpu side ended before this RL6 node joined: $(date -Is)"; exit 0; }
+  rl6_draining && { echo "gpu side ended before this RL6 node joined: $(date -Is)"; exit 0; }
   # No proxy and no local Unix socket: a TCP deployment hands the native host
   # the site's tcp:// dial endpoint directly; a unix deployment uses the shared
   # run-directory socket.  Direct workers run continuous in-process episodes.
@@ -71,7 +77,7 @@ if [ "${FC_RL6:-0}" = 1 ]; then
     local i=0 gone=0 need=$(( (FC_ENV_GPU_GONE_GRACE_SECONDS + 29) / 30 )) V D
     [ $need -ge 1 ] || need=1
     while :; do
-      if [ -e $RUN/DRAIN ] || [ -e $RUN/STOP ]; then drain file; return 0; fi
+      if rl6_draining; then drain file; return 0; fi
       i=$(( i + 1 ))
       if [ $(( i % 15 )) = 0 ]; then
         read -r V D <<< "$(gpu_job_state "$(cat $RUN/gpu-job.txt 2>/dev/null)")"

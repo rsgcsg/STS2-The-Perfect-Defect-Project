@@ -2452,3 +2452,20 @@ def test_sampler_finalizes_at_window_end_before_worker_drain(tmp_path):
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+def test_env_reads_admission_transition_without_directory_visibility(tmp_path):
+    script = (FASTCHAIN / "env.sh").read_text()
+    func = script[script.index("  rl6_draining()"):script.index("  JOINED=0")]
+    subprocess.run(["bash", "-eu", "-c", func + """
+    RUN=$1
+    READY_FILE=$RUN/ready
+    echo ready > "$READY_FILE"
+    if rl6_draining; then exit 1; fi
+    echo drain > "$READY_FILE"
+    rl6_draining
+    rm "$READY_FILE"
+    if rl6_draining; then exit 2; fi
+    touch "$RUN/STOP"
+    rl6_draining
+    """, "bash", str(tmp_path)], check=True)

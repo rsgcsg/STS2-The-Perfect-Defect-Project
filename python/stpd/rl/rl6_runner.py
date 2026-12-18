@@ -7441,6 +7441,10 @@ class Rl6LiveTrainer:
                 with (contextlib.suppress(FileExistsError),
                       Path(drain).open("x", encoding="utf-8") as stream):
                     stream.write(f"{time.time()}\n")
+                if admission:
+                    # Negative directory caches may hide new DRAIN files.
+                    # Update the existing admission file for close-to-open reads.
+                    Path(admission).write_text("drain\n", encoding="utf-8")
             checkpoint_started = time.monotonic()
             final_full = self._ensure_final_full_checkpoint()
             final_checkpoint_seconds = time.monotonic() - checkpoint_started

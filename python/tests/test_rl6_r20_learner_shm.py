@@ -1279,6 +1279,7 @@ def test_prefetch_background_gather_and_cpu_trainer_run_live(
 
     def checkpoint_after_drain():
         assert drain.is_file()
+        assert admission.read_text() == "drain\n"
         return checkpoint()
 
     monkeypatch.setattr(trainer, "_ensure_final_full_checkpoint", checkpoint_after_drain)
