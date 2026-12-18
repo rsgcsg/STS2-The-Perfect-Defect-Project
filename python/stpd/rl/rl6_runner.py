@@ -7375,6 +7375,10 @@ class Rl6LiveTrainer:
                 if metrics is not None:
                     assert gc_before is not None
                     metrics.write(json.dumps({
+                        **{key: telemetry[key] for key in (
+                            "loss", "value_loss", "terminal_loss", "entropy_ratio",
+                            "grad_norm", "lr_actor", "lr_head", "ema_decay",
+                            "clip_frac", "policy_rows")},
                         "gc_threshold": gc.get_threshold(),
                         "opt_ms": telemetry["opt_ms"],
                         "allreduce_ms": telemetry["allreduce_ms"],

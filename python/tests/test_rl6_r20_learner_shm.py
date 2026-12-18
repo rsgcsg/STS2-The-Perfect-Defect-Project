@@ -1298,7 +1298,9 @@ def test_prefetch_background_gather_and_cpu_trainer_run_live(
     assert gc.get_threshold() == previous
     assert gc.callbacks == callbacks
     assert metrics["gc_threshold"] == [max(7000, previous[0]), previous[1], max(60, previous[2])]
-    for key in ("opt_ms", "allreduce_ms", "fwd_bwd_ms"):
+    for key in ("opt_ms", "allreduce_ms", "fwd_bwd_ms", "loss", "value_loss",
+                "terminal_loss", "entropy_ratio", "grad_norm", "lr_actor", "lr_head",
+                "ema_decay", "clip_frac", "policy_rows"):
         assert metrics[key] == summary["last"][key]
     assert len(metrics["gc_collections"]) == len(gc.get_stats())
     assert metrics["gc_step_ms"] >= metrics["gc_update_ms"] >= 0
