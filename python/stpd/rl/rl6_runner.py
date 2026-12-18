@@ -7234,7 +7234,10 @@ class Rl6LiveTrainer:
             # The trainer and prefetch thread share one interpreter. Keep
             # cyclic collection enabled and restore caller policy on exit.
             if os.environ.get("FC_RL6_SHM_GC_BATCH") == "1" and previous_gc[0]:
-                gc.set_threshold(max(7000, previous_gc[0]), *previous_gc[1:])
+                # Avoid simultaneous full-heap walks during background
+                # derivation and PPO. Still collect all generations.
+                gc.set_threshold(max(7000, previous_gc[0]), previous_gc[1],
+                                 max(60, previous_gc[2]))
             if metrics is not None:
                 step_probe.__enter__()
             began = time.monotonic()
@@ -7373,6 +7376,9 @@ class Rl6LiveTrainer:
                     assert gc_before is not None
                     metrics.write(json.dumps({
                         "gc_threshold": gc.get_threshold(),
+                        "opt_ms": telemetry["opt_ms"],
+                        "allreduce_ms": telemetry["allreduce_ms"],
+                        "fwd_bwd_ms": telemetry["fwd_bwd_ms"],
                         "gc_collections": [after["collections"] - before["collections"]
                                            for before, after in zip(
                                                gc_before, gc.get_stats(), strict=True)],

@@ -435,11 +435,8 @@ print(active)
   # No learner remains to retire shared memory. Drain workers now, while
   # their samplers flush and inference can still complete in-flight requests.
   stop_once "gpu job end"
-  # Env nodes flush one /proc snapshot about every 0.5 s.  A fixed `sleep 2`
-  # raced NFS on the ninth run and the benchmark sampled only 9/10 node files.
-  # Poll up to 15 s for post-window snapshots: stop when every node that was
-  # live at window-start has a fresh file, or when the fresh count has been
-  # stable for 3 consecutive seconds.  A stale pre-window file never qualifies.
+  # Wait for the sampler to finish writing the stream. An mtime alone
+  # can be fresh while the file is still being replaced during worker drain.
   WINDOW_END=$(cat "$RUN/rl6-window-end" 2>/dev/null || date +%s.%N)
   TARGET_ENV_NODES=$($PY -c "
 import glob, os, sys
@@ -459,17 +456,16 @@ print(max(int(sys.argv[3]), live_end))
   ENV_WAIT=0; ENV_FRESH=0
   while [ "$ENV_WAIT" -lt 15 ]; do
     ENV_FRESH=$($PY -c "
-import glob, os, sys
+import glob, json, sys
 cutoff = float(sys.argv[1])
 fresh = 0
 for path in glob.glob(sys.argv[2]):
     try:
-        # Open each file to force NFS close-to-open attribute revalidation.
-        with open(path, 'rb'):
-            pass
-        if os.path.getmtime(path) >= cutoff:
+        with open(path) as stream:
+            node = json.load(stream)
+        if node.get('final') and node['samples'][-1]['t'] >= cutoff:
             fresh += 1
-    except OSError:
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
         pass
 print(fresh)
 " "$WINDOW_END" "$RUN/env-n*/rl6-env-resources.json" 2>/dev/null || echo 0)

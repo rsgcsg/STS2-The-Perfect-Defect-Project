@@ -1454,7 +1454,23 @@ def rl6_env_sampler(node_index: int, pid_source: Path, output: Path) -> int:
     # short tail, so a 20 h run cannot rewrite a growing list every 0.5 s.
     samples_path = output.with_name("rl6-env-samples.jsonl")
 
+    window_end = RUN / "rl6-window-end"
+
     def publish(snapshot: dict[str, Any]) -> None:
+        # Once a sample brackets the end, leave the file stable while the
+        # supervisors drain. Only the sampler can attest this final boundary.
+        if window_end.exists():
+            try:
+                end = float(window_end.read_text())
+            except (ValueError, OSError):
+                end = None
+            if end is not None and snapshot["samples"][-1]["t"] >= end:
+                stop.set()
+                return
+        write_summary(snapshot, final=False)
+
+    def write_summary(snapshot: dict[str, Any], *, final: bool) -> None:
+        snapshot["final"] = final
         snapshot["samples_path"] = samples_path.name
         snapshot["node"] = node_index
         snapshot["source"] = "proc_stat_worker_cpu"
@@ -1470,7 +1486,7 @@ def rl6_env_sampler(node_index: int, pid_source: Path, output: Path) -> int:
         stop=stop, on_sample=publish, sample_path=samples_path,
         pid_provider=provider, expected_pids=expected if dynamic else None,
         end_on_empty=not dynamic)
-    publish(summary)
+    write_summary(summary, final=True)
     print(json.dumps({"rl6_env_sampler_done": {
         "node": node_index, "cpu_ms": summary.get("cpu_ms"),
         "pids": len(summary.get("pids") or []),

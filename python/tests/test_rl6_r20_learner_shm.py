@@ -1286,7 +1286,9 @@ def test_prefetch_background_gather_and_cpu_trainer_run_live(
     metrics = json.loads((tmp_path / "rl6-steps-rank0.jsonl").read_text())
     assert gc.get_threshold() == previous
     assert gc.callbacks == callbacks
-    assert metrics["gc_threshold"] == [max(7000, previous[0]), *previous[1:]]
+    assert metrics["gc_threshold"] == [max(7000, previous[0]), previous[1], max(60, previous[2])]
+    for key in ("opt_ms", "allreduce_ms", "fwd_bwd_ms"):
+        assert metrics[key] == summary["last"][key]
     assert len(metrics["gc_collections"]) == len(gc.get_stats())
     assert metrics["gc_step_ms"] >= metrics["gc_update_ms"] >= 0
     assert metrics["h2d_ms"] >= 0 and metrics["h2d_issue_ms"] >= 0

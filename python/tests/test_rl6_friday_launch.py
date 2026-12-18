@@ -2098,7 +2098,8 @@ def test_gpu_sh_waits_for_fresh_post_window_env_resources(
     # Capture here, assert after reaping the subprocess.
     stopped = (run / "STOP").is_file()
     fresh = run / "env-n0" / "rl6-env-resources.json"
-    fresh.write_text(json.dumps({"coverage": {"live_pids": 1}}))
+    fresh.write_text(json.dumps({"coverage": {"live_pids": 1}, "final": True,
+                                 "samples": [{"t": time.time()}]}))
     written_at = time.time()
     try:
         output, _ = process.communicate(timeout=60)
@@ -2421,3 +2422,33 @@ def test_allocated_gpu_endpoint(tmp_path, monkeypatch):
     assert resolve(base, tmp_path, owner=False) == "tcp://192.0.2.1:7000"
     with pytest.raises(rl6_launch.Rl6PlanError):
         resolve(base, tmp_path, owner=True)
+
+
+def test_sampler_finalizes_at_window_end_before_worker_drain(tmp_path):
+    (tmp_path / "effective-profile.json").write_text('{"knobs": {}}')
+    slots = tmp_path / "slots"
+    slots.mkdir()
+    (slots / "p0.json").write_text(json.dumps({"pid": os.getpid()}))
+    output = tmp_path / "rl6-env-resources.json"
+    env = dict(os.environ, FC_RL6_ENV_WORKERS_PER_NODE="1", FC_RL6_CPU_INTERVAL_S="0.05")
+    process = subprocess.Popen([sys.executable, str(FASTCHAIN / "roles.py"),
+                                "rl6-env-sampler", str(tmp_path), "0", str(slots), str(output)],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 10
+        while not output.exists() and time.monotonic() < deadline and process.poll() is None:
+            time.sleep(.02)
+        assert output.exists()
+        assert not json.loads(output.read_text())["final"]
+        end = time.time()
+        (tmp_path / "rl6-window-end").write_text(str(end))
+        log, _ = process.communicate(timeout=10)
+        assert process.returncode == 0, log
+        result = json.loads(output.read_text())
+        assert result["final"] and result["samples"][-1]["t"] >= end
+        assert result["samples_path"] == "rl6-env-samples.jsonl"
+        assert len(rl6_launch._resource_samples(result, output)) == result["samples_count"]
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
