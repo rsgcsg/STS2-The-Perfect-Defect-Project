@@ -474,6 +474,10 @@ def _ddp_accum_worker(rank: int, fixture_root: str, init_file: str,
             device="cpu", seed=9, world_size=2, rank=rank, backend="gloo",
             grad_accum_steps=microbatches, freeze_text_encoder=frozen, async_publish=False)
         trainer = Rl6LiveTrainer(config, vocabulary=vocabulary)
+        if microbatches == 3:
+            from stpd.rl import rl6_runner
+            rl6_runner._LONG_SCENE_ROWS = 1
+            dataset.bucket_spec = rl6_runner.BucketSpec(scene=(192 if rank == 0 else 128,))
         reducer_rounds = []
 
         def count_completed_reducer_round(state, bucket):
@@ -523,8 +527,8 @@ def _ddp_accum_worker(rank: int, fixture_root: str, init_file: str,
 
 
 @pytest.mark.parametrize(
-    ("frozen", "microbatches"), [(True, 2), (False, 16)],
-    ids=["static", "dynamic-16"])
+    ("frozen", "microbatches"), [(True, 2), (False, 16), (True, 3)],
+    ids=["static", "dynamic-16", "asymmetric"])
 def test_two_rank_gloo_accumulation_uses_one_allreduce_and_syncs_weights(
         tmp_path, frozen, microbatches):
     shard_root = tmp_path / "shards"
@@ -566,8 +570,9 @@ def test_two_rank_gloo_accumulation_uses_one_allreduce_and_syncs_weights(
         assert result["stepped"] is True
         assert result["optimizer_step"] == 2
         assert result["total_rows"] == 4 * microbatches
-        assert result["grad_accum_steps"] == microbatches
-        assert result["no_sync_microbatches"] == microbatches - 1
+        pieces = 6 if microbatches == 3 and result["rank"] == 0 else microbatches
+        assert result["grad_accum_steps"] == pieces
+        assert result["no_sync_microbatches"] == pieces - 1
         assert result["allreduce_per_optimizer_step"] == 1
         assert result["frozen_text_encoder"] is frozen
     first, second = sorted(results, key=lambda item: item["rank"])

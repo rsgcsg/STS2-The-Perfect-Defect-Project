@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import math
 import threading
 import time
@@ -1453,13 +1454,51 @@ class Rl6ShmChunkSource:
             "advantage_stats": dict(plan.advantage_stats),
         }
 
+    @staticmethod
+    def peer_wire(wire: dict[str, Any]) -> dict[str, Any]:
+        """Peers already map the same ring. Send selection and identity only."""
+        peer = wire.copy()
+        peer["descriptor_sha256"] = hashlib.sha256(peer.pop("descriptors_blob")).digest()
+        return peer
+
+    def _read_selected(self, payload: dict[str, Any], *, page_size: int = 4096) -> bytes:
+        seqs = np.frombuffer(payload["fresh_seqs_bytes"], dtype=np.uint64)
+        if (not len(seqs) or len(seqs) != payload["chunk_count"]
+                or seqs[0] < 1 or np.any(seqs[1:] <= seqs[:-1])
+                or int(seqs[-1]) > payload["consumed_seq"]):
+            raise Rl6RunnerError("rl6_shm_invalid_peer_selection")
+        # Copy each selected descriptor before the consumer can advance.
+        page = (Rl6ChunkDescriptor * page_size)()
+        stride = ctypes.sizeof(Rl6ChunkDescriptor)
+        raw = np.ndarray((page_size, stride), np.uint8, buffer=page)
+        dst = np.empty((len(seqs), stride), np.uint8)
+        i = 0
+        while i < len(seqs):
+            first = int(seqs[i])
+            end = min(first + page_size - 1, int(seqs[-1]))
+            j = int(np.searchsorted(seqs, np.uint64(end), side="right"))
+            size = int(seqs[j - 1]) - first + 1
+            write, state = ctypes.c_uint64(), ctypes.c_uint32()
+            with self._lock:
+                count = self._lib.rl6_shm_reader_poll_chunks(
+                    self._handle, ctypes.c_uint64(first), ctypes.c_int32(size),
+                    page, ctypes.byref(write), ctypes.byref(state))
+            if count != size:
+                raise Rl6RunnerError("rl6_shm_incomplete_peer_selection")
+            dst[i:j] = raw[seqs[i:j] - np.uint64(first)]
+            i = j
+        if hashlib.sha256(dst).digest() != payload["descriptor_sha256"]:
+            raise Rl6RunnerError("rl6_shm_peer_descriptor_mismatch")
+        return dst.tobytes()
+
     def rebuild_plan_from_wire(self, payload: dict[str, Any], *,
                                expected_step: int | None = None
                                ) -> Rl6ShmStepPlan:
         """Rebuild the deterministic step plan from broadcast descriptors."""
         descriptor_array: Any | None = None
         chunks: list[Rl6ShmChunk] = []
-        blob = payload.get("descriptors_blob")
+        blob = (self._read_selected(payload) if "descriptor_sha256" in payload
+                else payload.get("descriptors_blob"))
         if blob is not None:
             desc_size = ctypes.sizeof(Rl6ChunkDescriptor)
             blob_bytes = bytes(blob)

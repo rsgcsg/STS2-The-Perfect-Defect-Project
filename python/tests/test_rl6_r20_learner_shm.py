@@ -1578,7 +1578,19 @@ def test_r22_poll_step_wire_parallel_extract_parity_and_corrupt_crc(
         assert isinstance(wire["fresh_seqs_bytes"], bytes)
 
         h0 = fast_r0.prefetch(None, wire_payload=wire)
-        h1 = fast_r1.prefetch(None, wire_payload=wire)
+        peer = fast_r0.peer_wire(wire)
+        assert "descriptors_blob" not in peer
+        assert fast_r1._read_selected(peer, page_size=3) == wire["descriptors_blob"]
+        stride = len(wire["descriptors_blob"]) // wire["chunk_count"]
+        sparse = dict(wire, chunk_count=2,
+                      fresh_seqs_bytes=wire["fresh_seqs_bytes"][:8]
+                      + wire["fresh_seqs_bytes"][-8:],
+                      descriptors_blob=wire["descriptors_blob"][:stride]
+                      + wire["descriptors_blob"][-stride:])
+        assert fast_r1._read_selected(fast_r0.peer_wire(sparse)) == sparse["descriptors_blob"]
+        with pytest.raises(Rl6RunnerError, match="peer_descriptor_mismatch"):
+            fast_r1._read_selected(dict(peer, descriptor_sha256=b"wrong"))
+        h1 = fast_r1.prefetch(None, wire_payload=peer)
         b0 = fast_r0.complete_prefetch(h0)
         b1 = fast_r1.complete_prefetch(h1)
         p0 = h0.plan

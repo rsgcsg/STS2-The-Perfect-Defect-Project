@@ -217,21 +217,24 @@ def test_weighted_grad_accumulation_matches_one_global_weighted_mean(fixture_run
     """Two microbatches with a heavily uneven problem-row share must accumulate
     to the same gradient as one big batch's exact global weighted mean."""
     single, accumulated = _pair(fixture_run)
-    prepared = _consistent_batch(single, fixture_run.dataset(), list(range(8)))
+    from stpd.rl.rl6_runner import BucketSpec, _bounded_ppo_items
+    dataset = fixture_run.dataset()
+    dataset.bucket_spec = BucketSpec(scene=(192,))
+    prepared = _consistent_batch(single, dataset, list(range(8)))
     # First half is all ordinary rows, second half is all B2 problem rows.
     weights = torch.tensor([1.0, 1.0, 1.0, 1.0, 10.0, 10.0, 10.0, 10.0],
                            dtype=torch.float32)
     prepared = replace(prepared, targets=replace(
         prepared.targets, sample_weights=weights))
-    microbatches = _split(prepared, 2)
-    assert [batch.targets.sample_weights.tolist() for batch in microbatches] == [
+    microbatches = _bounded_ppo_items([prepared], 4)
+    assert [targets.sample_weights.tolist() for _, targets in microbatches] == [
         [1.0, 1.0, 1.0, 1.0], [10.0, 10.0, 10.0, 10.0]]
 
     one = rl6_ppo_step(single.module, single.optimizer, None, prepared.batch,
                        prepared.targets, single.train_config)
     many = rl6_ppo_step_accumulated(
         accumulated.module, accumulated.optimizer, None,
-        [(batch.batch, batch.targets) for batch in microbatches],
+        microbatches,
         accumulated.train_config)
     assert one["stepped"] is True and many["stepped"] is True
     for (name, left), right in zip(single.module.named_parameters(),

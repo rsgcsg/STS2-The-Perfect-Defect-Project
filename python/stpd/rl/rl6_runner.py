@@ -78,7 +78,6 @@ import torch
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel
 
-from stpd.rl.rl6_hardware import current as current_hardware
 from stpd.p1.rl6_forward import BucketSpec, enable_torch_compile
 from stpd.p1.rl6_model import (
     Rl6GpuBatch,
@@ -120,6 +119,7 @@ from stpd.rl.rl6_checkpoint import (
     arch_for_config,
     model_config_for_arch,
 )
+from stpd.rl.rl6_hardware import current as current_hardware
 from stpd.rl.rl6_heads import (
     OUTCOME_CLASSES,
     class_reward_values,
@@ -5317,6 +5317,30 @@ class Rl6CpuProducer:
         self.close()
 
 
+_LONG_SCENE_ROWS = 1024
+
+
+def _bounded_ppo_items(
+        moved: Sequence[Rl6TrainingBatch], limit: int
+) -> list[tuple[Rl6GpuBatch, Rl6PpoTargets]]:
+    """Split dense long scenes after transfer. Keep a single PPO reduction."""
+    items = []
+    for item in moved:
+        batch = item.batch
+        if (batch.scene_len <= 128 or item.rows <= limit
+                or any(x is not None for x in (
+                    batch.text_ids, batch.text_valid, batch.text_owner))):
+            items.append((batch, item.targets))
+            continue
+        for start in range(0, item.rows, limit):
+            def cut(obj, start=start):
+                return replace(obj, **{
+                    name: tensor[start:start + limit]
+                    for name, tensor in vars(obj).items() if tensor is not None})
+            items.append((cut(batch), cut(item.targets)))
+    return items
+
+
 class Rl6LiveTrainer:
     """One live RL6 training process: MFast + EMA + AdamW + DDP + publication."""
 
@@ -5941,14 +5965,17 @@ class Rl6LiveTrainer:
                        if self.device.type == "cuda" else contextlib.nullcontext())
             with _GcPauseProbe() as gc_probe:
                 if len(moved) > 1:
-                    self._prime_static_graph(moved[0].batch)
+                    items = _bounded_ppo_items(moved, _LONG_SCENE_ROWS)
+                    self._prime_static_graph(items[0][0])
+                else:
+                    items = [(moved[0].batch, moved[0].targets)]
                 schedule_update = max(
                     0, self.optimizer_step - self._warmup_anchor_step)
                 ema_anchor = (
                     self.ema if float(self.train_config.ema_kl_coef) > 0.0
                     else None)
                 with context:
-                    if len(moved) == 1:
+                    if len(items) == 1:
                         diagnostics = rl6_ppo_step(
                             self.model, self.optimizer, None, moved[0].batch,
                             moved[0].targets, self.train_config,
@@ -5959,7 +5986,7 @@ class Rl6LiveTrainer:
                     else:
                         diagnostics = rl6_ppo_step_accumulated(
                             self.model, self.optimizer, None,
-                            [(item.batch, item.targets) for item in moved],
+                            items,
                             self.train_config, update=schedule_update,
                             elapsed_seconds=elapsed_seconds,
                             ema_anchor=ema_anchor,
@@ -5983,7 +6010,7 @@ class Rl6LiveTrainer:
             telemetry = self._telemetry(
                 diagnostics, rows=rows, decode_ms=decode_ms, update_ms=update_ms,
                 h2d_ms=h2d_ms, snapshot_ms=snapshot_ms,
-                rows_per_second=rows_per_second, grad_accum_steps=len(moved),
+                rows_per_second=rows_per_second, grad_accum_steps=len(items),
                 h2d_prefetched=h2d_prefetched,
                 pin_ms=pin_ms, h2d_issue_ms=h2d_issue_ms,
                 gc_pause_ms=gc_probe.pause_ms,
@@ -7070,9 +7097,16 @@ class Rl6LiveTrainer:
                                 local_plan)
                 except BaseException as error:  # noqa: BLE001
                     payload["error"] = repr(error)
-            box: list[dict[str, Any]] = [payload]
+            outgoing = payload
+            if self.rank == 0 and use_fast_poll_wire and payload["plan"] is not None:
+                try:
+                    outgoing = dict(payload, plan=shm_source.peer_wire(payload["plan"]))
+                except Exception as error:
+                    payload["error"] = repr(error)
+            box = [outgoing]
             torch.distributed.broadcast_object_list(box, src=0)
-            payload = box[0]
+            if self.rank != 0:
+                payload = box[0]
             if payload["error"] is not None:
                 raise Rl6RunnerError("rl6_shm_select_failed",
                                      str(payload["error"]))
