@@ -499,7 +499,7 @@ def test_profiles_e2_b3_b4_and_576_core_cap(tmp_path: Path) -> None:
     assert rl6["clip"] == pytest.approx(0.20)
     assert rl6["clip_high"] == pytest.approx(0.26)
     assert rl6["greedy_worker_fraction"] == pytest.approx(0.02)
-    assert rl6["greedy_max_steps_per_episode"] == 1024
+    assert rl6["greedy_max_steps_per_episode"] == 4096
     assert rl6["env_cores"] == 544
     assert rl6["shm_arena_gib"] == 10
     assert r20["core_cap"]["value"]["3"] == 660

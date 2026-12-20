@@ -10,7 +10,7 @@
 #   - Enforces symmetric clip = clip_high = 0.20 (no Clip-Higher during cooling)
 #   - Lowers actor/head LR with cosine-like linear tail decay (all tunable)
 schema = "spireagent/friday-fastchain-profile-1"
-base = "rl6-r20.toml"
+base = "rl6-r25.toml"
 
 [knobs]
 

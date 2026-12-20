@@ -111,10 +111,10 @@ save_problem_act_mode = "natural"
 # --- 2% clean greedy observation/supply arm + rolling episode readout -------
 greedy_worker_fraction = 0.02
 episode_log = "rl6-episodes.jsonl"
-# A normal run is 300-900 native steps.  4096 caps control outliers while
-# 1024 prevents early white-paper greedy loops from wasting CPU.
+# A normal run is 300-900 native steps; 4096 caps control, greedy and eval
+# uniformly as a safety fuse without cutting off legitimate high-draw Act-3 wins.
 max_steps_per_episode = 4096
-greedy_max_steps_per_episode = 1024
+greedy_max_steps_per_episode = 4096
 
 # --- Long-run checkpoint retention -----------------------------------------
 publish_every = 1

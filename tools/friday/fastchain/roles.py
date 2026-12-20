@@ -1214,7 +1214,7 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
             f"FC_RL6_MAX_STEPS_PER_EPISODE must be >= 0, got {max_steps_per_episode}")
     greedy_max_steps = rl6_int(
         "FC_RL6_GREEDY_MAX_STEPS_PER_EPISODE",
-        int(config.get("greedy_max_steps_per_episode", 1024)))
+        int(config.get("greedy_max_steps_per_episode", 4096)))
     if greedy_max_steps < 0:
         raise SystemExit(
             f"FC_RL6_GREEDY_MAX_STEPS_PER_EPISODE must be >= 0, got {greedy_max_steps}")

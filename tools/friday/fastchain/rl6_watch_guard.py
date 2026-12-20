@@ -128,7 +128,7 @@ def _is_max_steps_episode(ep: dict[str, Any]) -> bool:
     # Backwards-compatibility fallback for legacy logs lacking termination_reason
     steps = ep.get("steps")
     won = bool(ep.get("won"))
-    return isinstance(steps, (int, float)) and not isinstance(steps, bool) and not won and steps >= 1024
+    return isinstance(steps, (int, float)) and not isinstance(steps, bool) and not won and steps >= 4096
 
 
 def evaluate_training_health(
