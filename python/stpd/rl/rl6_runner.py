@@ -7414,9 +7414,13 @@ class Rl6LiveTrainer:
                 history.append(telemetry)
                 if metrics is not None:
                     assert gc_before is not None
+                    adv_stats = plan.advantage_stats or {}
+                    shm_diag = shm_source.diagnostics()
                     metrics.write(json.dumps({
                         **{key: telemetry[key] for key in (
                             "loss", "value_loss", "terminal_loss", "entropy_ratio",
+                            "entropy_k2", "entropy_all",
+                            "approx_kl_k2", "approx_kl_all",
                             "grad_norm", "lr_actor", "lr_head", "ema_decay",
                             "clip_frac", "policy_rows")},
                         "gc_threshold": gc.get_threshold(),
@@ -7455,6 +7459,10 @@ class Rl6LiveTrainer:
                         "shm_chunks_consumed": telemetry["shm_chunks_consumed"],
                         "shm_stale_chunks_dropped": telemetry[
                             "shm_stale_chunks_dropped"],
+                        "shm_expired_rows": int(shm_diag.get("expired_rows", 0)),
+                        "shm_future_rows": int(shm_diag.get("future_rows", 0)),
+                        "shm_selected_rows": int(shm_diag.get("selected_rows", 0)),
+                        "shm_pending_rows": int(shm_diag.get("pending_rows", 0)),
                         "shm_microbatch_shapes": telemetry[
                             "shm_microbatch_shapes"],
                         "shm_microbatch_rows": [len(group) for group in plan.groups],
@@ -7468,6 +7476,25 @@ class Rl6LiveTrainer:
                         "plan_step": telemetry["plan_step"],
                         "plan_epoch": telemetry["plan_epoch"],
                         "dropped_tail_rows": dropped_tail_rows,
+                        "chunk_len_mean": adv_stats.get("chunk_len_mean"),
+                        "effective_trajectory_len_mean": adv_stats.get(
+                            "effective_trajectory_len_mean"),
+                        "chunk_version_span_mean": adv_stats.get(
+                            "chunk_version_span_mean"),
+                        "chunk_version_span_max": adv_stats.get(
+                            "chunk_version_span_max"),
+                        "combat_hp_valid_rate": adv_stats.get(
+                            "combat_hp_valid_rate"),
+                        "k2_policy_row_rate": adv_stats.get(
+                            "k2_policy_row_rate"),
+                        "combat_rows": (
+                            adv_stats["combat"].get("rows")
+                            if isinstance(adv_stats.get("combat"), dict)
+                            else adv_stats.get("combat_rows")),
+                        "noncombat_rows": (
+                            adv_stats["noncombat"].get("rows")
+                            if isinstance(adv_stats.get("noncombat"), dict)
+                            else adv_stats.get("noncombat_rows")),
                     }) + "\n")
                     metrics.flush()
                 if progress is not None and self.rank == 0:
@@ -8445,6 +8472,17 @@ class Rl6LiveTrainer:
                                 "kl_gate_triggered": telemetry["kl_gate_triggered"],
                                 "kl_synchronized": telemetry["kl_synchronized"],
                                 "approx_kl": telemetry["approx_kl"],
+                                "approx_kl_k2": telemetry.get("approx_kl_k2"),
+                                "approx_kl_all": telemetry.get("approx_kl_all"),
+                                "loss": telemetry.get("loss"),
+                                "value_loss": telemetry.get("value_loss"),
+                                "terminal_loss": telemetry.get("terminal_loss"),
+                                "entropy_ratio": telemetry.get("entropy_ratio"),
+                                "entropy_k2": telemetry.get("entropy_k2"),
+                                "entropy_all": telemetry.get("entropy_all"),
+                                "grad_norm": telemetry.get("grad_norm"),
+                                "clip_frac": telemetry.get("clip_frac"),
+                                "policy_rows": telemetry.get("policy_rows"),
                                 "policy_version": telemetry["policy_version"],
                                 "update_ms": telemetry["update_ms"],
                                 "step_wall_ms": telemetry["step_wall_ms"],

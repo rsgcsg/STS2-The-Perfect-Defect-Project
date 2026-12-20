@@ -1304,9 +1304,18 @@ def test_prefetch_background_gather_and_cpu_trainer_run_live(
     assert gc.callbacks == callbacks
     assert metrics["gc_threshold"] == [max(7000, previous[0]), previous[1], max(60, previous[2])]
     for key in ("opt_ms", "allreduce_ms", "fwd_bwd_ms", "loss", "value_loss",
-                "terminal_loss", "entropy_ratio", "grad_norm", "lr_actor", "lr_head",
+                "terminal_loss", "entropy_ratio", "entropy_k2", "entropy_all",
+                "approx_kl_k2", "approx_kl_all", "grad_norm", "lr_actor", "lr_head",
                 "ema_decay", "clip_frac", "policy_rows"):
         assert metrics[key] == summary["last"][key]
+    for key in ("chunk_len_mean", "effective_trajectory_len_mean",
+                "chunk_version_span_mean", "chunk_version_span_max",
+                "combat_hp_valid_rate", "k2_policy_row_rate"):
+        assert metrics[key] is not None and math.isfinite(float(metrics[key])), key
+    for key in ("shm_expired_rows", "shm_future_rows",
+                "shm_selected_rows", "shm_pending_rows",
+                "combat_rows", "noncombat_rows"):
+        assert isinstance(metrics[key], int) and metrics[key] >= 0, key
     assert len(metrics["gc_collections"]) == len(gc.get_stats())
     assert metrics["gc_step_ms"] >= metrics["gc_update_ms"] >= 0
     assert metrics["h2d_ms"] >= 0 and metrics["h2d_issue_ms"] >= 0

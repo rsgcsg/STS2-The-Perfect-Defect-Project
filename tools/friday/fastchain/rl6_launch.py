@@ -2205,6 +2205,37 @@ def read_worker_pids(source: str | os.PathLike[str]) -> list[int]:
     return sorted(set(pids))
 
 
+def summarize_worker_slots(source: str | os.PathLike[str]) -> dict[str, int]:
+    """Aggregate supervisor ``p<slot>.json`` counters on one env node."""
+    path = Path(source)
+    summary = {
+        "slots_seen": 0,
+        "active_slots": 0,
+        "failed_slots": 0,
+        "failures": 0,
+        "recycles": 0,
+        "sigkills": 0,
+    }
+    if not path.is_dir():
+        return summary
+    for record_path in sorted(path.glob("*.json")):
+        try:
+            record = json.loads(record_path.read_text())
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        summary["slots_seen"] += 1
+        if bool(record.get("active")):
+            summary["active_slots"] += 1
+        if bool(record.get("failed")):
+            summary["failed_slots"] += 1
+        summary["failures"] += int(record.get("failures", 0) or 0)
+        summary["recycles"] += int(record.get("recycles", 0) or 0)
+        summary["sigkills"] += int(record.get("sigkills", 0) or 0)
+    return summary
+
+
 def write_json_atomic(path: str | os.PathLike[str], value: Any) -> None:
     """Write one JSON snapshot atomically (a reader never sees a half file)."""
     target = Path(path)

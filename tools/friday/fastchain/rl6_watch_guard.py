@@ -10,9 +10,14 @@ observed in RL6 ``long1`` (2026-12-19):
      (``max_steps_rate_guard``).
   4. Greedy & dual-arm stream stall / blackout against real wall-clock time
      (``greedy_stall_guard`` / ``dual_stream_stall_guard``).
-  5. Worker OOM / ``session_error`` / refusal spike (``worker_crash_guard``).
+  5. Worker OOM / ``session_error`` / refusal spike (``worker_crash_guard``),
+     reading either explicit ``rl6-worker-stats.json`` or live production
+     ``rl6-inference-report*.json`` / ``rl6-inference-stats*.json`` +
+     ``env-n*/rl6-env-resources.json`` (``worker_slots``).
   6. B2 save-pool starvation when ``expect_save_starts=True``
-     (``b2_save_freshness_guard``).
+     (``b2_save_freshness_guard``, WARN-only — greedy stall handles STOP).
+  7. Unknown vocab / text fallback guard (``unknown_text_guard``: WARN on any
+     ``unknown_text_fallbacks`` or ``refused_unknown_text``; STOP above 1% rate).
 
 Pure-Python, zero third-party dependencies, safe to call on a live Friday NFS
 run directory from ``ops/watch.py`` or ``supervise.py`` (including ``--run-dir``
@@ -73,11 +78,16 @@ class WatchGuardConfig:
     worker_refusal_warn_rate: float = 0.01
     worker_refusal_stop_rate: float = 0.05
     worker_oom_stop_count: int = 100
+    worker_failed_slots_warn_count: int = 1
 
-    # 6. B2 save-start activity guard
+    # 6. B2 save-start activity guard (WARN-only; greedy stall triggers STOP)
     expect_save_starts: bool = False
     save_start_min_step: int = 500
     save_start_min_control_eps: int = 100
+
+    # 7. Unknown vocab / text fallback guard (DefKnown=0 / unknown_text_fallbacks)
+    unknown_text_warn_count: int = 1
+    unknown_text_stop_rate: float = 0.01
 
 
 @dataclass(frozen=True)
@@ -352,16 +362,33 @@ def evaluate_training_health(
         refused = int(worker_stats.get("decides_refused", 0) or 0)
         session_errors = int(worker_stats.get("session_errors", 0) or 0)
         oom_kills = int(worker_stats.get("oom_kills", 0) or 0)
+        failed_slots = int(worker_stats.get("worker_failed_slots", 0) or 0)
+        unknown_fallbacks = int(worker_stats.get("unknown_text_fallbacks", 0) or 0)
+        refused_unknown = int(worker_stats.get("refused_unknown_text", 0) or 0)
+        protocol_errors = int(worker_stats.get("protocol_errors", 0) or 0)
         metrics["worker_oom_kills"] = oom_kills
         metrics["worker_session_errors"] = session_errors
+        metrics["worker_failed_slots"] = failed_slots
+        metrics["unknown_text_fallbacks"] = unknown_fallbacks
+        metrics["refused_unknown_text"] = refused_unknown
+        metrics["protocol_errors"] = protocol_errors
         if oom_kills >= cfg.worker_oom_stop_count:
             triggers.append(GuardTrigger(
                 guard="worker_crash_guard",
                 severity="STOP",
-                message=(f"worker OOM kills ({oom_kills}) >= "
+                message=(f"worker SIGKILL/OOM kills ({oom_kills}) >= "
                          f"{cfg.worker_oom_stop_count}"),
                 value=oom_kills,
                 threshold=cfg.worker_oom_stop_count,
+            ))
+        if failed_slots >= cfg.worker_failed_slots_warn_count:
+            triggers.append(GuardTrigger(
+                guard="worker_crash_guard",
+                severity="WARN",
+                message=(f"worker slots permanently failed ({failed_slots}) >= "
+                         f"{cfg.worker_failed_slots_warn_count}"),
+                value=failed_slots,
+                threshold=cfg.worker_failed_slots_warn_count,
             ))
         if commits >= cfg.worker_min_commits:
             bad_rate = (refused + session_errors) / max(1, commits)
@@ -383,6 +410,30 @@ def evaluate_training_health(
                              f"> {cfg.worker_refusal_warn_rate:.0%}"),
                     value=bad_rate,
                     threshold=cfg.worker_refusal_warn_rate,
+                ))
+
+        # --- 7. Unknown vocab / text fallback guard ---
+        unknown_total = unknown_fallbacks + refused_unknown
+        if unknown_total >= cfg.unknown_text_warn_count:
+            unknown_rate = unknown_total / max(1, commits) if commits > 0 else 0.0
+            metrics["unknown_text_rate"] = round(unknown_rate, 6)
+            if commits >= cfg.worker_min_commits and unknown_rate > cfg.unknown_text_stop_rate:
+                triggers.append(GuardTrigger(
+                    guard="unknown_text_guard",
+                    severity="STOP",
+                    message=(f"unknown vocab/text fallback rate {unknown_rate:.2%} "
+                             f"({unknown_total}/{commits}) > {cfg.unknown_text_stop_rate:.1%}"),
+                    value=unknown_rate,
+                    threshold=cfg.unknown_text_stop_rate,
+                ))
+            else:
+                triggers.append(GuardTrigger(
+                    guard="unknown_text_guard",
+                    severity="WARN",
+                    message=(f"observed {unknown_total} unknown vocab/text fallback(s) "
+                             f"(fallbacks={unknown_fallbacks}, refused={refused_unknown})"),
+                    value=unknown_total,
+                    threshold=cfg.unknown_text_warn_count,
                 ))
 
     # --- 6. B2 save-start activity guard ---
@@ -458,6 +509,105 @@ def discover_episode_shards(run_dir: Path, primary_name: str = "rl6-episodes.jso
     return found
 
 
+def load_live_worker_stats(
+    run_dir: Path,
+    worker_stats_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Load worker/service counters from explicit JSON or live production reports.
+
+    Reads ``rl6-worker-stats.json`` when explicitly supplied or present;
+    otherwise aggregates the real live inference reports
+    (``rl6-inference-stats*.json`` / ``rl6-inference-report*.json``) and
+    per-env-node resource snapshots (``env-n*/rl6-env-resources.json``).
+    """
+    ws_path = worker_stats_path or (run_dir / "rl6-worker-stats.json")
+    if ws_path.is_file():
+        try:
+            parsed = json.loads(ws_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                return parsed
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    report_paths = sorted(run_dir.glob("rl6-inference-stats*.json"))
+    if not report_paths:
+        report_paths = sorted(run_dir.glob("rl6-inference-report*.json"))
+
+    env_res_paths = sorted(run_dir.glob("env-n*/rl6-env-resources.json"))
+    if not report_paths and not env_res_paths:
+        return None
+
+    agg: dict[str, Any] = {
+        "source": "live_production_reports",
+        "inference_reports_read": 0,
+        "env_resource_files_read": 0,
+        "commit_acks_ok": 0,
+        "commit_acks_rejected": 0,
+        "decides_received": 0,
+        "decides_refused": 0,
+        "protocol_errors": 0,
+        "backpressure_events": 0,
+        "unknown_text_fallbacks": 0,
+        "refused_unknown_text": 0,
+        "session_errors": 0,
+        "oom_kills": 0,
+        "worker_failures": 0,
+        "worker_failed_slots": 0,
+        "worker_recycles": 0,
+    }
+
+    for path in report_paths:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        agg["inference_reports_read"] += 1
+        backend = raw.get("backend") if isinstance(raw.get("backend"), dict) else {}
+        runtime = raw.get("runtime") if isinstance(raw.get("runtime"), dict) else {}
+
+        def _pick(*names: str) -> int:
+            for src in (raw, backend, runtime):
+                for key in names:
+                    val = src.get(key)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        return int(val)
+            return 0
+
+        agg["commit_acks_ok"] += _pick("commit_acks_delivered", "commits_acked", "commit_acks_ok")
+        rejected = _pick("commit_acks_rejected")
+        agg["commit_acks_rejected"] += rejected
+        agg["decides_received"] += _pick("decides_received")
+        agg["decides_refused"] += _pick("decides_refused")
+        proto_err = _pick("protocol_errors", "refused_protocol")
+        agg["protocol_errors"] += proto_err
+        agg["backpressure_events"] += _pick("backpressure_events", "refused_backpressure")
+        agg["unknown_text_fallbacks"] += _pick("unknown_text_fallbacks")
+        agg["refused_unknown_text"] += _pick("refused_unknown_text")
+        sess_err = _pick("session_errors")
+        agg["session_errors"] += sess_err if sess_err > 0 else (proto_err + rejected)
+
+    for path in env_res_paths:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        agg["env_resource_files_read"] += 1
+        slots = raw.get("worker_slots")
+        if isinstance(slots, dict):
+            agg["oom_kills"] += int(slots.get("sigkills", 0) or 0)
+            agg["worker_failures"] += int(slots.get("failures", 0) or 0)
+            agg["worker_failed_slots"] += int(slots.get("failed_slots", 0) or 0)
+            agg["worker_recycles"] += int(slots.get("recycles", 0) or 0)
+
+    if agg["inference_reports_read"] == 0 and agg["env_resource_files_read"] == 0:
+        return None
+    return agg
+
+
 def evaluate_run_directory(
     run_dir: Path,
     config: WatchGuardConfig | None = None,
@@ -484,15 +634,7 @@ def evaluate_run_directory(
                 episodes.extend(rows)
         episodes.sort(key=lambda r: float(r.get("t", 0.0)) if isinstance(r.get("t"), (int, float)) else 0.0)
 
-    worker_stats: dict[str, Any] | None = None
-    ws_path = worker_stats_path or (run_dir / "rl6-worker-stats.json")
-    if ws_path.is_file():
-        try:
-            parsed = json.loads(ws_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                worker_stats = parsed
-        except (OSError, json.JSONDecodeError):
-            pass
+    worker_stats = load_live_worker_stats(run_dir, worker_stats_path=worker_stats_path)
 
     report = evaluate_training_health(
         steps, episodes, worker_stats, config,

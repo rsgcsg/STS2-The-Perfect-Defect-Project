@@ -445,13 +445,19 @@ print(active)
         if [ "${FC_RL6_GREEDY_WORKER_FRACTION:-0}" = "0" ] || [ "${FC_RL6_GREEDY_WORKER_FRACTION:-0}" = "0.0" ]; then
           WG_ARGS+=(--no-expect-greedy)
         fi
-        $PY -u $H/roles.py rl6-watch-guard "$RUN" "${WG_ARGS[@]}" >> "$RUN/rl6-watch-guard.log" 2>&1
+        WG_OUT="$RUN/.rl6-watch-guard-last.out"
+        $PY -u $H/roles.py rl6-watch-guard "$RUN" "${WG_ARGS[@]}" > "$WG_OUT" 2>&1
         WG_RC=$?
+        cat "$WG_OUT" >> "$RUN/rl6-watch-guard.log" 2>/dev/null || true
         if [ "$WG_RC" = 2 ] && [ -s "$RUN/STOP" ] && grep -q "rl6_watch_guard" "$RUN/STOP"; then
           echo "rl6_watch_guard triggered STOP $(date -Is); terminating learner gracefully"
           kill -TERM $LP 2>/dev/null; break
-        elif [ "$WG_RC" != 0 ] && [ "$WG_RC" != 1 ]; then
-          echo "rl6_watch_guard exited unexpectedly rc=$WG_RC $(date -Is); continuing without killing learner" >> "$RUN/rl6-watch-guard.log"
+        elif [ "$WG_RC" = 0 ] || [ "$WG_RC" = 3 ]; then
+          :
+        elif [ "$WG_RC" = 1 ] && grep -q '"verdict": "WARN"' "$WG_OUT" 2>/dev/null; then
+          :
+        else
+          echo "rl6_watch_guard exited unexpectedly rc=$WG_RC $(date -Is); continuing without killing learner" | tee -a "$RUN/rl6-watch-guard.log" > "$RUN/rl6-watch-guard-error"
         fi
       fi
       sleep 5

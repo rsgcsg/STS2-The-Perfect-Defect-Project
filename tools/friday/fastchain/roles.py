@@ -43,8 +43,12 @@ import learner_config
 MODE = sys.argv[1]
 RUN = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".")
 STOP = RUN / "STOP"
-K: dict[str, Any] = {name: knob["value"] for name, knob in
-                     json.loads((RUN / "effective-profile.json").read_text())["knobs"].items()}
+_profile_file = RUN / "effective-profile.json"
+if MODE in ("rl6-watch-guard", "rl6_watch_guard") and not _profile_file.is_file():
+    K: dict[str, Any] = {}
+else:
+    K = {name: knob["value"] for name, knob in
+         json.loads(_profile_file.read_text())["knobs"].items()}
 SITE = os.environ  # FC_SITE_* from job-env.sh
 CANDIDATE_DLL = "src/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
 
@@ -1357,6 +1361,8 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
     attempt = 0
     failures = 0
     recycles = 0
+    sigkills = 0
+    last_exit_code: int | None = None
     command = [sys.executable, "-u", str(Path(__file__).resolve()),
                "rl6-direct-env", str(RUN), str(node_index), str(worker)]
     while not stop.is_set():
@@ -1372,6 +1378,7 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
             "schema": "spireagent/friday-fastchain-rl6-worker-pid-1",
             "node": node_index, "slot": worker, "pid": child.pid,
             "attempt": attempt, "failures": failures, "recycles": recycles,
+            "sigkills": sigkills, "last_exit_code": last_exit_code,
             "started_unix": time.time(), "active": True})
         print(json.dumps({"rl6_worker_supervisor": {
             "node": node_index, "slot": worker, "pid": child.pid,
@@ -1400,11 +1407,15 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
                 "recycles": recycles, "elapsed_s": round(elapsed, 2)}}), flush=True)
             continue
         failures += 1
+        last_exit_code = code
+        if code in (-9, 137):
+            sigkills += 1
         if failures > max_restarts:
             rl6_launch.write_json_atomic(pid_path, {
                 "schema": "spireagent/friday-fastchain-rl6-worker-pid-1",
                 "node": node_index, "slot": worker, "pid": 0,
                 "attempt": attempt, "failures": failures, "recycles": recycles,
+                "sigkills": sigkills, "last_exit_code": last_exit_code,
                 "active": False, "failed": True,
                 "exit_code": code, "ended_unix": time.time()})
             print(json.dumps({"rl6_worker_supervisor_failed": {
@@ -1423,7 +1434,9 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
     rl6_launch.write_json_atomic(pid_path, {
         "schema": "spireagent/friday-fastchain-rl6-worker-pid-1",
         "node": node_index, "slot": worker, "pid": 0,
-        "attempt": attempt, "active": False, "stopped_unix": time.time()})
+        "attempt": attempt, "failures": failures, "recycles": recycles,
+        "sigkills": sigkills, "last_exit_code": last_exit_code,
+        "active": False, "stopped_unix": time.time()})
     return 0
 
 
@@ -1499,6 +1512,8 @@ def rl6_env_sampler(node_index: int, pid_source: Path, output: Path) -> int:
         snapshot["source"] = "proc_stat_worker_cpu"
         snapshot["samples_count"] = len(snapshot.get("samples") or [])
         snapshot["samples"] = list(snapshot.get("samples") or [])[-8:]
+        if dynamic:
+            snapshot["worker_slots"] = rl6_launch.summarize_worker_slots(pid_source)
         rl6_launch.write_json_atomic(output, snapshot)
 
     provider = ((lambda: rl6_launch.read_worker_pids(pid_source))

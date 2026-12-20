@@ -171,7 +171,7 @@ def test_repository_profile_and_example_site_validate():
     assert set(profile) == set(run_profile.KNOBS)
     assert all(k['why'].strip() and k['measured'].strip() for k in profile.values())
     site = run_profile.load_site(SITE)
-    assert set(site['gpu_types']) == {'A100-40', 'A100-80'}
+    assert set(site['gpu_types']) == {'A100-40', 'A100-80', 'a30'}
 
 
 def test_site_refuses_every_top_level_key_outside_site(tmp_path):

@@ -819,6 +819,120 @@ def test_gate_rl6_watch_guard_harness_shipping_and_env_exports(tmp_path: Path) -
          str(run_dir), "--enforce-stop"],
         capture_output=True, text=True, check=False,
     )
-    # Missing telemetry on fresh run returns rc=1 (WARN), never rc=2 (missing file / crash)
-    assert proc.returncode == 1, proc.stderr + proc.stdout
+    # Missing telemetry on fresh run returns rc=3 (DATA_MISSING JSON, never a traceback)
+    assert proc.returncode == 3, proc.stderr + proc.stdout
+    parsed_missing = json.loads(proc.stdout)
+    assert parsed_missing["verdict"] == "DATA_MISSING"
     assert not (run_dir / "STOP").exists()
+
+
+def test_gate_watch_guard_reads_live_inference_and_env_reports_and_catches_unknown_text(
+    tmp_path: Path,
+) -> None:
+    """WatchGuard must consume real production rl6-inference-report.json +
+    env-n*/rl6-env-resources.json (no phantom rl6-worker-stats.json required)
+    and trigger WARN/STOP on unknown vocab fallbacks and SIGKILL spikes."""
+    if str(FASTCHAIN) not in sys.path:
+        sys.path.insert(0, str(FASTCHAIN))
+    import rl6_launch
+    import rl6_watch_guard as wg
+
+    run_dir = tmp_path / "live-prod-run"
+    run_dir.mkdir()
+    steps = [
+        {"step": i + 1, "entropy_k2": 0.55, "stepped": True, "kl_gate_triggered": False}
+        for i in range(600)
+    ]
+    (run_dir / "rl6-steps-rank0.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in steps) + "\n", encoding="utf-8")
+    eps = [
+        {"t": 2000.0 + i, "arm": "greedy" if i % 5 == 0 else "control",
+         "termination_reason": "death", "save_start": (i % 2 == 0)}
+        for i in range(120)
+    ]
+    (run_dir / "rl6-episodes.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in eps) + "\n", encoding="utf-8")
+
+    # Build real env worker slot records & summarize via rl6_launch.summarize_worker_slots
+    pids_dir = run_dir / "env-n0-100" / "rl6-worker-pids.d"
+    pids_dir.mkdir(parents=True)
+    (pids_dir / "p0.json").write_text(json.dumps({
+        "slot": 0, "pid": 1234, "active": True, "failures": 0, "recycles": 2, "sigkills": 0,
+    }), encoding="utf-8")
+    env_res = {
+        "node": 0,
+        "worker_slots": rl6_launch.summarize_worker_slots(pids_dir),
+    }
+    (run_dir / "env-n0-100" / "rl6-env-resources.json").write_text(
+        json.dumps(env_res), encoding="utf-8")
+
+    def _write_inf_report(*, unknown_fallbacks: int = 0, refused_unknown: int = 0,
+                          commits: int = 100000, refused: int = 0) -> None:
+        (run_dir / "rl6-inference-report.json").write_text(json.dumps({
+            "commit_acks_delivered": commits,
+            "commit_acks_rejected": 0,
+            "decides_received": commits + refused,
+            "decides_refused": refused,
+            "backend": {
+                "protocol_errors": 0,
+                "unknown_text_fallbacks": unknown_fallbacks,
+                "refused_unknown_text": refused_unknown,
+            },
+        }), encoding="utf-8")
+
+    # 1. Healthy live production reports -> OK (worker_stats_available=True)
+    _write_inf_report(unknown_fallbacks=0, refused_unknown=0)
+    rep_ok = wg.evaluate_run_directory(
+        run_dir, wg.WatchGuardConfig(expect_save_starts=True),
+        now_epoch_seconds=2150.0, enforce_stop=False)
+    assert rep_ok.verdict == "OK", rep_ok.to_dict()
+    assert rep_ok.metrics["worker_stats_available"] is True
+
+    # 2. Small number of unknown vocab/text fallbacks -> WARN (not STOP)
+    _write_inf_report(unknown_fallbacks=3, refused_unknown=0, commits=100000)
+    rep_warn = wg.evaluate_run_directory(
+        run_dir, wg.WatchGuardConfig(expect_save_starts=True),
+        now_epoch_seconds=2150.0, enforce_stop=False)
+    assert rep_warn.verdict == "WARN"
+    assert any(t.guard == "unknown_text_guard" and t.severity == "WARN" for t in rep_warn.triggers)
+
+    # 3. High unknown vocab/text fallback rate (>1%) -> STOP
+    _write_inf_report(unknown_fallbacks=250, refused_unknown=0, commits=10000)
+    rep_stop_unk = wg.evaluate_run_directory(
+        run_dir, wg.WatchGuardConfig(expect_save_starts=True),
+        now_epoch_seconds=2150.0, enforce_stop=False)
+    assert rep_stop_unk.verdict == "STOP"
+    assert any(t.guard == "unknown_text_guard" and t.severity == "STOP" for t in rep_stop_unk.triggers)
+
+    # 4. Live env-node SIGKILL spike (>=100) -> STOP via worker_crash_guard
+    _write_inf_report(unknown_fallbacks=0, refused_unknown=0, commits=100000)
+    (pids_dir / "p1.json").write_text(json.dumps({
+        "slot": 1, "pid": 0, "active": False, "failed": True,
+        "failures": 120, "recycles": 0, "sigkills": 120,
+    }), encoding="utf-8")
+    (run_dir / "env-n0-100" / "rl6-env-resources.json").write_text(json.dumps({
+        "node": 0, "worker_slots": rl6_launch.summarize_worker_slots(pids_dir),
+    }), encoding="utf-8")
+    rep_stop_oom = wg.evaluate_run_directory(
+        run_dir, wg.WatchGuardConfig(expect_save_starts=True),
+        now_epoch_seconds=2150.0, enforce_stop=False)
+    assert rep_stop_oom.verdict == "STOP"
+    assert any(t.guard == "worker_crash_guard" and t.severity == "STOP" for t in rep_stop_oom.triggers)
+
+    # 5. B2 save starvation with healthy workers -> explicitly WARN (not STOP)
+    (pids_dir / "p1.json").unlink()
+    (run_dir / "env-n0-100" / "rl6-env-resources.json").write_text(json.dumps({
+        "node": 0, "worker_slots": rl6_launch.summarize_worker_slots(pids_dir),
+    }), encoding="utf-8")
+    eps_no_save = [
+        {"t": 2000.0 + i, "arm": "greedy" if i % 5 == 0 else "control",
+         "termination_reason": "death", "save_start": False}
+        for i in range(150)
+    ]
+    (run_dir / "rl6-episodes.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in eps_no_save) + "\n", encoding="utf-8")
+    rep_b2 = wg.evaluate_run_directory(
+        run_dir, wg.WatchGuardConfig(expect_save_starts=True),
+        now_epoch_seconds=2150.0, enforce_stop=False)
+    assert rep_b2.verdict == "WARN"
+    assert any(t.guard == "b2_save_freshness_guard" and t.severity == "WARN" for t in rep_b2.triggers)
