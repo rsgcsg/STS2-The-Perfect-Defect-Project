@@ -28,7 +28,7 @@ dense mask codes are ``0`` N/A, ``1`` present and ``2`` missing.  The bridge
 translates them explicitly (:func:`_model_mask`); a wire byte is never copied
 through as a mask.
 
-``entity_nums`` (28 features)::
+``entity_nums`` (36 features)::
 
     0 hp            1 max_hp        2 block         3 incoming
     4 incoming_hits 5 cost          6 damage        7 hits
@@ -38,13 +38,19 @@ through as a mask.
     18 intent_history_length     19 intent_history_attack_count
     20..23 intent_history_slot{0..3}_kind
     24..27 intent_history_slot{0..3}_signature
+    28 map_x        29 map_y        30 map_reach_monster 31 map_reach_elite
+    32 map_reach_rest 33 map_reach_shop 34 map_reach_event 35 map_reach_treasure
 
-``global_nums`` (14 features)::
+``global_nums`` (22 features)::
 
     0 energy  1 stars  2 round  3 turn  4 floor  5 ascension  6 act  7 scene_family
     8 cards_played_this_turn   9 attacks_played_this_turn
     10 skills_played_this_turn 11 powers_played_this_turn
     12 free_travel_times_used   13 free_travel_used_up
+    14 shop_purge_cost          15 shop_available
+    16 select_min               17 select_max
+    18 select_count             19 select_mode
+    20 select_can_confirm       21 select_can_skip
 
 ``action_nums`` (15 features)::
 
@@ -124,6 +130,17 @@ TEXT_SEPARATOR_ID = 257
 TEXT_FALLBACK_ID = 1
 _TINY_TEXT = b"?"
 
+DENSE_ENTITY_KIND_STATUS = 13
+DENSE_ENTITY_KIND_BOSS = 14
+DENSE_ENTITY_KIND_EVENT = 15
+
+DENSE_ZONE_STATUS_PLAYER = 12
+DENSE_ZONE_STATUS_ENEMY = 13
+DENSE_ZONE_STATUS_COMPANION = 14
+DENSE_ZONE_STATUS_OTHER = 15
+DENSE_ZONE_BOSS = 16
+DENSE_ZONE_EVENT = 17
+
 ENTITY_NUMERIC_FEATURES: tuple[str, ...] = (
     "hp", "max_hp", "block", "incoming", "incoming_hits", "cost", "damage",
     "hits", "enchant_amount", "gold", "counter", "passive", "evoke", "charges",
@@ -134,12 +151,17 @@ ENTITY_NUMERIC_FEATURES: tuple[str, ...] = (
     "intent_history_slot2_kind", "intent_history_slot3_kind",
     "intent_history_slot0_signature", "intent_history_slot1_signature",
     "intent_history_slot2_signature", "intent_history_slot3_signature",
+    "map_x", "map_y", "map_reach_monster", "map_reach_elite",
+    "map_reach_rest", "map_reach_shop", "map_reach_event", "map_reach_treasure",
 )
 GLOBAL_NUMERIC_FEATURES: tuple[str, ...] = (
     "energy", "stars", "round", "turn", "floor", "ascension", "act", "scene_family",
     "cards_played_this_turn", "attacks_played_this_turn",
     "skills_played_this_turn", "powers_played_this_turn",
     "free_travel_times_used", "free_travel_used_up",
+    "shop_purge_cost", "shop_available",
+    "select_min", "select_max", "select_count", "select_mode",
+    "select_can_confirm", "select_can_skip",
 )
 ACTION_NUMERIC_FEATURES: tuple[str, ...] = (
     "operand_count", "preview_count", "target_count", "mapped", "subject_kind",
@@ -227,6 +249,7 @@ _NUMERIC_SOURCES: tuple[tuple[int, str, str, str], ...] = (
     (1, "player", "max_hp_state", "max_hp"),
     (2, "enemies", "block_state", "block"),
     (2, "companions", "block_state", "block"),
+    (2, "cards", "block_state", "block"),
     (3, "enemies", "incoming_state", "incoming"),
     (4, "enemies", "incoming_hits_state", "incoming_hits"),
     (5, "cards", "cost_state", "cost"),
@@ -234,7 +257,9 @@ _NUMERIC_SOURCES: tuple[tuple[int, str, str, str], ...] = (
     (7, "cards", "hits_state", "hits"),
     (8, "cards", "enchant_amount_state", "enchant_amount"),
     (9, "player", "gold_state", "gold"),
+    (9, "shop_offers", "price_state", "price"),
     (10, "relics", "counter_state", "counter"),
+    (10, "shop_offers", "stock_state", "stock"),
     (11, "orbs", "passive_state", "passive"),
     (12, "orbs", "evoke_state", "evoke"),
     (13, "potions", "charges_state", "charges"),
@@ -350,7 +375,7 @@ def _verify_row_frames(data: memoryview, offsets: Sequence[int]) -> None:
 _ROW_SHAPE_COUNT_OFFSETS = tuple(
     wire.COUNT_OFFSET + index * wire.COUNT_STRUCT.size
     for index, table in enumerate(schema.TABLES)
-    if table.name in ("entities", "actions")
+    if table.name in ("entities", "statuses", "run_bosses", "event", "actions")
 )
 
 
@@ -490,9 +515,12 @@ class ColumnarWirePage:
         fields = np.asarray(_ROW_SHAPE_COUNT_OFFSETS)
         data = np.frombuffer(self.data, dtype=np.uint8)
         starts = offsets[:-1, None] + fields
-        # Counts are little-endian uint16. Gather their bytes directly: row
-        # starts need not share two-byte alignment.
-        return data[starts].astype(np.int64) | (data[starts + 1].astype(np.int64) << 8)
+        # Counts are little-endian uint16: entities, statuses, run_bosses, event, actions.
+        raw_counts = (
+            data[starts].astype(np.int64) | (data[starts + 1].astype(np.int64) << 8)
+        )
+        total_entities = raw_counts[:, 0] + raw_counts[:, 1] + raw_counts[:, 2] + raw_counts[:, 3]
+        return np.column_stack((total_entities, raw_counts[:, 4]))
 
     def digest(self, index: int) -> bytes:
         return self.row_digests[self._check_index(index)]
@@ -1210,14 +1238,19 @@ class _RowColumns:
 def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
                  max_text_tokens: int, vocabulary: Any | None = None) -> _RowColumns:
     """Project one typed row into dense columns (no batch padding yet)."""
-    count = row.entities.count
-    columns = _RowColumns(count)
+    wire_count = row.entities.count
+    status_count = row.statuses.count
+    boss_count = row.run_bosses.count
+    event_count = row.event.count
+    total_count = wire_count + status_count + boss_count + event_count
+    count = wire_count
+    columns = _RowColumns(total_count)
     extensions = _extension_entries(row, vocabulary)
     _apply_context_facts(columns, extensions)
     _apply_intent_history(columns, extensions)
     kind = np.asarray(row.entities.entity_kind, dtype=np.int64)
     _check_entity_refs("entities.entity_kind", kind, config.num_kinds)
-    columns.kind[:] = kind
+    columns.kind[:count] = kind
 
     # Definitions, unknown flags and the per-kind bitfields.
     for _kind_value, (table_name, index_column, definition_column,
@@ -1241,7 +1274,8 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
     if cards.count:
         index = np.asarray(cards.entity_idx, dtype=np.int64)
         _check_entity_refs("cards.entity_idx", index, count)
-        columns.flags[index] = np.asarray(cards.flags, dtype=np.int64)
+        upgraded = (np.asarray(cards.upgraded, dtype=np.int64) != 0).astype(np.int64) << 8
+        columns.flags[index] = np.asarray(cards.flags, dtype=np.int64) | upgraded
     enemies = row.enemies
     if enemies.count:
         index = np.asarray(enemies.entity_idx, dtype=np.int64)
@@ -1250,8 +1284,51 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
                   | (np.asarray(enemies.intent_known, dtype=np.int64) << 8)
                   | (np.asarray(enemies.def_known, dtype=np.int64) << 9))
         columns.flags[index] = intent
-    if columns.flags.size and int(columns.flags.max()) >= (1 << config.num_flag_bits):
-        raise BridgeError("bridge_flags", "entity flags exceed num_flag_bits")
+    # Deterministic creature owner-slot binding (bits 12..15) so Status tokens
+    # unambiguously bind to Player (0), Enemy (1..15), or Companion (1..15).
+    owner_slots = np.zeros(count, dtype=np.int64)
+    enemy_slot = 0
+    companion_slot = 0
+    for entity_idx in range(count):
+        k = int(kind[entity_idx])
+        if k == int(EntityKind.ENEMY):
+            enemy_slot = min(enemy_slot + 1, 15)
+            owner_slots[entity_idx] = enemy_slot
+            columns.flags[entity_idx] |= enemy_slot << 12
+        elif k == int(EntityKind.COMPANION):
+            companion_slot = min(companion_slot + 1, 15)
+            owner_slots[entity_idx] = companion_slot
+            columns.flags[entity_idx] |= companion_slot << 12
+    shop_offers = row.shop_offers
+    if shop_offers.count:
+        index = np.asarray(shop_offers.entity_idx, dtype=np.int64)
+        _check_entity_refs("shop_offers.entity_idx", index, count)
+        offer_flags = (
+            (np.asarray(shop_offers.kind, dtype=np.int64) & 0x7)
+            | ((np.asarray(shop_offers.purchasable, dtype=np.int64) != 0).astype(np.int64) << 4)
+            | ((np.asarray(shop_offers.def_known, dtype=np.int64) != 0).astype(np.int64) << 5)
+        )
+        columns.flags[index] = offer_flags
+    event_options = row.event_options
+    if event_options.count:
+        index = np.asarray(event_options.entity_idx, dtype=np.int64)
+        _check_entity_refs("event_options.entity_idx", index, count)
+        cont = np.asarray(event_options.continue_phase, dtype=np.int64)
+        opt_flags = (
+            (np.asarray(event_options.enabled, dtype=np.int64) != 0).astype(np.int64)
+            | ((np.asarray(event_options.locked, dtype=np.int64) != 0).astype(np.int64) << 1)
+            | (((cont & 1) != 0).astype(np.int64) << 2)
+            | (((cont & 2) != 0).astype(np.int64) << 3)
+            | ((np.asarray(event_options.def_known, dtype=np.int64) != 0).astype(np.int64) << 4)
+        )
+        columns.flags[index] = opt_flags
+    select_candidates = row.select_candidates
+    if select_candidates.count:
+        index = np.asarray(select_candidates.entity_idx, dtype=np.int64)
+        _check_entity_refs("select_candidates.entity_idx", index, count)
+        sel = (np.asarray(select_candidates.selected, dtype=np.int64) != 0).astype(np.int64) << 4
+        avail = (np.asarray(select_candidates.available, dtype=np.int64) != 0).astype(np.int64) << 9
+        columns.flags[index] |= sel | avail
 
     # Typed numeric columns, tri-state preserved verbatim.
     for feature, table_name, state_column, value_column in _NUMERIC_SOURCES:
@@ -1263,6 +1340,122 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
         _assign_tri(columns.numbers, columns.number_mask, index, feature,
                     _tri_state(table, state_column),
                     np.asarray(getattr(table, value_column), dtype=np.float32))
+    # Propagate linked card stats (upgraded, block, cost, damage, hits) onto card shop offers.
+    if shop_offers.count:
+        for i in range(shop_offers.count):
+            card_idx = int(shop_offers.card_entity_idx[i])
+            if card_idx == wire.NONE_ENTITY or card_idx >= count:
+                continue
+            offer_idx = int(shop_offers.entity_idx[i])
+            if int(columns.flags[card_idx]) & (1 << 8):
+                columns.flags[offer_idx] |= (1 << 8)
+            for feat in (2, 5, 6, 7):
+                if int(columns.number_mask[offer_idx, feat]) == NUM_NA and int(columns.number_mask[card_idx, feat]) != NUM_NA:
+                    columns.number_mask[offer_idx, feat] = columns.number_mask[card_idx, feat]
+                    columns.numbers[offer_idx, feat] = columns.numbers[card_idx, feat]
+    # Shop & Select global surface features.
+    if row.shop.count:
+        p_state = _tri_state(row.shop, "purge_cost_state")
+        columns.global_mask[14] = _model_mask(p_state)[0]
+        if int(p_state[0]) == int(TriState.VALUE):
+            columns.global_numbers[14] = float(row.shop.purge_cost[0])
+        columns.global_mask[15] = NUM_PRESENT
+        columns.global_numbers[15] = float(1 if int(row.shop.available[0]) != 0 else 0)
+    if row.select.count:
+        min_state = _tri_state(row.select, "min_state")
+        columns.global_mask[16] = _model_mask(min_state)[0]
+        if int(min_state[0]) == int(TriState.VALUE):
+            columns.global_numbers[16] = float(row.select.min[0])
+        max_state = _tri_state(row.select, "max_state")
+        columns.global_mask[17] = _model_mask(max_state)[0]
+        if int(max_state[0]) == int(TriState.VALUE):
+            columns.global_numbers[17] = float(row.select.max[0])
+        columns.global_mask[18] = NUM_PRESENT
+        columns.global_numbers[18] = float(row.select.selected_count[0])
+        columns.global_mask[19] = NUM_PRESENT
+        columns.global_numbers[19] = float(row.select.mode[0])
+        columns.global_mask[20] = NUM_PRESENT
+        columns.global_numbers[20] = float(1 if int(row.select.can_confirm[0]) != 0 else 0)
+        columns.global_mask[21] = NUM_PRESENT
+        columns.global_numbers[21] = float(1 if int(row.select.can_skip[0]) != 0 else 0)
+    # Map nodes & edges: kind/visited/available/current/1-hop-children + coords + DAG reachability.
+    map_nodes = row.map_nodes
+    if map_nodes.count:
+        m = map_nodes.count
+        node_entities = np.asarray(map_nodes.entity_idx, dtype=np.int64)
+        _check_entity_refs("map_nodes.entity_idx", node_entities, count)
+        current_entity = int(row.map.current_entity_idx[0]) if row.map.count else wire.NONE_ENTITY
+        entity_to_node = np.full(count, -1, dtype=np.int64)
+        for u in range(m):
+            entity_to_node[int(node_entities[u])] = u
+        adj: list[list[int]] = [[] for _ in range(m)]
+        child_kind_masks = np.zeros(m, dtype=np.int64)
+        map_edges = row.map_edges
+        if map_edges.count:
+            from_e = np.asarray(map_edges.from_entity_idx, dtype=np.int64)
+            to_e = np.asarray(map_edges.to_entity_idx, dtype=np.int64)
+            _check_entity_refs("map_edges.from_entity_idx", from_e, count)
+            _check_entity_refs("map_edges.to_entity_idx", to_e, count)
+            for ei in range(map_edges.count):
+                u = int(entity_to_node[int(from_e[ei])])
+                v = int(entity_to_node[int(to_e[ei])])
+                if u >= 0 and v >= 0:
+                    adj[u].append(v)
+                    vk = int(map_nodes.kind[v])
+                    if 1 <= vk <= 7:
+                        child_kind_masks[u] |= 1 << (vk - 1)
+        x_states = _tri_state(map_nodes, "x_state")
+        y_states = _tri_state(map_nodes, "y_state")
+        _assign_tri(columns.numbers, columns.number_mask, node_entities, 28,
+                    x_states, np.asarray(map_nodes.x, dtype=np.float32))
+        _assign_tri(columns.numbers, columns.number_mask, node_entities, 29,
+                    y_states, np.asarray(map_nodes.y, dtype=np.float32))
+        node_kinds = np.asarray(map_nodes.kind, dtype=np.int64)
+        for u in range(m):
+            e_u = int(node_entities[u])
+            k_u = int(node_kinds[u])
+            vis_u = 1 if int(map_nodes.visited[u]) != 0 else 0
+            avail_u = 1 if int(map_nodes.available[u]) != 0 else 0
+            cur_u = 1 if e_u == current_entity else 0
+            columns.flags[e_u] = (
+                (k_u & 0xF)
+                | (vis_u << 4)
+                | (avail_u << 5)
+                | (cur_u << 6)
+                | ((int(child_kind_masks[u]) & 0x7F) << 7)
+            )
+            # Cycle-safe BFS for strictly reachable descendants by room kind.
+            seen = bytearray(m)
+            queue = []
+            for nxt in adj[u]:
+                if nxt != u and not seen[nxt]:
+                    seen[nxt] = 1
+                    queue.append(nxt)
+            head = 0
+            reach = [0, 0, 0, 0, 0, 0]
+            while head < len(queue):
+                cur = queue[head]
+                head += 1
+                ck = int(node_kinds[cur])
+                if ck == 1:
+                    reach[0] += 1
+                elif ck == 2:
+                    reach[1] += 1
+                elif ck == 4:
+                    reach[2] += 1
+                elif ck == 5:
+                    reach[3] += 1
+                elif ck == 7:
+                    reach[4] += 1
+                elif ck == 6:
+                    reach[5] += 1
+                for nxt in adj[cur]:
+                    if nxt != u and not seen[nxt]:
+                        seen[nxt] = 1
+                        queue.append(nxt)
+            for ri in range(6):
+                columns.number_mask[e_u, 30 + ri] = NUM_PRESENT
+                columns.numbers[e_u, 30 + ri] = float(reach[ri])
 
     # Combat overrides the player's current HP/block (the run-wide table is not
     # the in-combat state) and feeds the global combat counters.
@@ -1285,8 +1478,9 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
                 columns.global_numbers[feature] = float(
                     np.asarray(getattr(combat, value_column))[0])
 
-    # Status stacks are an owner aggregate; a missing component keeps MISSING.
+    # Status stacks aggregate on owner + synthetic Status entities (def_id + owner_slot).
     statuses = row.statuses
+    synth_cursor = count
     if statuses.count:
         owner = np.asarray(statuses.owner_entity_idx, dtype=np.int64)
         _check_entity_refs("statuses.owner_entity_idx", owner, count)
@@ -1299,10 +1493,84 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
         totals = np.bincount(owner[value_rows], weights=stacks[value_rows],
                              minlength=count).astype(np.float32)
         feature = ENTITY_NUMERIC_FEATURES.index("status_stacks")
-        columns.number_mask[any_status, feature] = NUM_PRESENT
-        columns.number_mask[any_missing, feature] = NUM_MISSING
+        columns.number_mask[:count][any_status, feature] = NUM_PRESENT
+        columns.number_mask[:count][any_missing, feature] = NUM_MISSING
         complete = any_status & ~any_missing
-        columns.numbers[complete, feature] = totals[complete]
+        columns.numbers[:count][complete, feature] = totals[complete]
+        if DENSE_ENTITY_KIND_STATUS >= config.num_kinds:
+            raise BridgeError("bridge_kind", "status entity kind exceeds num_kinds")
+        for si in range(statuses.count):
+            dest = synth_cursor + si
+            o_idx = int(owner[si])
+            s_def = int(statuses.def_id[si])
+            s_known = int(statuses.def_known[si]) != 0
+            if s_def >= config.vocab_size:
+                raise BridgeError("bridge_definition", "statuses.def_id exceeds vocab_size")
+            o_kind = int(kind[o_idx])
+            if o_kind == int(EntityKind.PLAYER):
+                s_zone = DENSE_ZONE_STATUS_PLAYER
+            elif o_kind == int(EntityKind.ENEMY):
+                s_zone = DENSE_ZONE_STATUS_ENEMY
+            elif o_kind == int(EntityKind.COMPANION):
+                s_zone = DENSE_ZONE_STATUS_COMPANION
+            else:
+                s_zone = DENSE_ZONE_STATUS_OTHER
+            columns.kind[dest] = DENSE_ENTITY_KIND_STATUS
+            columns.definition[dest] = s_def if s_known else 0
+            columns.known[dest] = True
+            columns.zone[dest] = s_zone
+            columns.flags[dest] = (1 if s_known else 0) | ((int(owner_slots[o_idx]) & 0xF) << 12)
+            st_code = int(state[si])
+            columns.number_mask[dest, feature] = _model_mask(np.asarray([st_code], dtype=np.int64))[0]
+            if st_code == int(TriState.VALUE):
+                columns.numbers[dest, feature] = float(stacks[si])
+        synth_cursor += statuses.count
+
+    # Synthetic Act Boss entities from run_bosses.
+    run_bosses = row.run_bosses
+    if run_bosses.count:
+        if DENSE_ENTITY_KIND_BOSS >= config.num_kinds:
+            raise BridgeError("bridge_kind", "boss entity kind exceeds num_kinds")
+        slot_feature = ENTITY_NUMERIC_FEATURES.index("slot")
+        for bi in range(run_bosses.count):
+            dest = synth_cursor + bi
+            b_def = int(run_bosses.def_id[bi])
+            b_known = int(run_bosses.def_known[bi]) != 0
+            if b_def >= config.vocab_size:
+                raise BridgeError("bridge_definition", "run_bosses.def_id exceeds vocab_size")
+            columns.kind[dest] = DENSE_ENTITY_KIND_BOSS
+            columns.definition[dest] = b_def if b_known else 0
+            columns.known[dest] = True
+            columns.zone[dest] = DENSE_ZONE_BOSS
+            columns.flags[dest] = 1 if b_known else 0
+            columns.number_mask[dest, slot_feature] = NUM_PRESENT
+            columns.numbers[dest, slot_feature] = float(run_bosses.order_index[bi])
+        synth_cursor += run_bosses.count
+
+    # Synthetic Event identity entity from event table.
+    event_tbl = row.event
+    if event_tbl.count:
+        if DENSE_ENTITY_KIND_EVENT >= config.num_kinds:
+            raise BridgeError("bridge_kind", "event entity kind exceeds num_kinds")
+        for ei in range(event_tbl.count):
+            dest = synth_cursor + ei
+            e_def = int(event_tbl.event_def_id[ei])
+            e_known = int(event_tbl.def_known[ei]) != 0
+            if e_def >= config.vocab_size:
+                raise BridgeError("bridge_definition", "event.event_def_id exceeds vocab_size")
+            columns.kind[dest] = DENSE_ENTITY_KIND_EVENT
+            columns.definition[dest] = e_def if e_known else 0
+            columns.known[dest] = True
+            columns.zone[dest] = DENSE_ZONE_EVENT
+            columns.flags[dest] = (
+                (1 if e_known else 0)
+                | ((1 if int(event_tbl.continued[ei]) != 0 else 0) << 1)
+                | ((int(event_tbl.phase[ei]) & 0xF) << 4)
+            )
+        synth_cursor += event_tbl.count
+
+    if columns.flags.size and int(columns.flags.max()) >= (1 << config.num_flag_bits):
+        raise BridgeError("bridge_flags", "entity flags exceed num_flag_bits")
 
     # Run progress (public): floor / ascension / boss witnesses.
     run = row.run
@@ -1354,16 +1622,16 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
             has = found >= 0
             zone = np.zeros(count, dtype=np.int64)
             zone[has] = role[found[has]]
-            columns.zone[:] = zone
-            columns.position[has] = np.asarray(views.order_index,
-                                               dtype=np.int64)[found[has]]
+            columns.zone[:count] = zone
+            columns.position[:count][has] = np.asarray(views.order_index,
+                                                       dtype=np.int64)[found[has]]
             ordered = np.isin(zone[has], list(_ORDERED_VIEWS))
-            columns.position_mask[has] = ordered
+            columns.position_mask[:count][has] = ordered
     if columns.zone.size and int(columns.zone.max()) >= config.num_zones:
         raise BridgeError("bridge_zone", "view role exceeds num_zones")
 
     # Unknown definitions keep text; known rows never pay for the text encoder.
-    for entity_index in np.flatnonzero(~columns.known):
+    for entity_index in np.flatnonzero(~columns.known[:count]):
         kind_value = int(columns.kind[entity_index])
         source = _TEXT_SOURCES.get(kind_value)
         if source is None:

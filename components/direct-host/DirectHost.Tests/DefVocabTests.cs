@@ -79,9 +79,9 @@ public sealed class DefVocabTests
         Assert.NotNull(fixture);
         var loaded = DefVocab.LoadJson(File.ReadAllBytes(fixture!));
         Assert.True(loaded.IsFrozen);
-        Assert.Equal("0537fa1bc419a4eb9047b7b2f13c160b35f1be989c71d8a26ed8d33364f2615f",
+        Assert.Equal("ef650f8cf86fe995b82e672a72fc09d02dee4ca4643c6ccd8933d6e6b1b9f3ef",
             loaded.Digest);
-        Assert.Equal(16979724825167279877UL, loaded.VersionToken);
+        Assert.Equal(10802288294517237231UL, loaded.VersionToken);
         Assert.True(loaded.Id("character", "DEFECT") > 0);
         Assert.True(loaded.Id("character", "OVERGROWTH") > 0);
         Assert.True(loaded.Id("card", "STRIKE_DEFECT") > 0);
@@ -93,6 +93,11 @@ public sealed class DefVocabTests
         Assert.True(loaded.Id("intent", "Attack") > 0);
         Assert.True(loaded.Id("action", "combat.play_card") > 0);
         Assert.True(loaded.Id("action", "native.reward_take") > 0);
+        Assert.True(loaded.Id("action", "reward.decline_group") > 0);
+        Assert.True(loaded.Id("option", "REST_HEAL") > 0);
+        Assert.True(loaded.Id("option", "ALT_SKIP") > 0);
+        Assert.True(loaded.Id("option", "OPT_HASH_000") > 0);
+        Assert.True(loaded.Id("option", "OPT_HASH_511") > 0);
         Assert.True(loaded.Id("field", "$.combat.cards_played_this_turn") > 0);
         Assert.InRange(loaded.Count("action"), 14, 63);
         Assert.Equal(0, loaded.Id("card", "UNKNOWN"));

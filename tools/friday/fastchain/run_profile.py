@@ -1024,6 +1024,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "milestone_dir": _str_or_empty,
     "local_publish": _bool,
     "episode_chunk_steps": _int(1, 4096),
+    "direct_baseline": _choice("normal-sp-all-unlocked-v1", "fresh", ""),
     "max_steps_per_episode": _int(0, 1_000_000),
     "greedy_max_steps_per_episode": _int(0, 1_000_000),
     "greedy_worker_fraction": _num(0, 1),

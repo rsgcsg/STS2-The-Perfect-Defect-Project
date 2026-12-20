@@ -360,10 +360,10 @@ index 6ae28c8..3c5b364 100644
              && value.GetType().GetGenericTypeDefinition() == typeof(PowerVar<>);
 diff --git a/src/Sts2Headless/NativeDirectCapture.cs b/src/Sts2Headless/NativeDirectCapture.cs
 new file mode 100644
-index 0000000..85f94c4
+index 0000000..05f2aab
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectCapture.cs
-@@ -0,0 +1,640 @@
+@@ -0,0 +1,643 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -563,6 +563,8 @@ index 0000000..85f94c4
 +    internal string? SelectorRef { get; init; }
 +    internal string? Stage { get; init; }
 +    internal string? Origin { get; init; }
++    internal int MinSelect { get; init; }
++    internal int MaxSelect { get; init; }
 +    internal bool CanConfirm { get; init; }
 +    internal bool CanSkip { get; init; }
 +    internal bool CanPreview { get; init; }
@@ -700,7 +702,8 @@ index 0000000..85f94c4
 +    string State,
 +    IReadOnlyList<(int Col, int Row)> Children);
 +
-+internal readonly record struct NativeTypedReward(string Ref, string Kind, string Name);
++internal readonly record struct NativeTypedReward(string Ref, string Kind, string Name,
++    string? DefId = null, string? Description = null);
 +
 +internal readonly record struct NativeTypedAlternative(string Ref, string Id,
 +    string Name);
@@ -1235,10 +1238,10 @@ index 0000000..969322a
 +}
 diff --git a/src/Sts2Headless/NativeDirectMode.cs b/src/Sts2Headless/NativeDirectMode.cs
 new file mode 100644
-index 0000000..bb7d37c
+index 0000000..e5cb907
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectMode.cs
-@@ -0,0 +1,806 @@
+@@ -0,0 +1,842 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Diagnostics;
@@ -1436,9 +1439,12 @@ index 0000000..bb7d37c
 +            return RunSelfTest(sim, vocab, start, selfTest);
 +
 +        var profile = DirectHostProfile.FromEnvironment();
-+        var bridge = new Sts2NativeBridge(sim, vocab, Shadow, profile);
 +        var armEnv = (Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_ARM") ?? string.Empty).Trim();
 +        IsGreedyWorker = string.Equals(armEnv, "greedy", StringComparison.OrdinalIgnoreCase);
++        var maxEpisodes = MaxEpisodes();
++        var maxSteps = MaxStepsPerEpisode();
++        var bridge = new Sts2NativeBridge(sim, vocab, Shadow, profile,
++            maxSteps: maxSteps > 0 ? (ulong)maxSteps : 0UL);
 +        ushort armFlags = IsGreedyWorker
 +            ? DirectBinaryProtocol.GreedyArmFlag
 +            : (string.Equals(armEnv, "control", StringComparison.OrdinalIgnoreCase)
@@ -1472,8 +1478,6 @@ index 0000000..bb7d37c
 +            ["save_pool"] = SavePool is not null,
 +        });
 +        WriteEpisode(bridge, 1, initialSeed, false, false);
-+        var maxEpisodes = MaxEpisodes();
-+        var maxSteps = MaxStepsPerEpisode();
 +        var episode = 1;
 +        var currentSeed = initialSeed;
 +        while (true)
@@ -1592,6 +1596,26 @@ index 0000000..bb7d37c
 +                currentSeed = nextSeed;
 +                continue;
 +            }
++            if (outcome.Truncated)
++            {
++                WriteJson(new()
++                {
++                    ["type"] = "direct_exit",
++                    ["status"] = "max_steps",
++                    ["episode"] = episode,
++                    ["seed"] = currentSeed,
++                    ["steps"] = bridge.StepIndex,
++                    ["episode_id"] = bridge.EpisodeId,
++                    ["save_start"] = CurrentEpisodeIsSaveStart,
++                    ["problem"] = CurrentEpisodeIsProblemSave,
++                    ["profile"] = profile?.Report().ToJsonObject(),
++                });
++                if (!TryStartNextEpisode(session, bridge, start, ref episode,
++                        maxEpisodes, out var nextExit, out var nextSeed))
++                    return nextExit;
++                currentSeed = nextSeed;
++                continue;
++            }
 +        }
 +        }
 +        finally
@@ -1683,6 +1707,15 @@ index 0000000..bb7d37c
 +        LastPreBattleSave = null;
 +    }
 +
++    private static int MaxEpisodesPerProcess()
++    {
++        var text = Environment.GetEnvironmentVariable(
++            "STS2_HEADLESS_DIRECT_MAX_EPISODES_PER_PROCESS");
++        if (string.IsNullOrWhiteSpace(text)) return 0;
++        return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture,
++            out var value) && value > 0 ? value : 0;
++    }
++
 +    private static int MaxEpisodes()
 +    {
 +        var text = Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_MAX_EPISODES");
@@ -1748,6 +1781,10 @@ index 0000000..bb7d37c
 +        exitCode = 0;
 +        episodeSeed = null;
 +        if (maxEpisodes != 0 && episode >= maxEpisodes) return false;
++        var maxPerProcess = MaxEpisodesPerProcess();
++        if (maxPerProcess > 0 && episode >= maxPerProcess) return false;
++        if (episode > 0 && (episode % 64) == 0)
++            GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
 +
 +        // A seeded evaluation list always means clean starts: exact seed order
 +        // is the contract there.  A training generation may draw one pooled
@@ -1847,9 +1884,11 @@ index 0000000..bb7d37c
 +        {
 +            ["type"] = "direct_exit",
 +            ["status"] = "terminal",
++            ["arm"] = IsGreedyWorker ? "greedy" : "control",
 +            ["episode"] = episode,
 +            ["episode_id"] = bridge.EpisodeId,
 +            ["snapshot"] = bridge.SnapshotId,
++            ["steps"] = bridge.StepIndex,
 +            ["terminal"] = true,
 +            ["victory"] = facts.Victory,
 +            ["outcome_class"] = facts.OutcomeClass,
@@ -2047,10 +2086,10 @@ index 0000000..bb7d37c
 +}
 diff --git a/src/Sts2Headless/NativeDirectProjection.cs b/src/Sts2Headless/NativeDirectProjection.cs
 new file mode 100644
-index 0000000..f405709
+index 0000000..efd78a9
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectProjection.cs
-@@ -0,0 +1,1758 @@
+@@ -0,0 +1,2236 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Collections.Generic;
@@ -2366,50 +2405,50 @@ index 0000000..f405709
 +                BuildMapCatalog(builder, state, plans, entries, drafts);
 +                break;
 +            case "reward_set":
-+                BuildRewardCatalog(builder, state, plans, entries, Add, drafts);
++                BuildRewardCatalog(builder, vocab, state, plans, entries, Add, drafts);
 +                break;
 +            case "shop":
 +            case "shop_room":
-+                BuildShopCatalog(builder, state, plans, entries, Add, drafts);
++                BuildShopCatalog(builder, vocab, state, capture, plans, entries, Add, cardDrafts);
 +                break;
 +            case "event_choice":
-+                BuildEventCatalog(builder, state, plans, entries, Add, drafts);
++                BuildEventCatalog(builder, vocab, state, plans, entries, Add, drafts);
 +                break;
 +            case "rest_site":
-+                BuildRestCatalog(builder, state, plans, entries, Add, drafts);
++                BuildRestCatalog(builder, vocab, state, plans, entries, Add, drafts);
 +                break;
 +            case "card_reward":
-+                BuildCardRewardCatalog(builder, state, plans, entries, Add, drafts);
++                BuildCardRewardCatalog(builder, vocab, state, capture, plans, entries, Add, cardDrafts);
 +                break;
 +            case "card_select":
 +            case "simple_card_select":
 +            case "native_hand_select":
 +            case "native_card_select":
-+                BuildSelectCatalog(builder, state, plans, entries, Add, drafts, decision);
++                BuildSelectCatalog(builder, vocab, state, capture, plans, entries, Add, cardDrafts, decision);
 +                break;
 +            case "deck_card_select":
-+                BuildDeckCardSelectCatalog(builder, state, plans, entries, Add, drafts);
++                BuildDeckCardSelectCatalog(builder, vocab, state, capture, plans, entries, Add, cardDrafts);
 +                break;
 +            case "bundle_select":
 +                BuildBundleCatalog(builder, vocab, state, capture, plans, entries, Add,
-+                    drafts);
++                    cardDrafts);
 +                break;
 +            case "crystal_sphere":
-+                BuildCrystalSphereCatalog(builder, state, plans, entries, Add);
++                BuildCrystalSphereCatalog(builder, vocab, state, plans, entries, Add);
 +                break;
 +            case "abandon_confirm":
-+                BuildAbandonCatalog(state, plans, entries, Add);
++                BuildAbandonCatalog(builder, vocab, state, plans, entries, Add);
 +                break;
 +            case "treasure_chest":
 +            case "treasure_relic":
 +            case "treasure_complete":
-+                BuildTreasureCatalog(builder, state, plans, entries, Add, drafts);
++                BuildTreasureCatalog(builder, vocab, state, plans, entries, Add, drafts);
 +                break;
 +            case "relic_choice":
-+                BuildRelicChoiceCatalog(builder, state, plans, entries, Add, drafts);
++                BuildRelicChoiceCatalog(builder, vocab, state, plans, entries, Add, drafts);
 +                break;
 +            case "deck_upgrade_select":
-+                BuildDeckUpgradeCatalog(builder, state, plans, entries, Add, drafts);
++                BuildDeckUpgradeCatalog(builder, vocab, state, capture, plans, entries, Add, cardDrafts);
 +                break;
 +            case "game_over":
 +                break;
@@ -2520,14 +2559,16 @@ index 0000000..f405709
 +        var hits = OptionalInt(stats.GetValueOrDefault("hits"), out var hitValue)
 +            || OptionalInt(stats.GetValueOrDefault("repeat"), out hitValue);
 +        var enchantId = Str(card.GetValueOrDefault("enchantment_id"));
-+        var defId = vocab.Id("card", Str(card.GetValueOrDefault("id")));
++        var defId = LookupDefId(vocab, "card", Str(card.GetValueOrDefault("id")));
++        var enchantDefId = LookupDefId(vocab, "enchant", enchantId);
 +        builder.AddCard(new CardRow
 +        {
 +            EntityIdx = (ushort)draft,
 +            PublicKey = PublicKey(cardRef),
 +            DefId = (ushort)defId,
 +            DefKnown = (byte)(defId != 0 ? 1 : 0),
-+            Upgraded = (byte)(Bool(card.GetValueOrDefault("is_upgraded")) ? 1 : 0),
++            Upgraded = (byte)((Bool(card.GetValueOrDefault("is_upgraded"))
++                || Bool(card.GetValueOrDefault("upgraded"))) ? 1 : 0),
 +            Flags = (ushort)flags,
 +            CostState = hasCost ? TriState.Value : TriState.Missing,
 +            Cost = hasCost ? checked((short)cost) : (short)0,
@@ -2537,8 +2578,8 @@ index 0000000..f405709
 +            Block = blockValue,
 +            HitsState = hits ? TriState.Value : TriState.Missing,
 +            Hits = hits ? hitValue : (short)0,
-+            EnchantDefId = (ushort)vocab.Id("enchant", enchantId),
-+            EnchantKnown = (byte)(vocab.Id("enchant", enchantId) != 0 ? 1 : 0),
++            EnchantDefId = (ushort)enchantDefId,
++            EnchantKnown = (byte)(enchantDefId != 0 ? 1 : 0),
 +            EnchantAmountState = card.GetValueOrDefault("enchantment_amount") is null
 +                ? TriState.Missing : TriState.Value,
 +            EnchantAmount = Short(card.GetValueOrDefault("enchantment_amount")),
@@ -2823,7 +2864,109 @@ index 0000000..f405709
 +        }
 +    }
 +
-+    private static void BuildRewardCatalog(P1v3FrameBuilder builder,
++    internal static int LookupDefId(DefVocab vocab, string ns, string? id)
++    {
++        if (string.IsNullOrEmpty(id)) return 0;
++        var found = vocab.Id(ns, id);
++        if (found != 0) return found;
++        var dot = id.LastIndexOf('.');
++        if (dot >= 0 && dot + 1 < id.Length)
++            found = vocab.Id(ns, id[(dot + 1)..]);
++        return found;
++    }
++
++    internal static (ushort DefId, byte DefKnown) ResolveOptionDef(DefVocab vocab,
++        string? primaryId, string? fallbackKey)
++    {
++        if (!string.IsNullOrEmpty(primaryId))
++        {
++            var direct = LookupDefId(vocab, "option", primaryId);
++            if (direct != 0) return ((ushort)direct, (byte)1);
++            var upper = LookupDefId(vocab, "option", primaryId.ToUpperInvariant());
++            if (upper != 0) return ((ushort)upper, (byte)1);
++        }
++        var key = !string.IsNullOrEmpty(primaryId)
++            ? primaryId
++            : (!string.IsNullOrEmpty(fallbackKey) ? fallbackKey : "OPT");
++        var bucket = (int)(PublicKey(key) % 512UL);
++        var hashed = vocab.Id("option", $"OPT_HASH_{bucket:D3}");
++        return hashed != 0 ? ((ushort)hashed, (byte)1) : ((ushort)0, (byte)0);
++    }
++
++    internal static int AddRewardItemEntity(P1v3FrameBuilder builder, DefVocab vocab,
++        string reference, string kind, string? defIdText, string name, string description,
++        int orderIndex, Func<EntityKind, string?, string, int> add)
++    {
++        int draft;
++        if (string.Equals(kind, "relic", StringComparison.OrdinalIgnoreCase))
++        {
++            var relicDefId = LookupDefId(vocab, "relic", defIdText);
++            if (relicDefId != 0)
++            {
++                draft = add(EntityKind.Relic, reference, kind + "|" + reference);
++                builder.AddRelic(new RelicRow
++                {
++                    EntityIdx = (ushort)draft,
++                    PublicKey = PublicKey(reference),
++                    DefId = (ushort)relicDefId,
++                    DefKnown = 1,
++                    CounterState = TriState.Missing,
++                    Counter = 0,
++                    TextRef = (uint)builder.Texts.Add(description),
++                });
++                builder.AddView(ViewRole.Reward, draft, orderIndex);
++                return draft;
++            }
++        }
++        else if (string.Equals(kind, "potion", StringComparison.OrdinalIgnoreCase))
++        {
++            var potionDefId = LookupDefId(vocab, "potion", defIdText);
++            if (potionDefId != 0)
++            {
++                draft = add(EntityKind.Potion, reference, kind + "|" + reference);
++                builder.AddPotion(new PotionRow
++                {
++                    EntityIdx = (ushort)draft,
++                    PublicKey = PublicKey(reference),
++                    DefId = (ushort)potionDefId,
++                    DefKnown = 1,
++                    SlotState = TriState.Missing,
++                    Slot = 0,
++                    ChargesState = TriState.Missing,
++                    Charges = 0,
++                    TextRef = (uint)builder.Texts.Add(description),
++                });
++                builder.AddView(ViewRole.Reward, draft, orderIndex);
++                return draft;
++            }
++        }
++        var optKey = (kind ?? string.Empty).ToLowerInvariant() switch
++        {
++            "gold" => "REWARD_GOLD",
++            "card_choice" => "REWARD_CARD",
++            "relic" => "REWARD_RELIC",
++            "potion" => "REWARD_POTION",
++            _ => "REWARD_OTHER",
++        };
++        var (optDefId, optKnown) = ResolveOptionDef(vocab, optKey, name);
++        draft = add(EntityKind.Option, reference, kind + "|" + reference);
++        builder.AddEventOption(new EventOptionRow
++        {
++            EntityIdx = (ushort)draft,
++            DefId = optDefId,
++            DefKnown = optKnown,
++            Enabled = 1,
++            Locked = 0,
++            ConsequenceDefId = 0,
++            ContinuePhase = 0,
++            NameRef = (uint)builder.Texts.Add(name),
++            TextRef = 0,
++        });
++        builder.AddView(ViewRole.Reward, draft, orderIndex);
++        return draft;
++    }
++
++    private static void BuildRewardCatalog(P1v3FrameBuilder builder, DefVocab vocab,
 +        Dictionary<string, object?> state, List<NativeDirectPlan> plans,
 +        List<NativeCatalogEntry> entries, Func<EntityKind, string?, string, int> add,
 +        Dictionary<string, int> drafts)
@@ -2839,23 +2982,27 @@ index 0000000..f405709
 +        var blockedPotionReward = potionSlotsFull && rewards.Any(reward =>
 +            string.Equals(Str(reward.GetValueOrDefault("kind")), "potion",
 +                StringComparison.OrdinalIgnoreCase));
++        var rewardOrder = 0;
 +        foreach (var reward in rewards)
 +        {
-+            // The base reward handler refuses a potion claim while the native
-+            // belt is full.  Never advertise an action the native handler will
-+            // refuse; the discard choices below make room through the same
-+            // public potion identity the Connector uses.
-+            if (blockedPotionReward && string.Equals(
-+                    Str(reward.GetValueOrDefault("kind")), "potion",
-+                    StringComparison.OrdinalIgnoreCase))
-+                continue;
 +            var reference = Str(reward.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference)) continue;
-+            var draft = add(EntityKind.Other, reference,
-+                Str(reward.GetValueOrDefault("kind")) + "|" + reference);
++            var kind = Str(reward.GetValueOrDefault("kind")) ?? "other_visible_reward";
++            var name = Str(reward.GetValueOrDefault("name")) ?? kind;
++            var desc = Str(reward.GetValueOrDefault("description")) ?? string.Empty;
++            var valText = Str(reward.GetValueOrDefault("value"));
++            // P1-03: Always emit the visible reward entity even when the potion
++            // belt is full so the agent can see WHICH potion is offered before
++            // deciding whether to discard an existing potion; only suppress the
++            // currently un-executable take action.
++            var draft = AddRewardItemEntity(builder, vocab, reference, kind, valText,
++                name, desc, rewardOrder++, add);
++            if (blockedPotionReward && string.Equals(kind, "potion",
++                    StringComparison.OrdinalIgnoreCase))
++                continue;
 +            AddPlan(plans, entries, "select_reward", "native.reward_take",
 +                NativeActionOpcode.TakeReward, draft, -1, Array.Empty<int>(),
-+                Array.Empty<NativePreview>(), label: Str(reward.GetValueOrDefault("name")),
++                Array.Empty<NativePreview>(), label: name,
 +                args: new() { ["reward_ref"] = reference });
 +        }
 +        if (blockedPotionReward)
@@ -2907,7 +3054,7 @@ index 0000000..f405709
 +        }
 +    }
 +
-+    private static void BuildRelicChoiceCatalog(P1v3FrameBuilder builder,
++    private static void BuildRelicChoiceCatalog(P1v3FrameBuilder builder, DefVocab vocab,
 +        Dictionary<string, object?> state, List<NativeDirectPlan> plans,
 +        List<NativeCatalogEntry> entries, Func<EntityKind, string?, string, int> add,
 +        Dictionary<string, int> drafts)
@@ -2916,13 +3063,28 @@ index 0000000..f405709
 +        if (string.IsNullOrEmpty(selectorRef))
 +            throw new P1ActionLoweringException("relic_choice_identity",
 +                "relic_choice has no selector_ref");
++        var orderIdx = 0;
 +        foreach (var relicValue in Dicts(state.GetValueOrDefault("relics")))
 +        {
 +            var relic = Dict(relicValue);
 +            var reference = Str(relic.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference)) continue;
-+            var draft = add(EntityKind.Relic, reference,
-+                Str(relic.GetValueOrDefault("id")) + "|" + reference);
++            var relicId = Str(relic.GetValueOrDefault("id"));
++            var draft = add(EntityKind.Relic, reference, relicId + "|" + reference);
++            var relicDefId = LookupDefId(vocab, "relic", relicId);
++            builder.AddRelic(new RelicRow
++            {
++                EntityIdx = (ushort)draft,
++                PublicKey = PublicKey(reference),
++                DefId = (ushort)relicDefId,
++                DefKnown = (byte)(relicDefId != 0 ? 1 : 0),
++                CounterState = TriState.Missing,
++                Counter = 0,
++                TextRef = relicDefId != 0
++                    ? (uint)builder.Texts.Add(Str(relic.GetValueOrDefault("description")))
++                    : 0u,
++            });
++            builder.AddView(ViewRole.Reward, draft, orderIdx++);
 +            AddPlan(plans, entries, "select_native_relic", "relic.choose",
 +                NativeActionOpcode.Unknown, draft, -1, Array.Empty<int>(),
 +                Array.Empty<NativePreview>(),
@@ -2942,10 +3104,10 @@ index 0000000..f405709
 +        }
 +    }
 +
-+    private static void BuildDeckUpgradeCatalog(P1v3FrameBuilder builder,
-+        Dictionary<string, object?> state, List<NativeDirectPlan> plans,
-+        List<NativeCatalogEntry> entries, Func<EntityKind, string?, string, int> add,
-+        Dictionary<string, int> drafts)
++    private static void BuildDeckUpgradeCatalog(P1v3FrameBuilder builder, DefVocab vocab,
++        Dictionary<string, object?> state, NativeDirectCapture capture,
++        List<NativeDirectPlan> plans, List<NativeCatalogEntry> entries,
++        Func<EntityKind, string?, string, int> add, Dictionary<string, int> cardDrafts)
 +    {
 +        var selectorRef = Str(state.GetValueOrDefault("selector_ref"));
 +        if (string.IsNullOrEmpty(selectorRef))
@@ -2953,15 +3115,43 @@ index 0000000..f405709
 +                "deck_upgrade_select has no selector_ref");
 +        var stage = Str(state.GetValueOrDefault("stage"));
 +        var selectedRefs = JoinRefs(state.GetValueOrDefault("selected_refs"));
++        var selectedList = Strings(state.GetValueOrDefault("selected_refs"));
 +        var canConfirm = Bool(state.GetValueOrDefault("can_confirm"));
-+        foreach (var card in Dicts(state.GetValueOrDefault("cards")))
++        var canCancelPreview = Bool(state.GetValueOrDefault("can_cancel_preview"));
++        var canCancelSelection = Bool(state.GetValueOrDefault("can_cancel_selection"));
++        var cards = Dicts(state.GetValueOrDefault("cards")).Select(Dict).ToArray();
++        var anySelectable = cards.Any(c => Bool(c.GetValueOrDefault("is_selectable")));
++        var forwardReachable = canConfirm || anySelectable;
++        builder.AddSelect(new SelectRow
++        {
++            MinState = TriState.Value,
++            Min = (ushort)Math.Clamp(Int(state.GetValueOrDefault("min_select")), 0, ushort.MaxValue),
++            MaxState = TriState.Value,
++            Max = (ushort)Math.Clamp(Int(state.GetValueOrDefault("max_select")), 0, ushort.MaxValue),
++            SelectedCount = (ushort)Math.Clamp(selectedList.Count, 0, ushort.MaxValue),
++            CanConfirm = (byte)(canConfirm ? 1 : 0),
++            CanSkip = (byte)(canCancelSelection ? 1 : 0),
++            Mode = SelectMode.DeckTransform,
++            TextRef = 0,
++        });
++        var orderIdx = 0;
++        foreach (var card in cards)
 +        {
 +            var reference = Str(card.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference)) continue;
-+            var draft = add(EntityKind.Card, reference,
-+                Str(card.GetValueOrDefault("id")) + "|" + reference);
++            var draft = AddCard(builder, vocab, card, reference, "Select", capture, add, cardDrafts);
++            var isSelectable = Bool(card.GetValueOrDefault("is_selectable"));
++            var isSelected = Bool(card.GetValueOrDefault("is_selected"));
++            builder.AddSelectCandidate(new SelectCandidateRow
++            {
++                EntityIdx = (ushort)draft,
++                Selected = (byte)(isSelected ? 1 : 0),
++                Available = (byte)(isSelectable ? 1 : 0),
++                OrderIndex = (ushort)orderIdx,
++            });
++            builder.AddView(ViewRole.Select, draft, orderIdx++);
 +            var label = Str(card.GetValueOrDefault("name"));
-+            if (Bool(card.GetValueOrDefault("is_selectable")))
++            if (isSelectable)
 +            {
 +                AddPlan(plans, entries, "select_upgrade_card", "upgrade.choose",
 +                    NativeActionOpcode.SelectPick, draft, -1, Array.Empty<int>(),
@@ -2972,7 +3162,7 @@ index 0000000..f405709
 +                        ["card_ref"] = reference,
 +                    });
 +            }
-+            if (Bool(card.GetValueOrDefault("is_deselectable")))
++            if (!forwardReachable && Bool(card.GetValueOrDefault("is_deselectable")))
 +            {
 +                AddPlan(plans, entries, "deselect_upgrade_card", "upgrade.deselect",
 +                    NativeActionOpcode.Unknown, draft, -1, Array.Empty<int>(),
@@ -2995,21 +3185,21 @@ index 0000000..f405709
 +                    ["selected_refs"] = selectedRefs,
 +                });
 +        }
-+        if (stage != "preview" && state.ContainsKey("showing_upgrade_previews"))
++        if (!forwardReachable && stage != "preview" && state.ContainsKey("showing_upgrade_previews"))
 +        {
 +            AddPlan(plans, entries, "toggle_upgrade_view", "upgrade.toggle_view",
 +                NativeActionOpcode.Unknown, -1, -1, Array.Empty<int>(),
 +                Array.Empty<NativePreview>(), "Toggle upgrade view",
 +                args: new() { ["selector_ref"] = selectorRef });
 +        }
-+        if (!canConfirm && Bool(state.GetValueOrDefault("can_cancel_preview")))
++        if (!forwardReachable && canCancelPreview)
 +        {
 +            AddPlan(plans, entries, "cancel_upgrade_preview", "upgrade.cancel_preview",
 +                NativeActionOpcode.Unknown, -1, -1, Array.Empty<int>(),
 +                Array.Empty<NativePreview>(), "Cancel upgrade preview",
 +                args: new() { ["selector_ref"] = selectorRef });
 +        }
-+        if (!canConfirm && Bool(state.GetValueOrDefault("can_cancel_selection")))
++        if (!forwardReachable && canCancelSelection)
 +        {
 +            AddPlan(plans, entries, "cancel_upgrade_selection", "upgrade.cancel",
 +                NativeActionOpcode.Unknown, -1, -1, Array.Empty<int>(),
@@ -3018,10 +3208,10 @@ index 0000000..f405709
 +        }
 +    }
 +
-+    private static void BuildDeckCardSelectCatalog(P1v3FrameBuilder builder,
-+        Dictionary<string, object?> state, List<NativeDirectPlan> plans,
-+        List<NativeCatalogEntry> entries, Func<EntityKind, string?, string, int> add,
-+        Dictionary<string, int> drafts)
++    private static void BuildDeckCardSelectCatalog(P1v3FrameBuilder builder, DefVocab vocab,
++        Dictionary<string, object?> state, NativeDirectCapture capture,
++        List<NativeDirectPlan> plans, List<NativeCatalogEntry> entries,
++        Func<EntityKind, string?, string, int> add, Dictionary<string, int> cardDrafts)
 +    {
 +        var selectorRef = Str(state.GetValueOrDefault("selector_ref"));
 +        if (string.IsNullOrEmpty(selectorRef))
@@ -3030,15 +3220,50 @@ index 0000000..f405709
 +        var stage = Str(state.GetValueOrDefault("stage"));
 +        var origin = Str(state.GetValueOrDefault("origin"));
 +        var selectedRefs = JoinRefs(state.GetValueOrDefault("selected_refs"));
++        var selectedList = Strings(state.GetValueOrDefault("selected_refs"));
 +        var canConfirm = Bool(state.GetValueOrDefault("can_confirm"));
-+        foreach (var card in Dicts(state.GetValueOrDefault("cards")))
++        var canPreview = Bool(state.GetValueOrDefault("can_preview"));
++        var canCancelPreview = Bool(state.GetValueOrDefault("can_cancel_preview"));
++        var canCancelSelection = Bool(state.GetValueOrDefault("can_cancel_selection"));
++        var cards = Dicts(state.GetValueOrDefault("cards")).Select(Dict).ToArray();
++        var anySelectable = cards.Any(c => Bool(c.GetValueOrDefault("is_selectable")));
++        var forwardReachable = canConfirm || canPreview || anySelectable;
++        var mode = origin switch
++        {
++            "deck_transform" => SelectMode.DeckTransform,
++            "deck_remove" or "shop_remove" => SelectMode.Purge,
++            _ => SelectMode.CardSelect,
++        };
++        builder.AddSelect(new SelectRow
++        {
++            MinState = TriState.Value,
++            Min = (ushort)Math.Clamp(Int(state.GetValueOrDefault("min_select")), 0, ushort.MaxValue),
++            MaxState = TriState.Value,
++            Max = (ushort)Math.Clamp(Int(state.GetValueOrDefault("max_select")), 0, ushort.MaxValue),
++            SelectedCount = (ushort)Math.Clamp(selectedList.Count, 0, ushort.MaxValue),
++            CanConfirm = (byte)(canConfirm ? 1 : 0),
++            CanSkip = (byte)(canCancelSelection ? 1 : 0),
++            Mode = mode,
++            TextRef = 0,
++        });
++        var orderIdx = 0;
++        foreach (var card in cards)
 +        {
 +            var reference = Str(card.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference)) continue;
-+            var draft = add(EntityKind.Card, reference,
-+                Str(card.GetValueOrDefault("id")) + "|" + reference);
++            var draft = AddCard(builder, vocab, card, reference, "Select", capture, add, cardDrafts);
++            var isSelectable = Bool(card.GetValueOrDefault("is_selectable"));
++            var isSelected = Bool(card.GetValueOrDefault("is_selected"));
++            builder.AddSelectCandidate(new SelectCandidateRow
++            {
++                EntityIdx = (ushort)draft,
++                Selected = (byte)(isSelected ? 1 : 0),
++                Available = (byte)(isSelectable ? 1 : 0),
++                OrderIndex = (ushort)orderIdx,
++            });
++            builder.AddView(ViewRole.Select, draft, orderIdx++);
 +            var label = Str(card.GetValueOrDefault("name"));
-+            if (Bool(card.GetValueOrDefault("is_selectable")))
++            if (isSelectable)
 +            {
 +                AddPlan(plans, entries, "select_deck_card", "deck.select_card",
 +                    NativeActionOpcode.SelectPick, draft, -1, Array.Empty<int>(),
@@ -3049,7 +3274,7 @@ index 0000000..f405709
 +                        ["card_ref"] = reference,
 +                    });
 +            }
-+            if (Bool(card.GetValueOrDefault("is_deselectable")))
++            if (!forwardReachable && Bool(card.GetValueOrDefault("is_deselectable")))
 +            {
 +                AddPlan(plans, entries, "deselect_deck_card", "deck.deselect_card",
 +                    NativeActionOpcode.Unknown, draft, -1, Array.Empty<int>(),
@@ -3061,7 +3286,7 @@ index 0000000..f405709
 +                    });
 +            }
 +        }
-+        if (Bool(state.GetValueOrDefault("can_preview")))
++        if (canPreview)
 +        {
 +            AddPlan(plans, entries, "preview_deck_selection", "deck.preview",
 +                NativeActionOpcode.Unknown, -1, -1, Array.Empty<int>(),
@@ -3083,21 +3308,21 @@ index 0000000..f405709
 +                    ["selected_refs"] = selectedRefs,
 +                });
 +        }
-+        if (origin == "deck_transform" && stage != "preview")
++        if (!forwardReachable && origin == "deck_transform" && stage != "preview")
 +        {
 +            AddPlan(plans, entries, "toggle_deck_upgrade_view", "deck.toggle_view",
 +                NativeActionOpcode.Unknown, -1, -1, Array.Empty<int>(),
 +                Array.Empty<NativePreview>(), "Toggle upgrade view",
 +                args: new() { ["selector_ref"] = selectorRef });
 +        }
-+        if (!canConfirm && Bool(state.GetValueOrDefault("can_cancel_preview")))
++        if (!forwardReachable && canCancelPreview)
 +        {
 +            AddPlan(plans, entries, "cancel_deck_preview", "deck.cancel_preview",
 +                NativeActionOpcode.Unknown, -1, -1, Array.Empty<int>(),
 +                Array.Empty<NativePreview>(), "Cancel deck preview",
 +                args: new() { ["selector_ref"] = selectorRef });
 +        }
-+        if (!canConfirm && Bool(state.GetValueOrDefault("can_cancel_selection")))
++        if (!forwardReachable && canCancelSelection)
 +        {
 +            AddPlan(plans, entries, "cancel_deck_selection", "deck.cancel",
 +                NativeActionOpcode.Unknown, -1, -1, Array.Empty<int>(),
@@ -3109,25 +3334,38 @@ index 0000000..f405709
 +    private static void BuildBundleCatalog(P1v3FrameBuilder builder, DefVocab vocab,
 +        Dictionary<string, object?> state, NativeDirectCapture capture,
 +        List<NativeDirectPlan> plans, List<NativeCatalogEntry> entries,
-+        Func<EntityKind, string?, string, int> add, Dictionary<string, int> drafts)
++        Func<EntityKind, string?, string, int> add, Dictionary<string, int> cardDrafts)
 +    {
 +        var selectorRef = Str(state.GetValueOrDefault("selector_ref"));
 +        if (string.IsNullOrEmpty(selectorRef))
 +            throw new P1ActionLoweringException("bundle_identity",
 +                "bundle_select has no selector_ref");
 +        var stage = Str(state.GetValueOrDefault("stage"));
++        var (bundleDefId, bundleKnown) = ResolveOptionDef(vocab, "BUNDLE_CHOICE", "bundle");
 +        foreach (var bundle in Dicts(state.GetValueOrDefault("bundles")))
 +        {
 +            var reference = Str(bundle.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference)) continue;
-+            var draft = add(EntityKind.Other, reference, "bundle|" + reference);
++            var draft = add(EntityKind.Option, reference, "bundle|" + reference);
++            builder.AddEventOption(new EventOptionRow
++            {
++                EntityIdx = (ushort)draft,
++                DefId = bundleDefId,
++                DefKnown = bundleKnown,
++                Enabled = 1,
++                Locked = 0,
++                ConsequenceDefId = 0,
++                ContinuePhase = 0,
++                NameRef = 0,
++                TextRef = 0,
++            });
 +            var viewIndex = 0;
 +            foreach (var card in Dicts(bundle.GetValueOrDefault("cards")))
 +            {
 +                var cardRef = Str(card.GetValueOrDefault("native_ref"));
 +                if (string.IsNullOrEmpty(cardRef)) continue;
 +                var cardDraft = AddCard(builder, vocab, card, cardRef, "Bundle",
-+                    capture, add, drafts);
++                    capture, add, cardDrafts);
 +                builder.AddView(ViewRole.Preview, cardDraft, viewIndex++);
 +            }
 +            AddPlan(plans, entries, "select_bundle", "bundle.select",
@@ -3159,19 +3397,11 @@ index 0000000..f405709
 +                        ["selector_ref"] = selectorRef,
 +                        ["bundle_ref"] = selected,
 +                    });
-+                AddPlan(plans, entries, "cancel_bundle_preview", "bundle.cancel_preview",
-+                    NativeActionOpcode.Unknown, -1, -1, Array.Empty<int>(),
-+                    Array.Empty<NativePreview>(), "Cancel bundle preview",
-+                    args: new()
-+                    {
-+                        ["selector_ref"] = selectorRef,
-+                        ["bundle_ref"] = selected,
-+                    });
 +            }
 +        }
 +    }
 +
-+    private static void BuildCrystalSphereCatalog(P1v3FrameBuilder builder,
++    private static void BuildCrystalSphereCatalog(P1v3FrameBuilder builder, DefVocab vocab,
 +        Dictionary<string, object?> state, List<NativeDirectPlan> plans,
 +        List<NativeCatalogEntry> entries, Func<EntityKind, string?, string, int> add)
 +    {
@@ -3185,13 +3415,26 @@ index 0000000..f405709
 +            throw new P1ActionLoweringException("crystal_sphere_identity",
 +                "crystal_sphere is missing its exact owner reference");
 +        }
++        var (cellDefId, cellKnown) = ResolveOptionDef(vocab, "CRYSTAL_CELL", "crystal_cell");
 +        foreach (var cell in Dicts(state.GetValueOrDefault("cells")))
 +        {
 +            var cellRef = Str(cell.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(cellRef)) continue;
 +            var x = Int(cell.GetValueOrDefault("x"));
 +            var y = Int(cell.GetValueOrDefault("y"));
-+            var draft = add(EntityKind.Other, cellRef, "cell|" + x + "|" + y);
++            var draft = add(EntityKind.Option, cellRef, "cell|" + x + "|" + y);
++            builder.AddEventOption(new EventOptionRow
++            {
++                EntityIdx = (ushort)draft,
++                DefId = cellDefId,
++                DefKnown = cellKnown,
++                Enabled = 1,
++                Locked = 0,
++                ConsequenceDefId = 0,
++                ContinuePhase = 0,
++                NameRef = 0,
++                TextRef = 0,
++            });
 +            foreach (var tool in new[] { "Small", "Big" })
 +            {
 +                AddPlan(plans, entries, "crystal_sphere_click", "crystal_sphere.click",
@@ -3210,7 +3453,8 @@ index 0000000..f405709
 +        }
 +    }
 +
-+    private static void BuildAbandonCatalog(Dictionary<string, object?> state,
++    private static void BuildAbandonCatalog(P1v3FrameBuilder builder, DefVocab vocab,
++        Dictionary<string, object?> state,
 +        List<NativeDirectPlan> plans, List<NativeCatalogEntry> entries,
 +        Func<EntityKind, string?, string, int> add)
 +    {
@@ -3231,7 +3475,22 @@ index 0000000..f405709
 +            if (operation is not ("confirm_abandon" or "cancel_abandon")) continue;
 +            var controlRef = Str(control.GetValueOrDefault("control_ref"));
 +            if (string.IsNullOrEmpty(controlRef)) continue;
-+            var draft = add(EntityKind.Other, controlRef, "control|" + operation);
++            var draft = add(EntityKind.Option, controlRef, "control|" + operation);
++            var (ctrlDefId, ctrlKnown) = ResolveOptionDef(vocab,
++                operation == "confirm_abandon" ? "CONTROL_CONFIRM_ABANDON" : "CONTROL_CANCEL_ABANDON",
++                operation);
++            builder.AddEventOption(new EventOptionRow
++            {
++                EntityIdx = (ushort)draft,
++                DefId = ctrlDefId,
++                DefKnown = ctrlKnown,
++                Enabled = 1,
++                Locked = 0,
++                ConsequenceDefId = 0,
++                ContinuePhase = 0,
++                NameRef = 0,
++                TextRef = 0,
++            });
 +            AddPlan(plans, entries, operation,
 +                operation == "confirm_abandon" ? "run.abandon" : "run.abandon_cancel",
 +                NativeActionOpcode.Unknown, draft, -1, Array.Empty<int>(),
@@ -3248,49 +3507,172 @@ index 0000000..f405709
 +        }
 +    }
 +
-+    private static void BuildShopCatalog(P1v3FrameBuilder builder,
-+        Dictionary<string, object?> state, List<NativeDirectPlan> plans,
-+        List<NativeCatalogEntry> entries, Func<EntityKind, string?, string, int> add,
-+        Dictionary<string, int> drafts)
++    private static void BuildShopCatalog(P1v3FrameBuilder builder, DefVocab vocab,
++        Dictionary<string, object?> state, NativeDirectCapture capture,
++        List<NativeDirectPlan> plans, List<NativeCatalogEntry> entries,
++        Func<EntityKind, string?, string, int> add, Dictionary<string, int> cardDrafts)
 +    {
 +        var roomRef = Str(state.GetValueOrDefault("room_ref"));
 +        var inventoryRef = Str(state.GetValueOrDefault("inventory_ref"));
 +        if (string.IsNullOrEmpty(roomRef) || string.IsNullOrEmpty(inventoryRef))
 +            throw new InvalidOperationException("Shop controls require current room and inventory bindings");
 +        var canOpen = Bool(state.GetValueOrDefault("can_open_inventory"));
-+        // Leave is listed first when it is the only room-exit control: the
-+        // legacy contract has no order requirement, and a stable first action
-+        // keeps a finite shop visit from looking like an open/close loop to a
-+        // deterministic policy.
-+        if (Bool(state.GetValueOrDefault("can_proceed")))
++        var removal = Dict(state.GetValueOrDefault("card_removal"));
++        var purgeCostObj = state.GetValueOrDefault("card_removal_cost")
++            ?? removal.GetValueOrDefault("cost");
++        var purgeCostKnown = purgeCostObj is not null;
++        var purgeCost = purgeCostKnown ? Int(purgeCostObj) : 0;
++        var purgeAvailable = removal.Count != 0 && Bool(removal.GetValueOrDefault("can_purchase"));
++        builder.AddShop(new ShopRow
 +        {
-+            AddPlan(plans, entries, "leave_shop", "shop.leave",
++            PurgeCostState = purgeCostKnown ? TriState.Value : TriState.Missing,
++            PurgeCost = purgeCost,
++            Available = (byte)(purgeAvailable ? 1 : 0),
++            TextRef = 0,
++        });
++        // P1 forward decision semantics:
++        // - In closed shop_room (canOpen=true): leave_shop or open_shop_inventory.
++        // - In open shop (canOpen=false): atomic close_and_leave_shop (shop.leave),
++        //   eliminating the shop_open <-> shop_close 2-cycle loop while keeping
++        //   every buy/purge/leave choice intact.
++        if (canOpen)
++        {
++            if (Bool(state.GetValueOrDefault("can_proceed")))
++            {
++                AddPlan(plans, entries, "leave_shop", "shop.leave",
++                    NativeActionOpcode.ShopLeave, -1, -1, Array.Empty<int>(),
++                    Array.Empty<NativePreview>(), label: "Leave shop",
++                    args: new() { ["room_ref"] = roomRef });
++            }
++            AddPlan(plans, entries, "open_shop_inventory", "native.shop_open",
++                NativeActionOpcode.Unknown, -1, -1, Array.Empty<int>(),
++                Array.Empty<NativePreview>(), label: "Open shop",
++                args: new() { ["room_ref"] = roomRef, ["inventory_ref"] = inventoryRef });
++        }
++        else
++        {
++            AddPlan(plans, entries, "close_and_leave_shop", "shop.leave",
 +                NativeActionOpcode.ShopLeave, -1, -1, Array.Empty<int>(),
 +                Array.Empty<NativePreview>(), label: "Leave shop",
-+                args: new() { ["room_ref"] = roomRef });
++                args: new() { ["room_ref"] = roomRef, ["inventory_ref"] = inventoryRef });
 +        }
-+        AddPlan(plans, entries, canOpen ? "open_shop_inventory" : "close_shop_inventory",
-+            canOpen ? "native.shop_open" : "native.shop_close",
-+            NativeActionOpcode.Unknown, -1, -1, Array.Empty<int>(),
-+            Array.Empty<NativePreview>(), label: canOpen ? "Open shop" : "Close shop",
-+            args: new() { ["room_ref"] = roomRef, ["inventory_ref"] = inventoryRef });
++        var shopOrder = 0;
 +        foreach (var cardValue in Dicts(state.GetValueOrDefault("cards")))
 +        {
 +            var offer = Dict(cardValue);
-+            AddOfferPlan(add, plans, entries, offer, "buy_card", "native.shop_buy_card");
++            var reference = Str(offer.GetValueOrDefault("native_ref"));
++            if (string.IsNullOrEmpty(reference)) continue;
++            var stocked = Bool(offer.GetValueOrDefault("is_stocked"));
++            var canPurchase = offer.GetValueOrDefault("can_purchase") is true;
++            if (!stocked && !canPurchase) continue;
++            var cardDict = Dict(offer.GetValueOrDefault("card"));
++            ushort cardEntityIdx = None;
++            var cardDefId = 0;
++            if (cardDict.Count != 0)
++            {
++                var cardRef = Str(cardDict.GetValueOrDefault("native_ref")) ?? (reference + "|card");
++                var cardDraft = AddCard(builder, vocab, cardDict, cardRef, "Shop", capture, add, cardDrafts);
++                cardEntityIdx = (ushort)cardDraft;
++                cardDefId = LookupDefId(vocab, "card", Str(cardDict.GetValueOrDefault("id")));
++            }
++            var draft = add(EntityKind.Offer, reference,
++                Str(offer.GetValueOrDefault("inventory_index")) ?? reference);
++            builder.AddShopOffer(new ShopOfferRow
++            {
++                EntityIdx = (ushort)draft,
++                CardEntityIdx = cardEntityIdx,
++                Kind = OfferKind.Card,
++                DefId = (ushort)cardDefId,
++                DefKnown = (byte)(cardDefId != 0 ? 1 : 0),
++                PriceState = TriState.Value,
++                Price = Int(offer.GetValueOrDefault("cost")),
++                StockState = TriState.Value,
++                Stock = (short)(stocked ? 1 : 0),
++                Purchasable = (byte)(canPurchase ? 1 : 0),
++                TextRef = 0,
++            });
++            builder.AddView(ViewRole.Shop, draft, shopOrder++);
++            if (canPurchase)
++            {
++                AddPlan(plans, entries, "buy_card", "native.shop_buy_card",
++                    NativeActionOpcode.ShopBuy, draft, -1, Array.Empty<int>(),
++                    Array.Empty<NativePreview>(),
++                    label: Str(cardDict.GetValueOrDefault("name")) ?? Str(cardDict.GetValueOrDefault("id")) ?? "Shop card",
++                    args: new() { ["entry_ref"] = reference });
++            }
 +        }
 +        foreach (var relicValue in Dicts(state.GetValueOrDefault("relics")))
 +        {
 +            var offer = Dict(relicValue);
-+            AddOfferPlan(add, plans, entries, offer, "buy_relic", "native.shop_buy_relic");
++            var reference = Str(offer.GetValueOrDefault("native_ref"));
++            if (string.IsNullOrEmpty(reference)) continue;
++            var stocked = Bool(offer.GetValueOrDefault("is_stocked"));
++            var canPurchase = offer.GetValueOrDefault("can_purchase") is true;
++            if (!stocked && !canPurchase) continue;
++            var relicDict = Dict(offer.GetValueOrDefault("relic"));
++            var relicDefId = LookupDefId(vocab, "relic", Str(relicDict.GetValueOrDefault("id")));
++            var draft = add(EntityKind.Offer, reference,
++                Str(offer.GetValueOrDefault("inventory_index")) ?? reference);
++            builder.AddShopOffer(new ShopOfferRow
++            {
++                EntityIdx = (ushort)draft,
++                CardEntityIdx = None,
++                Kind = OfferKind.Relic,
++                DefId = (ushort)relicDefId,
++                DefKnown = (byte)(relicDefId != 0 ? 1 : 0),
++                PriceState = TriState.Value,
++                Price = Int(offer.GetValueOrDefault("cost")),
++                StockState = TriState.Value,
++                Stock = (short)(stocked ? 1 : 0),
++                Purchasable = (byte)(canPurchase ? 1 : 0),
++                TextRef = 0,
++            });
++            builder.AddView(ViewRole.Shop, draft, shopOrder++);
++            if (canPurchase)
++            {
++                AddPlan(plans, entries, "buy_relic", "native.shop_buy_relic",
++                    NativeActionOpcode.ShopBuy, draft, -1, Array.Empty<int>(),
++                    Array.Empty<NativePreview>(),
++                    label: Str(relicDict.GetValueOrDefault("name")) ?? Str(relicDict.GetValueOrDefault("id")) ?? "Shop relic",
++                    args: new() { ["entry_ref"] = reference });
++            }
 +        }
 +        foreach (var potionValue in Dicts(state.GetValueOrDefault("potions")))
 +        {
 +            var offer = Dict(potionValue);
-+            AddOfferPlan(add, plans, entries, offer, "buy_potion", "native.shop_buy_potion");
++            var reference = Str(offer.GetValueOrDefault("native_ref"));
++            if (string.IsNullOrEmpty(reference)) continue;
++            var stocked = Bool(offer.GetValueOrDefault("is_stocked"));
++            var canPurchase = offer.GetValueOrDefault("can_purchase") is true;
++            if (!stocked && !canPurchase) continue;
++            var potionDefId = LookupDefId(vocab, "potion", Str(offer.GetValueOrDefault("id")));
++            var draft = add(EntityKind.Offer, reference,
++                Str(offer.GetValueOrDefault("inventory_index")) ?? reference);
++            builder.AddShopOffer(new ShopOfferRow
++            {
++                EntityIdx = (ushort)draft,
++                CardEntityIdx = None,
++                Kind = OfferKind.Potion,
++                DefId = (ushort)potionDefId,
++                DefKnown = (byte)(potionDefId != 0 ? 1 : 0),
++                PriceState = TriState.Value,
++                Price = Int(offer.GetValueOrDefault("cost")),
++                StockState = TriState.Value,
++                Stock = (short)(stocked ? 1 : 0),
++                Purchasable = (byte)(canPurchase ? 1 : 0),
++                TextRef = 0,
++            });
++            builder.AddView(ViewRole.Shop, draft, shopOrder++);
++            if (canPurchase)
++            {
++                AddPlan(plans, entries, "buy_potion", "native.shop_buy_potion",
++                    NativeActionOpcode.ShopBuy, draft, -1, Array.Empty<int>(),
++                    Array.Empty<NativePreview>(),
++                    label: Str(offer.GetValueOrDefault("name")) ?? Str(offer.GetValueOrDefault("id")) ?? "Shop potion",
++                    args: new() { ["entry_ref"] = reference });
++            }
 +        }
-+        var removal = Dict(state.GetValueOrDefault("card_removal"));
-+        if (removal.Count != 0 && Bool(removal.GetValueOrDefault("can_purchase")))
++        if (purgeAvailable)
 +        {
 +            var reference = Str(removal.GetValueOrDefault("native_ref"));
 +            if (!string.IsNullOrEmpty(reference) && !string.IsNullOrEmpty(roomRef))
@@ -3303,40 +3685,57 @@ index 0000000..f405709
 +        }
 +    }
 +
-+    private static void AddOfferPlan(Func<EntityKind, string?, string, int> add,
-+        List<NativeDirectPlan> plans, List<NativeCatalogEntry> entries,
-+        Dictionary<string, object?> offer, string action, string kind)
-+    {
-+        if (offer.GetValueOrDefault("can_purchase") is not true) return;
-+        var reference = Str(offer.GetValueOrDefault("native_ref"));
-+        if (string.IsNullOrEmpty(reference)) return;
-+        var draft = add(EntityKind.Offer, reference, Str(offer.GetValueOrDefault("inventory_index")));
-+        AddPlan(plans, entries, action, kind, NativeActionOpcode.ShopBuy, draft, -1,
-+            Array.Empty<int>(), Array.Empty<NativePreview>(),
-+            label: Str(offer.GetValueOrDefault("id")) ?? "Shop offer",
-+            args: new() { ["entry_ref"] = reference });
-+    }
-+
-+    private static void BuildEventCatalog(P1v3FrameBuilder builder,
++    private static void BuildEventCatalog(P1v3FrameBuilder builder, DefVocab vocab,
 +        Dictionary<string, object?> state, List<NativeDirectPlan> plans,
 +        List<NativeCatalogEntry> entries, Func<EntityKind, string?, string, int> add,
 +        Dictionary<string, int> drafts)
 +    {
 +        var roomRef = Str(state.GetValueOrDefault("room_ref"));
 +        var eventRef = Str(state.GetValueOrDefault("event_ref"));
++        var eventId = Str(state.GetValueOrDefault("event_id"));
++        var evDefId = LookupDefId(vocab, "event", eventId);
++        builder.AddEvent(new EventRow
++        {
++            EventDefId = (ushort)evDefId,
++            DefKnown = (byte)(evDefId != 0 ? 1 : 0),
++            Phase = 0,
++            Continued = 0,
++            NameRef = evDefId != 0 ? (uint)builder.Texts.Add(Str(state.GetValueOrDefault("event_name"))) : 0u,
++            TextRef = 0,
++        });
 +        var options = Dicts(state.GetValueOrDefault("options"));
 +        for (var index = 0; index < options.Count; index++)
 +        {
 +            var option = Dict(options[index]);
-+            if (Bool(option.GetValueOrDefault("is_locked"))) continue;
-+            if (option.GetValueOrDefault("is_enabled") is false) continue;
++            var isLocked = Bool(option.GetValueOrDefault("is_locked"));
++            var isEnabled = option.GetValueOrDefault("is_enabled") is not false;
++            var isProceed = Bool(option.GetValueOrDefault("is_proceed"));
++            var willKill = Bool(option.GetValueOrDefault("will_kill_player"));
++            var title = Str(option.GetValueOrDefault("title")) ?? string.Empty;
++            var relicId = Str(option.GetValueOrDefault("relic_id"));
 +            var reference = Str(option.GetValueOrDefault("native_ref"));
++            var draft = add(EntityKind.Option, reference ?? $"evopt_{index}", title);
++            var (optDefId, optKnown) = ResolveOptionDef(vocab,
++                !string.IsNullOrEmpty(relicId) ? relicId : (isProceed ? "EVENT_PROCEED" : null),
++                $"{eventId}|{title}");
++            builder.AddEventOption(new EventOptionRow
++            {
++                EntityIdx = (ushort)draft,
++                DefId = optDefId,
++                DefKnown = optKnown,
++                Enabled = (byte)(isEnabled ? 1 : 0),
++                Locked = (byte)(isLocked ? 1 : 0),
++                ConsequenceDefId = 0,
++                ContinuePhase = (byte)((isProceed ? 1 : 0) | (willKill ? 2 : 0)),
++                NameRef = (uint)builder.Texts.Add(title),
++                TextRef = 0,
++            });
++            if (isLocked || !isEnabled) continue;
 +            if (string.IsNullOrEmpty(reference) || string.IsNullOrEmpty(roomRef)
 +                || string.IsNullOrEmpty(eventRef)) continue;
-+            var draft = add(EntityKind.Option, reference, Str(option.GetValueOrDefault("title")));
 +            AddPlan(plans, entries, "choose_option", "event.choose",
 +                NativeActionOpcode.EventChoose, draft, -1, Array.Empty<int>(),
-+                Array.Empty<NativePreview>(), label: Str(option.GetValueOrDefault("title")),
++                Array.Empty<NativePreview>(), label: title,
 +                args: new()
 +                {
 +                    ["option_index"] = index,
@@ -3353,7 +3752,7 @@ index 0000000..f405709
 +        }
 +    }
 +
-+    private static void BuildRestCatalog(P1v3FrameBuilder builder,
++    private static void BuildRestCatalog(P1v3FrameBuilder builder, DefVocab vocab,
 +        Dictionary<string, object?> state, List<NativeDirectPlan> plans,
 +        List<NativeCatalogEntry> entries, Func<EntityKind, string?, string, int> add,
 +        Dictionary<string, int> drafts)
@@ -3363,13 +3762,31 @@ index 0000000..f405709
 +        for (var index = 0; index < options.Count; index++)
 +        {
 +            var option = Dict(options[index]);
-+            if (option.GetValueOrDefault("is_enabled") is false) continue;
++            var isEnabled = option.GetValueOrDefault("is_enabled") is not false;
 +            var reference = Str(option.GetValueOrDefault("native_ref"));
++            var optionId = Str(option.GetValueOrDefault("option_id")) ?? string.Empty;
++            var name = Str(option.GetValueOrDefault("name")) ?? optionId;
++            var draft = add(EntityKind.Option, reference ?? $"rest_{index}", optionId);
++            var (optDefId, optKnown) = ResolveOptionDef(vocab,
++                string.IsNullOrEmpty(optionId) ? null : "REST_" + optionId.ToUpperInvariant(),
++                name);
++            builder.AddEventOption(new EventOptionRow
++            {
++                EntityIdx = (ushort)draft,
++                DefId = optDefId,
++                DefKnown = optKnown,
++                Enabled = (byte)(isEnabled ? 1 : 0),
++                Locked = (byte)(isEnabled ? 0 : 1),
++                ConsequenceDefId = 0,
++                ContinuePhase = 0,
++                NameRef = (uint)builder.Texts.Add(name),
++                TextRef = 0,
++            });
++            if (!isEnabled) continue;
 +            if (string.IsNullOrEmpty(reference) || string.IsNullOrEmpty(roomRef)) continue;
-+            var draft = add(EntityKind.Option, reference, Str(option.GetValueOrDefault("option_id")));
 +            AddPlan(plans, entries, "choose_option", "event.choose",
 +                NativeActionOpcode.EventChoose, draft, -1, Array.Empty<int>(),
-+                Array.Empty<NativePreview>(), label: Str(option.GetValueOrDefault("name")),
++                Array.Empty<NativePreview>(), label: name,
 +                args: new()
 +                {
 +                    ["option_index"] = index,
@@ -3386,18 +3803,20 @@ index 0000000..f405709
 +        }
 +    }
 +
-+    private static void BuildCardRewardCatalog(P1v3FrameBuilder builder,
-+        Dictionary<string, object?> state, List<NativeDirectPlan> plans,
-+        List<NativeCatalogEntry> entries, Func<EntityKind, string?, string, int> add,
-+        Dictionary<string, int> drafts)
++    private static void BuildCardRewardCatalog(P1v3FrameBuilder builder, DefVocab vocab,
++        Dictionary<string, object?> state, NativeDirectCapture capture,
++        List<NativeDirectPlan> plans, List<NativeCatalogEntry> entries,
++        Func<EntityKind, string?, string, int> add, Dictionary<string, int> cardDrafts)
 +    {
++        var parentRewardRef = Str(state.GetValueOrDefault("parent_reward_ref"));
++        var rewardOrder = 0;
 +        foreach (var cardValue in Dicts(state.GetValueOrDefault("cards")))
 +        {
 +            var card = Dict(cardValue);
 +            var reference = Str(card.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference)) continue;
-+            var draft = add(EntityKind.Card, reference,
-+                Str(card.GetValueOrDefault("id")) + "|" + reference);
++            var draft = AddCard(builder, vocab, card, reference, "Reward", capture, add, cardDrafts);
++            builder.AddView(ViewRole.Reward, draft, rewardOrder++);
 +            AddPlan(plans, entries, "select_card_reward", "select.pick",
 +                NativeActionOpcode.SelectPick, draft, -1, Array.Empty<int>(),
 +                Array.Empty<NativePreview>(), label: Str(card.GetValueOrDefault("name")),
@@ -3408,29 +3827,82 @@ index 0000000..f405709
 +            var alternative = Dict(alternativeValue);
 +            var reference = Str(alternative.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference)) continue;
-+            var draft = add(EntityKind.Option, reference,
-+                Str(alternative.GetValueOrDefault("id")) + "|" + reference);
-+            AddPlan(plans, entries, "select_card_reward_alternative", "native.reward_alternative",
-+                NativeActionOpcode.Unknown, draft, -1, Array.Empty<int>(),
-+                Array.Empty<NativePreview>(), label: Str(alternative.GetValueOrDefault("name")),
-+                args: new() { ["alternative_ref"] = reference });
++            var isNativeSkip = Bool(alternative.GetValueOrDefault("is_native_skip"));
++            var altId = Str(alternative.GetValueOrDefault("id")) ?? Str(alternative.GetValueOrDefault("option_id"));
++            var altName = Str(alternative.GetValueOrDefault("name")) ?? Str(alternative.GetValueOrDefault("title")) ?? string.Empty;
++            var draft = add(EntityKind.Option, reference, (altId ?? "alt") + "|" + reference);
++            var (optDefId, optKnown) = ResolveOptionDef(vocab,
++                isNativeSkip ? "ALT_SKIP" : altId, altName);
++            builder.AddEventOption(new EventOptionRow
++            {
++                EntityIdx = (ushort)draft,
++                DefId = optDefId,
++                DefKnown = optKnown,
++                Enabled = 1,
++                Locked = 0,
++                ConsequenceDefId = 0,
++                ContinuePhase = (byte)(isNativeSkip ? 1 : 0),
++                NameRef = (uint)builder.Texts.Add(altName),
++                TextRef = 0,
++            });
++            if (isNativeSkip && !string.IsNullOrEmpty(parentRewardRef))
++            {
++                AddPlan(plans, entries, "decline_card_reward_group", "reward.decline_group",
++                    NativeActionOpcode.SkipReward, draft, -1, Array.Empty<int>(),
++                    Array.Empty<NativePreview>(), label: altName,
++                    args: new()
++                    {
++                        ["alternative_ref"] = reference,
++                        ["parent_reward_ref"] = parentRewardRef,
++                    });
++            }
++            else
++            {
++                AddPlan(plans, entries, "select_card_reward_alternative", "native.reward_alternative",
++                    NativeActionOpcode.Unknown, draft, -1, Array.Empty<int>(),
++                    Array.Empty<NativePreview>(), label: altName,
++                    args: new() { ["alternative_ref"] = reference });
++            }
 +        }
 +    }
 +
-+    private static void BuildSelectCatalog(P1v3FrameBuilder builder,
-+        Dictionary<string, object?> state, List<NativeDirectPlan> plans,
-+        List<NativeCatalogEntry> entries, Func<EntityKind, string?, string, int> add,
-+        Dictionary<string, int> drafts, string decision)
++    private static void BuildSelectCatalog(P1v3FrameBuilder builder, DefVocab vocab,
++        Dictionary<string, object?> state, NativeDirectCapture capture,
++        List<NativeDirectPlan> plans, List<NativeCatalogEntry> entries,
++        Func<EntityKind, string?, string, int> add, Dictionary<string, int> cardDrafts,
++        string decision)
 +    {
++        var candidates = Dicts(state.GetValueOrDefault("cards")).Select(Dict).ToArray();
 +        if (decision == "card_select")
 +        {
++            builder.AddSelect(new SelectRow
++            {
++                MinState = TriState.Value,
++                Min = (ushort)Math.Clamp(Int(state.GetValueOrDefault("min_select")), 0, ushort.MaxValue),
++                MaxState = TriState.Value,
++                Max = (ushort)Math.Clamp(Int(state.GetValueOrDefault("max_select")), 0, ushort.MaxValue),
++                SelectedCount = 0,
++                CanConfirm = 0,
++                CanSkip = 0,
++                Mode = SelectMode.CardSelect,
++                TextRef = 0,
++            });
++            var orderIdx = 0;
 +            // The plain selector still resolves by the original displayed card
 +            // index; it has no staged confirm/skip control.
-+            foreach (var candidate in Dicts(state.GetValueOrDefault("cards")))
++            foreach (var candidate in candidates)
 +            {
-+                var reference = Str(candidate.GetValueOrDefault("native_ref"));
-+                if (string.IsNullOrEmpty(reference)) continue;
-+                var draft = add(EntityKind.Card, reference, Str(candidate.GetValueOrDefault("id")));
++                var reference = Str(candidate.GetValueOrDefault("native_ref"))
++                    ?? $"sel_{Int(candidate.GetValueOrDefault("index"))}";
++                var draft = AddCard(builder, vocab, candidate, reference, "Select", capture, add, cardDrafts);
++                builder.AddSelectCandidate(new SelectCandidateRow
++                {
++                    EntityIdx = (ushort)draft,
++                    Selected = 0,
++                    Available = 1,
++                    OrderIndex = (ushort)orderIdx,
++                });
++                builder.AddView(ViewRole.Select, draft, orderIdx++);
 +                AddPlan(plans, entries, "select_cards", "select.pick",
 +                    NativeActionOpcode.SelectPick, draft, -1, Array.Empty<int>(),
 +                    Array.Empty<NativePreview>(), Str(candidate.GetValueOrDefault("name")),
@@ -3448,13 +3920,42 @@ index 0000000..f405709
 +                decision + " has no selector_ref");
 +        }
 +        var selectedRefs = JoinRefs(state.GetValueOrDefault("selected_refs"));
-+        foreach (var candidate in Dicts(state.GetValueOrDefault("cards")))
++        var selectedList = Strings(state.GetValueOrDefault("selected_refs"));
++        var canConfirm = Bool(state.GetValueOrDefault("can_confirm"));
++        var canSkip = Bool(state.GetValueOrDefault("can_skip"));
++        var anySelectable = candidates.Any(c => Bool(c.GetValueOrDefault("is_selectable")));
++        var forwardReachable = canConfirm || canSkip || anySelectable;
++        var mode = decision == "native_hand_select" ? SelectMode.PileSelect : SelectMode.CardSelect;
++        builder.AddSelect(new SelectRow
++        {
++            MinState = TriState.Value,
++            Min = (ushort)Math.Clamp(Int(state.GetValueOrDefault("min_select")), 0, ushort.MaxValue),
++            MaxState = TriState.Value,
++            Max = (ushort)Math.Clamp(Int(state.GetValueOrDefault("max_select")), 0, ushort.MaxValue),
++            SelectedCount = (ushort)Math.Clamp(selectedList.Count, 0, ushort.MaxValue),
++            CanConfirm = (byte)(canConfirm ? 1 : 0),
++            CanSkip = (byte)(canSkip ? 1 : 0),
++            Mode = mode,
++            TextRef = 0,
++        });
++        var candOrder = 0;
++        foreach (var candidate in candidates)
 +        {
 +            var reference = Str(candidate.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference)) continue;
-+            var draft = add(EntityKind.Card, reference, Str(candidate.GetValueOrDefault("id")));
++            var draft = AddCard(builder, vocab, candidate, reference, "Select", capture, add, cardDrafts);
++            var isSelectable = Bool(candidate.GetValueOrDefault("is_selectable"));
++            var isSelected = Bool(candidate.GetValueOrDefault("is_selected"));
++            builder.AddSelectCandidate(new SelectCandidateRow
++            {
++                EntityIdx = (ushort)draft,
++                Selected = (byte)(isSelected ? 1 : 0),
++                Available = (byte)(isSelectable ? 1 : 0),
++                OrderIndex = (ushort)candOrder,
++            });
++            builder.AddView(ViewRole.Select, draft, candOrder++);
 +            var label = Str(candidate.GetValueOrDefault("name"));
-+            if (Bool(candidate.GetValueOrDefault("is_selectable")))
++            if (isSelectable)
 +            {
 +                AddPlan(plans, entries, "select_native_card", "select.pick",
 +                    NativeActionOpcode.SelectPick, draft, -1, Array.Empty<int>(),
@@ -3465,7 +3966,7 @@ index 0000000..f405709
 +                        ["card_ref"] = reference,
 +                    });
 +            }
-+            if (Bool(candidate.GetValueOrDefault("is_deselectable")))
++            if (!forwardReachable && Bool(candidate.GetValueOrDefault("is_deselectable")))
 +            {
 +                AddPlan(plans, entries, "deselect_native_card", "select.deselect",
 +                    NativeActionOpcode.Unknown, draft, -1, Array.Empty<int>(),
@@ -3477,7 +3978,7 @@ index 0000000..f405709
 +                    });
 +            }
 +        }
-+        if (Bool(state.GetValueOrDefault("can_confirm")))
++        if (canConfirm)
 +        {
 +            AddPlan(plans, entries, "confirm_native_selection", "select.confirm",
 +                NativeActionOpcode.SelectConfirm, -1, -1, Array.Empty<int>(),
@@ -3488,7 +3989,7 @@ index 0000000..f405709
 +                    ["selected_refs"] = selectedRefs,
 +                });
 +        }
-+        if (Bool(state.GetValueOrDefault("can_skip")))
++        if (canSkip)
 +        {
 +            AddPlan(plans, entries, "skip_native_selection", "select.skip",
 +                NativeActionOpcode.SelectSkip, -1, -1, Array.Empty<int>(),
@@ -3501,7 +4002,7 @@ index 0000000..f405709
 +        }
 +    }
 +
-+    private static void BuildTreasureCatalog(P1v3FrameBuilder builder,
++    private static void BuildTreasureCatalog(P1v3FrameBuilder builder, DefVocab vocab,
 +        Dictionary<string, object?> state, List<NativeDirectPlan> plans,
 +        List<NativeCatalogEntry> entries, Func<EntityKind, string?, string, int> add,
 +        Dictionary<string, int> drafts)
@@ -3517,12 +4018,28 @@ index 0000000..f405709
 +                Array.Empty<NativePreview>(), label: "Open chest",
 +                args: new() { ["room_ref"] = roomRef });
 +        }
++        var relicOrder = 0;
 +        foreach (var relicValue in Dicts(state.GetValueOrDefault("relics")))
 +        {
 +            var relic = Dict(relicValue);
 +            var reference = Str(relic.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference) || string.IsNullOrEmpty(roomRef)) continue;
-+            var draft = add(EntityKind.Relic, reference, Str(relic.GetValueOrDefault("id")));
++            var relicId = Str(relic.GetValueOrDefault("id"));
++            var draft = add(EntityKind.Relic, reference, relicId);
++            var relicDefId = LookupDefId(vocab, "relic", relicId);
++            builder.AddRelic(new RelicRow
++            {
++                EntityIdx = (ushort)draft,
++                PublicKey = PublicKey(reference),
++                DefId = (ushort)relicDefId,
++                DefKnown = (byte)(relicDefId != 0 ? 1 : 0),
++                CounterState = TriState.Missing,
++                Counter = 0,
++                TextRef = relicDefId != 0
++                    ? (uint)builder.Texts.Add(Str(relic.GetValueOrDefault("description")))
++                    : 0u,
++            });
++            builder.AddView(ViewRole.Reward, draft, relicOrder++);
 +            AddPlan(plans, entries, "select_treasure_relic", "native.treasure_relic",
 +                NativeActionOpcode.Unknown, draft, -1, Array.Empty<int>(),
 +                Array.Empty<NativePreview>(), label: Str(relic.GetValueOrDefault("name")),
@@ -3811,10 +4328,10 @@ index 0000000..f405709
 +#endif
 diff --git a/src/Sts2Headless/NativeDirectTypedCapture.cs b/src/Sts2Headless/NativeDirectTypedCapture.cs
 new file mode 100644
-index 0000000..d859f65
+index 0000000..4cf0331
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectTypedCapture.cs
-@@ -0,0 +1,1072 @@
+@@ -0,0 +1,1117 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -4716,34 +5233,72 @@ index 0000000..d859f65
 +        var rewardsSet = _rewardsSelector.PendingSet;
 +        if (rewardsSet == null) return null;
 +        var rewards = new List<NativeTypedReward>();
-+        foreach (var reward in rewardsSet.Rewards)
++        var declinedRewards = ActiveDeclinedCardRewards();
++        var terminalRoom = rewardsSet.Room as CombatRoom;
++        var canProceed = (!rewardsSet.DisallowSkipping
++            || rewardsSet.AllRewardsSuccessfullySelected)
++            && Hook.ShouldProceedToNextMapPoint(_runState!);
++        var unselected = rewardsSet.Rewards.Where(r => !r.SuccessfullySelected).ToList();
++        var allowDeclinedFilter = declinedRewards is { Count: > 0 }
++            && (canProceed || unselected.Any(r => !(r is CardReward && declinedRewards.Contains(r))));
++        foreach (var reward in unselected)
 +        {
-+            if (reward.SuccessfullySelected) continue;
-+            var kind = reward switch
++            if (allowDeclinedFilter && reward is CardReward && declinedRewards!.Contains(reward))
++                continue;
++            string kind;
++            string? defId = null;
++            switch (reward)
 +            {
-+                GoldReward => "gold",
-+                PotionReward => "potion",
-+                RelicReward => "relic",
-+                CardReward => "card_choice",
-+                _ => "other_visible_reward",
-+            };
++                case GoldReward:
++                    kind = "gold";
++                    break;
++                case MegaCrit.Sts2.Core.Rewards.PotionReward potionReward:
++                    kind = "potion";
++                    defId = potionReward.Potion?.Id.Entry;
++                    break;
++                case MegaCrit.Sts2.Core.Rewards.RelicReward relicReward:
++                    kind = "relic";
++                    defId = relicReward.Relic?.Id.Entry;
++                    break;
++                case CardReward:
++                    kind = "card_choice";
++                    break;
++                default:
++                    kind = "other_visible_reward";
++                    break;
++            }
 +            string? label = null;
++            string? desc = null;
 +            if (NativeDirectMode.SkipUnmodeledText)
 +            {
 +                label = kind;
++                desc = string.Empty;
 +            }
 +            else
 +            {
 +                try { label = reward.Description.GetFormattedText(); }
 +                catch { }
 +                label ??= reward.GetType().Name;
++                desc = label;
++                try
++                {
++                    desc = reward switch
++                    {
++                        MegaCrit.Sts2.Core.Rewards.PotionReward { Potion: { } potion } =>
++                            NativeDirectMode.SkipKnownText("potion", potion.Id.Entry)
++                                ? string.Empty
++                                : potion.DynamicDescription.GetFormattedText(),
++                        MegaCrit.Sts2.Core.Rewards.RelicReward { Relic: { } relic } =>
++                            NativeDirectMode.SkipKnownText("relic", relic.Id.Entry)
++                                ? string.Empty
++                                : relic.DynamicDescription.GetFormattedText(),
++                        _ => label,
++                    };
++                }
++                catch { }
 +            }
-+            rewards.Add(new NativeTypedReward(NativeObjectIdentity.Get(reward), kind, label));
++            rewards.Add(new NativeTypedReward(NativeObjectIdentity.Get(reward), kind, label, defId, desc));
 +        }
-+        var terminalRoom = rewardsSet.Room as CombatRoom;
-+        var canProceed = (!rewardsSet.DisallowSkipping
-+            || rewardsSet.AllRewardsSuccessfullySelected)
-+            && Hook.ShouldProceedToNextMapPoint(_runState!);
 +        var selectionReady = ReferenceEquals(_rewardsSelector.PendingSet, rewardsSet)
 +            && _rewardsSelector.IsAwaitingAction;
 +        return new NativeTypedState
@@ -4787,6 +5342,7 @@ index 0000000..d859f65
 +        if (upgrade == null && generic == null) return null;
 +        var candidates = new List<NativeTypedCard>();
 +        string decision, selectorRef, stage, origin = string.Empty;
++        int minSelect = 0, maxSelect = 0;
 +        bool canConfirm, canPreview = false, canCancelPreview, canCancelSelection;
 +        bool showingUpgradePreviews;
 +        IReadOnlyList<string> selectedRefs;
@@ -4795,6 +5351,8 @@ index 0000000..d859f65
 +            decision = "deck_upgrade_select";
 +            selectorRef = NativeObjectIdentity.Get(upgrade.Identity);
 +            stage = upgrade.IsPreview ? "preview" : "selecting";
++            minSelect = upgrade.Preferences.MinSelect;
++            maxSelect = upgrade.Preferences.MaxSelect;
 +            showingUpgradePreviews = upgrade.ShowingUpgradePreviews;
 +            selectedRefs = upgrade.Selected.Select(NativeObjectIdentity.Get).ToArray();
 +            canConfirm = upgrade.IsPreview
@@ -4822,6 +5380,8 @@ index 0000000..d859f65
 +            selectorRef = NativeObjectIdentity.Get(selection.Identity);
 +            stage = selection.IsPreview ? "preview" : "selecting";
 +            origin = selection.Family == "deck_card" ? "deck_generic" : selection.Family;
++            minSelect = selection.Preferences.MinSelect;
++            maxSelect = selection.Preferences.MaxSelect;
 +            showingUpgradePreviews = selection.ShowingUpgradePreviews;
 +            selectedRefs = selection.Selected.Select(NativeObjectIdentity.Get).ToArray();
 +            canPreview = !selection.IsPreview
@@ -4860,6 +5420,8 @@ index 0000000..d859f65
 +            SelectorRef = selectorRef,
 +            Stage = stage,
 +            Origin = origin,
++            MinSelect = minSelect,
++            MaxSelect = maxSelect,
 +            ShowingUpgradePreviews = showingUpgradePreviews,
 +            SelectedRefs = selectedRefs,
 +            CanConfirm = canConfirm,
@@ -4889,10 +5451,10 @@ index 0000000..d859f65
 +}
 diff --git a/src/Sts2Headless/NativeDirectTypedProjection.cs b/src/Sts2Headless/NativeDirectTypedProjection.cs
 new file mode 100644
-index 0000000..19a3d02
+index 0000000..6f705f1
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectTypedProjection.cs
-@@ -0,0 +1,1039 @@
+@@ -0,0 +1,1095 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Collections.Generic;
@@ -5142,7 +5704,8 @@ index 0000000..19a3d02
 +        if (card.AfflictionAmount is not null) flags |= CardFlag.Afflicted;
 +        if (card.CanPlay is { } canPlay)
 +            flags |= canPlay ? CardFlag.Playable : CardFlag.Unplayable;
-+        var defId = vocab.Id("card", card.Id);
++        var defId = NativeDirectProjector.LookupDefId(vocab, "card", card.Id);
++        var enchantDefId = NativeDirectProjector.LookupDefId(vocab, "enchant", card.EnchantId);
 +        builder.AddCard(new CardRow
 +        {
 +            EntityIdx = (ushort)draft,
@@ -5159,8 +5722,8 @@ index 0000000..19a3d02
 +            Block = card.Block,
 +            HitsState = card.HitsKnown ? TriState.Value : TriState.Missing,
 +            Hits = card.HitsKnown ? card.Hits : (short)0,
-+            EnchantDefId = (ushort)vocab.Id("enchant", card.EnchantId),
-+            EnchantKnown = (byte)(vocab.Id("enchant", card.EnchantId) != 0 ? 1 : 0),
++            EnchantDefId = (ushort)enchantDefId,
++            EnchantKnown = (byte)(enchantDefId != 0 ? 1 : 0),
 +            EnchantAmountState = card.EnchantAmount is null
 +                ? TriState.Missing : TriState.Value,
 +            EnchantAmount = checked((short)(card.EnchantAmount ?? 0)),
@@ -5639,14 +6202,16 @@ index 0000000..19a3d02
 +            string.Equals(reward.Kind, "potion", StringComparison.OrdinalIgnoreCase));
 +        if (state.SelectionReady)
 +        {
++            var rewardOrder = 0;
 +            foreach (var reward in state.Rewards)
 +            {
++                if (string.IsNullOrEmpty(reward.Ref)) continue;
++                var draft = NativeDirectProjector.AddRewardItemEntity(builder, vocab,
++                    reward.Ref, reward.Kind, reward.DefId, reward.Name,
++                    reward.Description ?? string.Empty, rewardOrder++, Add);
 +                if (blockedPotion && string.Equals(reward.Kind, "potion",
 +                        StringComparison.OrdinalIgnoreCase))
 +                    continue;
-+                if (string.IsNullOrEmpty(reward.Ref)) continue;
-+                var draft = Add(EntityKind.Other, reward.Ref,
-+                    reward.Kind + "|" + reward.Ref);
 +                NativeDirectProjector.AddPlan(plans, entries, "select_reward",
 +                    "native.reward_take", NativeActionOpcode.TakeReward, draft, -1,
 +                    Array.Empty<int>(), Array.Empty<NativePreview>(), reward.Name,
@@ -5797,12 +6362,36 @@ index 0000000..19a3d02
 +            throw new P1ActionLoweringException(state.Decision + "_identity",
 +                state.Decision + " has no selector_ref");
 +        var selectedRefs = string.Join(",", state.SelectedRefs);
++        var anySelectable = state.Candidates.Any(c => c.IsSelectable);
 +        if (state.Decision == "deck_upgrade_select")
 +        {
++            var forwardReachable = state.CanConfirm || anySelectable;
++            builder.AddSelect(new SelectRow
++            {
++                MinState = TriState.Value,
++                Min = (ushort)Math.Clamp(state.MinSelect, 0, ushort.MaxValue),
++                MaxState = TriState.Value,
++                Max = (ushort)Math.Clamp(state.MaxSelect, 0, ushort.MaxValue),
++                SelectedCount = (ushort)Math.Clamp(state.SelectedRefs.Count, 0, ushort.MaxValue),
++                CanConfirm = (byte)(state.CanConfirm ? 1 : 0),
++                CanSkip = (byte)(state.CanCancelSelection ? 1 : 0),
++                Mode = SelectMode.DeckTransform,
++                TextRef = 0,
++            });
++            var orderIdx = 0;
 +            foreach (var card in state.Candidates)
 +            {
 +                if (string.IsNullOrEmpty(card.Ref)) continue;
-+                var draft = Add(EntityKind.Card, card.Ref, card.Id + "|" + card.Ref);
++                var draft = NativeTypedProjector.AddCard(builder, vocab, card,
++                    "Select", Add, cardDrafts, emitMarkovFacts: state.EmitCardMarkovFacts);
++                builder.AddSelectCandidate(new SelectCandidateRow
++                {
++                    EntityIdx = (ushort)draft,
++                    Selected = (byte)(card.IsSelected ? 1 : 0),
++                    Available = (byte)(card.IsSelectable ? 1 : 0),
++                    OrderIndex = (ushort)orderIdx,
++                });
++                builder.AddView(ViewRole.Select, draft, orderIdx++);
 +                if (card.IsSelectable)
 +                    NativeDirectProjector.AddPlan(plans, entries, "select_upgrade_card",
 +                        "upgrade.choose", NativeActionOpcode.SelectPick, draft, -1,
@@ -5813,7 +6402,7 @@ index 0000000..19a3d02
 +                            ["selector_ref"] = selectorRef,
 +                            ["card_ref"] = card.Ref,
 +                        });
-+                if (card.IsDeselectable)
++                if (!forwardReachable && card.IsDeselectable)
 +                    NativeDirectProjector.AddPlan(plans, entries, "deselect_upgrade_card",
 +                        "upgrade.deselect", NativeActionOpcode.Unknown, draft, -1,
 +                        Array.Empty<int>(), Array.Empty<NativePreview>(),
@@ -5833,18 +6422,18 @@ index 0000000..19a3d02
 +                        ["selector_ref"] = selectorRef,
 +                        ["selected_refs"] = selectedRefs,
 +                    });
-+            if (state.Stage != "preview")
++            if (!forwardReachable && state.Stage != "preview")
 +                NativeDirectProjector.AddPlan(plans, entries, "toggle_upgrade_view",
 +                    "upgrade.toggle_view", NativeActionOpcode.Unknown, -1, -1,
 +                    Array.Empty<int>(), Array.Empty<NativePreview>(), "Toggle upgrade view",
 +                    args: new() { ["selector_ref"] = selectorRef });
-+            if (!state.CanConfirm && state.CanCancelPreview)
++            if (!forwardReachable && state.CanCancelPreview)
 +                NativeDirectProjector.AddPlan(plans, entries, "cancel_upgrade_preview",
 +                    "upgrade.cancel_preview", NativeActionOpcode.Unknown, -1, -1,
 +                    Array.Empty<int>(), Array.Empty<NativePreview>(),
 +                    "Cancel upgrade preview",
 +                    args: new() { ["selector_ref"] = selectorRef });
-+            if (!state.CanConfirm && state.CanCancelSelection)
++            if (!forwardReachable && state.CanCancelSelection)
 +                NativeDirectProjector.AddPlan(plans, entries, "cancel_upgrade_selection",
 +                    "upgrade.cancel", NativeActionOpcode.Unknown, -1, -1,
 +                    Array.Empty<int>(), Array.Empty<NativePreview>(),
@@ -5853,10 +6442,39 @@ index 0000000..19a3d02
 +        }
 +        else
 +        {
++            var forwardReachable = state.CanConfirm || state.CanPreview || anySelectable;
++            var mode = state.Origin switch
++            {
++                "deck_transform" => SelectMode.DeckTransform,
++                "deck_remove" or "shop_remove" => SelectMode.Purge,
++                _ => SelectMode.CardSelect,
++            };
++            builder.AddSelect(new SelectRow
++            {
++                MinState = TriState.Value,
++                Min = (ushort)Math.Clamp(state.MinSelect, 0, ushort.MaxValue),
++                MaxState = TriState.Value,
++                Max = (ushort)Math.Clamp(state.MaxSelect, 0, ushort.MaxValue),
++                SelectedCount = (ushort)Math.Clamp(state.SelectedRefs.Count, 0, ushort.MaxValue),
++                CanConfirm = (byte)(state.CanConfirm ? 1 : 0),
++                CanSkip = (byte)(state.CanCancelSelection ? 1 : 0),
++                Mode = mode,
++                TextRef = 0,
++            });
++            var orderIdx = 0;
 +            foreach (var card in state.Candidates)
 +            {
 +                if (string.IsNullOrEmpty(card.Ref)) continue;
-+                var draft = Add(EntityKind.Card, card.Ref, card.Id + "|" + card.Ref);
++                var draft = NativeTypedProjector.AddCard(builder, vocab, card,
++                    "Select", Add, cardDrafts, emitMarkovFacts: state.EmitCardMarkovFacts);
++                builder.AddSelectCandidate(new SelectCandidateRow
++                {
++                    EntityIdx = (ushort)draft,
++                    Selected = (byte)(card.IsSelected ? 1 : 0),
++                    Available = (byte)(card.IsSelectable ? 1 : 0),
++                    OrderIndex = (ushort)orderIdx,
++                });
++                builder.AddView(ViewRole.Select, draft, orderIdx++);
 +                if (card.IsSelectable)
 +                    NativeDirectProjector.AddPlan(plans, entries, "select_deck_card",
 +                        "deck.select_card", NativeActionOpcode.SelectPick, draft, -1,
@@ -5867,7 +6485,7 @@ index 0000000..19a3d02
 +                            ["selector_ref"] = selectorRef,
 +                            ["card_ref"] = card.Ref,
 +                        });
-+                if (card.IsDeselectable)
++                if (!forwardReachable && card.IsDeselectable)
 +                    NativeDirectProjector.AddPlan(plans, entries, "deselect_deck_card",
 +                        "deck.deselect_card", NativeActionOpcode.Unknown, draft, -1,
 +                        Array.Empty<int>(), Array.Empty<NativePreview>(),
@@ -5898,17 +6516,17 @@ index 0000000..19a3d02
 +                        ["selector_ref"] = selectorRef,
 +                        ["selected_refs"] = selectedRefs,
 +                    });
-+            if (state.Origin == "deck_transform" && state.Stage != "preview")
++            if (!forwardReachable && state.Origin == "deck_transform" && state.Stage != "preview")
 +                NativeDirectProjector.AddPlan(plans, entries, "toggle_deck_upgrade_view",
 +                    "deck.toggle_view", NativeActionOpcode.Unknown, -1, -1,
 +                    Array.Empty<int>(), Array.Empty<NativePreview>(), "Toggle upgrade view",
 +                    args: new() { ["selector_ref"] = selectorRef });
-+            if (!state.CanConfirm && state.CanCancelPreview)
++            if (!forwardReachable && state.CanCancelPreview)
 +                NativeDirectProjector.AddPlan(plans, entries, "cancel_deck_preview",
 +                    "deck.cancel_preview", NativeActionOpcode.Unknown, -1, -1,
 +                    Array.Empty<int>(), Array.Empty<NativePreview>(), "Cancel deck preview",
 +                    args: new() { ["selector_ref"] = selectorRef });
-+            if (!state.CanConfirm && state.CanCancelSelection)
++            if (!forwardReachable && state.CanCancelSelection)
 +                NativeDirectProjector.AddPlan(plans, entries, "cancel_deck_selection",
 +                    "deck.cancel", NativeActionOpcode.Unknown, -1, -1,
 +                    Array.Empty<int>(), Array.Empty<NativePreview>(),
@@ -6253,7 +6871,7 @@ index 4e289df..6ee6c61 100644
  
          string? line;
 diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
-index 22c69d3..f5d01e7 100644
+index 22c69d3..bf4b0d7 100644
 --- a/src/Sts2Headless/RunSimulator.cs
 +++ b/src/Sts2Headless/RunSimulator.cs
 @@ -3,6 +3,7 @@ using System.Reflection;
@@ -6394,7 +7012,16 @@ index 22c69d3..f5d01e7 100644
              _loc.Lang = lang;
              BeginCardCacheEpisode(); // fast_chain card caches: no entry outlives a language or episode change; off = no-op
              _mapPresentationOpen = false;
-@@ -606,77 +675,9 @@ public class RunSimulator
+@@ -321,6 +390,8 @@ public class RunSimulator
+             ResetTreasurePresentation();
+             EnsureModelDbInitialized();
+             _initialProgress.Prepare(initialProgress);
++            if (NativeDirectMode.Enabled && initialProgress == null)
++                EnsureDirectNormalBaseline();
+             if (!NativeDebugAudioPresentation.HookReady)
+                 throw new InvalidOperationException("Exact native jungle audio presentation binding is unavailable");
+             if (!NativeDenseVegetationPresentation.HookReady)
+@@ -606,77 +677,9 @@ public class RunSimulator
      {
          try
          {
@@ -6475,7 +7102,7 @@ index 22c69d3..f5d01e7 100644
          }
          catch (Exception ex)
          {
-@@ -684,6 +685,121 @@ public class RunSimulator
+@@ -684,6 +687,121 @@ public class RunSimulator
          }
      }
  
@@ -6597,7 +7224,25 @@ index 22c69d3..f5d01e7 100644
      /// <summary>
      /// Expected run save <c>schema_version</c> (lazy: first load_save only, so StartRun never fails on reflection).
      /// Order: <c>STS2_SAVE_SCHEMA_VERSION</c> env → reflect sts2.dll → unknown, defer to SaveManager.
-@@ -1077,7 +1193,7 @@ public class RunSimulator
+@@ -1009,6 +1127,8 @@ public class RunSimulator
+                     return DoSelectCardReward(player, args);
+                 case "select_card_reward_alternative":
+                     return DoSelectCardRewardAlternative(player, args);
++                case "decline_card_reward_group":
++                    return DoDeclineCardRewardGroup(player, args);
+                 case "select_native_relic":
+                 case "skip_native_relic":
+                     return DoNativeRelicAction(player, action, args);
+@@ -1035,6 +1155,8 @@ public class RunSimulator
+                     return DoRemoveCard(player, args);
+                 case "leave_shop":
+                     return DoLeaveShop(player, args);
++                case "close_and_leave_shop":
++                    return DoCloseAndLeaveShop(player, args);
+                 case "select_bundle":
+                     return DoSelectBundle(player, args);
+                 case "preview_bundle":
+@@ -1077,7 +1199,7 @@ public class RunSimulator
                      return Error($"Unknown action: {action}");
              }
          }
@@ -6606,7 +7251,7 @@ index 22c69d3..f5d01e7 100644
          {
              return ErrorWithTrace($"Action '{action}' failed", ex);
          }
-@@ -1187,7 +1303,7 @@ public class RunSimulator
+@@ -1187,7 +1309,7 @@ public class RunSimulator
          WaitForNativeCommit();
  
          if (!delivery.Delivered)
@@ -6615,7 +7260,7 @@ index 22c69d3..f5d01e7 100644
  
          return DetectDecisionPoint();
      }
-@@ -1354,7 +1470,7 @@ public class RunSimulator
+@@ -1354,7 +1476,7 @@ public class RunSimulator
              if (args == null || !args.TryGetValue("card_ref", out var expectedCard)
                  || !_cardSelector.ResolveReward(expectedCard))
                  return Error("The observed native card reward option is no longer selectable");
@@ -6624,7 +7269,7 @@ index 22c69d3..f5d01e7 100644
              _syncCtx.Pump();
              AdvancePendingHostOperation();
              WaitForActionExecutor();
-@@ -1370,7 +1486,7 @@ public class RunSimulator
+@@ -1370,7 +1492,7 @@ public class RunSimulator
              if (args == null || !args.TryGetValue("alternative_ref", out var expectedAlternative)
                  || !_cardSelector.ResolveAlternative(expectedAlternative))
                  return Error("The observed native card reward alternative is no longer selectable");
@@ -6633,7 +7278,39 @@ index 22c69d3..f5d01e7 100644
              _syncCtx.Pump();
              AdvancePendingHostOperation();
              WaitForActionExecutor();
-@@ -1439,7 +1555,7 @@ public class RunSimulator
+@@ -1379,6 +1501,31 @@ public class RunSimulator
+         return Error("No native card reward selection is pending");
+     }
+ 
++    private Dictionary<string, object?> DoDeclineCardRewardGroup(Player player, Dictionary<string, object?>? args)
++    {
++        if (!_cardSelector.HasPendingReward)
++            return Error("No native card reward selection is pending");
++        var parentReward = _cardSelector.CurrentRewardOptions?.Parent;
++        if (args == null || !args.TryGetValue("alternative_ref", out var expectedAlternative)
++            || !_cardSelector.ResolveAlternative(expectedAlternative))
++            return Error("The observed native card reward alternative is no longer selectable");
++        if (parentReward != null)
++        {
++            var currentRoom = _runState?.CurrentRoom;
++            if (!ReferenceEquals(_declinedCardRewardsRoom, currentRoom))
++            {
++                _declinedCardRewards.Clear();
++                _declinedCardRewardsRoom = currentRoom;
++            }
++            _declinedCardRewards.Add(parentReward);
++        }
++        NativeDirectMode.SettlePause(50);
++        _syncCtx.Pump();
++        AdvancePendingHostOperation();
++        WaitForActionExecutor();
++        return DetectDecisionPoint();
++    }
++
+     private Dictionary<string, object?> DoSelectReward(Player player, Dictionary<string, object?>? args)
+     {
+         if (args == null || !args.TryGetValue("reward_ref", out var expectedReward))
+@@ -1439,7 +1586,7 @@ public class RunSimulator
                  || _pendingBundles != null
                  || operation.IsCompleted)
                  break;
@@ -6642,7 +7319,7 @@ index 22c69d3..f5d01e7 100644
          }
          if (_relicChoices?.HasPending == true || _cardSelector.HasPending
              || _cardSelector.HasPendingReward
-@@ -1522,8 +1638,11 @@ public class RunSimulator
+@@ -1522,8 +1669,11 @@ public class RunSimulator
          _syncCtx.Pump();
          WaitForNativeCommit();
          _treasureRelicResolved = true;
@@ -6656,7 +7333,7 @@ index 22c69d3..f5d01e7 100644
          OpenMapPresentation();
          return MapSelectState();
      }
-@@ -1638,7 +1757,7 @@ public class RunSimulator
+@@ -1638,7 +1788,7 @@ public class RunSimulator
                  if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward) break;
                  if (_pendingBundles != null) break;
                  if (task.IsCompleted) break;
@@ -6665,7 +7342,7 @@ index 22c69d3..f5d01e7 100644
              }
              if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward || _pendingBundles != null)
              {
-@@ -1734,7 +1853,7 @@ public class RunSimulator
+@@ -1734,7 +1884,7 @@ public class RunSimulator
                  _syncCtx.Pump();
                  if (_relicChoices?.HasPending == true || _cardSelector.HasPending) break;
                  if (task.IsCompleted) break;
@@ -6674,7 +7351,32 @@ index 22c69d3..f5d01e7 100644
              }
              if (_cardSelector.HasPending)
              {
-@@ -2024,7 +2143,7 @@ public class RunSimulator
+@@ -1749,6 +1899,24 @@ public class RunSimulator
+         return DetectDecisionPoint();
+     }
+ 
++    private Dictionary<string, object?> DoCloseAndLeaveShop(Player player, Dictionary<string, object?>? args)
++    {
++        if (_runState?.CurrentRoom is not MerchantRoom merchantRoom)
++            return Error("Not in a shop");
++        var inventory = merchantRoom.GetLocalInventory();
++        if (_merchantPresentation?.Matches(merchantRoom, inventory, player) != true
++            || !_merchantPresentation.IsOpen || args == null
++            || !args.TryGetValue("room_ref", out var expectedRoom)
++            || !args.TryGetValue("inventory_ref", out var expectedInventory)
++            || !NativeObjectIdentity.Matches(merchantRoom, expectedRoom)
++            || !NativeObjectIdentity.Matches(inventory, expectedInventory))
++            return Error("The exact open merchant presentation is no longer current");
++        if (_pendingHostOperation != null || _relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward)
++            return Error("Cannot leave the shop while a native purchase interaction is pending");
++        _merchantPresentation.Close();
++        return DoLeaveShop(player, args);
++    }
++
+     private Dictionary<string, object?> DoLeaveShop(Player player, Dictionary<string, object?>? args)
+     {
+         if (_runState?.CurrentRoom is not MerchantRoom merchantRoom)
+@@ -2024,7 +2192,7 @@ public class RunSimulator
          if ((_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward) && player.PotionSlots.Contains(potion))
              return DetectDecisionPoint();
          if (player.PotionSlots.Contains(potion))
@@ -6683,7 +7385,7 @@ index 22c69d3..f5d01e7 100644
  
          return DetectDecisionPoint();
      }
-@@ -2047,10 +2166,17 @@ public class RunSimulator
+@@ -2047,10 +2215,17 @@ public class RunSimulator
              new DiscardPotionGameAction(player, (uint)slot, CombatManager.Instance.IsInProgress));
          WaitForNativeCommit();
          if (player.PotionSlots.Contains(potion))
@@ -6702,7 +7404,7 @@ index 22c69d3..f5d01e7 100644
      private Dictionary<string, object?> DoChooseOption(Player player, Dictionary<string, object?>? args)
      {
          if (args == null || !args.ContainsKey("option_index"))
-@@ -2091,7 +2217,7 @@ public class RunSimulator
+@@ -2091,7 +2266,7 @@ public class RunSimulator
                      _syncCtx.Pump();
                      if (_relicChoices?.HasPending == true || _cardSelector.HasPending) break;
                      if (task.IsCompleted) break;
@@ -6711,7 +7413,7 @@ index 22c69d3..f5d01e7 100644
                  }
                  if (_cardSelector.HasPending)
                  {
-@@ -2105,7 +2231,7 @@ public class RunSimulator
+@@ -2105,7 +2280,7 @@ public class RunSimulator
                  // before the parent rest options or proceed can become current.
                  return DetectDecisionPoint();
              }
@@ -6720,7 +7422,7 @@ index 22c69d3..f5d01e7 100644
              {
                  return Error($"Rest site option delivery is unknown: {ex.Message}");
              }
-@@ -2130,7 +2256,9 @@ public class RunSimulator
+@@ -2130,7 +2305,9 @@ public class RunSimulator
                          eventRoom, localEvent, options, optionIndex,
                          expectedRoom, expectedEvent, expectedOption,
                          NativeObjectIdentity.Matches, option => option.IsLocked))
@@ -6730,7 +7432,7 @@ index 22c69d3..f5d01e7 100644
                  if (options != null)
                  {
                      if (NativeEventPresentationSupport.MissingCapability(localEvent, options[optionIndex]) is string missingCapability
-@@ -2164,7 +2292,7 @@ public class RunSimulator
+@@ -2164,7 +2341,7 @@ public class RunSimulator
                              if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward) break;
                              if (_pendingBundles != null || _spherePresentation?.HasBoard == true) break;
                              if (task.IsCompleted) break;
@@ -6739,7 +7441,7 @@ index 22c69d3..f5d01e7 100644
                          }
                          if (_relicChoices?.HasPending == true || _cardSelector.HasPending || _cardSelector.HasPendingReward || _pendingBundles != null
                              || _spherePresentation?.HasBoard == true)
-@@ -2174,7 +2302,11 @@ public class RunSimulator
+@@ -2174,7 +2351,11 @@ public class RunSimulator
                          }
                          AdvancePendingHostOperation();
                      }
@@ -6752,7 +7454,7 @@ index 22c69d3..f5d01e7 100644
                  }
  
                  // Note: do NOT force-finish on `optCountAfter == optCountBefore`. Events can
-@@ -2212,7 +2344,7 @@ public class RunSimulator
+@@ -2212,7 +2393,7 @@ public class RunSimulator
              return Error("The observed room is no longer current");
          Log("Leaving room");
          try { RunManager.Instance.ProceedFromTerminalRewardsScreen().GetAwaiter().GetResult(); }
@@ -6761,7 +7463,7 @@ index 22c69d3..f5d01e7 100644
          _syncCtx.Pump();
          WaitForActionExecutor();
  
-@@ -2309,6 +2441,18 @@ public class RunSimulator
+@@ -2309,6 +2490,18 @@ public class RunSimulator
  
          var player = _runState.Players[0];
  
@@ -6780,7 +7482,7 @@ index 22c69d3..f5d01e7 100644
          _trialAbandonPresentation?.WaitForPendingAbandon(() => _syncCtx.Pump());
          if (_trialAbandonPresentation?.Capture() is { } trialConfirmation)
          {
-@@ -2456,29 +2600,40 @@ public class RunSimulator
+@@ -2456,29 +2649,40 @@ public class RunSimulator
  
              if (deckUpgrade != null)
              {
@@ -6833,7 +7535,7 @@ index 22c69d3..f5d01e7 100644
                      ["selected_refs"] = deckUpgrade.Selected.Select(NativeObjectIdentity.Get).ToList(),
                      ["min_select"] = deckUpgrade.Preferences.MinSelect,
                      ["max_select"] = deckUpgrade.Preferences.MaxSelect,
-@@ -2496,28 +2651,40 @@ public class RunSimulator
+@@ -2496,28 +2700,40 @@ public class RunSimulator
  
              if (deckGeneric != null)
              {
@@ -6888,7 +7590,7 @@ index 22c69d3..f5d01e7 100644
                          ? ShopState(selectorMerchant, player, inputOwner: false, includePlayerSummary: false) : null,
                      ["selector_ref"] = NativeObjectIdentity.Get(deckGeneric.Identity),
                      ["showing_upgrade_previews"] = deckGeneric.ShowingUpgradePreviews,
-@@ -2525,8 +2692,8 @@ public class RunSimulator
+@@ -2525,8 +2741,8 @@ public class RunSimulator
                      ["enchantment"] = summary,
                      ["stage"] = deckGeneric.IsPreview ? "preview" : "selecting",
                      ["prompt"] = prompt,
@@ -6899,7 +7601,7 @@ index 22c69d3..f5d01e7 100644
                      ["selected_refs"] = deckGeneric.Selected.Select(NativeObjectIdentity.Get).ToList(),
                      ["min_select"] = deckGeneric.Preferences.MinSelect,
                      ["max_select"] = deckGeneric.Preferences.MaxSelect,
-@@ -2534,9 +2701,7 @@ public class RunSimulator
+@@ -2534,9 +2750,7 @@ public class RunSimulator
                      ["require_manual_confirmation"] = deckGeneric.Preferences.RequireManualConfirmation,
                      ["can_cancel_selection"] = !deckGeneric.IsPreview
                          && deckGeneric.Preferences.Cancelable,
@@ -6910,7 +7612,7 @@ index 22c69d3..f5d01e7 100644
                      ["can_cancel_preview"] = deckGeneric.IsPreview,
                      ["can_confirm"] = deckGeneric.IsPreview
                          && deckGeneric.Selected.Count >= deckGeneric.Preferences.MinSelect
-@@ -2557,6 +2722,12 @@ public class RunSimulator
+@@ -2557,6 +2771,12 @@ public class RunSimulator
              };
          }
  
@@ -6923,16 +7625,40 @@ index 22c69d3..f5d01e7 100644
          // RewardsSet owns reward generation, hooks, selection effects, history,
          // and completion. The Host only replaces the absent rewards screen.
          if (_rewardsSelector.IsAwaitingAction)
-@@ -2617,7 +2788,7 @@ public class RunSimulator
-             for (int i = 0; i < 20; i++)
+@@ -2613,20 +2833,28 @@ public class RunSimulator
+             {
+                 return DetectPostCombatState(player, combatRoom);
+             }
+-            // Fallback: brief wait
+-            for (int i = 0; i < 20; i++)
++            // Fallback: bounded settle wait so a transient !IsPlayPhase tick
++            // between enemy turn end and player turn start never publishes an
++            // empty_catalog combat_play frame.
++            var fallbackStarted = Stopwatch.GetTimestamp();
++            for (int i = 0; NativeDirectMode.BeforeSettleDeadline(fallbackStarted, 2000, i); i++)
              {
                  _syncCtx.Pump();
 -                Thread.Sleep(5);
 +                NativeDirectMode.SettlePause(5);
                  if (RunManager.Instance.IsGameOver || player.Creature?.IsDead == true)
                      return GameOverState();
++                if (_relicChoices?.HasPending == true || _cardSelector.HasPendingReward)
++                    return DetectDecisionPoint();
                  if (_cardSelector.HasPending && _cardSelector.PendingOptions != null)
-@@ -2671,6 +2842,31 @@ public class RunSimulator
+                     goto checkCardSelect;
+-                if (IsPlayerPhasePlay(player)) return CombatPlayState(player);
++                if (_rewardsSelector.IsAwaitingAction) return RewardSetState(player);
++                if (IsNativePlayerPlayWindow(player)) return CombatPlayState(player);
+                 if (!CombatManager.Instance.IsInProgress) return DetectPostCombatState(player, combatRoom);
+             }
+             if (_cardSelector.HasPending && _cardSelector.PendingOptions != null)
+                 goto checkCardSelect;
++            if (!CombatManager.Instance.IsInProgress)
++                return DetectPostCombatState(player, combatRoom);
+             return CombatPlayState(player);
+         }
+ 
+@@ -2671,6 +2899,31 @@ public class RunSimulator
          }
      }
  
@@ -6964,7 +7690,7 @@ index 22c69d3..f5d01e7 100644
      private Dictionary<string, object?> MapSelectState()
      {
          var map = _runState?.Map;
-@@ -2691,7 +2887,15 @@ public class RunSimulator
+@@ -2691,7 +2944,15 @@ public class RunSimulator
                  return Error("No map available");
          }
          var mapRead = NativeMapReadProjection.Capture(_runState!);
@@ -6981,7 +7707,7 @@ index 22c69d3..f5d01e7 100644
          var choices = mapRead.Nodes.Where(node => node.State == "travelable").Select(node => node.Point)
              .Select(point => new Dictionary<string, object?>
              {
-@@ -2715,7 +2919,7 @@ public class RunSimulator
+@@ -2715,7 +2976,7 @@ public class RunSimulator
          {
              ["type"] = "decision",
              ["decision"] = "map_select",
@@ -6990,7 +7716,7 @@ index 22c69d3..f5d01e7 100644
              ["choices"] = choices,
              ["player"] = PlayerSummary(_runState!.Players[0]),
              ["act"] = _runState.CurrentActIndex + 1,
-@@ -2733,16 +2937,23 @@ public class RunSimulator
+@@ -2733,16 +2994,23 @@ public class RunSimulator
              if (!power.IsVisible) continue;
              try
              {
@@ -7021,7 +7747,7 @@ index 22c69d3..f5d01e7 100644
                      ["description"] = description,
                      ["amount"] = power.DisplayAmount,
                      ["type"] = power.Type.ToString(),
-@@ -2758,6 +2969,22 @@ public class RunSimulator
+@@ -2758,6 +3026,22 @@ public class RunSimulator
  
      private Dictionary<string, object?> CombatPlayState(Player player)
      {
@@ -7044,7 +7770,7 @@ index 22c69d3..f5d01e7 100644
          var pcs = player.PlayerCombatState;
          var combatState = CombatManager.Instance.DebugOnlyGetState();
  
-@@ -2906,7 +3133,10 @@ public class RunSimulator
+@@ -2906,7 +3190,10 @@ public class RunSimulator
                      ["native_ref"] = NativeObjectIdentity.Get(e),
                      ["combat_id"] = e.CombatId,
                      ["id"] = e.Monster?.Id.Entry ?? "UNKNOWN",
@@ -7056,7 +7782,7 @@ index 22c69d3..f5d01e7 100644
                      ["hp"] = e.CurrentHp,
                      ["max_hp"] = e.MaxHp,
                      ["block"] = e.Block,
-@@ -2968,7 +3198,9 @@ public class RunSimulator
+@@ -2968,7 +3255,9 @@ public class RunSimulator
                  result["orbs"] = orbQueue.Orbs.Select((orb, i) => new Dictionary<string, object?>
                  {
                      ["index"] = i,
@@ -7067,7 +7793,7 @@ index 22c69d3..f5d01e7 100644
                      ["type"] = orb.GetType().Name.Replace("Orb", ""),
                      ["passive"] = (int)orb.PassiveVal,
                      ["evoke"] = (int)orb.EvokeVal,
-@@ -2988,7 +3220,10 @@ public class RunSimulator
+@@ -2988,7 +3277,10 @@ public class RunSimulator
              {
                  result["osty"] = new Dictionary<string, object?>
                  {
@@ -7079,7 +7805,7 @@ index 22c69d3..f5d01e7 100644
                      ["hp"] = osty.CurrentHp,
                      ["max_hp"] = osty.MaxHp,
                      ["block"] = osty.Block,
-@@ -3084,11 +3319,14 @@ public class RunSimulator
+@@ -3084,11 +3376,14 @@ public class RunSimulator
                  _rewardsProcessed = true;
              });
  
@@ -7098,7 +7824,7 @@ index 22c69d3..f5d01e7 100644
              }
          }
  
-@@ -3102,6 +3340,8 @@ public class RunSimulator
+@@ -3102,6 +3397,8 @@ public class RunSimulator
          // for a dead player. A normal Task return is not a displayed page.
          if (RunManager.Instance.IsGameOver || player.Creature?.IsDead == true)
              return GameOverState();
@@ -7107,16 +7833,31 @@ index 22c69d3..f5d01e7 100644
          if (!_rewardsProcessed)
              return Error("The native combat rewards operation did not reach an interactive or completed state");
  
-@@ -3125,7 +3365,7 @@ public class RunSimulator
+@@ -3118,14 +3415,20 @@ public class RunSimulator
+         if (rewardsSet == null)
+             return Error("No native rewards set is awaiting player input");
+ 
+-        var rewards = rewardsSet.Rewards
++        var unselected = rewardsSet.Rewards
+             .Where(reward => !reward.SuccessfullySelected)
+-            .Select((reward, index) => RewardSummary(reward, index))
+             .ToList();
          var terminalRoom = rewardsSet.Room as CombatRoom;
          var canProceed = (!rewardsSet.DisallowSkipping || rewardsSet.AllRewardsSuccessfullySelected)
              && Hook.ShouldProceedToNextMapPoint(_runState!);
 -        return new Dictionary<string, object?>
++        var declinedRewards = NativeDirectMode.Enabled ? ActiveDeclinedCardRewards() : null;
++        var allowDeclinedFilter = declinedRewards is { Count: > 0 }
++            && (canProceed || unselected.Any(r => !(r is CardReward && declinedRewards.Contains(r))));
++        var rewards = unselected
++            .Where(reward => !(allowDeclinedFilter && reward is CardReward && declinedRewards!.Contains(reward)))
++            .Select((reward, index) => RewardSummary(reward, index))
++            .ToList();
 +        var state = new Dictionary<string, object?>
          {
              ["type"] = "decision",
              ["decision"] = "reward_set",
-@@ -3141,6 +3381,12 @@ public class RunSimulator
+@@ -3141,6 +3444,12 @@ public class RunSimulator
              ["is_boss"] = terminalRoom?.RoomType == RoomType.Boss,
              ["player"] = PlayerSummary(player),
          };
@@ -7129,7 +7870,7 @@ index 22c69d3..f5d01e7 100644
      }
  
      private static bool PotionSlotsFull(Player player) =>
-@@ -3191,10 +3437,13 @@ public class RunSimulator
+@@ -3191,10 +3500,13 @@ public class RunSimulator
          catch { }
          // P1 aggregation: an offered, already populated CardReward's candidates are lawfully
          // viewable without effect. Read-only (no Populate/Generate/MarkContentAsSeen/open).
@@ -7145,7 +7886,7 @@ index 22c69d3..f5d01e7 100644
              ? NativeCardRewardAlternativePreview.Capture(currentCardReward) : null;
          return new Dictionary<string, object?>
          {
-@@ -3282,8 +3531,29 @@ public class RunSimulator
+@@ -3282,8 +3594,29 @@ public class RunSimulator
  
      private Dictionary<string, object?> EventChoiceState(EventRoom eventRoom)
      {
@@ -7176,7 +7917,15 @@ index 22c69d3..f5d01e7 100644
  
          // Reset the choice-tracking flag once we re-export the event state. Earlier this
          // block force-finished events whose option count was unchanged, but that incorrectly
-@@ -3605,20 +3875,29 @@ public class RunSimulator
+@@ -3340,6 +3673,7 @@ public class RunSimulator
+                 ["is_locked"] = opt.IsLocked, ["is_enabled"] = _eventPresentation.IsEnabled(opt),
+                 ["is_proceed"] = opt.IsProceed, ["was_chosen"] = opt.WasChosen,
+                 ["will_kill_player"] = opt.WillKillPlayer?.Invoke(localEvent.Owner ?? throw new InvalidOperationException("event_owner_missing")) ?? false,
++                ["relic_id"] = opt.Relic?.Id.Entry,
+                 ["relic_name"] = opt.Relic == null ? null : StripVisibleText(opt.Relic.Title.GetFormattedText()),
+                 ["relic_description"] = opt.Relic == null ? null : StripVisibleText(opt.Relic.DynamicDescription.GetFormattedText()),
+                 ["tooltips"] = tips
+@@ -3605,20 +3939,29 @@ public class RunSimulator
  
      private void WaitForRunLocationChange(int previousActIndex, AbstractRoom? previousRoom)
      {
@@ -7208,7 +7957,7 @@ index 22c69d3..f5d01e7 100644
          try
          {
              // Ensure sync context is set for this thread
-@@ -3641,7 +3920,7 @@ public class RunSimulator
+@@ -3641,7 +3984,7 @@ public class RunSimulator
                  {
                      _syncCtx.Pump();
                      if (_relicChoices?.HasPending == true || !executor.IsRunning) break;
@@ -7217,7 +7966,7 @@ index 22c69d3..f5d01e7 100644
                  }
              }
          }
-@@ -3662,7 +3941,11 @@ public class RunSimulator
+@@ -3662,7 +4005,11 @@ public class RunSimulator
  
      private void WaitForRewardSelectionProgress()
      {
@@ -7230,7 +7979,7 @@ index 22c69d3..f5d01e7 100644
          {
              _syncCtx.Pump();
              if (_relicChoices?.HasPending == true || _cardSelector.HasPending
-@@ -3674,7 +3957,7 @@ public class RunSimulator
+@@ -3674,7 +4021,7 @@ public class RunSimulator
              {
                  return;
              }
@@ -7239,7 +7988,7 @@ index 22c69d3..f5d01e7 100644
          }
          throw new TimeoutException("The native reward selection did not reach a successor within 5 seconds.");
      }
-@@ -3684,13 +3967,17 @@ public class RunSimulator
+@@ -3684,13 +4031,17 @@ public class RunSimulator
      // before reading the board or its still-suspended parent event.
      private bool WaitForSphereClickProgress()
      {
@@ -7259,7 +8008,7 @@ index 22c69d3..f5d01e7 100644
          }
          if (_spherePresentation?.HasPendingClick == true)
              throw new TimeoutException("The native Crystal Sphere click did not settle");
-@@ -3704,7 +3991,11 @@ public class RunSimulator
+@@ -3704,7 +4055,11 @@ public class RunSimulator
          var operation = _pendingHostOperation;
          if (operation == null) return;
  
@@ -7272,7 +8021,7 @@ index 22c69d3..f5d01e7 100644
          {
              _syncCtx.Pump();
              if (_relicChoices?.HasPending == true || _cardSelector.HasPending
-@@ -3712,7 +4003,7 @@ public class RunSimulator
+@@ -3712,7 +4067,7 @@ public class RunSimulator
                  || _rewardsSelector.IsAwaitingAction
                  || _pendingBundles != null || _spherePresentation?.HasBoard == true)
                  return;
@@ -7281,7 +8030,7 @@ index 22c69d3..f5d01e7 100644
          }
  
          if (!operation.IsCompleted)
-@@ -3737,7 +4028,7 @@ public class RunSimulator
+@@ -3737,7 +4092,7 @@ public class RunSimulator
              if (IsPlayerPhasePlay(_runState!.Players[0])) return;
              WaitForActionExecutor();
              if (IsPlayerPhasePlay(_runState!.Players[0]) || !CombatManager.Instance.IsInProgress) return;
@@ -7290,7 +8039,7 @@ index 22c69d3..f5d01e7 100644
          }
      }
  
-@@ -3812,6 +4103,104 @@ public class RunSimulator
+@@ -3812,6 +4167,104 @@ public class RunSimulator
      }
  
      private Dictionary<string, object?> PlayerSummary(Player player)
@@ -7395,7 +8144,7 @@ index 22c69d3..f5d01e7 100644
      {
          return new Dictionary<string, object?>
          {
-@@ -3824,22 +4213,7 @@ public class RunSimulator
+@@ -3824,22 +4277,7 @@ public class RunSimulator
              ["block"] = player.Creature?.Block ?? 0,
              ["gold"] = player.Gold,
              ["max_potion_slots"] = player.MaxPotionCount,
@@ -7419,7 +8168,7 @@ index 22c69d3..f5d01e7 100644
              ["potions"] = player.PotionSlots.Select((p, slot) =>
              {
                  if (p == null) return null;
-@@ -3862,17 +4236,19 @@ public class RunSimulator
+@@ -3862,17 +4300,19 @@ public class RunSimulator
                          .Select(NativeObjectIdentity.Get).ToList(),
                      _ => null
                  };
@@ -7445,7 +8194,7 @@ index 22c69d3..f5d01e7 100644
                      ["vars"] = pvars.Count > 0 ? pvars : null,
                      ["target_type"] = p.TargetType.ToString(),
                      ["usage"] = p.Usage.ToString(),
-@@ -3884,14 +4260,7 @@ public class RunSimulator
+@@ -3884,14 +4324,7 @@ public class RunSimulator
                  };
              }).Where(x => x != null).ToList(),
              ["deck_size"] = player.Deck?.Cards?.Count(c => c != null) ?? 0,
@@ -7461,7 +8210,7 @@ index 22c69d3..f5d01e7 100644
          };
      }
  
-@@ -3908,13 +4277,16 @@ public class RunSimulator
+@@ -3908,13 +4341,16 @@ public class RunSimulator
          dcard["native_ref"] = null; // the caller's slot, so the key order is unchanged
          dcard["stats"] = dstats.Count > 0 ? dstats : null;
          dcard["keywords"] = dkws?.Count > 0 ? dkws : null;
@@ -7485,7 +8234,7 @@ index 22c69d3..f5d01e7 100644
          if (c.Affliction != null)
          {
              dcard["affliction"] = _loc.Bilingual("afflictions", c.Affliction.Id.Entry + ".title");
-@@ -4043,7 +4415,8 @@ public class RunSimulator
+@@ -4043,7 +4479,8 @@ public class RunSimulator
          };
      }
  
@@ -7495,7 +8244,7 @@ index 22c69d3..f5d01e7 100644
      {
          if (_runState == null) return new();
          var ctx = new Dictionary<string, object?>
-@@ -4105,7 +4478,10 @@ public class RunSimulator
+@@ -4105,7 +4542,10 @@ public class RunSimulator
          }
          catch { }
          ctx["bosses"] = bosses;
@@ -7507,7 +8256,7 @@ index 22c69d3..f5d01e7 100644
  
          return ctx;
      }
-@@ -4795,8 +5171,12 @@
+@@ -4795,8 +5235,12 @@ public class RunSimulator
              else CancelPending();
              lock (_selectionGate)
              {
@@ -7522,7 +8271,7 @@ index 22c69d3..f5d01e7 100644
              }
          }
  
-@@ -4866,57 +5246,81 @@
+@@ -4866,7 +5310,15 @@ public class RunSimulator
              }
          }
  
@@ -7539,8 +8288,7 @@ index 22c69d3..f5d01e7 100644
  
          public (IReadOnlyList<MegaCrit.Sts2.Core.Entities.Cards.CardCreationResult> Cards,
              IReadOnlyList<CardRewardAlternative> Alternatives, CardReward? Parent, string ParentStatus)? CurrentRewardOptions
-         {
-             get
+@@ -4875,7 +5327,8 @@ public class RunSimulator
              {
                  lock (_selectionGate)
                  {
@@ -7550,11 +8298,7 @@ index 22c69d3..f5d01e7 100644
                          return null;
                      bool exactParent = RewardChoicesCurrent() && _rewardParent != null && _originalRewardOptions != null
                          && NativeCardRewardSelectionObservation.MatchesNativeOptions(_rewardParent, _originalRewardOptions)
-                         && PendingRewardCards.SequenceEqual(_originalRewardOptions, ReferenceEqualityComparer.Instance);
-                     return (PendingRewardCards.ToArray(), PendingRewardAlternatives.ToArray(),
-                         exactParent ? _rewardParent : null,
-                         exactParent || _rewardParent == null ? _rewardParentStatus : "parent_options_mismatch");
-                 }
+@@ -4887,21 +5340,34 @@ public class RunSimulator
              }
          }
  
@@ -7566,7 +8310,7 @@ index 22c69d3..f5d01e7 100644
              && PendingRewardAlternatives.SequenceEqual(_originalRewardAlternatives, ReferenceEqualityComparer.Instance)
              && (_rewardParent == null ? _rewardParentStatus == "parent_not_bound"
                  : NativeCardRewardSelectionObservation.MatchesNativeOptions(_rewardParent, _originalRewardOptions));
-+
+ 
 +        private void ClearPublishedRewardOptionsLocked()
 +        {
 +            PendingRewardCards = null;
@@ -7576,7 +8320,7 @@ index 22c69d3..f5d01e7 100644
 +            _rewardParentStatus = "parent_not_bound";
 +            PendingRewardAlternatives = null;
 +        }
- 
++
          public bool ResolveReward(object? expectedIdentity)
          {
              lock (_selectionGate)
@@ -7591,11 +8335,7 @@ index 22c69d3..f5d01e7 100644
                  _rewardWait.Set();
                  return true;
              }
-         }
- 
-         public bool ResolveAlternative(object? expectedIdentity)
-         {
-             lock (_selectionGate)
+@@ -4913,8 +5379,10 @@ public class RunSimulator
              {
                  var alternative = PendingRewardAlternatives?.SingleOrDefault(candidate =>
                      NativeObjectIdentity.Matches(candidate, expectedIdentity));
@@ -7607,9 +8347,7 @@ index 22c69d3..f5d01e7 100644
                  _rewardWait.Set();
                  return true;
              }
-         }
-     }
-@@ -4959,6 +5363,18 @@ public class RunSimulator
+@@ -4959,6 +5427,18 @@ public class RunSimulator
                  System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
                  ?? throw new MissingMethodException(typeof(LocManager).FullName, "LoadLocFormatters");
              loadFormatters.Invoke(instance, null);
@@ -7628,7 +8366,22 @@ index 22c69d3..f5d01e7 100644
              SetNativeLocalizationLanguage("en");
  
              var harmony = new Harmony("sts2headless.presentationpatch");
-@@ -5379,7 +5795,7 @@ public class RunSimulator
+@@ -5329,6 +5809,14 @@ public class RunSimulator
+             _combatRewardsStarted = false;
+             _rewardsProcessed = false;
+             _combatRewardPage = null;
++            _directPreviewCache.Clear();
++            _typedDeckCache = null;
++            _typedCards.Clear();
++            _typedPreviews.Clear();
++            _typedPiles.Clear();
++            _typedMapTopoCache = null;
++            _declinedCardRewards.Clear();
++            _declinedCardRewardsRoom = null;
+             _mapPresentationOpen = false;
+             _merchantPresentation = null;
+             _eventPresentation = null;
+@@ -5379,7 +5867,7 @@ public class RunSimulator
              _pendingBundleTcs?.TrySetCanceled();
              _pendingBundle = null;
              _syncCtx.Pump();
@@ -7637,7 +8390,7 @@ index 22c69d3..f5d01e7 100644
          }
          _cardSelector.CancelAllPending();
          _rewardsSelector.CancelAllPending();
-@@ -5399,7 +5815,7 @@ public class RunSimulator
+@@ -5399,7 +5887,7 @@ public class RunSimulator
          for (int i = 0; i < 5000 && executor.IsRunning; i++)
          {
              _syncCtx.Pump();
@@ -7646,7 +8399,7 @@ index 22c69d3..f5d01e7 100644
          }
          if (executor.IsRunning)
              throw new TimeoutException("The previous run ActionExecutor did not stop during cleanup.");
-@@ -5421,9 +5837,657 @@ public class RunSimulator
+@@ -5421,9 +5909,851 @@ public class RunSimulator
          _combatHandlersAttached = false;
      }
  
@@ -7891,6 +8644,25 @@ index 22c69d3..f5d01e7 100644
 +        return result;
 +    }
 +
++    internal bool IsNativeInCombat =>
++        _runState != null && CombatManager.Instance.IsInProgress && !IsNativeDirectTerminal;
++
++    private readonly HashSet<object> _declinedCardRewards =
++        new(ReferenceEqualityComparer.Instance);
++    private object? _declinedCardRewardsRoom;
++
++    private HashSet<object>? ActiveDeclinedCardRewards()
++    {
++        if (_declinedCardRewards.Count == 0) return null;
++        if (!ReferenceEquals(_declinedCardRewardsRoom, _runState?.CurrentRoom))
++        {
++            _declinedCardRewards.Clear();
++            _declinedCardRewardsRoom = null;
++            return null;
++        }
++        return _declinedCardRewards;
++    }
++
 +    private void WaitForNativeCommitDirect()
 +    {
 +        var started = Stopwatch.GetTimestamp();
@@ -7901,7 +8673,24 @@ index 22c69d3..f5d01e7 100644
 +            if (_relicChoices?.HasPending == true || _cardSelector.HasPending
 +                || _cardSelector.HasPendingReward || _rewardsSelector.IsAwaitingAction)
 +                return;
-+            if (!RunManager.Instance.ActionExecutor.IsRunning) return;
++            if (IsNativeDirectTerminal) return;
++            if (!RunManager.Instance.ActionExecutor.IsRunning)
++            {
++                if (_runState?.CurrentRoom is CombatRoom
++                    && CombatManager.Instance.IsInProgress
++                    && _runState.Players.Count > 0
++                    && !IsNativePlayerPlayWindow(_runState.Players[0]))
++                {
++                    if (Stopwatch.GetElapsedTime(started) > TimeSpan.FromSeconds(5))
++                        throw new TimeoutException(
++                            $"direct_combat_play_window_timeout: room={_runState?.CurrentRoom?.GetType().Name}, " +
++                            $"in_combat={CombatManager.Instance.IsInProgress}, " +
++                            $"action_running={RunManager.Instance.ActionExecutor.IsRunning}");
++                    NativeDirectMode.PollSettle(ref spinner);
++                    continue;
++                }
++                return;
++            }
 +            if (Stopwatch.GetElapsedTime(started) > TimeSpan.FromSeconds(5))
 +                throw new TimeoutException("Native action queue did not settle within five seconds.");
 +            NativeDirectMode.PollSettle(ref spinner);
@@ -7958,6 +8747,13 @@ index 22c69d3..f5d01e7 100644
 +            error = "native session is not quiescent";
 +            return false;
 +        }
++        // P0-02: Reset all per-episode caches and restore the verified initial
++        // Progress baseline BEFORE PrepareSave / ApplyPreparedSave so B2 save
++        // starts share the exact same isolation contract as natural starts.
++        ClearDirectEpisodeCaches();
++        EnsureModelDbInitialized();
++        if (NativeDirectMode.Enabled)
++            EnsureDirectNormalBaseline();
 +        if (!PrepareSave(saveJson, out var save, out var runState, out error))
 +            return false;
 +        try
@@ -7976,14 +8772,6 @@ index 22c69d3..f5d01e7 100644
 +                error = "loaded save settled on an unknown decision surface";
 +                throw new InvalidOperationException(error);
 +            }
-+            _directTurnStartHistory = 0;
-+            _directIntentCache = Array.Empty<NativeCapturedIntent>();
-+            _directIntentCached = false;
-+            _directIntentStamp = 0;
-+            _typedCards.Clear();
-+            _typedPreviews.Clear();
-+            _typedPiles.Clear();
-+            _typedMapTopoCache = null;
 +            RebuildDirectBossClears();
 +            return true;
 +        }
@@ -8006,18 +8794,176 @@ index 22c69d3..f5d01e7 100644
 +        }
 +    }
 +
-+    internal void ResetRunInProcess()
++    private string? _directBaselineProgressJson;
++    private string _directBaselineName = "uninitialized";
++    private string _directBaselineSha256 = string.Empty;
++    private bool _directBaselineLogged;
++
++    internal string DirectBaselineName => _directBaselineName;
++    internal string DirectBaselineSha256 => _directBaselineSha256;
++
++    private void ClearDirectEpisodeCaches()
 +    {
 +        NativeObjectIdentity.Reset();
++        BeginCardCacheEpisode();
++        _directPreviewCache.Clear();
++        _typedDeckCache = null;
 +        _typedCards.Clear();
 +        _typedPreviews.Clear();
 +        _typedPiles.Clear();
 +        _typedMapTopoCache = null;
++        _declinedCardRewards.Clear();
++        _declinedCardRewardsRoom = null;
 +        _directBossClears.Clear();
 +        _directTurnStartHistory = 0;
 +        _directIntentCache = Array.Empty<NativeCapturedIntent>();
 +        _directIntentCached = false;
 +        _directIntentStamp = 0;
++    }
++
++    private void EnsureDirectNormalBaseline()
++    {
++        var baselineEnv = (Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_BASELINE")
++            ?? string.Empty).Trim();
++        var baselineJsonPath = (Environment.GetEnvironmentVariable("STS2_HEADLESS_DIRECT_BASELINE_JSON")
++            ?? string.Empty).Trim();
++        var strictNormal = string.Equals(baselineEnv, "normal-sp-all-unlocked-v1",
++            StringComparison.OrdinalIgnoreCase);
++        var hasExplicitJson = !string.IsNullOrEmpty(baselineJsonPath);
++
++        var saves = MegaCrit.Sts2.Core.Saves.SaveManager.Instance;
++        if (!saves.IsProfileInitialized)
++        {
++            if (strictNormal || hasExplicitJson)
++                throw new InvalidOperationException("direct_baseline_profile_not_initialized");
++            return;
++        }
++        var store = typeof(MegaCrit.Sts2.Core.Saves.SaveManager)
++            .GetField("_saveStore", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
++            ?.GetValue(saves) as MegaCrit.Sts2.Core.Saves.Test.MockGodotFileIo;
++        if (store is null)
++        {
++            if (strictNormal || hasExplicitJson)
++                throw new InvalidOperationException("direct_baseline_requires_mock_memory_store");
++            return;
++        }
++        var progressPath = MegaCrit.Sts2.Core.Saves.Managers.ProgressSaveManager
++            .GetProgressPathForProfile(saves.CurrentProfileId);
++        if (_directBaselineProgressJson == null)
++        {
++            if (hasExplicitJson)
++            {
++                if (!File.Exists(baselineJsonPath))
++                    throw new InvalidOperationException($"direct_baseline_json_missing: {baselineJsonPath}");
++                var rawJson = File.ReadAllText(baselineJsonPath);
++                var parsed = MegaCrit.Sts2.Core.Saves.SaveManager.FromJson<MegaCrit.Sts2.Core.Saves.SerializableProgress>(rawJson);
++                if (!parsed.Success || parsed.SaveData == null)
++                    throw new InvalidOperationException("direct_baseline_json_parse_failed");
++                var normalized = MegaCrit.Sts2.Core.Saves.SaveManager.ToJson(
++                    MegaCrit.Sts2.Core.Saves.ProgressState.FromSerializable(
++                        parsed.SaveData,
++                        new MegaCrit.Sts2.Core.Saves.Validation.DeserializationContext()).ToSerializable());
++                store.WriteFile(progressPath, rawJson);
++                var loaded = saves.InitProgressData();
++                var actual = MegaCrit.Sts2.Core.Saves.SaveManager.ToJson(saves.Progress.ToSerializable());
++                if (!loaded.Success || loaded.SaveData == null || actual != normalized)
++                    throw new InvalidOperationException("direct_baseline_json_reload_mismatch");
++                _directBaselineProgressJson = actual;
++                _directBaselineName = string.IsNullOrEmpty(baselineEnv) ? "captured-native-progress-v1" : baselineEnv;
++            }
++            else if (strictNormal)
++            {
++                var unlockResult = new MegaCrit.Sts2.Core.DevConsole.ConsoleCommands.UnlockConsoleCmd()
++                    .Process(null, new[] { "all" });
++                if (!unlockResult.success || unlockResult.task != null)
++                    throw new InvalidOperationException("direct_normal_baseline_unlock_failed");
++                foreach (var encounter in ModelDb.AllEncounters)
++                    saves.Progress.GetOrCreateEncounterStats(encounter.Id);
++                if (saves.Progress.NumberOfRuns == 0)
++                    saves.Progress.GetOrCreateCharacterStats(
++                        ModelDb.GetId<MegaCrit.Sts2.Core.Models.Characters.Defect>()).TotalLosses = 1;
++                foreach (var character in ModelDb.AllCharacters)
++                {
++                    var stats = saves.Progress.GetOrCreateCharacterStats(character.Id);
++                    if (stats.MaxAscension < 10) stats.MaxAscension = 10;
++                }
++                saves.Progress.EnableFtues = false;
++                saves.Progress.MarkFtueAsComplete(
++                    MegaCrit.Sts2.Core.Nodes.Ftue.NAscensionSingleplayerFtue.id);
++                _directBaselineProgressJson = MegaCrit.Sts2.Core.Saves.SaveManager
++                    .ToJson(saves.Progress.ToSerializable());
++                _directBaselineName = "normal-sp-all-unlocked-v1";
++            }
++            else
++            {
++                _directBaselineProgressJson = MegaCrit.Sts2.Core.Saves.SaveManager
++                    .ToJson(saves.Progress.ToSerializable());
++                _directBaselineName = string.IsNullOrEmpty(baselineEnv) ? "fresh" : baselineEnv;
++            }
++            _directBaselineSha256 = ManagedInitialProgress.Sha(_directBaselineProgressJson);
++        }
++
++        // Clear accumulated in-memory .run history files to prevent unbounded
++        // heap growth across thousands of episodes, then reload the exact
++        // verified baseline Progress snapshot before starting or loading a save.
++        var filesField = typeof(MegaCrit.Sts2.Core.Saves.Test.MockGodotFileIo)
++            .GetField("_files", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
++        if (filesField?.GetValue(store) is System.Collections.IDictionary fileMap)
++        {
++            var runKeys = new List<object>();
++            foreach (var key in fileMap.Keys)
++            {
++                if (key is string path && path.EndsWith(".run", StringComparison.OrdinalIgnoreCase))
++                    runKeys.Add(key);
++            }
++            foreach (var key in runKeys) fileMap.Remove(key);
++        }
++        store.WriteFile(progressPath, _directBaselineProgressJson);
++        var reloaded = saves.InitProgressData();
++        if (!reloaded.Success || reloaded.SaveData == null)
++            throw new InvalidOperationException("direct_baseline_reload_failed");
++
++        if (strictNormal)
++        {
++            var unlocks = saves.GenerateUnlockStateFromProgress();
++            var allEpochs = unlocks.ToSerializable().UnlockedEpochs
++                .ToHashSet(StringComparer.Ordinal)
++                .SetEquals(MegaCrit.Sts2.Core.Timeline.EpochModel.AllEpochIds);
++            var allEncounters = ModelDb.AllEncounters.All(encounter => unlocks.HasSeenEncounter(encounter));
++            var allAsc10 = ModelDb.AllCharacters.All(character =>
++                saves.Progress.GetStatsForCharacter(character.Id)?.MaxAscension == 10);
++            if (saves.Progress.EnableFtues || unlocks.NumberOfRuns <= 0 || !allEpochs || !allEncounters || !allAsc10)
++                throw new InvalidOperationException(
++                    $"direct_normal_baseline_incomplete: ftues={saves.Progress.EnableFtues}, " +
++                    $"runs={unlocks.NumberOfRuns}, epochs={allEpochs}, encounters={allEncounters}, asc10={allAsc10}");
++        }
++
++        if (!_directBaselineLogged)
++        {
++            _directBaselineLogged = true;
++            var unlocks = saves.GenerateUnlockStateFromProgress();
++            var defectMaxAsc = saves.Progress.GetStatsForCharacter(
++                ModelDb.GetId<MegaCrit.Sts2.Core.Models.Characters.Defect>())?.MaxAscension ?? 0;
++            Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object?>
++            {
++                ["type"] = "direct_baseline_verified",
++                ["baseline"] = _directBaselineName,
++                ["progress_sha256"] = _directBaselineSha256,
++                ["all_epochs_unlocked"] = unlocks.ToSerializable().UnlockedEpochs
++                    .ToHashSet(StringComparer.Ordinal)
++                    .SetEquals(MegaCrit.Sts2.Core.Timeline.EpochModel.AllEpochIds),
++                ["all_encounters_seen"] = ModelDb.AllEncounters.All(e => unlocks.HasSeenEncounter(e)),
++                ["ftues_enabled"] = saves.Progress.EnableFtues,
++                ["number_of_runs"] = unlocks.NumberOfRuns,
++                ["defect_max_ascension"] = defectMaxAsc,
++                ["strict_verified"] = strictNormal,
++            }));
++        }
++    }
++
++    internal void ResetRunInProcess()
++    {
++        ClearDirectEpisodeCaches();
 +        CleanUp();
 +    }
 +
@@ -8037,6 +8983,7 @@ index 22c69d3..f5d01e7 100644
 +        var numbers = NativeCardRenderTransaction.PreviewNumbers(card, target, PileType.Hand);
 +        var preview = new NativeTargetPreview(targetRef, numbers.DamageKnown, numbers.Damage,
 +            numbers.BlockKnown, numbers.Block);
++        if (_directPreviewCache.Count >= 4096) _directPreviewCache.Clear();
 +        _directPreviewCache[key] = (stamp, preview);
 +        return preview;
 +    }
@@ -8320,10 +9267,10 @@ index 967a609..ff7262c 100644
  </Project>
 diff --git a/src/Sts2Headless/Sts2NativeBridge.cs b/src/Sts2Headless/Sts2NativeBridge.cs
 new file mode 100644
-index 0000000..7755de9
+index 0000000..96db013
 --- /dev/null
 +++ b/src/Sts2Headless/Sts2NativeBridge.cs
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,623 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Buffers.Binary;
@@ -8353,6 +9300,7 @@ index 0000000..7755de9
 +    private readonly bool _shadow;
 +    private readonly ShadowParityChecker _parity;
 +    private readonly DirectHostProfile? _profile;
++    private readonly ulong _maxSteps;
 +    private readonly P1v3WireWriter _shadowWriter = new();
 +    private readonly IntentHistoryTracker _history = new();
 +    private ulong _snapshot = 1;
@@ -8365,7 +9313,7 @@ index 0000000..7755de9
 +    private int _frames;
 +
 +    internal Sts2NativeBridge(RunSimulator sim, DefVocab vocab, bool shadow,
-+        DirectHostProfile? profile = null)
++        DirectHostProfile? profile = null, ulong maxSteps = 0)
 +    {
 +        _sim = sim ?? throw new ArgumentNullException(nameof(sim));
 +        _vocab = vocab ?? throw new ArgumentNullException(nameof(vocab));
@@ -8376,8 +9324,13 @@ index 0000000..7755de9
 +        // exact-build token fallback resolve a card the headless localization
 +        // cannot format instead of aborting the episode.
 +        NativeDirectMode.ClosedVocab = _vocab;
-+        _parity = new ShadowParityChecker();
++        var shadowEvery = ShadowParityChecker.DefaultSampleEvery;
++        if (int.TryParse(Environment.GetEnvironmentVariable("STS2_HEADLESS_SHADOW_EVERY"),
++                out var parsedEvery) && parsedEvery >= 1)
++            shadowEvery = parsedEvery;
++        _parity = new ShadowParityChecker(shadowEvery);
 +        _profile = profile;
++        _maxSteps = maxSteps;
 +    }
 +
 +    public ulong SnapshotId => _snapshot;
@@ -8411,7 +9364,7 @@ index 0000000..7755de9
 +        _profile?.Add(DirectProfilePhase.Markov, _sim.LastMarkovTicks);
 +        _profile?.Add(DirectProfilePhase.Preview, _sim.LastPreviewTicks);
 +        long projectStarted = NativeDirectMode.Profile ? Stopwatch.GetTimestamp() : 0;
-+        _history.Observe(capture);
++        _history.Observe(capture, _sim.IsNativeInCombat);
 +        capture.IntentHistory = _history.Snapshot();
 +        var projection = NativeDirectProjector.Project(builder, _vocab, capture,
 +            _snapshot, _control);
@@ -8600,14 +9553,15 @@ index 0000000..7755de9
 +    }
 +
 +    private DirectCommitFacts CoreFacts(NativeDirectCommitFacts facts,
-+        ulong stepIndex) => new(
++        ulong stepIndex, bool truncated = false) => new(
 +            facts.Terminal,
 +            facts.OutcomeClass,
 +            facts.Combat,
 +            facts.Reward,
 +            facts.HpTarget,
 +            EpisodeId: _episode,
-+            StepIndex: stepIndex);
++            StepIndex: stepIndex,
++            Truncated: truncated);
 +
 +    public CommitResult CommitAction(LoweredActionBinding binding)
 +    {
@@ -8615,7 +9569,7 @@ index 0000000..7755de9
 +        // The action is now in hand: release the queue but do not drain it yet,
 +        // so the execute-time revalidation still sees the captured moment.
 +        _sim.ResumeNativeContinuations();
-+        var combat = string.Equals(LastDecision, "combat_play", StringComparison.Ordinal);
++        var combat = _sim.IsNativeInCombat;
 +        var stepIndex = _stepIndex++;
 +        NativeDirectCommitFacts Facts(bool committed) =>
 +            _sim.CaptureNativeCommitFacts(committed, combat);
@@ -8683,9 +9637,10 @@ index 0000000..7755de9
 +        NativeDirectMemo.Clear();
 +        _lastFacts = Facts(true);
 +        if (_lastFacts.Terminal) LastDecision = "game_over";
++        var truncated = !_lastFacts.Terminal && _maxSteps > 0 && _stepIndex >= _maxSteps;
 +        return new CommitResult(true, _snapshot, "committed",
 +            DirectReceiptStatus.Delivered,
-+            CoreFacts(_lastFacts, stepIndex));
++            CoreFacts(_lastFacts, stepIndex, truncated: truncated));
 +    }
 +
 +    public bool LoadMapSave(ReadOnlySpan<byte> save)
@@ -8816,29 +9771,35 @@ index 0000000..7755de9
 +        _playerRef = string.Empty;
 +    }
 +
-+    internal void Observe(NativeDirectCapture capture)
++    internal void Observe(NativeDirectCapture capture, bool inCombat)
 +    {
 +        if (capture.Typed is { } typed)
 +        {
-+            Observe(typed.Decision, typed.Act, typed.TotalFloor,
++            Observe(typed.Decision, inCombat, typed.Act, typed.TotalFloor,
 +                typed.Player?.Ref ?? string.Empty, typed.Markov.TurnNumber,
 +                typed.Intents);
 +            return;
 +        }
 +        var context = AsDict(capture.State?.GetValueOrDefault("context"));
 +        var player = AsDict(capture.State?.GetValueOrDefault("player"));
-+        Observe(capture.Decision, AsInt(context.GetValueOrDefault("act")),
++        Observe(capture.Decision, inCombat, AsInt(context.GetValueOrDefault("act")),
 +            AsInt(context.GetValueOrDefault("total_floor")),
 +            AsString(player.GetValueOrDefault("native_ref")) ?? string.Empty,
 +            capture.Markov.TurnNumber, capture.Intents);
 +    }
 +
-+    private void Observe(string decision, int act, int floor, string playerRef,
++    private void Observe(string decision, bool inCombat, int act, int floor, string playerRef,
 +        int? markovTurn, IReadOnlyList<NativeCapturedIntent> capturedIntents)
 +    {
-+        if (!string.Equals(decision, "combat_play", StringComparison.Ordinal))
++        if (!inCombat)
 +        {
 +            Clear();
++            return;
++        }
++        if (!string.Equals(decision, "combat_play", StringComparison.Ordinal))
++        {
++            // Preserve per-enemy intent history across in-combat hand/card
++            // selections (Seek, Hologram, Recycle, etc.) without clearing.
 +            return;
 +        }
 +        if (!_inCombat || _act != act || _floor != floor

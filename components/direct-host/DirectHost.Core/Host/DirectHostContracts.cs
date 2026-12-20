@@ -48,7 +48,8 @@ public readonly record struct DirectCommitFacts(
     float Reward,
     float HpTarget,
     ulong EpisodeId,
-    ulong StepIndex);
+    ulong StepIndex,
+    bool Truncated = false);
 
 /// <summary>
 /// Optional bridge extension carrying the current episode's start provenance.

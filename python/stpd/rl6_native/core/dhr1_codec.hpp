@@ -25,7 +25,7 @@ constexpr uint16_t kDhr1FlagGreedyArm = 0x0004U;
 constexpr uint16_t kDhr1FlagControlArm = 0x0008U;
 constexpr uint32_t kCommitAckNextFlagsMask =
     RL6_NEXT_FLAG_HAS_SUCCESSOR | RL6_NEXT_FLAG_PROBLEM_SAVE |
-    RL6_NEXT_FLAG_SAVE_START;
+    RL6_NEXT_FLAG_SAVE_START | RL6_NEXT_FLAG_TRUNCATED;
 
 enum DirectReceiptStatus : uint8_t {
     kReceiptDelivered = 1,

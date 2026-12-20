@@ -93,7 +93,8 @@ def test_fast_decode_is_bit_for_bit_identical_to_python(monkeypatch,
     assert _fast_bridge.fast_bridge_available()
     decoded = [page.decode(i, vocabulary=vocabulary) for i in range(page.row_count)]
     assert page.row_shape_counts().tolist() == [
-        [row.entities.count, row.actions.count] for row in decoded]
+        [row.entities.count + row.statuses.count + row.run_bosses.count + row.event.count,
+         row.actions.count] for row in decoded]
 
     # The native bridge itself must handle this batch (not silently fall back).
     frames_view = [page.row(index) for index in range(page.row_count)]

@@ -404,12 +404,15 @@ def test_split_decode_zero_init_is_bit_identical_including_padding(
             assert torch.equal(candidate_value, expected), \
                 f"{label}.{name} is not bit-for-bit equal"
 
-    assert not short.entity_kind[:, 22:short_scene_len].any()
-    assert not short.entity_nums[:, 22:short_scene_len].any()
+    short_valid = int(counts[short_index].max())
+    long_valid = int(counts[long_index].max())
+    assert short_valid == 25  # 22 wire entities + 2 synthetic STATUS + 1 BOSS
+    assert not short.entity_kind[:, short_valid:short_scene_len].any()
+    assert not short.entity_nums[:, short_valid:short_scene_len].any()
     assert not short.action_kind[:, 8:short_action_len].any()
     assert (short.action_src_idx[:, 8:short_action_len] == -1).all()
     assert (short.action_dst_idx[:, 8:short_action_len] == -1).all()
-    assert not long_batch.entity_kind[:, 72:long_scene_len].any()
+    assert not long_batch.entity_kind[:, long_valid:long_scene_len].any()
     assert not long_batch.action_kind[:, 20:long_action_len].any()
     assert (long_batch.action_src_idx[:, 20:long_action_len] == -1).all()
     assert (long_batch.action_dst_idx[:, 20:long_action_len] == -1).all()

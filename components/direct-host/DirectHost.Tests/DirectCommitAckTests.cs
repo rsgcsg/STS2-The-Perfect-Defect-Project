@@ -130,8 +130,8 @@ public sealed class DirectCommitAckTests
     [InlineData(12, 11)]
     [InlineData(13, 2)]
     [InlineData(14, 1)]
-    [InlineData(40, 8)]
     [InlineData(40, 16)]
+    [InlineData(40, 32)]
     [InlineData(44, 1)]
     public void CommitAckPayloadRejectsInvalidFields(int offset, int value)
     {
@@ -300,5 +300,32 @@ public sealed class DirectCommitAckTests
         Assert.True(outcome.Terminal);
         Assert.Equal(0, transport.RequestCount);
         Assert.Equal(0, session.Accounting.Requests);
+    }
+
+    [Fact]
+    public void TruncatedCommitSendsTruncatedFlagWithoutHasSuccessor()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"dh-trunc-{Guid.NewGuid():N}.sock");
+        using var server = new UnixTestServer(path, 1, (_, _) =>
+            new DirectReceipt(DirectReceiptStatus.Delivered, 0, 88, string.Empty));
+        var bridge = new AckBridge
+        {
+            IsTerminal = false,
+            Facts = new DirectCommitFacts(false, 12, false, 0f, 0f, 0, 0, Truncated: true),
+        };
+        using var transport = new DirectBinaryTransport(path);
+        using var writer = new P1v3WireWriter();
+        using var session = new DirectHostSession(bridge, transport, writer,
+            DefVocab.Standard());
+        var outcome = session.Step();
+        Assert.False(outcome.Terminal);
+        Assert.True(outcome.Truncated);
+        var ack = DirectBinaryProtocol.ReadCommitAckPayload(
+            Assert.Single(server.CommitAckPayloads()));
+        Assert.Equal(88UL, ack.ReceiptId);
+        Assert.False(ack.Terminal);
+        Assert.True(ack.Truncated);
+        Assert.False(ack.HasSuccessor);
+        Assert.Equal(DirectCommitAck.TruncatedFlag, ack.NextFlags);
     }
 }

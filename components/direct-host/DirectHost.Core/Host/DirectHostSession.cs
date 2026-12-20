@@ -51,7 +51,8 @@ public readonly record struct DirectStepOutcome(
     ulong ReceiptId,
     bool CanRetry,
     string Detail,
-    bool Terminal = false);
+    bool Terminal = false,
+    bool Truncated = false);
 
 /// <summary>
 /// Direct in-process host loop: capture a P1v3 frame, send it on the binary
@@ -235,8 +236,9 @@ public sealed class DirectHostSession : IDisposable
                     profile.Add(DirectProfilePhase.Commit,
                         Stopwatch.GetTimestamp() - commitStarted);
                 var terminal = commit.Delivered && commit.Facts.Terminal;
+                var truncated = commit.Delivered && !terminal && commit.Facts.Truncated;
                 var ack = BuildCommitAck(receipt.ReceiptId, commit, frame, terminal,
-                    controlToken);
+                    truncated, controlToken);
                 SendCommitAck(ack, _bridge.SnapshotId, controlToken);
                 Accounting.RecordCommitAck();
                 if (!commit.Delivered)
@@ -266,6 +268,14 @@ public sealed class DirectHostSession : IDisposable
                         receipt.ReceiptId, receipt.IsRetryable, receipt.Detail,
                         Terminal: true);
                 }
+                if (truncated)
+                {
+                    Accounting.RecordDelivered();
+                    RecordRenderedIntents(snapshotId);
+                    return new DirectStepOutcome(receipt.Status, receipt.ActionIndex,
+                        receipt.ReceiptId, receipt.IsRetryable, receipt.Detail,
+                        Terminal: false, Truncated: true);
+                }
                 // Only a confirmed native commit with a verified successor settles
                 // a delivered request.
                 Accounting.RecordDelivered();
@@ -289,18 +299,22 @@ public sealed class DirectHostSession : IDisposable
         frame.Scene.Length == 0 ? SceneFamily.Other : frame.Scene[0].Family;
 
     private DirectCommitAck BuildCommitAck(ulong receiptId, in CommitResult commit,
-        P1v3Frame frame, bool terminal, ulong controlToken)
+        P1v3Frame frame, bool terminal, bool truncated, ulong controlToken)
     {
         var facts = commit.Facts;
         var ascension = frame.Run.Length != 0 &&
                         frame.Run[0].AscensionState == TriState.Value
             ? Math.Min(frame.Run[0].Ascension, (byte)10)
             : (byte)0;
-        var nextFlags = commit.Delivered && !terminal &&
+        var nextFlags = commit.Delivered && !terminal && !truncated &&
                         commit.SuccessorSnapshotId != 0 &&
                         _bridge.SnapshotId == commit.SuccessorSnapshotId
             ? DirectCommitAck.HasSuccessorFlag
             : 0u;
+        if (truncated)
+        {
+            nextFlags |= DirectCommitAck.TruncatedFlag;
+        }
         if (_bridge is INativeEpisodeMarkers markers)
         {
             if (markers.EpisodeIsSaveStart)
@@ -315,7 +329,7 @@ public sealed class DirectHostSession : IDisposable
             receiptId,
             status,
             terminal,
-            terminal ? facts.OutcomeClass : (ushort)0,
+            (terminal || truncated) ? Math.Min(facts.OutcomeClass, (ushort)52) : (ushort)0,
             ascension,
             facts.Combat,
             reward,

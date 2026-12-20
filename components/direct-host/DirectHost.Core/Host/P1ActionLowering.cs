@@ -134,6 +134,10 @@ public sealed class P1ActionLowering
                     OperandRole.Reward, Array.Empty<int>(), Array.Empty<NativePreview>());
                 return;
             }
+            case "reward.decline_group":
+                Emit(builder, entry, "reward.decline_group", entry.SubjectDraft,
+                    OperandRole.Option, Array.Empty<int>(), entry.Previews);
+                return;
             case "shop.buy":
                 Emit(builder, entry, "shop.buy", entry.SubjectDraft, OperandRole.Offer,
                     Array.Empty<int>(), entry.Previews);
@@ -422,6 +426,7 @@ public sealed class P1ActionLowering
         "combat.end_turn" => NativeActionOpcode.EndTurn,
         "reward.take_card" => NativeActionOpcode.TakeReward,
         "reward.skip" => NativeActionOpcode.SkipReward,
+        "reward.decline_group" => NativeActionOpcode.SkipReward,
         "shop.buy" => NativeActionOpcode.ShopBuy,
         "shop.purge" => NativeActionOpcode.ShopPurge,
         "shop.leave" => NativeActionOpcode.ShopLeave,

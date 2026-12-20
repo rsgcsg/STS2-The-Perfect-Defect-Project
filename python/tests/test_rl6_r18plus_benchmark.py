@@ -36,8 +36,8 @@ def test_exact_matmul_flops_match_the_r18_dispatch_reference():
     benchmark = _benchmark()
     wide = benchmark.measure_exact_matmul_flops_per_row("mfast_192", 96, 16)
     short = benchmark.measure_exact_matmul_flops_per_row("mfast_192", 31, 16)
-    assert wide["exact_matmul_flops_per_row"] == 627_492_864
-    assert short["exact_matmul_flops_per_row"] == 208_564_224
+    assert wide["exact_matmul_flops_per_row"] == 628_684_800
+    assert short["exact_matmul_flops_per_row"] == 208_957_440
     assert wide["exact_matmul_model_len"] == 97
     assert short["exact_matmul_model_len"] == 32
     assert wide["exact_sdpa_ops_per_row"]
@@ -75,7 +75,7 @@ def test_training_gate_passes_bucket_and_compile_knobs_into_live_config(
     assert report["compile_mode"] == "max-autotune-no-cudagraphs"
     assert report["scene_len"] == 31
     assert report["action_len"] == 16
-    assert report["exact_matmul_flops_per_row"] == 208_564_224
+    assert report["exact_matmul_flops_per_row"] == 208_957_440
     # Explicit route evidence is always reported, even when compile is off.
     assert report["compiled"] is False
     assert report["compiled_route_batches"] == 0
@@ -131,7 +131,7 @@ def test_single_card_full_step_calibration_runs_on_cpu():
     for entry in report["reports"]:
         assert entry["rows_per_optimizer_step"] == 8
         assert entry["exact_matmul_flops_per_row"] in (
-            627_492_864, 208_564_224)
+            628_684_800, 208_957_440)
         assert entry["compiled_route_verified"] is True
         assert entry["step_ms_median"] > 0.0
         assert entry["update_only_rows_per_hour"] > 0.0

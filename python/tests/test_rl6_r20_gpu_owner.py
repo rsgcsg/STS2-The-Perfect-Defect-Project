@@ -477,7 +477,7 @@ def test_owner_end_to_end_cpu_forward_staging_and_telemetry() -> None:
         owner.write_staging_batch(0, raw)
         view = owner.staging_batch(0, 16, 31, 8)
         assert view.entity_kind.shape == (16, 31)
-        assert view.entity_nums.shape == (16, 31, 28)
+        assert view.entity_nums.shape == (16, 31, 36)
         assert view.action_nums.shape == (16, 8, 15)
         assert view.scene_valid.dtype is torch.bool
         assert view.action_valid.dtype is torch.bool

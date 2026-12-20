@@ -309,7 +309,13 @@ def test_bridge_preserves_tristate_ordering_variable_actions_and_text():
     batch.validate(Rl6ModelConfig())
 
     assert batch.scene_len == 128 and batch.action_len == 32
-    assert int(batch.scene_valid.sum()) == row.entities.count
+    expected_scene = (
+        int(row.entities.count)
+        + int(row.statuses.count)
+        + int(row.run_bosses.count)
+        + int(row.event.count)
+    )
+    assert int(batch.scene_valid.sum()) == expected_scene
     cards = int(row.cards.count)
     cost_masks = {int(value) for value in batch.entity_num_mask[0, :cards, COST_FEATURE]}
     assert cost_masks == {0, 1, 2}
@@ -541,9 +547,15 @@ def test_long_tail_rows_are_never_truncated_and_page_roundtrips(tmp_path):
     batch.validate(Rl6ModelConfig())
     assert encoded.row.entities.count == 409
     assert encoded.row.actions.count == 800
-    assert batch.scene_len == 409  # beyond the 256 common bucket: exact
+    expected_scene = (
+        int(encoded.row.entities.count)
+        + int(encoded.row.statuses.count)
+        + int(encoded.row.run_bosses.count)
+        + int(encoded.row.event.count)
+    )
+    assert batch.scene_len == expected_scene  # beyond the 256 common bucket: exact
     assert batch.action_len == 800  # beyond the 64 common bucket: exact
-    assert int(batch.scene_valid.sum()) == 409
+    assert int(batch.scene_valid.sum()) == expected_scene
     assert int(batch.action_valid.sum()) == 800
 
     page = ColumnarWirePage.build([encoded.wire])

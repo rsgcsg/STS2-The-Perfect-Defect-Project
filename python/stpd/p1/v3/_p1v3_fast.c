@@ -43,9 +43,18 @@
 #define P1V3_MAX_TABLES 30
 #define P1V3_MAX_COLUMNS 20
 #define P1V3_NONE_ENTITY 0xFFFFu
-#define P1V3_NUM_ENTITY_FEATURES 28
-#define P1V3_NUM_GLOBAL_FEATURES 14
+#define P1V3_NUM_ENTITY_FEATURES 36
+#define P1V3_NUM_GLOBAL_FEATURES 22
 #define P1V3_NUM_ACTION_FEATURES 15
+#define P1V3_DENSE_KIND_STATUS 13
+#define P1V3_DENSE_KIND_BOSS 14
+#define P1V3_DENSE_KIND_EVENT 15
+#define P1V3_DENSE_ZONE_STATUS_PLAYER 12
+#define P1V3_DENSE_ZONE_STATUS_ENEMY 13
+#define P1V3_DENSE_ZONE_STATUS_COMPANION 14
+#define P1V3_DENSE_ZONE_STATUS_OTHER 15
+#define P1V3_DENSE_ZONE_BOSS 16
+#define P1V3_DENSE_ZONE_EVENT 17
 #define P1V3_TEXT_SEPARATOR_ID 257
 #define P1V3_TEXT_FALLBACK_ID 1
 #define P1V3_NAMESPACES 16
@@ -1774,6 +1783,10 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
                              int32_t owner_row_base) {
     const uint8_t *payload = p1v3_payload(data);
     int64_t entities = layout->count[0];
+    int64_t status_count = layout->count[6];
+    int64_t boss_count = layout->count[13];
+    int64_t event_count = layout->count[16];
+    int64_t total_entities = entities + status_count + boss_count + event_count;
     int64_t action_count = layout->count[24];
     (void)header;
     (void)namespace_sizes;
@@ -1805,6 +1818,7 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
     uint8_t *base_action_valid = out->action_valid + (int64_t)row * action_len;
     P1v3EntityScratch *scratch = NULL;
     uint8_t *known = NULL;
+    uint8_t *owner_slots = NULL;
     int32_t *action_subject = NULL;
     int32_t *action_target = NULL;
     int32_t *action_fallback = NULL;
@@ -1820,10 +1834,10 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
     int needs_fallback = 0;
     int32_t status = P1V3_OK;
 
-    if (entities > scene_len || action_count > action_len) {
+    if (total_entities > scene_len || action_count > action_len) {
         return P1V3_ERR_BOUNDS;
     }
-    if (entities < 0 || entities > 0xFFFF || action_count < 0) {
+    if (entities < 0 || total_entities > 0xFFFF || action_count < 0) {
         return P1V3_ERR_BOUNDS;
     }
     memset(counter_value, 0, sizeof(counter_value));
@@ -1834,7 +1848,10 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
     scratch = (P1v3EntityScratch *)calloc((size_t)(entities > 0 ? entities : 1),
                                           sizeof(P1v3EntityScratch));
     known = (uint8_t *)malloc((size_t)(entities > 0 ? entities : 1));
-    if (scratch == NULL || known == NULL) { status = P1V3_ERR_INTERNAL; goto cleanup; }
+    owner_slots = (uint8_t *)calloc((size_t)(entities > 0 ? entities : 1), 1);
+    if (scratch == NULL || known == NULL || owner_slots == NULL) {
+        status = P1V3_ERR_INTERNAL; goto cleanup;
+    }
     memset(known, 1, (size_t)(entities > 0 ? entities : 1));
     for (entity = 0; entity < entities; entity++) {
         scratch[entity].best_row = -1;
@@ -1887,16 +1904,19 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
     }
     {
         const uint8_t *cards_entity = payload + layout->off[1][0];
+        const uint8_t *cards_upgraded = payload + layout->off[1][4];
         const uint8_t *cards_flags = payload + layout->off[1][5];
         const uint8_t *enemies_entity = payload + layout->off[5][0];
         const uint8_t *enemies_intent = payload + layout->off[5][10];
         const uint8_t *enemies_intent_known = payload + layout->off[5][12];
         const uint8_t *enemies_def_known = payload + layout->off[5][3];
         int64_t row_index;
-        int64_t max_flags = 0;
+        int enemy_slot = 0;
+        int companion_slot = 0;
         for (row_index = 0; row_index < layout->count[1]; row_index++) {
             uint16_t entity_index = rd_u16(cards_entity + 2 * row_index);
-            base_flags[entity_index] = (int64_t)rd_u16(cards_flags + 2 * row_index);
+            int64_t upg = cards_upgraded[row_index] != 0 ? (1ll << 8) : 0;
+            base_flags[entity_index] = (int64_t)rd_u16(cards_flags + 2 * row_index) | upg;
         }
         for (row_index = 0; row_index < layout->count[5]; row_index++) {
             uint16_t entity_index = rd_u16(enemies_entity + 2 * row_index);
@@ -1906,10 +1926,58 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
             base_flags[entity_index] = value;
         }
         for (entity = 0; entity < entities; entity++) {
-            if (base_flags[entity] > max_flags) max_flags = base_flags[entity];
+            if (base_kind[entity] == 2) { /* ENEMY */
+                if (enemy_slot < 15) enemy_slot++;
+                owner_slots[entity] = (uint8_t)enemy_slot;
+                base_flags[entity] |= ((int64_t)enemy_slot << 12);
+            } else if (base_kind[entity] == 5) { /* COMPANION */
+                if (companion_slot < 15) companion_slot++;
+                owner_slots[entity] = (uint8_t)companion_slot;
+                base_flags[entity] |= ((int64_t)companion_slot << 12);
+            }
         }
-        if (num_flag_bits < 63 && max_flags >= (1ll << num_flag_bits)) {
-            status = P1V3_ERR_FLAGS; goto cleanup;
+        /* shop_offers flags */
+        if (layout->count[15] > 0) {
+            const uint8_t *offer_entity = payload + layout->off[15][0];
+            const uint8_t *offer_kind = payload + layout->off[15][2];
+            const uint8_t *offer_known = payload + layout->off[15][4];
+            const uint8_t *offer_purch = payload + layout->off[15][9];
+            for (row_index = 0; row_index < layout->count[15]; row_index++) {
+                uint16_t entity_index = rd_u16(offer_entity + 2 * row_index);
+                int64_t f = ((int64_t)offer_kind[row_index] & 0x7ll) |
+                            ((offer_purch[row_index] != 0 ? 1ll : 0ll) << 4) |
+                            ((offer_known[row_index] != 0 ? 1ll : 0ll) << 5);
+                base_flags[entity_index] = f;
+            }
+        }
+        /* event_options flags */
+        if (layout->count[17] > 0) {
+            const uint8_t *opt_entity = payload + layout->off[17][0];
+            const uint8_t *opt_known = payload + layout->off[17][2];
+            const uint8_t *opt_enabled = payload + layout->off[17][3];
+            const uint8_t *opt_locked = payload + layout->off[17][4];
+            const uint8_t *opt_cont = payload + layout->off[17][6];
+            for (row_index = 0; row_index < layout->count[17]; row_index++) {
+                uint16_t entity_index = rd_u16(opt_entity + 2 * row_index);
+                uint8_t c = opt_cont[row_index];
+                int64_t f = (opt_enabled[row_index] != 0 ? 1ll : 0ll) |
+                            ((opt_locked[row_index] != 0 ? 1ll : 0ll) << 1) |
+                            (((c & 1u) != 0 ? 1ll : 0ll) << 2) |
+                            (((c & 2u) != 0 ? 1ll : 0ll) << 3) |
+                            ((opt_known[row_index] != 0 ? 1ll : 0ll) << 4);
+                base_flags[entity_index] = f;
+            }
+        }
+        /* select_candidates flags */
+        if (layout->count[19] > 0) {
+            const uint8_t *cand_entity = payload + layout->off[19][0];
+            const uint8_t *cand_selected = payload + layout->off[19][1];
+            const uint8_t *cand_avail = payload + layout->off[19][2];
+            for (row_index = 0; row_index < layout->count[19]; row_index++) {
+                uint16_t entity_index = rd_u16(cand_entity + 2 * row_index);
+                if (cand_selected[row_index] != 0) base_flags[entity_index] |= (1ll << 4);
+                if (cand_avail[row_index] != 0) base_flags[entity_index] |= (1ll << 9);
+            }
         }
     }
 
@@ -1925,6 +1993,7 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
             {1, 9, 6, 7, 0},   /* player max_hp */
             {2, 5, 8, 9, 0},   /* enemies block */
             {2, 8, 6, 7, 0},   /* companions block */
+            {2, 1, 10, 11, 1}, /* cards block f32 */
             {3, 5, 13, 14, 1}, /* enemies incoming f32 */
             {4, 5, 15, 16, 0}, /* enemies incoming_hits */
             {5, 1, 6, 7, 0},   /* cards cost */
@@ -1932,7 +2001,9 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
             {7, 1, 12, 13, 0}, /* cards hits */
             {8, 1, 16, 17, 0}, /* cards enchant_amount */
             {9, 9, 8, 9, 2},   /* player gold i32 */
+            {9, 15, 5, 6, 2},  /* shop_offers price i32 */
             {10, 10, 4, 5, 0}, /* relics counter */
+            {10, 15, 7, 8, 0}, /* shop_offers stock i16 */
             {11, 7, 4, 5, 0},  /* orbs passive */
             {12, 7, 6, 7, 0},  /* orbs evoke */
             {13, 11, 6, 7, 0}, /* potions charges */
@@ -1971,6 +2042,163 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
                 base_nums[offset] = number;
             }
         }
+    }
+
+    /* -- linked card stats on shop_offers ------------------------------ */
+    if (layout->count[15] > 0) {
+        const uint8_t *offer_entity = payload + layout->off[15][0];
+        const uint8_t *card_entity = payload + layout->off[15][1];
+        int64_t row_index;
+        static const uint8_t card_feats[4] = {2, 5, 6, 7};
+        for (row_index = 0; row_index < layout->count[15]; row_index++) {
+            uint16_t card_idx = rd_u16(card_entity + 2 * row_index);
+            uint16_t offer_idx;
+            unsigned fi;
+            if (card_idx == P1V3_NONE_ENTITY || (int64_t)card_idx >= entities) continue;
+            offer_idx = rd_u16(offer_entity + 2 * row_index);
+            if (base_flags[card_idx] & (1ll << 8)) base_flags[offer_idx] |= (1ll << 8);
+            for (fi = 0; fi < 4; fi++) {
+                int64_t off_offer = (int64_t)offer_idx * P1V3_NUM_ENTITY_FEATURES + card_feats[fi];
+                int64_t off_card = (int64_t)card_idx * P1V3_NUM_ENTITY_FEATURES + card_feats[fi];
+                if (base_mask[off_offer] == 0 && base_mask[off_card] != 0) {
+                    base_mask[off_offer] = base_mask[off_card];
+                    base_nums[off_offer] = base_nums[off_card];
+                }
+            }
+        }
+    }
+
+    /* -- shop & select global features --------------------------------- */
+    if (layout->count[14] > 0) {
+        uint8_t p_state = payload[layout->off[14][0]];
+        global_mask[14] = p1v3_model_mask_i8(p_state);
+        if (p_state == 2) global_nums[14] = (float)rd_i32(payload + layout->off[14][1]);
+        global_mask[15] = 1;
+        global_nums[15] = payload[layout->off[14][2]] != 0 ? 1.0f : 0.0f;
+    }
+    if (layout->count[18] > 0) {
+        uint8_t min_state = payload[layout->off[18][0]];
+        uint8_t max_state = payload[layout->off[18][2]];
+        global_mask[16] = p1v3_model_mask_i8(min_state);
+        if (min_state == 2) global_nums[16] = (float)rd_u16(payload + layout->off[18][1]);
+        global_mask[17] = p1v3_model_mask_i8(max_state);
+        if (max_state == 2) global_nums[17] = (float)rd_u16(payload + layout->off[18][3]);
+        global_mask[18] = 1;
+        global_nums[18] = (float)rd_u16(payload + layout->off[18][4]);
+        global_mask[19] = 1;
+        global_nums[19] = (float)payload[layout->off[18][7]];
+        global_mask[20] = 1;
+        global_nums[20] = payload[layout->off[18][5]] != 0 ? 1.0f : 0.0f;
+        global_mask[21] = 1;
+        global_nums[21] = payload[layout->off[18][6]] != 0 ? 1.0f : 0.0f;
+    }
+
+    /* -- map_nodes + map_edges: flags, coords, DAG reachability -------- */
+    if (layout->count[21] > 0) {
+        int64_t m = layout->count[21];
+        int64_t edge_count = layout->count[22];
+        const uint8_t *mn_entity = payload + layout->off[21][0];
+        const uint8_t *mn_kind = payload + layout->off[21][2];
+        const uint8_t *mn_x_state = payload + layout->off[21][3];
+        const uint8_t *mn_x = payload + layout->off[21][4];
+        const uint8_t *mn_y_state = payload + layout->off[21][5];
+        const uint8_t *mn_y = payload + layout->off[21][6];
+        const uint8_t *mn_visited = payload + layout->off[21][9];
+        const uint8_t *mn_avail = payload + layout->off[21][10];
+        uint16_t current_entity = layout->count[20] > 0
+            ? rd_u16(payload + layout->off[20][0]) : P1V3_NONE_ENTITY;
+        int32_t *entity_to_node = (int32_t *)malloc((size_t)entities * sizeof(int32_t));
+        int32_t *deg = (int32_t *)calloc((size_t)m, sizeof(int32_t));
+        int32_t *head_off = (int32_t *)calloc((size_t)(m + 1), sizeof(int32_t));
+        int32_t *cursor = (int32_t *)calloc((size_t)m, sizeof(int32_t));
+        int32_t *adj = (int32_t *)malloc((size_t)(edge_count > 0 ? edge_count : 1) * sizeof(int32_t));
+        uint8_t *child_mask = (uint8_t *)calloc((size_t)m, 1);
+        uint8_t *seen = (uint8_t *)malloc((size_t)m);
+        int32_t *queue = (int32_t *)malloc((size_t)m * sizeof(int32_t));
+        int64_t u, ei;
+        if (entity_to_node == NULL || deg == NULL || head_off == NULL ||
+            cursor == NULL || adj == NULL || child_mask == NULL ||
+            seen == NULL || queue == NULL) {
+            free(entity_to_node); free(deg); free(head_off); free(cursor);
+            free(adj); free(child_mask); free(seen); free(queue);
+            status = P1V3_ERR_INTERNAL; goto cleanup;
+        }
+        for (entity = 0; entity < entities; entity++) entity_to_node[entity] = -1;
+        for (u = 0; u < m; u++) {
+            entity_to_node[rd_u16(mn_entity + 2 * u)] = (int32_t)u;
+        }
+        if (edge_count > 0) {
+            const uint8_t *me_from = payload + layout->off[22][0];
+            const uint8_t *me_to = payload + layout->off[22][1];
+            for (ei = 0; ei < edge_count; ei++) {
+                int32_t fu = entity_to_node[rd_u16(me_from + 2 * ei)];
+                int32_t tv = entity_to_node[rd_u16(me_to + 2 * ei)];
+                if (fu >= 0 && tv >= 0) {
+                    deg[fu]++;
+                    if (mn_kind[tv] >= 1 && mn_kind[tv] <= 7) {
+                        child_mask[fu] |= (uint8_t)(1u << (mn_kind[tv] - 1));
+                    }
+                }
+            }
+            for (u = 0; u < m; u++) {
+                head_off[u + 1] = head_off[u] + deg[u];
+                cursor[u] = head_off[u];
+            }
+            for (ei = 0; ei < edge_count; ei++) {
+                int32_t fu = entity_to_node[rd_u16(me_from + 2 * ei)];
+                int32_t tv = entity_to_node[rd_u16(me_to + 2 * ei)];
+                if (fu >= 0 && tv >= 0) {
+                    adj[cursor[fu]++] = tv;
+                }
+            }
+        }
+        for (u = 0; u < m; u++) {
+            uint16_t e_u = rd_u16(mn_entity + 2 * u);
+            int64_t off_base = (int64_t)e_u * P1V3_NUM_ENTITY_FEATURES;
+            int64_t f = ((int64_t)mn_kind[u] & 0xFll) |
+                        ((mn_visited[u] != 0 ? 1ll : 0ll) << 4) |
+                        ((mn_avail[u] != 0 ? 1ll : 0ll) << 5) |
+                        ((e_u == current_entity ? 1ll : 0ll) << 6) |
+                        (((int64_t)child_mask[u] & 0x7Fll) << 7);
+            int32_t qh = 0, qt = 0, edge_i;
+            int32_t reach[6] = {0, 0, 0, 0, 0, 0};
+            base_flags[e_u] = f;
+            base_mask[off_base + 28] = p1v3_model_mask_i8(mn_x_state[u]);
+            base_nums[off_base + 28] = mn_x_state[u] == 2 ? (float)rd_i16(mn_x + 2 * u) : 0.0f;
+            base_mask[off_base + 29] = p1v3_model_mask_i8(mn_y_state[u]);
+            base_nums[off_base + 29] = mn_y_state[u] == 2 ? (float)rd_i16(mn_y + 2 * u) : 0.0f;
+            memset(seen, 0, (size_t)m);
+            for (edge_i = head_off[u]; edge_i < head_off[u + 1]; edge_i++) {
+                int32_t nxt = adj[edge_i];
+                if (nxt != (int32_t)u && !seen[nxt]) {
+                    seen[nxt] = 1;
+                    queue[qt++] = nxt;
+                }
+            }
+            while (qh < qt) {
+                int32_t cur = queue[qh++];
+                uint8_t ck = mn_kind[cur];
+                if (ck == 1) reach[0]++;
+                else if (ck == 2) reach[1]++;
+                else if (ck == 4) reach[2]++;
+                else if (ck == 5) reach[3]++;
+                else if (ck == 7) reach[4]++;
+                else if (ck == 6) reach[5]++;
+                for (edge_i = head_off[cur]; edge_i < head_off[cur + 1]; edge_i++) {
+                    int32_t nxt = adj[edge_i];
+                    if (nxt != (int32_t)u && !seen[nxt]) {
+                        seen[nxt] = 1;
+                        queue[qt++] = nxt;
+                    }
+                }
+            }
+            for (slot = 0; slot < 6; slot++) {
+                base_mask[off_base + 30 + slot] = 1;
+                base_nums[off_base + 30 + slot] = (float)reach[slot];
+            }
+        }
+        free(entity_to_node); free(deg); free(head_off); free(cursor);
+        free(adj); free(child_mask); free(seen); free(queue);
     }
 
     /* -- extension facts: context counters, intent history, boss witnesses */
@@ -2242,28 +2470,118 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
         }
     }
 
-    /* -- status stacks aggregate --------------------------------------- */
-    if (layout->count[6] > 0) {
-        const uint8_t *owner_column = payload + layout->off[6][0];
-        const uint8_t *state_column = payload + layout->off[6][3];
-        const uint8_t *stacks_column = payload + layout->off[6][4];
-        int64_t row_index;
-        for (row_index = 0; row_index < layout->count[6]; row_index++) {
-            uint16_t owner_index = rd_u16(owner_column + 2 * row_index);
-            uint8_t state = state_column[row_index];
-            scratch[owner_index].status_any = 1;
-            if (state == 1) scratch[owner_index].status_missing = 1;
-            if (state == 2) {
-                scratch[owner_index].status_sum +=
-                    (double)rd_i16(stacks_column + 2 * row_index);
+    /* -- status stacks aggregate + synthetic Status/Boss/Event entities */
+    {
+        int64_t synth_cursor = entities;
+        if (layout->count[6] > 0) {
+            const uint8_t *owner_column = payload + layout->off[6][0];
+            const uint8_t *def_column = payload + layout->off[6][1];
+            const uint8_t *known_column = payload + layout->off[6][2];
+            const uint8_t *state_column = payload + layout->off[6][3];
+            const uint8_t *stacks_column = payload + layout->off[6][4];
+            int64_t row_index;
+            if (P1V3_DENSE_KIND_STATUS >= num_kinds) { status = P1V3_ERR_BOUNDS; goto cleanup; }
+            for (row_index = 0; row_index < layout->count[6]; row_index++) {
+                uint16_t owner_index = rd_u16(owner_column + 2 * row_index);
+                uint16_t s_def = rd_u16(def_column + 2 * row_index);
+                uint8_t s_known = known_column[row_index];
+                uint8_t state = state_column[row_index];
+                int64_t dest = synth_cursor + row_index;
+                int64_t o_kind = base_kind[owner_index];
+                int64_t s_zone = o_kind == 3 ? P1V3_DENSE_ZONE_STATUS_PLAYER
+                               : o_kind == 2 ? P1V3_DENSE_ZONE_STATUS_ENEMY
+                               : o_kind == 5 ? P1V3_DENSE_ZONE_STATUS_COMPANION
+                               : P1V3_DENSE_ZONE_STATUS_OTHER;
+                int64_t offset;
+                if ((int64_t)s_def >= (int64_t)vocab_size) { status = P1V3_ERR_DEFINITION; goto cleanup; }
+                if (s_zone >= num_zones) { status = P1V3_ERR_ZONE; goto cleanup; }
+                scratch[owner_index].status_any = 1;
+                if (state == 1) scratch[owner_index].status_missing = 1;
+                if (state == 2) {
+                    scratch[owner_index].status_sum +=
+                        (double)rd_i16(stacks_column + 2 * row_index);
+                }
+                base_kind[dest] = P1V3_DENSE_KIND_STATUS;
+                base_def[dest] = s_known != 0 ? (int64_t)s_def : 0;
+                base_zone[dest] = s_zone;
+                base_flags[dest] = (s_known != 0 ? 1ll : 0ll) |
+                                   (((int64_t)owner_slots[owner_index] & 0xFll) << 12);
+                base_pos[dest] = 0;
+                base_pos_mask[dest] = 0;
+                base_scene_valid[dest] = 1;
+                offset = dest * P1V3_NUM_ENTITY_FEATURES + 15;
+                base_mask[offset] = p1v3_model_mask_i8(state);
+                base_nums[offset] = state == 2 ? (float)rd_i16(stacks_column + 2 * row_index) : 0.0f;
             }
+            for (entity = 0; entity < entities; entity++) {
+                int64_t offset = entity * P1V3_NUM_ENTITY_FEATURES + 15;
+                if (scratch[entity].status_any) base_mask[offset] = 1; /* PRESENT */
+                if (scratch[entity].status_missing) base_mask[offset] = 2; /* MISSING */
+                if (scratch[entity].status_any && !scratch[entity].status_missing) {
+                    base_nums[offset] = (float)scratch[entity].status_sum;
+                }
+            }
+            synth_cursor += layout->count[6];
         }
-        for (entity = 0; entity < entities; entity++) {
-            int64_t offset = entity * P1V3_NUM_ENTITY_FEATURES + 15;
-            if (scratch[entity].status_any) base_mask[offset] = 1; /* PRESENT */
-            if (scratch[entity].status_missing) base_mask[offset] = 2; /* MISSING */
-            if (scratch[entity].status_any && !scratch[entity].status_missing) {
-                base_nums[offset] = (float)scratch[entity].status_sum;
+        if (layout->count[13] > 0) {
+            const uint8_t *b_def_col = payload + layout->off[13][0];
+            const uint8_t *b_known_col = payload + layout->off[13][1];
+            const uint8_t *b_order_col = payload + layout->off[13][2];
+            int64_t row_index;
+            if (P1V3_DENSE_KIND_BOSS >= num_kinds) { status = P1V3_ERR_BOUNDS; goto cleanup; }
+            if (P1V3_DENSE_ZONE_BOSS >= num_zones) { status = P1V3_ERR_ZONE; goto cleanup; }
+            for (row_index = 0; row_index < layout->count[13]; row_index++) {
+                uint16_t b_def = rd_u16(b_def_col + 2 * row_index);
+                uint8_t b_known = b_known_col[row_index];
+                int64_t dest = synth_cursor + row_index;
+                int64_t offset;
+                if ((int64_t)b_def >= (int64_t)vocab_size) { status = P1V3_ERR_DEFINITION; goto cleanup; }
+                base_kind[dest] = P1V3_DENSE_KIND_BOSS;
+                base_def[dest] = b_known != 0 ? (int64_t)b_def : 0;
+                base_zone[dest] = P1V3_DENSE_ZONE_BOSS;
+                base_flags[dest] = b_known != 0 ? 1ll : 0ll;
+                base_pos[dest] = 0;
+                base_pos_mask[dest] = 0;
+                base_scene_valid[dest] = 1;
+                offset = dest * P1V3_NUM_ENTITY_FEATURES + 14;
+                base_mask[offset] = 1;
+                base_nums[offset] = (float)b_order_col[row_index];
+            }
+            synth_cursor += layout->count[13];
+        }
+        if (layout->count[16] > 0) {
+            const uint8_t *e_def_col = payload + layout->off[16][0];
+            const uint8_t *e_known_col = payload + layout->off[16][1];
+            const uint8_t *e_phase_col = payload + layout->off[16][2];
+            const uint8_t *e_cont_col = payload + layout->off[16][3];
+            int64_t row_index;
+            if (P1V3_DENSE_KIND_EVENT >= num_kinds) { status = P1V3_ERR_BOUNDS; goto cleanup; }
+            if (P1V3_DENSE_ZONE_EVENT >= num_zones) { status = P1V3_ERR_ZONE; goto cleanup; }
+            for (row_index = 0; row_index < layout->count[16]; row_index++) {
+                uint16_t e_def = rd_u16(e_def_col + 2 * row_index);
+                uint8_t e_known = e_known_col[row_index];
+                int64_t dest = synth_cursor + row_index;
+                if ((int64_t)e_def >= (int64_t)vocab_size) { status = P1V3_ERR_DEFINITION; goto cleanup; }
+                base_kind[dest] = P1V3_DENSE_KIND_EVENT;
+                base_def[dest] = e_known != 0 ? (int64_t)e_def : 0;
+                base_zone[dest] = P1V3_DENSE_ZONE_EVENT;
+                base_flags[dest] = (e_known != 0 ? 1ll : 0ll) |
+                                   ((e_cont_col[row_index] != 0 ? 1ll : 0ll) << 1) |
+                                   (((int64_t)e_phase_col[row_index] & 0xFll) << 4);
+                base_pos[dest] = 0;
+                base_pos_mask[dest] = 0;
+                base_scene_valid[dest] = 1;
+            }
+            synth_cursor += layout->count[16];
+        }
+        /* Validate all entity flags fit within num_flag_bits. */
+        {
+            int64_t max_flags = 0;
+            for (entity = 0; entity < total_entities; entity++) {
+                if (base_flags[entity] > max_flags) max_flags = base_flags[entity];
+            }
+            if (num_flag_bits < 63 && max_flags >= (1ll << num_flag_bits)) {
+                status = P1V3_ERR_FLAGS; goto cleanup;
             }
         }
     }
@@ -2732,6 +3050,7 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
 cleanup:
     free(scratch);
     free(known);
+    free(owner_slots);
     free(action_subject);
     free(action_target);
     free(action_fallback);
@@ -2940,7 +3259,8 @@ int32_t p1v3_scan_batch(const uint8_t *const *frames, const size_t *lengths, int
         if (code != P1V3_OK) { *out_error_row = row; return code; }
         code = p1v3_build_layout(&header, &layout);
         if (code != P1V3_OK) { *out_error_row = row; return code; }
-        out_entity_counts[row] = (int32_t)layout.count[0];
+        out_entity_counts[row] = (int32_t)(
+            layout.count[0] + layout.count[6] + layout.count[13] + layout.count[16]);
         out_action_counts[row] = (int32_t)layout.count[24];
         /* Count the definition rows whose explicit known flag is false.  This
          * is an upper bound on the text rows emitted below. */
@@ -3040,7 +3360,8 @@ int32_t p1v3_decode_batch_to_dense(
                                 verify_digests, namespace_sizes, vocab_size,
                                 &header, &layout);
         if (code != P1V3_OK) { *out_error_row = row; return code; }
-        out_entity_counts[row] = (int32_t)layout.count[0];
+        out_entity_counts[row] = (int32_t)(
+            layout.count[0] + layout.count[6] + layout.count[13] + layout.count[16]);
         out_action_counts[row] = (int32_t)layout.count[24];
         code = p1v3_fill_row(frames[row], &header, &layout, row, scene_len, action_len,
                              num_kinds, num_zones, num_flag_bits, vocab_size,
@@ -3119,9 +3440,13 @@ int32_t p1v3_decode_batch_split_to_dense(
                                 verify_digests, namespace_sizes, vocab_size,
                                 &header, &layout);
         if (code != P1V3_OK) { *out_error_row = row; return code; }
-        if (layout.count[0] > scene_len || layout.count[24] > action_len) {
-            *out_error_row = row;
-            return P1V3_ERR_BOUNDS;
+        {
+            int64_t total_row_entities =
+                layout.count[0] + layout.count[6] + layout.count[13] + layout.count[16];
+            if (total_row_entities > scene_len || layout.count[24] > action_len) {
+                *out_error_row = row;
+                return P1V3_ERR_BOUNDS;
+            }
         }
         code = p1v3_fill_row(frames[row], &header, &layout, slot, scene_len, action_len,
                              num_kinds, num_zones, num_flag_bits, vocab_size,

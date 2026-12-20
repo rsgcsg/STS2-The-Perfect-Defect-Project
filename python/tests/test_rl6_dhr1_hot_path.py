@@ -105,7 +105,7 @@ def test_commit_ack_view_matches_the_frozen_payload() -> None:
     ("status", 9, "dhr1_commit_ack_status"),
     ("terminal", 2, "dhr1_commit_ack_flag"),
     ("combat", 2, "dhr1_commit_ack_flag"),
-    ("next_flags", 8, "dhr1_commit_ack_next_flags"),
+    ("next_flags", 16, "dhr1_commit_ack_next_flags"),
     ("reward", float("nan"), "dhr1_commit_ack_reward"),
     ("hp", float("inf"), "dhr1_commit_ack_hp_target"),
 ])

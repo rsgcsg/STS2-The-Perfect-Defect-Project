@@ -1263,6 +1263,8 @@ def build_rl6_launch_plan(profile: dict[str, Any], site: dict[str, Any],
         "RL6_WORKERS_PER_CORE": str(workers_per_core),
         "RL6_WORKER_RESTART_MAX": str(RL6_WORKER_RESTART_MAX),
     }
+    if rl6.get("direct_baseline"):
+        env["STS2_HEADLESS_DIRECT_BASELINE"] = str(rl6["direct_baseline"])
     if transport == "tcp":
         env["STS2_HEADLESS_DIRECT_NO_CONTROL"] = "1"
         readiness = {"kind": "tcp", "endpoint": inference_endpoint,

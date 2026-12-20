@@ -598,13 +598,13 @@ def decode_frames_to_numpy(
         entity_def = np.empty((batch, scene_len), dtype=np.int64)
         entity_zone = np.empty((batch, scene_len), dtype=np.int64)
         entity_flags = np.empty((batch, scene_len), dtype=np.int64)
-        entity_nums = np.empty((batch, scene_len, 28), dtype=np.float32)
-        entity_num_mask = np.empty((batch, scene_len, 28), dtype=np.int8)
+        entity_nums = np.empty((batch, scene_len, 36), dtype=np.float32)
+        entity_num_mask = np.empty((batch, scene_len, 36), dtype=np.int8)
         scene_valid = np.empty((batch, scene_len), dtype=np.bool_)
         entity_pos = np.empty((batch, scene_len), dtype=np.int64)
         pos_mask = np.empty((batch, scene_len), dtype=np.bool_)
-        global_nums = np.empty((batch, 14), dtype=np.float32)
-        global_mask = np.empty((batch, 14), dtype=np.int8)
+        global_nums = np.empty((batch, 22), dtype=np.float32)
+        global_mask = np.empty((batch, 22), dtype=np.int8)
         action_kind = np.empty((batch, action_len), dtype=np.int64)
         action_src = np.empty((batch, action_len), dtype=np.int64)
         action_dst = np.empty((batch, action_len), dtype=np.int64)
@@ -864,13 +864,13 @@ def _split_dense_arrays(batch: int, scene_len: int,
         "entity_def": np.empty((batch, scene_len), dtype=np.int64),
         "entity_zone": np.empty((batch, scene_len), dtype=np.int64),
         "entity_flags": np.empty((batch, scene_len), dtype=np.int64),
-        "entity_nums": np.empty((batch, scene_len, 28), dtype=np.float32),
-        "entity_num_mask": np.empty((batch, scene_len, 28), dtype=np.int8),
+        "entity_nums": np.empty((batch, scene_len, 36), dtype=np.float32),
+        "entity_num_mask": np.empty((batch, scene_len, 36), dtype=np.int8),
         "scene_valid": np.empty((batch, scene_len), dtype=np.bool_),
         "entity_pos": np.empty((batch, scene_len), dtype=np.int64),
         "pos_mask": np.empty((batch, scene_len), dtype=np.bool_),
-        "global_nums": np.empty((batch, 14), dtype=np.float32),
-        "global_mask": np.empty((batch, 14), dtype=np.int8),
+        "global_nums": np.empty((batch, 22), dtype=np.float32),
+        "global_mask": np.empty((batch, 22), dtype=np.int8),
         "action_kind": np.empty((batch, action_len), dtype=np.int64),
         "action_src": np.empty((batch, action_len), dtype=np.int64),
         "action_dst": np.empty((batch, action_len), dtype=np.int64),

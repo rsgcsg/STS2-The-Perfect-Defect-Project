@@ -56,8 +56,8 @@ from stpd.p1.rl6_model import (
 )
 
 # Fixed ABI widths (must match python/stpd/rl6_native/core/abi.h).
-RL6_ENTITY_NUM_DIM = 28
-RL6_GLOBAL_NUM_DIM = 14
+RL6_ENTITY_NUM_DIM = 36
+RL6_GLOBAL_NUM_DIM = 22
 RL6_ACTION_NUM_DIM = 15
 RL6_OUTCOME_CLASSES = 53
 RL6_MAX_STAGING_SLOTS = 8

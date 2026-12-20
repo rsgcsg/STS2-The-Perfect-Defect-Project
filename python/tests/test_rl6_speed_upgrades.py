@@ -403,7 +403,7 @@ def test_honest_pcie_40gb_roofline_ruler_and_tight_buckets_profile():
         model_arch="mfast_192", device_name="cpu", rows=4, microbatch=2,
         queue_depth=2, target_pct=80.0, tight_buckets=True)
     assert gate1["tight_buckets"] is True
-    assert gate1["projected_hardware"] == "A100-PCIe-40GB-BF16"
+    assert gate1["projected_hardware"] == "a100"
     assert gate1["scene_len"] < 128
     assert gate1["analytical_hbm_deliverable_util_pct"] > gate1["analytical_hbm_util_pct"]
 

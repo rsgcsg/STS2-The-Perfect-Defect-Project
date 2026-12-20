@@ -2967,7 +2967,12 @@ class Rl6ShardDataset:
         page_index = int(self._arr_page_index[index])
         page_row = int(self._arr_page_row[index])
         raw = self._pages[page_index].row(page_row)
-        entities = wire.COUNT_STRUCT.unpack_from(raw, wire.COUNT_OFFSET)[0]
+        entities = (
+            wire.COUNT_STRUCT.unpack_from(raw, wire.COUNT_OFFSET)[0]
+            + wire.COUNT_STRUCT.unpack_from(raw, wire.COUNT_OFFSET + 12)[0]
+            + wire.COUNT_STRUCT.unpack_from(raw, wire.COUNT_OFFSET + 26)[0]
+            + wire.COUNT_STRUCT.unpack_from(raw, wire.COUNT_OFFSET + 32)[0]
+        )
         actions = wire.COUNT_STRUCT.unpack_from(raw, wire.COUNT_OFFSET + 48)[0]
         return self.bucket_spec.bucket_for(max(1, int(entities)), max(1, int(actions)))
 

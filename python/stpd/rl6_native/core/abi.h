@@ -25,12 +25,12 @@ extern "C" {
 #endif
 
 #define RL6_NATIVE_MAGIC          0x303252364C525053ULL /* "SPRL6R20" LE */
-#define RL6_NATIVE_ABI_VERSION    1U
+#define RL6_NATIVE_ABI_VERSION    2U
 
 #define RL6_MAX_CHUNK_ROWS        32U
 #define RL6_OUTCOME_CLASSES       53U
-#define RL6_ENTITY_NUM_DIM        28U
-#define RL6_GLOBAL_NUM_DIM        14U
+#define RL6_ENTITY_NUM_DIM        36U
+#define RL6_GLOBAL_NUM_DIM        22U
 #define RL6_ACTION_NUM_DIM        15U
 #define RL6_MAX_EPISODE_ID_BYTES  64U
 #define RL6_MAX_BUCKETS           16U
@@ -41,7 +41,8 @@ extern "C" {
 #define RL6_NEXT_FLAG_HAS_SUCCESSOR 1U
 #define RL6_NEXT_FLAG_PROBLEM_SAVE  2U
 #define RL6_NEXT_FLAG_SAVE_START    4U
-#define RL6_NEXT_FLAGS_MASK         7U
+#define RL6_NEXT_FLAG_TRUNCATED     8U
+#define RL6_NEXT_FLAGS_MASK         15U
 
 /* RowMeta.flags bits */
 #define RL6_ROW_FLAG_COMMITTED      (1U << 0)
@@ -122,10 +123,10 @@ Rl6RegionHeader {
  *   5. entity_pos[E]       int32_t
  *   6. pos_mask[E]         uint8_t
  *   7. scene_valid[E]      uint8_t
- *   8. entity_nums[E*28]   float
- *   9. entity_num_mask[E*28] int8_t
- *  10. global_nums[14]     float
- *  11. global_mask[14]     int8_t
+ *   8. entity_nums[E*36]   float
+ *   9. entity_num_mask[E*36] int8_t
+ *  10. global_nums[22]     float
+ *  11. global_mask[22]     int8_t
  *  12. action_kind[A]      uint16_t
  *  13. action_src[A]       int32_t
  *  14. action_dst[A]       int32_t
@@ -278,13 +279,13 @@ typedef struct Rl6DenseBatchPtrs {
     int64_t *entity_def;        /* [B, S] */
     int64_t *entity_zone;       /* [B, S] */
     int64_t *entity_flags;      /* [B, S] */
-    float   *entity_nums;       /* [B, S, 28] */
-    int8_t  *entity_num_mask;   /* [B, S, 28] */
+    float   *entity_nums;       /* [B, S, 36] */
+    int8_t  *entity_num_mask;   /* [B, S, 36] */
     uint8_t *scene_valid;       /* [B, S] (bool) */
     int64_t *entity_pos;        /* [B, S] */
     uint8_t *pos_mask;          /* [B, S] (bool) */
-    float   *global_nums;       /* [B, 14] */
-    int8_t  *global_mask;       /* [B, 14] */
+    float   *global_nums;       /* [B, 22] */
+    int8_t  *global_mask;       /* [B, 22] */
     int64_t *action_kind;       /* [B, A] */
     int64_t *action_src_idx;    /* [B, A] */
     int64_t *action_dst_idx;    /* [B, A] */

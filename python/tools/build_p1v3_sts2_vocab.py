@@ -116,6 +116,42 @@ DIRECT_HOST_ACTIONS: tuple[str, ...] = (
     "native.treasure_open",
     "native.treasure_relic",
     "native.treasure_skip",
+    # M1 append-only additions (preserve all 56 legacy action IDs 1..56)
+    "reward.decline_group",
+)
+
+# Closed-vocab option IDs for rest sites, reward sets, card-reward alternatives,
+# controls, and deterministic 512-bucket fallback for dynamic event options.
+OPTION_CANONICAL_IDS: tuple[str, ...] = (
+    # Rest site options
+    "REST_HEAL",
+    "REST_SMITH",
+    "REST_DIG",
+    "REST_LIFT",
+    "REST_RECALL",
+    "REST_TEND",
+    "REST_HATCH",
+    "REST_MEND",
+    "REST_CLONE",
+    "REST_COOK",
+    "REST_OTHER",
+    # Reward set item kinds
+    "REWARD_GOLD",
+    "REWARD_CARD",
+    "REWARD_SPECIAL_CARD",
+    "REWARD_POTION",
+    "REWARD_RELIC",
+    "REWARD_LINKED",
+    "REWARD_OTHER",
+    # Card reward alternatives
+    "ALT_SKIP",
+    "ALT_OTHER",
+    # Miscellaneous controls / bundles / crystal sphere
+    "BUNDLE_CHOICE",
+    "CRYSTAL_CELL",
+    "CONTROL_CONFIRM_ABANDON",
+    "CONTROL_CANCEL_ABANDON",
+    *(f"OPT_HASH_{index:03d}" for index in range(512)),
 )
 
 # STS2 IntentType.ToString() values plus canonical uppercase/lowercase names.
@@ -221,8 +257,13 @@ def _fixture_extra_ids() -> list[str]:
     return sorted(extra)
 
 
-def build_sts2_vocabulary() -> Vocabulary:
+def build_sts2_vocabulary(preserve_vocab_path: Path | None = None) -> Vocabulary:
     base = Vocabulary.loads(BASE_VOCAB_PATH.read_bytes())
+    preserved = (
+        Vocabulary.loads(preserve_vocab_path.read_bytes())
+        if preserve_vocab_path is not None
+        else None
+    )
     public_doc = json.loads(PUBLIC_VOCAB_PATH.read_bytes())
     public_ids = sorted({
         item for item in public_doc["ids"]
@@ -239,11 +280,22 @@ def build_sts2_vocabulary() -> Vocabulary:
                 seen.add(defn.id)
                 entries.append(defn)
 
+        # Append-only migration: if a previous frozen vocabulary is supplied,
+        # preserve every existing ID at its exact original 1-based slot first.
+        if preserved is not None:
+            for defn in preserved.entries(space)[1:]:
+                add(defn)
+
         # Preserve every base fixture definition first (including name/description).
         for defn in base.entries(space)[1:]:
             add(defn)
 
         if space in ENTITY_NAMESPACES:
+            for item in public_ids:
+                add(Definition(item))
+        elif space == "option":
+            for item in OPTION_CANONICAL_IDS:
+                add(Definition(item))
             for item in public_ids:
                 add(Definition(item))
         elif space == "action":
@@ -266,7 +318,7 @@ def build_sts2_vocabulary() -> Vocabulary:
             f"action namespace count {action_count} >= "
             f"num_action_kinds {model_cfg.num_action_kinds}"
         )
-    for space in ENTITY_NAMESPACES:
+    for space in (*ENTITY_NAMESPACES, "option"):
         space_count = len(vocab.entries(space)) - 1
         if space_count >= model_cfg.vocab_size:
             raise ValueError(
@@ -279,8 +331,14 @@ def build_sts2_vocabulary() -> Vocabulary:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
+    parser.add_argument(
+        "--preserve-vocab",
+        type=Path,
+        default=None,
+        help="Optional prior frozen vocabulary JSON to preserve 1-based IDs append-only",
+    )
     args = parser.parse_args()
-    vocab = build_sts2_vocabulary()
+    vocab = build_sts2_vocabulary(preserve_vocab_path=args.preserve_vocab)
     raw = vocab.dumps()
     reloaded = Vocabulary.loads(raw)
     assert reloaded.digest == vocab.digest

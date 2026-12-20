@@ -505,7 +505,7 @@ def test_commit_ack_payload_is_exactly_48_bytes_and_rejects_reserved() -> None:
     with pytest.raises(Dhr1ProtocolError, match="flag"):
         CommitAckPayload.unpack(bad_terminal)
     bad_flags = bytearray(raw)
-    bad_flags[40] = 8
+    bad_flags[40] = 16
     with pytest.raises(Dhr1ProtocolError, match="next_flags"):
         CommitAckPayload.unpack(bad_flags)
     with pytest.raises(Dhr1ProtocolError, match="reward"):

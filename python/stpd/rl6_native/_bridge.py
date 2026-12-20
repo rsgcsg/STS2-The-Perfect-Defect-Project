@@ -270,7 +270,7 @@ class Rl6NativeScoreRow(ctypes.Structure):
 RL6_NATIVE_MAGIC = 0x303252364C525053
 RL6_DHR1_FLAG_GREEDY_ARM = 0x0004
 RL6_DHR1_FLAG_CONTROL_ARM = 0x0008
-RL6_NATIVE_ABI_VERSION = 1
+RL6_NATIVE_ABI_VERSION = 2
 RL6_MAX_CHUNK_ROWS = 32
 RL6_OUTCOME_CLASSES = 53
 RL6_MAX_EPISODE_ID_BYTES = 64
@@ -464,10 +464,10 @@ def compact_layout(entities: int, actions: int) -> CompactLayout:
     off_entity_pos = put(e * 4)
     off_pos_mask = put(e * 1)
     off_scene_valid = put(e * 1)
-    off_entity_nums = put(e * 28 * 4)
-    off_entity_num_mask = put(e * 28 * 1)
-    off_global_nums = put(14 * 4)
-    off_global_mask = put(14 * 1)
+    off_entity_nums = put(e * 36 * 4)
+    off_entity_num_mask = put(e * 36 * 1)
+    off_global_nums = put(22 * 4)
+    off_global_mask = put(22 * 1)
     off_action_kind = put(a * 2)
     off_action_src = put(a * 4)
     off_action_dst = put(a * 4)
@@ -529,10 +529,10 @@ def parse_compact_row(raw: bytes | bytearray | memoryview) -> dict[str, Any]:
         "entity_pos": i32(layout.off_entity_pos, e),
         "pos_mask": u8(layout.off_pos_mask, e).astype(bool),
         "scene_valid": u8(layout.off_scene_valid, e).astype(bool),
-        "entity_nums": f32(layout.off_entity_nums, e * 28).reshape(e, 28),
-        "entity_num_mask": i8(layout.off_entity_num_mask, e * 28).reshape(e, 28),
-        "global_nums": f32(layout.off_global_nums, 14),
-        "global_mask": i8(layout.off_global_mask, 14),
+        "entity_nums": f32(layout.off_entity_nums, e * 36).reshape(e, 36),
+        "entity_num_mask": i8(layout.off_entity_num_mask, e * 36).reshape(e, 36),
+        "global_nums": f32(layout.off_global_nums, 22),
+        "global_mask": i8(layout.off_global_mask, 22),
         "action_kind": u16(layout.off_action_kind, a),
         "action_src": i32(layout.off_action_src, a),
         "action_dst": i32(layout.off_action_dst, a),
@@ -651,13 +651,13 @@ def _alloc_dense_arrays(
         "entity_def": np.zeros((padded_rows, scene_len), dtype=np.int64),
         "entity_zone": np.zeros((padded_rows, scene_len), dtype=np.int64),
         "entity_flags": np.zeros((padded_rows, scene_len), dtype=np.int64),
-        "entity_nums": np.zeros((padded_rows, scene_len, 28), dtype=np.float32),
-        "entity_num_mask": np.zeros((padded_rows, scene_len, 28), dtype=np.int8),
+        "entity_nums": np.zeros((padded_rows, scene_len, 36), dtype=np.float32),
+        "entity_num_mask": np.zeros((padded_rows, scene_len, 36), dtype=np.int8),
         "scene_valid": np.zeros((padded_rows, scene_len), dtype=np.uint8),
         "entity_pos": np.zeros((padded_rows, scene_len), dtype=np.int64),
         "pos_mask": np.zeros((padded_rows, scene_len), dtype=np.uint8),
-        "global_nums": np.zeros((padded_rows, 14), dtype=np.float32),
-        "global_mask": np.zeros((padded_rows, 14), dtype=np.int8),
+        "global_nums": np.zeros((padded_rows, 22), dtype=np.float32),
+        "global_mask": np.zeros((padded_rows, 22), dtype=np.int8),
         "action_kind": np.zeros((padded_rows, action_len), dtype=np.int64),
         "action_src_idx": np.full((padded_rows, action_len), -1, dtype=np.int64),
         "action_dst_idx": np.full((padded_rows, action_len), -1, dtype=np.int64),
@@ -911,6 +911,11 @@ def build_gateway_config(
     cfg.hot_max_wait_ms = float(hot_max_wait_ms)
     cfg.cold_max_wait_ms = float(cold_max_wait_ms)
     cfg.action_bucket_8 = int(action_bucket_8)
+    if int(episode_chunk_steps) < 1 or int(episode_chunk_steps) > RL6_MAX_CHUNK_ROWS:
+        raise ValueError(
+            f"rl6_native_chunk_steps_out_of_range: requested {episode_chunk_steps}, "
+            f"supported range is 1..{RL6_MAX_CHUNK_ROWS}"
+        )
     cfg.episode_chunk_steps = int(episode_chunk_steps)
     cfg.max_policy_lag = int(max_policy_lag)
     cfg.temperature = float(temperature)

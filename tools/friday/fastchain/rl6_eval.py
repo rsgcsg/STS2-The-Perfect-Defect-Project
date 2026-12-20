@@ -76,6 +76,23 @@ def _class_bosses(outcome_class: int, ascension: int) -> int | None:
     return int(CLASS_BOSS_WITNESSES[outcome_class])
 
 
+_NON_NATURAL_TERMINATIONS = frozenset(("max_steps", "truncated", "error", "unknown", "aborted"))
+
+
+def _is_truncated_record(record: Mapping[str, Any]) -> bool:
+    if record.get("max_steps") is True:
+        return True
+    reason = str(record.get("termination_reason") or "").strip().lower()
+    return reason in ("max_steps", "truncated")
+
+
+def _is_non_natural_record(record: Mapping[str, Any]) -> bool:
+    if _is_truncated_record(record):
+        return True
+    reason = str(record.get("termination_reason") or "").strip().lower()
+    return bool(reason) and reason in _NON_NATURAL_TERMINATIONS
+
+
 def _completed(outcome_class: Any) -> bool:
     return type(outcome_class) is int and 0 <= outcome_class < OUTCOME_CLASSES
 
@@ -111,7 +128,7 @@ def summarize_episodes(episodes: Sequence[Mapping[str, Any]], *,
                                          "unknown": 0, "max_steps": 0,
                                          "reward_sum": 0.0})
         bucket["games"] += 1
-        if episode.get("max_steps"):
+        if _is_truncated_record(episode):
             max_steps += 1
             bucket["max_steps"] += 1
             seed = episode.get("seed")
@@ -123,7 +140,7 @@ def summarize_episodes(episodes: Sequence[Mapping[str, Any]], *,
             natural += 1
         if episode.get("problem"):
             problems += 1
-        if not _completed(outcome):
+        if _is_non_natural_record(episode) or not _completed(outcome):
             unknown += 1
             bucket["unknown"] += 1
             continue
@@ -200,6 +217,9 @@ _RESULT_LOSS = frozenset(("loss", "lost", "defeat", "false"))
 
 def _record_won(record: Mapping[str, Any]) -> int | None:
     """One episode record's win bit from every admitted result vocabulary."""
+    # P0-04: Never classify truncated / max_steps / unknown episodes as natural losses.
+    if _is_non_natural_record(record):
+        return None
     won = record.get("won")
     if isinstance(won, bool):
         return int(won)
@@ -315,10 +335,10 @@ def summarize_rolling(episodes: Sequence[Mapping[str, Any]], *,
     end = float(now) if now is not None else (max(stamps) if stamps else time.time())
     began = end - float(window_minutes) * 60.0
     arms: dict[str, dict[str, Any]] = {
-        "control": {"games": 0, "completed": 0, "wins": 0, "reward_sum": 0.0,
-                    "steps_sum": 0},
-        "greedy": {"games": 0, "completed": 0, "wins": 0, "reward_sum": 0.0,
-                   "steps_sum": 0},
+        "control": {"games": 0, "completed": 0, "max_steps": 0, "unknown": 0,
+                    "wins": 0, "reward_sum": 0.0, "steps_sum": 0},
+        "greedy": {"games": 0, "completed": 0, "max_steps": 0, "unknown": 0,
+                   "wins": 0, "reward_sum": 0.0, "steps_sum": 0},
     }
     for record in episodes:
         if not isinstance(record, Mapping):
@@ -329,10 +349,16 @@ def summarize_rolling(episodes: Sequence[Mapping[str, Any]], *,
         if record.get("save_start"):
             continue  # natural new openings only
         arm = str(record.get("arm") or "control")
-        bucket = arms.setdefault(arm, {"games": 0, "completed": 0, "wins": 0,
-                                       "reward_sum": 0.0, "steps_sum": 0})
+        bucket = arms.setdefault(arm, {"games": 0, "completed": 0, "max_steps": 0,
+                                       "unknown": 0, "wins": 0, "reward_sum": 0.0,
+                                       "steps_sum": 0})
         bucket["games"] += 1
-        if not _completed(record.get("outcome_class")):
+        if _is_truncated_record(record):
+            bucket["max_steps"] += 1
+            bucket["unknown"] += 1
+            continue
+        if _is_non_natural_record(record) or not _completed(record.get("outcome_class")):
+            bucket["unknown"] += 1
             continue
         bucket["completed"] += 1
         if (record.get("won") is True
@@ -346,7 +372,14 @@ def summarize_rolling(episodes: Sequence[Mapping[str, Any]], *,
             bucket["steps_sum"] += steps
     for bucket in arms.values():
         completed = int(bucket["completed"])
+        games = int(bucket["games"])
         bucket["win_rate"] = bucket["wins"] / completed if completed else None
+        bucket["confirmed_win_rate_all_games"] = (
+            bucket["wins"] / games if games else None
+        )
+        bucket["max_steps_rate"] = (
+            bucket["max_steps"] / games if games else None
+        )
         bucket["mean_reward"] = (bucket["reward_sum"] / completed
                                  if completed else None)
         bucket["mean_steps"] = (bucket["steps_sum"] / completed
@@ -569,7 +602,8 @@ def _wait_ready(path: Path, process: subprocess.Popen[Any], timeout: float) -> N
 
 def _worker_env(socket_path: Path, vocab: Path, seeds: Sequence[str], *,
                 ascension: int, character: str,
-                timeout_ms: int, max_steps_per_episode: int = 4096
+                timeout_ms: int, max_steps_per_episode: int = 4096,
+                direct_baseline: str | None = None
                 ) -> dict[str, str]:
     env = dict(os.environ)
     env.update({
@@ -590,6 +624,13 @@ def _worker_env(socket_path: Path, vocab: Path, seeds: Sequence[str], *,
         "STS2_HEADLESS_QUIET": "1",
         "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
     })
+    baseline = (
+        direct_baseline
+        if direct_baseline is not None
+        else os.environ.get("STS2_HEADLESS_DIRECT_BASELINE")
+    )
+    if baseline:
+        env["STS2_HEADLESS_DIRECT_BASELINE"] = str(baseline)
     return env
 
 
@@ -886,7 +927,8 @@ def _evaluate_variant(args: argparse.Namespace, seeds: Sequence[str], dll: Path,
                     socket_path, Path(args.vocab), chunk,
                     ascension=args.ascension, character=args.character,
                     timeout_ms=args.direct_timeout_ms,
-                    max_steps_per_episode=args.max_steps_per_episode)
+                    max_steps_per_episode=args.max_steps_per_episode,
+                    direct_baseline=getattr(args, "direct_baseline", None))
                 process = subprocess.Popen([args.dotnet, str(dll)], env=env,
                                            stdout=subprocess.PIPE,
                                            stderr=subprocess.STDOUT, text=True)
@@ -984,6 +1026,10 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate_parser.add_argument(
         "--max-steps-per-episode", type=int, default=4096,
         help="native per-episode step guard (default 4096; 0 = unlimited)")
+    evaluate_parser.add_argument(
+        "--direct-baseline",
+        default=os.environ.get("STS2_HEADLESS_DIRECT_BASELINE", ""),
+        help="explicit STS2_HEADLESS_DIRECT_BASELINE (e.g. normal-sp-all-unlocked-v1)")
     rolling_parser = sub.add_parser("rolling", help="30-minute arm readout")
     rolling_parser.add_argument("--run", default=None,
                                 help="run directory holding rl6-episodes.jsonl")

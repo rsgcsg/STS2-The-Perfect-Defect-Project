@@ -81,9 +81,11 @@ if COMMIT_ACK_STRUCT.size != COMMIT_ACK_BYTES:  # pragma: no cover - import inva
 COMMIT_ACK_HAS_SUCCESSOR_FLAG = 1
 COMMIT_ACK_PROBLEM_SAVE_FLAG = 2
 COMMIT_ACK_SAVE_START_FLAG = 4
+COMMIT_ACK_TRUNCATED_FLAG = 8
 COMMIT_ACK_NEXT_FLAGS_MASK = (COMMIT_ACK_HAS_SUCCESSOR_FLAG
                               | COMMIT_ACK_PROBLEM_SAVE_FLAG
-                              | COMMIT_ACK_SAVE_START_FLAG)
+                              | COMMIT_ACK_SAVE_START_FLAG
+                              | COMMIT_ACK_TRUNCATED_FLAG)
 
 REQUEST_HEADER = struct.Struct("<4sHHIQQI")
 RESPONSE_HEADER = struct.Struct("<4sHBBHHQI")

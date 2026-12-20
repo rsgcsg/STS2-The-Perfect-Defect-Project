@@ -125,7 +125,8 @@ private:
                                 uint64_t steps,
                                 bool save_start,
                                 bool problem,
-                                uint64_t now_wall_ns);
+                                uint64_t now_wall_ns,
+                                const char *termination_reason = "terminal");
     void log_loop();
     void enqueue_line(std::string line);
 

@@ -1299,6 +1299,13 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
     if transport == "tcp":
         # The optional local reset/load listener accepts a Unix path only.
         env["STS2_HEADLESS_DIRECT_NO_CONTROL"] = "1"
+    direct_baseline = (
+        os.environ.get("FC_RL6_DIRECT_BASELINE")
+        or os.environ.get("STS2_HEADLESS_DIRECT_BASELINE")
+        or str(config.get("direct_baseline") or "")
+    ).strip()
+    if direct_baseline:
+        env["STS2_HEADLESS_DIRECT_BASELINE"] = direct_baseline
     command = [str(dotnet), str(dll)]
     if rl6_int("FC_RL6_NUMA_PINNING", 0) and shutil.which("numactl"):
         numa_nodes = max(1, rl6_int("FC_RL6_NUMA_NODES", 2))
@@ -1346,6 +1353,8 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
     if backoff < 0:
         raise SystemExit("FC_RL6_WORKER_RESTART_BACKOFF_S must be non-negative")
     attempt = 0
+    failures = 0
+    recycles = 0
     command = [sys.executable, "-u", str(Path(__file__).resolve()),
                "rl6-direct-env", str(RUN), str(node_index), str(worker)]
     while not stop.is_set():
@@ -1360,10 +1369,11 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
         rl6_launch.write_json_atomic(pid_path, {
             "schema": "spireagent/friday-fastchain-rl6-worker-pid-1",
             "node": node_index, "slot": worker, "pid": child.pid,
-            "attempt": attempt, "started_unix": time.time(), "active": True})
+            "attempt": attempt, "failures": failures, "recycles": recycles,
+            "started_unix": time.time(), "active": True})
         print(json.dumps({"rl6_worker_supervisor": {
             "node": node_index, "slot": worker, "pid": child.pid,
-            "attempt": attempt}}), flush=True)
+            "attempt": attempt, "failures": failures, "recycles": recycles}}), flush=True)
         if stop.is_set():
             # A drain signal before the worker was built: give the native
             # process a bounded graceful exit, then never hang the env node.
@@ -1377,24 +1387,35 @@ def rl6_worker_supervisor(node_index: int, worker: int, pid_dir: Path) -> int:
         current.clear()
         if stop.is_set() or (RUN / "STOP").exists() or (RUN / "DRAIN").exists():
             break
-        restarts = attempt - 1
-        if restarts >= max_restarts:
+        elapsed = time.monotonic() - started
+        # P0-08: Clean exit code 0 (e.g. intentional periodic worker recycle
+        # via STS2_HEADLESS_DIRECT_MAX_EPISODES_PER_PROCESS) does NOT consume
+        # failure restart budget; immediate 0-exit spin (< 5s) still counts as failure.
+        if code == 0 and elapsed >= 5.0:
+            recycles += 1
+            print(json.dumps({"rl6_worker_supervisor_recycle": {
+                "node": node_index, "slot": worker, "exit_code": 0,
+                "recycles": recycles, "elapsed_s": round(elapsed, 2)}}), flush=True)
+            continue
+        failures += 1
+        if failures > max_restarts:
             rl6_launch.write_json_atomic(pid_path, {
                 "schema": "spireagent/friday-fastchain-rl6-worker-pid-1",
                 "node": node_index, "slot": worker, "pid": 0,
-                "attempt": attempt, "active": False, "failed": True,
+                "attempt": attempt, "failures": failures, "recycles": recycles,
+                "active": False, "failed": True,
                 "exit_code": code, "ended_unix": time.time()})
             print(json.dumps({"rl6_worker_supervisor_failed": {
                 "node": node_index, "slot": worker, "attempt": attempt,
+                "failures": failures, "recycles": recycles,
                 "exit_code": code, "max_restarts": max_restarts}}), flush=True)
             return code if code else 1
         print(json.dumps({"rl6_worker_supervisor_restart": {
             "node": node_index, "slot": worker, "exit_code": code,
-            "restart": restarts + 1, "max_restarts": max_restarts}}), flush=True)
+            "restart": failures, "max_restarts": max_restarts}}), flush=True)
         # Charge elapsed healthy runtime against the retry delay. Keep the
         # attempt cap and the full backoff for immediate startup failures.
-        elapsed = time.monotonic() - started
-        delay = min(30.0, backoff * attempt)
+        delay = min(30.0, backoff * failures)
         if elapsed < delay and stop.wait(delay - elapsed):
             break
     rl6_launch.write_json_atomic(pid_path, {

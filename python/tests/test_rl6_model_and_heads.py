@@ -130,8 +130,8 @@ def test_mfast_presets_are_the_two_head_to_head_candidates():
 
 
 def test_parameter_counts_are_exact_and_analytical():
-    pinned = ((Rl6ModelConfig.mfast_256(), 11_845_431),
-              (Rl6ModelConfig.mfast_192(), 8_020_791))
+    pinned = ((Rl6ModelConfig.mfast_256(), 11_861_815),
+              (Rl6ModelConfig.mfast_192(), 8_033_079))
     for config, expected in pinned:
         model = Rl6MFast(config)
         actual = sum(parameter.numel() for parameter in model.parameters())

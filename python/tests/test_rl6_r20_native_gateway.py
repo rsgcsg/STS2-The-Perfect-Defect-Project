@@ -479,7 +479,7 @@ def test_t1_malformed_dhr1_and_commit_ack_payloads_zero_rows(
                 (10, struct.pack("<H", 53)),             # outcome_class >= 53
                 (12, bytes([11])),                       # ascension > 10
                 (14, struct.pack("<H", 1)),              # reserved_u16 != 0
-                (40, struct.pack("<I", 8)),              # next_flags unknown bit
+                (40, struct.pack("<I", 16)),             # next_flags unknown bit
                 (44, struct.pack("<I", 1)),              # reserved_u32 != 0
             ]
             for offset, replacement in mutations:
@@ -1236,7 +1236,8 @@ def test_t4_problem_save_start_terminal_log_and_value_recompute(
         assert set(record) == {
             "t", "policy_version", "episode_id", "arm", "ascension",
             "outcome_class", "won", "reward", "hp", "steps", "save_start",
-            "problem"}
+            "problem", "termination_reason"}
+        assert record["termination_reason"] == "terminal"
         assert record["episode_id"] == (
             "r20-c00000001-ep0000000000000abc")
         assert record["won"] is True
@@ -1311,7 +1312,8 @@ def test_t4_pending_ttl_and_shm_arena_backpressure(
     # finalized terminal chunk publishes into SHM, and a second terminal chunk
     # while the consumer has not advanced hits fail-closed consumer backpressure
     # without overwriting chunk 1.
-    row_size = bridge.compact_layout(16, 5).total_row_bytes
+    entities, actions = _decoded_shape(vocabulary, frame)
+    row_size = bridge.compact_layout(entities, actions).total_row_bytes
     arena_bytes = ((row_size + 63) // 64) * 64
     with gateway_env(tmp_path / "bp", vocabulary,
                      shm_arena_bytes=arena_bytes,
@@ -2033,8 +2035,8 @@ def test_r24_padded_shape_oversize_is_permanent_not_scheduler_retry(
         tmp_path: Path, vocabulary: Vocabulary) -> None:
     frame = _clean_frame(vocabulary)
     entities, actions = _decoded_shape(vocabulary, frame)
-    assert entities <= 16 and actions <= 8
-    with gateway_env(tmp_path, vocabulary, max_scene=16,
+    assert entities <= 24 and actions <= 8
+    with gateway_env(tmp_path, vocabulary, max_scene=24,
                      max_action=8) as env:
         client = env.client()
         try:

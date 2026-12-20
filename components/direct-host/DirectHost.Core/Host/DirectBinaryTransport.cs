@@ -46,12 +46,15 @@ public readonly record struct DirectCommitAck(
     public const uint ProblemSaveFlag = 2u;
     /// <summary>Episode started by loading any map save (general or problem).</summary>
     public const uint SaveStartFlag = 4u;
+    /// <summary>Episode hit its configured step cap (non-terminal truncation).</summary>
+    public const uint TruncatedFlag = 8u;
     public const uint SupportedNextFlags =
-        HasSuccessorFlag | ProblemSaveFlag | SaveStartFlag;
+        HasSuccessorFlag | ProblemSaveFlag | SaveStartFlag | TruncatedFlag;
 
     public bool HasSuccessor => (NextFlags & HasSuccessorFlag) != 0;
     public bool ProblemSave => (NextFlags & ProblemSaveFlag) != 0;
     public bool SaveStart => (NextFlags & SaveStartFlag) != 0;
+    public bool Truncated => (NextFlags & TruncatedFlag) != 0;
 }
 
 public sealed class DirectBinaryProtocolException : DirectHostSessionException

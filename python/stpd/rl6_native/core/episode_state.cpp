@@ -88,11 +88,10 @@ EpisodeState::EpisodeState(ShmArena *arena,
       greedy_worker_fraction_(greedy_worker_fraction),
       audit_sample_modulus_(audit_sample_modulus),
       episode_log_path_(std::move(episode_log_path)) {
-    if (chunk_steps_ < 1) {
-        chunk_steps_ = 32;
-    }
-    if (chunk_steps_ > static_cast<int32_t>(RL6_MAX_CHUNK_ROWS)) {
-        chunk_steps_ = static_cast<int32_t>(RL6_MAX_CHUNK_ROWS);
+    if (chunk_steps_ < 1 || chunk_steps_ > static_cast<int32_t>(RL6_MAX_CHUNK_ROWS)) {
+        throw std::invalid_argument(
+            "rl6_native_chunk_steps_out_of_range: must be in 1.."
+            + std::to_string(RL6_MAX_CHUNK_ROWS));
     }
     if (page_prefix_.empty()) {
         page_prefix_ = "rl6";
@@ -212,16 +211,20 @@ void EpisodeState::enqueue_episode_record(const Rl6RowMeta &meta,
                                           uint64_t steps,
                                           bool save_start,
                                           bool problem,
-                                          uint64_t now_wall_ns) {
+                                          uint64_t now_wall_ns,
+                                          const char *termination_reason) {
     if (episode_log_path_.empty()) {
         return;
     }
     const double t = now_wall_ns != 0
                          ? static_cast<double>(now_wall_ns) / 1e9
                          : static_cast<double>(wall_ns()) / 1e9;
-    const bool won = meta.outcome_class == 49;
+    const bool truncated =
+        termination_reason != nullptr &&
+        std::strcmp(termination_reason, "max_steps") == 0;
+    const bool won = !truncated && meta.outcome_class == 49;
     std::string line;
-    line.reserve(256);
+    line.reserve(288);
     line += "{\"arm\":\"";
     line += arm;
     line += "\",\"ascension\":";
@@ -244,7 +247,9 @@ void EpisodeState::enqueue_episode_record(const Rl6RowMeta &meta,
     line += std::to_string(steps);
     line += ",\"t\":";
     line += format_double(t);
-    line += ",\"won\":";
+    line += ",\"termination_reason\":\"";
+    line += (termination_reason != nullptr ? termination_reason : "terminal");
+    line += "\",\"won\":";
     line += won ? "true" : "false";
     line += "}";
     enqueue_line(std::move(line));
@@ -486,6 +491,9 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
         (request.ack.next_flags & RL6_NEXT_FLAG_SAVE_START) != 0;
     const bool problem =
         (request.ack.next_flags & RL6_NEXT_FLAG_PROBLEM_SAVE) != 0;
+    const bool truncated =
+        !request.ack.terminal &&
+        (request.ack.next_flags & RL6_NEXT_FLAG_TRUNCATED) != 0;
     meta.reward = request.ack.reward;
     meta.hp_target = request.ack.hp_target;
     meta.outcome_class = request.ack.outcome_class;
@@ -532,17 +540,19 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
     const bool greedy_observation = meta.arm == RL6_ARM_GREEDY;
     if (greedy_observation) {
         result.greedy_observation = true;
-        if (request.ack.terminal) {
+        if (request.ack.terminal || truncated) {
             enqueue_episode_record(meta, request.base_episode_id, "greedy",
                                    step + 1, save_start, problem,
-                                   request.now_wall_ns);
+                                   request.now_wall_ns,
+                                   truncated ? "max_steps" : "terminal");
         }
         return result;
     }
-    if (request.ack.terminal) {
+    if (request.ack.terminal || truncated) {
         enqueue_episode_record(meta, request.base_episode_id, "control",
                                step + 1, save_start, problem,
-                               request.now_wall_ns);
+                               request.now_wall_ns,
+                               truncated ? "max_steps" : "terminal");
     }
 
     const std::string &base = request.base_episode_id;
@@ -648,6 +658,10 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
             emit_terminal_run(buffer);
             stripe.buffers.erase(effective);
             stripe.segments.erase(base);
+        } else if (truncated) {
+            flush_buffer_force(buffer);
+            stripe.buffers.erase(effective);
+            stripe.segments.erase(base);
         } else {
             while (buffer.ordered.size() >=
                    static_cast<size_t>(chunk_steps_) + 1) {
@@ -695,6 +709,10 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
         auto inserted = stripe.buffers.emplace(new_key, std::move(fresh));
         if (request.ack.terminal) {
             emit_terminal_run(inserted.first->second);
+            stripe.buffers.erase(new_key);
+            stripe.segments.erase(base);
+        } else if (truncated) {
+            flush_buffer_force(inserted.first->second);
             stripe.buffers.erase(new_key);
             stripe.segments.erase(base);
         }

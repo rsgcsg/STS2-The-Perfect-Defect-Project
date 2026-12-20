@@ -928,7 +928,8 @@ def test_friday_benchmark_cpu_all_emits_roofline_json_and_markdown(tmp_path):
     assert gate3["verdict"] == "PROJECTED_ONLY_NOT_ADMITTED"
     assert gate3["admission"]["missing"]
     assert gate3["bounds"]["hbm"]["evidence"] == "analytical_estimate"
-    assert report["roofline_model"]["a100_bf16_tflops"] == pytest.approx(312.0)
+    assert report["roofline_model"]["hardware"] == "a100"
+    assert report["roofline_model"]["bf16_tflops"] == pytest.approx(312.0)
     for arch, values in report["roofline_model"]["flops_per_row"].items():
         assert values["fwd"] > 0 and values["fwd_bwd"] > values["fwd"], arch
     markdown = (output / "rl6-benchmark.md").read_text()

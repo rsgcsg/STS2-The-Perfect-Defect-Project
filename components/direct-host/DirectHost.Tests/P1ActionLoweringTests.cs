@@ -410,4 +410,58 @@ public sealed class P1ActionLoweringTests
             lowering.Lower(builder, catalog, new ActionBinding(1, 2), new ActionBinding(1, 2)));
         Assert.Equal("preview_non_finite", error.Code);
     }
+
+    [Fact]
+    public void RewardDeclineGroupLowersWithOptionOperandAndSkipOpcode()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? fixture = null;
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, "components", "direct-host",
+                "fixtures", "p1v3_vocab_sts2_v01110.json");
+            if (File.Exists(candidate))
+            {
+                fixture = candidate;
+                break;
+            }
+            dir = dir.Parent;
+        }
+        Assert.NotNull(fixture);
+        var sts2Vocab = DefVocab.LoadJson(File.ReadAllBytes(fixture!));
+        var builder = new P1v3FrameBuilder
+        {
+            VocabVersion = sts2Vocab.VersionToken,
+            SnapshotId = 0x1111_2222_3333_4444UL,
+            ControlToken = 0x5555_6666_7777_8888UL,
+        };
+        using (builder)
+        {
+            var opt = builder.AddEntity(EntityKind.Option, 10, "decline");
+            var catalog = new NativeCatalog
+            {
+                Entries = new[]
+                {
+                    new NativeCatalogEntry
+                    {
+                        Kind = "reward.decline_group",
+                        Label = "Decline Card Reward",
+                        SubjectDraft = opt,
+                        NativeHandle = 777UL,
+                    },
+                },
+            };
+            var binding = new ActionBinding(0x1111_2222_3333_4444UL, 0x5555_6666_7777_8888UL);
+            new P1ActionLowering(sts2Vocab).Lower(builder, catalog, binding, binding);
+            var frame = builder.Build();
+            var lowered = Assert.Single(frame.LoweredActions);
+            Assert.Equal("reward.decline_group", lowered.ActionKind);
+            Assert.Equal(NativeActionOpcode.SkipReward, lowered.NativeOp.Opcode);
+            Assert.Equal(777UL, lowered.NativeOp.Handle);
+            Assert.Equal(1, frame.Actions[0].KindKnown);
+            Assert.Equal(sts2Vocab.Id("action", "reward.decline_group"), frame.Actions[0].KindId);
+            Assert.Equal(1, frame.Actions[0].OperandCount);
+            Assert.Equal(OperandRole.Option, frame.Operands[0].Role);
+        }
+    }
 }

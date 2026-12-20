@@ -897,14 +897,14 @@ def test_paired_bootstrap_reads_rl5_permanent_result_shapes(
 def test_commit_ack_next_flags_round_trip_and_unknown_bits() -> None:
     for flags in (0, COMMIT_ACK_HAS_SUCCESSOR_FLAG,
                   COMMIT_ACK_PROBLEM_SAVE_FLAG, COMMIT_ACK_SAVE_START_FLAG,
-                  COMMIT_ACK_NEXT_FLAGS_MASK):
+                  8, COMMIT_ACK_NEXT_FLAGS_MASK):
         payload = CommitAckPayload(
             receipt_id=1, commit_status=DirectReceiptStatus.Delivered,
             terminal=False, outcome_class=0, ascension=0, combat=False,
             reward=0.0, hp_target=1.0, episode_id=2, step_index=3,
             next_flags=flags)
         assert CommitAckPayload.unpack(payload.pack()) == payload
-    for flags in (8, 16):
+    for flags in (16, 32):
         with pytest.raises(ValueError):
             CommitAckPayload(
                 receipt_id=1, commit_status=DirectReceiptStatus.Delivered,

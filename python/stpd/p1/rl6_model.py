@@ -84,8 +84,8 @@ class Rl6ModelConfig:
     num_kinds: int = 64
     num_zones: int = 32
     num_flag_bits: int = 16
-    num_numeric_features: int = 28
-    num_global_features: int = 14
+    num_numeric_features: int = 36
+    num_global_features: int = 22
     num_action_kinds: int = 64
     num_action_numeric_features: int = 15
     value_config_dim: int = 4
@@ -758,8 +758,8 @@ class Rl6MFast(nn.Module):
     def _scene_tokens(self, batch: Rl6GpuBatch) -> Tensor:
         cfg = self.config
         batch_size, length = batch.entity_kind.shape
-        # Fuse numeric tables (4*28=112), flag bits (16), entity_kind (64) and
-        # entity_zone (32) into one 224-wide Tensor Core GEMM.  This keeps the
+        # Fuse numeric tables (4*36=144), flag bits (16), entity_kind (64) and
+        # entity_zone (32) into one 256-wide Tensor Core GEMM.  This keeps the
         # exact same state_dict weights and math while eliminating 4 tiny
         # matmuls + atomicAdd contention in embedding_dense_backward on
         # entity_kind and entity_zone.
