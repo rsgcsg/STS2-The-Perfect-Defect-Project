@@ -936,3 +936,217 @@ def test_gate_watch_guard_reads_live_inference_and_env_reports_and_catches_unkno
         now_epoch_seconds=2150.0, enforce_stop=False)
     assert rep_b2.verdict == "WARN"
     assert any(t.guard == "b2_save_freshness_guard" and t.severity == "WARN" for t in rep_b2.triggers)
+
+
+def test_gate_enchanted_card_and_affliction_coexistence_no_collision() -> None:
+    """Red-team counterexample: a card carrying BOTH an Enchantment (SLITHER) and an
+    Affliction (HEXED vs ENTANGLED) must produce distinct dense tensors AND distinct
+    Rl6MFast outputs across Python, C99, and C++ decoders."""
+    vocab = _vocab()
+    slither_id = vocab.def_id("enchant", "SLITHER")
+    glam_id = vocab.def_id("enchant", "GLAM")
+    obs_a = _base_combat_obs()
+    obs_a["scene"]["content"]["hand"][0]["existing_enchantment"] = {
+        "definition_id": "SLITHER", "name": "Slither", "amount": 1}
+    frame_base = encode_observation(obs_a, vocabulary=vocab).wire
+    row_base = wire.unpack_wire_row(frame_base, vocabulary=vocab)
+    card_idx = int(next(
+        row_base.cards.entity_idx[i]
+        for i in range(row_base.cards.count)
+        if int(row_base.cards.enchant_def_id[i]) == slither_id
+    ))
+    owner_1based = card_idx + 1
+    frame_hex = _reencode(_add_ext(row_base, vocab, owner_1based, "$.card.affliction_id", sval="HEXED"), vocab)
+    frame_ent = _reencode(_add_ext(row_base, vocab, owner_1based, "$.card.affliction_id", sval="ENTANGLED"), vocab)
+    b_hex = _assert_3way_parity(frame_hex, vocab)
+    b_ent = _assert_3way_parity(frame_ent, vocab)
+    # Enchantment aux_def stays preserved as SLITHER on both, while slots (11, 12) separate afflictions
+    assert int(b_hex.entity_aux_def[0, card_idx]) == slither_id
+    assert int(b_ent.entity_aux_def[0, card_idx]) == slither_id
+    assert not torch.equal(b_hex.entity_nums, b_ent.entity_nums)
+    model = _model()
+    _assert_model_sensitive(model, b_hex, b_ent, "enchanted_card_affliction_coexistence")
+
+    # Orthogonal check: changing Enchantment SLITHER -> GLAM while keeping HEXED also changes output
+    obs_b = copy.deepcopy(obs_a)
+    obs_b["scene"]["content"]["hand"][0]["existing_enchantment"] = {
+        "definition_id": "GLAM", "name": "Glam", "amount": 1}
+    row_b = wire.unpack_wire_row(encode_observation(obs_b, vocabulary=vocab).wire, vocabulary=vocab)
+    card_idx_b = int(next(
+        row_b.cards.entity_idx[i]
+        for i in range(row_b.cards.count)
+        if int(row_b.cards.enchant_def_id[i]) == glam_id
+    ))
+    frame_glam_hex = _reencode(_add_ext(row_b, vocab, card_idx_b + 1, "$.card.affliction_id", sval="HEXED"), vocab)
+    b_glam_hex = _assert_3way_parity(frame_glam_hex, vocab)
+    assert int(b_glam_hex.entity_aux_def[0, card_idx_b]) == glam_id
+    assert torch.equal(b_hex.entity_nums[0, card_idx, 11:13], b_glam_hex.entity_nums[0, card_idx_b, 11:13])
+    _assert_model_sensitive(model, b_hex, b_glam_hex, "afflicted_card_enchantment_coexistence")
+
+
+def test_gate_watch_guard_redteam_counterexamples(tmp_path: Path) -> None:
+    """Red-team counterexamples for watch_guard:
+    1. Unknown-text refusal must not double-count fallback+refused (6/1000=0.6% WARN, 10=WARN, 11=STOP, 0 commits=WARN).
+    2. Stale step timestamp (4000s) -> STOP (step_stall_guard), even while episodes arrive.
+    3. Corrupt rl6-steps-rank0.jsonl -> DATA_MISSING (never OK), while a single trailing half-line is tolerated.
+    4. >8 MiB control-episode flood with greedy 1000s ago -> WARN (NOT false STOP), plus 599/601/1199/1201s boundaries.
+    """
+    if str(FASTCHAIN) not in sys.path:
+        sys.path.insert(0, str(FASTCHAIN))
+    import rl6_watch_guard as wg
+
+    cfg = wg.WatchGuardConfig(expect_greedy=True, expect_save_starts=False)
+    base_steps = [
+        {"step": i + 1, "t": 10000.0 + i, "entropy_k2": 0.55, "stepped": True}
+        for i in range(600)
+    ]
+    base_eps = [
+        {"t": 10590.0 + i * 0.1, "arm": "greedy" if i % 10 == 0 else "control",
+         "termination_reason": "death", "save_start": False}
+        for i in range(100)
+    ]
+
+    # 1. Unknown-text deduplication exact boundaries (6, 10, 11 / 1000 and 0 commits)
+    for commits, count, expected_verdict in (
+        (1000, 6, "WARN"),
+        (1000, 10, "WARN"),
+        (1000, 11, "STOP"),
+        (0, 1, "WARN"),
+    ):
+        ws = {
+            "commit_acks_ok": commits,
+            "decides_refused": 0,
+            "session_errors": 0,
+            "unknown_text_fallbacks": count,
+            "refused_unknown_text": count,
+        }
+        rep = wg.evaluate_training_health(base_steps, base_eps, ws, cfg, now_epoch_seconds=10610.0)
+        assert rep.verdict == expected_verdict, (commits, count, rep.to_dict())
+        assert rep.metrics["unknown_text_events"] == count
+
+    # 2. Stale steps (4000s old) while episodes are fresh -> STOP (step_stall_guard)
+    fresh_eps = [
+        {"t": 14590.0 + i * 0.1, "arm": "greedy" if i % 10 == 0 else "control",
+         "termination_reason": "death", "save_start": False}
+        for i in range(100)
+    ]
+    rep_stale = wg.evaluate_training_health(base_steps, fresh_eps, None, cfg, now_epoch_seconds=14600.0)
+    assert rep_stale.verdict == "STOP"
+    assert any(t.guard == "step_stall_guard" and t.severity == "STOP" for t in rep_stale.triggers)
+
+    # 3. Corrupt steps log -> DATA_MISSING (never OK); single partial trailing line tolerated
+    corrupt_dir = tmp_path / "corrupt-run"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "rl6-steps-rank0.jsonl").write_text("not json\nstill broken\n", encoding="utf-8")
+    (corrupt_dir / "rl6-episodes.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in base_eps) + "\n", encoding="utf-8")
+    rep_corrupt = wg.evaluate_run_directory(corrupt_dir, cfg, now_epoch_seconds=10610.0)
+    assert rep_corrupt.verdict == "DATA_MISSING", rep_corrupt.to_dict()
+
+    half_dir = tmp_path / "half-tail-run"
+    half_dir.mkdir()
+    (half_dir / "rl6-steps-rank0.jsonl").write_text(
+        "\n".join(json.dumps(s) for s in base_steps) + '\n{"step": 601, "t": 1060', encoding="utf-8")
+    (half_dir / "rl6-episodes.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in base_eps) + "\n", encoding="utf-8")
+    rep_half = wg.evaluate_run_directory(half_dir, cfg, now_epoch_seconds=10610.0)
+    assert rep_half.verdict == "OK", rep_half.to_dict()
+
+    # 4. >9 MiB control-episode flood with last greedy 1000s ago -> WARN (NOT false STOP)
+    flood_dir = tmp_path / "flood-run"
+    flood_dir.mkdir()
+    (flood_dir / "rl6-steps-rank0.jsonl").write_text(
+        "\n".join(json.dumps({"step": i + 1, "t": 20000.0 + i, "entropy_k2": 0.55, "stepped": True})
+                  for i in range(600)) + "\n",
+        encoding="utf-8",
+    )
+    ep_file = flood_dir / "rl6-episodes.jsonl"
+    with ep_file.open("w", encoding="utf-8") as fh:
+        # Last greedy finished at t=19600.0 (1000s before now=20600.0)
+        fh.write(json.dumps({
+            "t": 19600.0, "arm": "greedy", "termination_reason": "death", "save_start": False,
+        }) + "\n")
+        # Append ~9.2 MiB of control episodes between 19601.0 and 20599.0
+        pad = "x" * 160
+        line_tmpl = json.dumps({
+            "t": 20595.0, "arm": "control", "termination_reason": "death",
+            "save_start": False, "pad": pad,
+        }) + "\n"
+        repeats = (9_200_000 // len(line_tmpl)) + 100
+        fh.write(line_tmpl * repeats)
+    assert ep_file.stat().st_size > 9_000_000
+    for age_s, expected in ((599.0, "OK"), (601.0, "WARN"), (1000.0, "WARN"), (1199.0, "WARN"), (1201.0, "STOP")):
+        now_t = 19600.0 + age_s
+        # Keep last step fresh so we isolate greedy_stall_guard
+        (flood_dir / "rl6-steps-rank0.jsonl").write_text(
+            "\n".join(json.dumps({"step": i + 1, "t": now_t - (600 - i) * 0.1,
+                                  "entropy_k2": 0.55, "stepped": True})
+                      for i in range(600)) + "\n",
+            encoding="utf-8",
+        )
+        rep_flood = wg.evaluate_run_directory(flood_dir, cfg, now_epoch_seconds=now_t)
+        assert rep_flood.verdict == expected, (age_s, rep_flood.to_dict())
+
+
+def test_gate_rl6_eval_redteam_manifest_and_receipt_integrity(tmp_path: Path) -> None:
+    """Red-team counterexamples for rl6_eval:
+    1. Seed manifest declaring episode_count=600 with only 1 seed must be rejected.
+    2. Contradictory outcome_class=10 + victory=True must NOT count as a win.
+    3. Duplicate terminal receipts for the same seed/episode must NOT double-count wins.
+    """
+    if str(FASTCHAIN) not in sys.path:
+        sys.path.insert(0, str(FASTCHAIN))
+    import rl6_eval
+
+    bad_manifest = tmp_path / "bad_suite.json"
+    bad_manifest.write_text(json.dumps({
+        "schema": rl6_eval.SEED_MANIFEST_SCHEMA,
+        "ascension": 0,
+        "character": "Defect",
+        "episode_count": 600,
+        "seeds": ["ONLY_ONE_SEED"],
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="rl6_seed_manifest_episode_count_mismatch"):
+        rl6_eval.load_seed_manifest(bad_manifest, ascension=0, character="Defect")
+
+    worker_out = "\n".join([
+        json.dumps({"type": "direct_episode", "episode_id": 1, "seed": "S1"}),
+        json.dumps({"type": "direct_exit", "episode_id": 1, "status": "terminal",
+                    "outcome_class": rl6_eval.WIN_CLASS, "victory": True, "floor": 48}),
+        # Duplicate win receipt for same episode/seed
+        json.dumps({"type": "direct_exit", "episode_id": 1, "status": "terminal",
+                    "outcome_class": rl6_eval.WIN_CLASS, "victory": True, "floor": 48}),
+        json.dumps({"type": "direct_episode", "episode_id": 2, "seed": "S2"}),
+        # Contradictory outcome_class (loss class 10) + victory=True
+        json.dumps({"type": "direct_exit", "episode_id": 2, "status": "terminal",
+                    "outcome_class": 10, "victory": True, "floor": 10}),
+    ])
+    found, errors = rl6_eval._parse_worker_output(worker_out)
+    assert len(found) == 2
+    assert any("duplicate" in e for e in errors)
+    assert any("contradictory" in e for e in errors)
+    summary = rl6_eval.summarize_episodes(found, ascension=0)
+    assert summary["wins"] == 1
+    assert summary["completed"] == 1
+    assert summary["unknown"] == 1
+
+
+def test_gate_csharp_select_purpose_exhaust_vs_from_exhaust() -> None:
+    """Red-team counterexample: SelectPurposeCode in NativeDirectProjection.cs must
+    distinguish 'exhaust pile'/'from exhaust' (12) from generic 'exhaust' (9)."""
+    patch_text = (
+        REPO / "components/host-runtime/experiments/managed-exact/patches/"
+        "sts2-cli-rl6-direct-host-v1.patch"
+    ).read_text(encoding="utf-8")
+    start = patch_text.index("internal static int SelectPurposeCode(")
+    end = patch_text.index("internal static int AddRewardItemEntity(", start)
+    fn_block = patch_text[start:end]
+    # In both origin and prompt checks, 'exhaust pile' / 'from exhaust' (return 12)
+    # MUST precede generic 'exhaust' (return 9).
+    p_split = fn_block.index("var p = (prompt")
+    origin_part = fn_block[:p_split]
+    prompt_part = fn_block[p_split:]
+    assert origin_part.index("return 12;") < origin_part.index("return 9;")
+    assert prompt_part.index("return 12;") < prompt_part.index("return 9;")
+    assert origin_part.index("return 11;") < origin_part.index("return 8;")
+    assert prompt_part.index("return 11;") < prompt_part.index("return 8;")

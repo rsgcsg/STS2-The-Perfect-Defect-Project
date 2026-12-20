@@ -2714,14 +2714,22 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
                             base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 10] = (float)parsed;
                         }
                     } else if (p1v3_equals(path, path_len, "$.card.affliction_id")) {
-                        if (base_aux_def[idx] == 0) {
-                            if (dt == 4 && txt != NULL && txt_len > 0) {
-                                base_aux_def[idx] = p1v3_fnv1a_32_vocab_id(txt, txt_len, vocab_size);
-                            } else {
-                                p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
-                                if (parsed_ok && (int64_t)parsed > 0 && (int64_t)parsed < (int64_t)vocab_size) {
-                                    base_aux_def[idx] = (int64_t)parsed;
-                                }
+                        int64_t aff_id = 0;
+                        if (dt == 4 && txt != NULL && txt_len > 0) {
+                            aff_id = p1v3_fnv1a_32_vocab_id(txt, txt_len, vocab_size);
+                        } else {
+                            p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                            if (parsed_ok && (int64_t)parsed > 0 && (int64_t)parsed < (int64_t)vocab_size) {
+                                aff_id = (int64_t)parsed;
+                            }
+                        }
+                        if (aff_id > 0) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 11] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 11] = (float)((aff_id % 127) + 1);
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 12] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 12] = (float)((aff_id / 127) + 1);
+                            if (base_aux_def[idx] == 0) {
+                                base_aux_def[idx] = aff_id;
                             }
                         }
                     } else if (p1v3_equals(path, path_len, "$.card.group_slot") ||

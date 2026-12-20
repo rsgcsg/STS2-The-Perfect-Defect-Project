@@ -66,12 +66,14 @@ class WatchGuardConfig:
     greedy_max_steps_warn: float = 0.15
     greedy_max_steps_stop: float = 0.30
 
-    # 4. Greedy & dual-arm stream stall guards (evaluated against wall clock)
+    # 4. Greedy, dual-arm & learner step stall guards (evaluated against wall clock)
     expect_greedy: bool = True
     greedy_stall_min_step: int = 500
     greedy_stall_warn_seconds: float = 600.0
     greedy_stall_stop_seconds: float = 1200.0
     dual_stall_stop_seconds: float = 600.0
+    step_stall_warn_seconds: float = 300.0
+    step_stall_stop_seconds: float = 600.0
 
     # 5. Worker crash / refusal rate guard
     worker_min_commits: int = 1000
@@ -156,16 +158,19 @@ def evaluate_training_health(
     metrics: dict[str, Any] = {
         "steps_seen": len(step_rows),
         "episodes_seen": len(episode_rows),
-        "worker_stats_available": bool(worker_stats),
+        "worker_stats_available": bool(worker_stats) and bool(
+            worker_stats.get("worker_stats_valid", True)
+        ),
         "evaluated_at_unix": round(ref_now, 3),
     }
     if missing_inputs:
         metrics["missing_inputs"] = list(missing_inputs)
 
-    # --- 0. Fail-closed missing/empty data check (never report OK on /dev/null!) ---
-    if missing_inputs or (len(step_rows) == 0 and len(episode_rows) == 0):
+    # --- 0. Fail-closed missing/empty/corrupt data check (never report OK on /dev/null!) ---
+    if missing_inputs or len(step_rows) == 0:
         warming_up = (
             not missing_inputs
+            and len(step_rows) == 0
             and cfg.warmup_grace_seconds > 0.0
             and cfg.run_elapsed_seconds is not None
             and cfg.run_elapsed_seconds < cfg.warmup_grace_seconds
@@ -173,9 +178,13 @@ def evaluate_training_health(
         if warming_up:
             return WatchHealthReport(verdict="WARMING_UP", triggers=[], metrics=metrics)
         detail = (
-            f"missing inputs: {', '.join(missing_inputs)}"
+            f"missing or corrupt inputs: {', '.join(missing_inputs)}"
             if missing_inputs
-            else "0 step rows and 0 episode rows observed"
+            else (
+                "0 step rows and 0 episode rows observed"
+                if len(episode_rows) == 0
+                else "0 valid step rows observed despite episode activity"
+            )
         )
         triggers.append(GuardTrigger(
             guard="data_missing_guard",
@@ -185,6 +194,35 @@ def evaluate_training_health(
             threshold=1,
         ))
         return WatchHealthReport(verdict="DATA_MISSING", triggers=triggers, metrics=metrics)
+
+    # --- 0b. Learner step-progress stall guard (catches hung learner even if episodes keep arriving) ---
+    step_times = [
+        float(r["t"]) for r in step_rows
+        if isinstance(r.get("t"), (int, float))
+        and not isinstance(r.get("t"), bool)
+        and math.isfinite(float(r["t"]))
+    ]
+    if step_times:
+        step_age = max(0.0, ref_now - max(step_times))
+        metrics["step_last_age_s"] = round(step_age, 1)
+        if step_age > cfg.step_stall_stop_seconds:
+            triggers.append(GuardTrigger(
+                guard="step_stall_guard",
+                severity="STOP",
+                message=(f"no training step recorded for {step_age:.0f}s "
+                         f"(> {cfg.step_stall_stop_seconds:.0f}s)"),
+                value=step_age,
+                threshold=cfg.step_stall_stop_seconds,
+            ))
+        elif step_age > cfg.step_stall_warn_seconds:
+            triggers.append(GuardTrigger(
+                guard="step_stall_guard",
+                severity="WARN",
+                message=(f"no training step recorded for {step_age:.0f}s "
+                         f"(> {cfg.step_stall_warn_seconds:.0f}s)"),
+                value=step_age,
+                threshold=cfg.step_stall_warn_seconds,
+            ))
 
     # --- 1. Sustained KL-gate skip rate ---
     w = cfg.kl_window_steps
@@ -413,16 +451,19 @@ def evaluate_training_health(
                 ))
 
         # --- 7. Unknown vocab / text fallback guard ---
-        unknown_total = unknown_fallbacks + refused_unknown
-        if unknown_total >= cfg.unknown_text_warn_count:
-            unknown_rate = unknown_total / max(1, commits) if commits > 0 else 0.0
+        # In gateway.cpp a single refused unknown-text request increments both
+        # unknown_text_fallbacks and refused_unknown_text; never double-count it.
+        unknown_events = max(unknown_fallbacks, refused_unknown)
+        metrics["unknown_text_events"] = unknown_events
+        if unknown_events >= cfg.unknown_text_warn_count:
+            unknown_rate = unknown_events / max(1, commits) if commits > 0 else 0.0
             metrics["unknown_text_rate"] = round(unknown_rate, 6)
             if commits >= cfg.worker_min_commits and unknown_rate > cfg.unknown_text_stop_rate:
                 triggers.append(GuardTrigger(
                     guard="unknown_text_guard",
                     severity="STOP",
                     message=(f"unknown vocab/text fallback rate {unknown_rate:.2%} "
-                             f"({unknown_total}/{commits}) > {cfg.unknown_text_stop_rate:.1%}"),
+                             f"({unknown_events}/{commits}) > {cfg.unknown_text_stop_rate:.1%}"),
                     value=unknown_rate,
                     threshold=cfg.unknown_text_stop_rate,
                 ))
@@ -430,11 +471,24 @@ def evaluate_training_health(
                 triggers.append(GuardTrigger(
                     guard="unknown_text_guard",
                     severity="WARN",
-                    message=(f"observed {unknown_total} unknown vocab/text fallback(s) "
+                    message=(f"observed {unknown_events} unknown vocab/text event(s) "
                              f"(fallbacks={unknown_fallbacks}, refused={refused_unknown})"),
-                    value=unknown_total,
+                    value=unknown_events,
                     threshold=cfg.unknown_text_warn_count,
                 ))
+        corrupt_reports = (
+            int(worker_stats.get("inference_reports_corrupt", 0) or 0)
+            + int(worker_stats.get("env_reports_corrupt", 0) or 0)
+        )
+        if corrupt_reports > 0:
+            metrics["corrupt_live_reports"] = corrupt_reports
+            triggers.append(GuardTrigger(
+                guard="report_corrupt_guard",
+                severity="WARN",
+                message=f"{corrupt_reports} live inference/env report JSON file(s) failed to parse",
+                value=corrupt_reports,
+                threshold=1,
+            ))
 
     # --- 6. B2 save-start activity guard ---
     if (cfg.expect_save_starts
@@ -462,17 +516,34 @@ def evaluate_training_health(
     return WatchHealthReport(verdict=verdict, triggers=triggers, metrics=metrics)
 
 
-def _read_jsonl(path: Path, *, max_bytes: int = 8 * 1024 * 1024) -> tuple[list[dict[str, Any]], bool]:
-    """Return ``(rows, exists_and_readable)`` with O(1) tail-bounded reads for huge logs."""
+def _read_jsonl_detailed(
+    path: Path,
+    *,
+    max_bytes: int = 8 * 1024 * 1024,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read tail-bounded JSONL and report parse integrity (distinguishing a
+    single trailing half-line during concurrent append from real corruption)."""
+    info: dict[str, Any] = {
+        "exists": False,
+        "file_size": 0,
+        "truncated_prefix": False,
+        "raw_nonempty": 0,
+        "parsed": 0,
+        "corrupt_non_tail": 0,
+        "corrupt_tail": 0,
+        "corrupt": False,
+    }
     if not path.exists():
-        return [], False
+        return [], info
     try:
         size = path.stat().st_size
+        info["exists"] = True
+        info["file_size"] = size
         if max_bytes > 0 and size > max_bytes:
+            info["truncated_prefix"] = True
             with path.open("rb") as fh:
                 fh.seek(size - max_bytes)
                 raw = fh.read()
-            # Drop the likely truncated first line when seeking into the middle.
             nl = raw.find(b"\n")
             if nl >= 0:
                 raw = raw[nl + 1:]
@@ -480,19 +551,103 @@ def _read_jsonl(path: Path, *, max_bytes: int = 8 * 1024 * 1024) -> tuple[list[d
         else:
             text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return [], False
+        info["exists"] = False
+        return [], info
+
+    nonempty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    info["raw_nonempty"] = len(nonempty)
     out: list[dict[str, Any]] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    last_idx = len(nonempty) - 1
+    for idx, line in enumerate(nonempty):
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
+            if idx == last_idx and not text.endswith("\n"):
+                info["corrupt_tail"] += 1
+            else:
+                info["corrupt_non_tail"] += 1
             continue
         if isinstance(obj, dict):
             out.append(obj)
-    return out, True
+        else:
+            info["corrupt_non_tail"] += 1
+    info["parsed"] = len(out)
+    info["corrupt"] = bool(
+        (info["raw_nonempty"] > 0 and info["parsed"] == 0)
+        or info["corrupt_non_tail"] > 0
+    )
+    return out, info
+
+
+def _read_jsonl(path: Path, *, max_bytes: int = 8 * 1024 * 1024) -> tuple[list[dict[str, Any]], bool]:
+    """Return ``(rows, exists_and_readable)`` with O(1) tail-bounded reads for huge logs."""
+    rows, info = _read_jsonl_detailed(path, max_bytes=max_bytes)
+    return rows, bool(info["exists"] and not info["corrupt"])
+
+
+def _find_latest_greedy_before_tail(
+    ep_paths: Sequence[Path],
+    *,
+    tail_bytes: int,
+    min_timestamp_unix: float,
+    block_bytes: int = 4 * 1024 * 1024,
+) -> dict[str, Any] | None:
+    """When high control-arm volume pushes greedy episodes out of the 8 MiB tail,
+    scan backwards in bounded blocks until the latest greedy row or ``min_timestamp_unix``."""
+    best: dict[str, Any] | None = None
+    best_t = -math.inf
+    for path in ep_paths:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size <= tail_bytes:
+            continue
+        end = size - tail_bytes
+        try:
+            with path.open("rb") as fh:
+                while end > 0:
+                    start = max(0, end - block_bytes)
+                    fh.seek(start)
+                    raw = fh.read(end - start)
+                    if start > 0:
+                        nl = raw.find(b"\n")
+                        if nl >= 0:
+                            raw = raw[nl + 1:]
+                    lines = raw.decode("utf-8", errors="replace").splitlines()
+                    earliest_block_t: float | None = None
+                    found_in_block = False
+                    for line in reversed(lines):
+                        if '"greedy"' not in line and earliest_block_t is not None:
+                            continue
+                        s = line.strip()
+                        if not s:
+                            continue
+                        try:
+                            obj = json.loads(s)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        t_val = obj.get("t")
+                        if isinstance(t_val, (int, float)) and not isinstance(t_val, bool):
+                            tf = float(t_val)
+                            if earliest_block_t is None or tf < earliest_block_t:
+                                earliest_block_t = tf
+                        if str(obj.get("arm") or "").lower() == "greedy" and isinstance(t_val, (int, float)):
+                            if float(t_val) > best_t:
+                                best_t = float(t_val)
+                                best = obj
+                            found_in_block = True
+                            break
+                    if found_in_block:
+                        break
+                    if earliest_block_t is not None and earliest_block_t < min_timestamp_unix:
+                        break
+                    end = start
+        except OSError:
+            continue
+    return best
 
 
 def discover_episode_shards(run_dir: Path, primary_name: str = "rl6-episodes.jsonl") -> list[Path]:
@@ -539,8 +694,12 @@ def load_live_worker_stats(
 
     agg: dict[str, Any] = {
         "source": "live_production_reports",
+        "inference_reports_found": len(report_paths),
         "inference_reports_read": 0,
+        "inference_reports_corrupt": 0,
+        "env_resource_files_found": len(env_res_paths),
         "env_resource_files_read": 0,
+        "env_reports_corrupt": 0,
         "commit_acks_ok": 0,
         "commit_acks_rejected": 0,
         "decides_received": 0,
@@ -560,8 +719,10 @@ def load_live_worker_stats(
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            agg["inference_reports_corrupt"] += 1
             continue
         if not isinstance(raw, dict):
+            agg["inference_reports_corrupt"] += 1
             continue
         agg["inference_reports_read"] += 1
         backend = raw.get("backend") if isinstance(raw.get("backend"), dict) else {}
@@ -592,8 +753,10 @@ def load_live_worker_stats(
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            agg["env_reports_corrupt"] += 1
             continue
         if not isinstance(raw, dict):
+            agg["env_reports_corrupt"] += 1
             continue
         agg["env_resource_files_read"] += 1
         slots = raw.get("worker_slots")
@@ -603,8 +766,11 @@ def load_live_worker_stats(
             agg["worker_failed_slots"] += int(slots.get("failed_slots", 0) or 0)
             agg["worker_recycles"] += int(slots.get("recycles", 0) or 0)
 
-    if agg["inference_reports_read"] == 0 and agg["env_resource_files_read"] == 0:
+    valid_any = (agg["inference_reports_read"] > 0 or agg["env_resource_files_read"] > 0)
+    corrupt_any = (agg["inference_reports_corrupt"] > 0 or agg["env_reports_corrupt"] > 0)
+    if not valid_any and not corrupt_any:
         return None
+    agg["worker_stats_valid"] = valid_any
     return agg
 
 
@@ -617,28 +783,46 @@ def evaluate_run_directory(
     enforce_stop: bool = False,
 ) -> WatchHealthReport:
     """Evaluate a live RL6 run directory (merging all episode shards) and optionally write ``STOP``."""
+    cfg = config or WatchGuardConfig()
+    ref_now = float(now_epoch_seconds) if now_epoch_seconds is not None else time.time()
+    tail_bytes = 8 * 1024 * 1024
     missing: list[str] = []
     steps_path = run_dir / "rl6-steps-rank0.jsonl"
-    steps, steps_ok = _read_jsonl(steps_path)
-    if not steps_ok:
+    steps, steps_info = _read_jsonl_detailed(steps_path, max_bytes=tail_bytes)
+    if not steps_info["exists"]:
         missing.append(str(steps_path))
+    elif steps_info["corrupt"]:
+        missing.append(f"corrupt:{steps_path}")
 
     ep_paths = discover_episode_shards(run_dir)
     episodes: list[dict[str, Any]] = []
+    any_ep_truncated = False
     if not ep_paths:
         missing.append(str(run_dir / "rl6-episodes*.jsonl"))
     else:
         for ep_path in ep_paths:
-            rows, ok = _read_jsonl(ep_path)
-            if ok:
+            rows, ep_info = _read_jsonl_detailed(ep_path, max_bytes=tail_bytes)
+            if ep_info["corrupt"]:
+                missing.append(f"corrupt:{ep_path}")
+            elif ep_info["exists"]:
                 episodes.extend(rows)
+                if ep_info["truncated_prefix"]:
+                    any_ep_truncated = True
+        if any_ep_truncated and cfg.expect_greedy:
+            has_greedy = any(str(e.get("arm") or "").lower() == "greedy" for e in episodes)
+            if not has_greedy:
+                min_t = ref_now - max(cfg.greedy_stall_stop_seconds, cfg.greedy_stall_warn_seconds) - 60.0
+                older_greedy = _find_latest_greedy_before_tail(
+                    ep_paths, tail_bytes=tail_bytes, min_timestamp_unix=min_t)
+                if older_greedy is not None:
+                    episodes.append(older_greedy)
         episodes.sort(key=lambda r: float(r.get("t", 0.0)) if isinstance(r.get("t"), (int, float)) else 0.0)
 
     worker_stats = load_live_worker_stats(run_dir, worker_stats_path=worker_stats_path)
 
     report = evaluate_training_health(
-        steps, episodes, worker_stats, config,
-        now_epoch_seconds=now_epoch_seconds,
+        steps, episodes, worker_stats, cfg,
+        now_epoch_seconds=ref_now,
         missing_inputs=missing,
     )
     try:

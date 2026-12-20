@@ -157,6 +157,11 @@ def summarize_episodes(episodes: Sequence[Mapping[str, Any]], *,
             reward = 0.0
         reward = float(reward)
         reward_record = episode.get("won")
+        if isinstance(reward_record, bool) and (completed_class == WIN_CLASS) != reward_record:
+            # Contradictory outcome_class vs won flag: never count as a win.
+            unknown += 1
+            bucket["unknown"] += 1
+            continue
         won = (bool(reward_record) if isinstance(reward_record, bool)
                else completed_class == WIN_CLASS)
         bucket["completed"] += 1
@@ -519,8 +524,13 @@ def load_seed_manifest(path: str | os.PathLike[str], *, ascension: int = 0,
                 "rl6_seed_manifest_character_mismatch:"
                 f"{manifest_character}!={character}")
     episode_count = document.get("episode_count")
-    if episode_count is not None and type(episode_count) is not int:
-        raise ValueError("rl6_seed_manifest_episode_count_invalid")
+    if episode_count is not None:
+        if type(episode_count) is not int or episode_count < 1:
+            raise ValueError("rl6_seed_manifest_episode_count_invalid")
+        if episode_count != len(seeds):
+            raise ValueError(
+                "rl6_seed_manifest_episode_count_mismatch:"
+                f"{episode_count}!={len(seeds)}")
     metadata = {
         "schema": schema,
         "suite_id": (document.get("suite_id")
@@ -639,6 +649,8 @@ def _worker_env(socket_path: Path, vocab: Path, seeds: Sequence[str], *,
 def _parse_worker_output(text: str) -> tuple[list[dict[str, Any]], list[str]]:
     """Map ``direct_episode`` seed ids to terminal ``direct_exit`` facts."""
     seed_by_episode: dict[int, str] = {}
+    seen_episodes: set[int] = set()
+    seen_seeds: set[str] = set()
     episodes: list[dict[str, Any]] = []
     errors: list[str] = []
     for line in text.splitlines():
@@ -662,6 +674,16 @@ def _parse_worker_output(text: str) -> tuple[list[dict[str, Any]], list[str]]:
                 if not isinstance(seed, str):
                     seed = seed_by_episode.get(episode_id) if isinstance(
                         episode_id, int) else None
+                if isinstance(episode_id, int) and episode_id in seen_episodes:
+                    errors.append(f"duplicate_episode_receipt:{episode_id}")
+                    continue
+                if isinstance(seed, str) and seed in seen_seeds:
+                    errors.append(f"duplicate_seed_receipt:{seed}")
+                    continue
+                if isinstance(episode_id, int):
+                    seen_episodes.add(episode_id)
+                if isinstance(seed, str):
+                    seen_seeds.add(seed)
                 episodes.append({
                     "seed": seed,
                     "arm": "greedy",
@@ -676,11 +698,39 @@ def _parse_worker_output(text: str) -> tuple[list[dict[str, Any]], list[str]]:
                 continue
             seed = seed_by_episode.get(episode_id) if isinstance(
                 episode_id, int) else None
+            if isinstance(episode_id, int) and episode_id in seen_episodes:
+                errors.append(f"duplicate_episode_receipt:{episode_id}")
+                continue
+            if isinstance(seed, str) and seed in seen_seeds:
+                errors.append(f"duplicate_seed_receipt:{seed}")
+                continue
+            if isinstance(episode_id, int):
+                seen_episodes.add(episode_id)
+            if isinstance(seed, str):
+                seen_seeds.add(seed)
+            outcome_class = payload.get("outcome_class")
+            victory = payload.get("victory")
+            if (_completed(outcome_class) and isinstance(victory, bool)
+                    and (int(outcome_class) == WIN_CLASS) != victory):
+                errors.append(
+                    f"contradictory_terminal_outcome:seed={seed}:"
+                    f"outcome_class={outcome_class}:victory={victory}")
+                episodes.append({
+                    "seed": seed,
+                    "outcome_class": None,
+                    "won": None,
+                    "arm": "greedy",
+                    "save_start": False,
+                    "problem": False,
+                })
+                continue
+            won = (int(outcome_class) == WIN_CLASS
+                   if _completed(outcome_class)
+                   else (victory if isinstance(victory, bool) else False))
             episodes.append({
                 "seed": seed,
-                "outcome_class": payload.get("outcome_class"),
-                "won": (payload.get("outcome_class") == WIN_CLASS
-                        or payload.get("victory") is True),
+                "outcome_class": outcome_class,
+                "won": won,
                 "reward": payload.get("reward"),
                 "hp": payload.get("hp_target"),
                 "floor": payload.get("floor"),
@@ -958,10 +1008,20 @@ def _evaluate_variant(args: argparse.Namespace, seeds: Sequence[str], dll: Path,
                 if process.returncode not in (0, None):
                     worker_errors.append(f"worker rc {process.returncode}")
                 worker_errors.extend(errors)
-                episodes.extend(found)
-                # A worker that died before naming its seed still contributes
-                # an unknown for the seed it was running; it is never retried.
-                seen = {episode.get("seed") for episode in found}
+                # Enforce strict 1-to-1 seed reconciliation against the chunk:
+                # reject unexpected or duplicate seeds; missing seeds -> unknown.
+                expected_chunk = set(chunk)
+                seen: set[str] = set()
+                for episode in found:
+                    seed = episode.get("seed")
+                    if seed not in expected_chunk:
+                        worker_errors.append(f"unexpected_seed_receipt:{seed}")
+                        continue
+                    if seed in seen:
+                        worker_errors.append(f"duplicate_seed_receipt:{seed}")
+                        continue
+                    seen.add(seed)
+                    episodes.append(episode)
                 for seed in chunk:
                     if seed not in seen:
                         episodes.append({"seed": seed, "arm": "greedy",

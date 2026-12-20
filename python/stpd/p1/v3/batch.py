@@ -1254,13 +1254,22 @@ def _apply_structured_extensions(
                 columns.number_mask[idx, 10] = NUM_PRESENT
                 columns.numbers[idx, 10] = float(num)
         elif path == "$.card.affliction_id":
-            if columns.aux_def[idx] == 0:
-                if int(dtype) == int(schema.ExtensionDType.TEXT) and text:
-                    columns.aux_def[idx] = _fnv1a_32_vocab_id(text, vocab_size)
-                else:
-                    num = _extension_number(dtype, value, text)
-                    if num is not None and 0 < int(num) < vocab_size:
-                        columns.aux_def[idx] = int(num)
+            aff_id = 0
+            if int(dtype) == int(schema.ExtensionDType.TEXT) and text:
+                aff_id = _fnv1a_32_vocab_id(text, vocab_size)
+            else:
+                num = _extension_number(dtype, value, text)
+                if num is not None and 0 < int(num) < vocab_size:
+                    aff_id = int(num)
+            if aff_id > 0:
+                # Bijective 2-slot encoding on Card-unused slots (11, 12) so
+                # Affliction identity never collides with Enchantment aux_def.
+                columns.number_mask[idx, 11] = NUM_PRESENT
+                columns.numbers[idx, 11] = float((aff_id % 127) + 1)
+                columns.number_mask[idx, 12] = NUM_PRESENT
+                columns.numbers[idx, 12] = float((aff_id // 127) + 1)
+                if columns.aux_def[idx] == 0:
+                    columns.aux_def[idx] = aff_id
         elif path in ("$.card.group_slot", "$.option.group_slot"):
             num = _extension_number(dtype, value, text)
             if num is not None:
