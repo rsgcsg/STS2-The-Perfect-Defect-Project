@@ -374,7 +374,7 @@ def test_split_decode_zero_init_is_bit_identical_including_padding(
             frames, spec, "cpu", config=config, vocabulary=vocabulary,
             verify_digests=True)
     entity_names = {
-        "entity_kind", "entity_def", "entity_zone", "entity_flags",
+        "entity_kind", "entity_def", "entity_aux_def", "entity_zone", "entity_flags",
         "entity_nums", "entity_num_mask", "scene_valid", "entity_pos",
         "pos_mask",
     }

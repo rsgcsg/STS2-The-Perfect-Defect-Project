@@ -292,7 +292,10 @@ def test_csharp_bytes_feed_the_gpu_batch_bridge(csharp_parity,
     batch = wire_rows_to_gpu_batch(raw_list, config=config, validate=True)
     assert batch.entity_kind.shape[0] == len(SCENARIOS)
     assert int(batch.action_valid.sum()) == sum(row.actions.count for row in decoded)
-    assert int(batch.scene_valid.sum()) == sum(row.entities.count for row in decoded)
+    assert int(batch.scene_valid.sum()) == sum(
+        row.entities.count + row.statuses.count + row.run_bosses.count + row.event.count
+        for row in decoded
+    )
     assert int(batch.entity_num_mask.max()) <= 2
     assert int(batch.action_num_mask.max()) <= 2
     assert batch.text_ids is not None and batch.text_ids.numel() > 0

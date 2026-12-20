@@ -93,6 +93,19 @@ public sealed class DirectSavePool
     private long _lastStatsFlushTicks;
     private long _lastRefreshTicks;
     private long _lastGreedyGeneralExportTicks;
+    private long _importAttempts;
+    private long _importSuccesses;
+    private long _importErrors;
+    private long _exportAttempts;
+    private long _exportSuccesses;
+    private long _exportErrors;
+
+    public long ImportAttempts => Interlocked.Read(ref _importAttempts);
+    public long ImportSuccesses => Interlocked.Read(ref _importSuccesses);
+    public long ImportErrors => Interlocked.Read(ref _importErrors);
+    public long ExportAttempts => Interlocked.Read(ref _exportAttempts);
+    public long ExportSuccesses => Interlocked.Read(ref _exportSuccesses);
+    public long ExportErrors => Interlocked.Read(ref _exportErrors);
     private long _lastGreedyProblemExportTicks;
     private double[] _targetActWeights = { 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0 };
 
@@ -714,7 +727,7 @@ public sealed class DirectSavePool
         }
     }
 
-    private void WriteNodePoolSaveFailSoft(string poolDir, string json, string saveId,
+    private bool WriteNodePoolSaveFailSoft(string poolDir, string json, string saveId,
         bool problem, int act, bool fromGreedy, int uses)
     {
         try
@@ -723,7 +736,7 @@ public sealed class DirectSavePool
             Directory.CreateDirectory(dir);
             // Skip if this saveId already exists in this bucket.
             if (Directory.GetFiles(dir, $"s_{saveId}_u*.json").Length > 0)
-                return;
+                return true;
             var target = Path.Combine(dir, $"s_{saveId}_u{uses}.json");
             var temp = Path.Combine(dir, $".tmp_{Environment.ProcessId}_{Guid.NewGuid():N}.json");
             File.WriteAllText(temp, json, new UTF8Encoding(false));
@@ -731,10 +744,15 @@ public sealed class DirectSavePool
             {
                 File.Move(temp, target, overwrite: false);
             }
+            catch (IOException) when (File.Exists(target))
+            {
+                try { File.Delete(temp); } catch { }
+                return true;
+            }
             catch
             {
                 try { File.Delete(temp); } catch { }
-                return;
+                return false;
             }
             // Enforce per-bucket cap by pruning oldest files beyond MaxPerBucket.
             var existing = Directory.GetFiles(dir, "s_*_u*.json");
@@ -748,10 +766,12 @@ public sealed class DirectSavePool
                     try { File.Delete(existing[i]); } catch { }
                 }
             }
+            return true;
         }
         catch
         {
-            // Best-effort node-local I/O.
+            // Best-effort node-local I/O; signal failure so callers never commit a dedup marker.
+            return false;
         }
     }
 
@@ -900,12 +920,17 @@ public sealed class DirectSavePool
                 return;
             last = now;
         }
+        Interlocked.Increment(ref _exportAttempts);
         try
         {
             var dir = Path.Combine(GreedyExportDir!, SubdirName(problem, fromGreedy: true, act));
             Directory.CreateDirectory(dir);
             var target = Path.Combine(dir, $"s_{saveId}.json");
-            if (File.Exists(target)) return;
+            if (File.Exists(target))
+            {
+                Interlocked.Increment(ref _exportSuccesses);
+                return;
+            }
             var temp = Path.Combine(dir, $".tmp_{Environment.ProcessId}_{Guid.NewGuid():N}.json");
             File.WriteAllText(temp, json, new UTF8Encoding(false));
             try
@@ -915,8 +940,13 @@ public sealed class DirectSavePool
             catch
             {
                 try { File.Delete(temp); } catch { }
+                if (File.Exists(target))
+                    Interlocked.Increment(ref _exportSuccesses);
+                else
+                    Interlocked.Increment(ref _exportErrors);
                 return;
             }
+            Interlocked.Increment(ref _exportSuccesses);
             var files = Directory.GetFiles(dir, "s_*.json");
             if (files.Length > MaxPerBucket)
             {
@@ -929,7 +959,10 @@ public sealed class DirectSavePool
                 }
             }
         }
-        catch { }
+        catch
+        {
+            Interlocked.Increment(ref _exportErrors);
+        }
     }
 
     private void SyncGreedyExportToNodePoolFailSoft(string exportDir, string poolDir, bool force)
@@ -956,22 +989,74 @@ public sealed class DirectSavePool
                         continue;
                     var saveId = name[2..^5];
                     var marker = Path.Combine(markerDir, $"{(problem ? "p" : "g")}_{act}_{saveId}");
+                    if (File.Exists(marker))
+                        continue;  // Already successfully imported by this node; never resurrect.
+
+                    // Transactional import: claim temporary .importing lock, read & parse JSON,
+                    // write to node pool, and ONLY on verified success commit the .imported marker.
+                    var claimPath = marker + ".importing";
                     try
                     {
-                        using var fs = new FileStream(marker, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                        using var claim = new FileStream(claimPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                     }
                     catch
                     {
-                        continue;  // Already imported by this node; never resurrect.
+                        try
+                        {
+                            if (File.Exists(claimPath)
+                                && (DateTime.UtcNow - File.GetLastWriteTimeUtc(claimPath)) > TimeSpan.FromMinutes(5))
+                            {
+                                File.Delete(claimPath);
+                            }
+                        }
+                        catch { }
+                        continue;
                     }
+
+                    Interlocked.Increment(ref _importAttempts);
+                    var committed = false;
                     try
                     {
                         var text = File.ReadAllText(file, Encoding.UTF8);
-                        if (!string.IsNullOrWhiteSpace(text))
-                            WriteNodePoolSaveFailSoft(poolDir, text, saveId, problem, act,
-                                fromGreedy: true, uses: UsesPerSave);
+                        if (string.IsNullOrWhiteSpace(text))
+                        {
+                            Interlocked.Increment(ref _importErrors);
+                            continue;
+                        }
+                        // Reject partial/truncated NFS writes before committing into node pool.
+                        using (JsonDocument.Parse(text)) { }
+                        var wrote = WriteNodePoolSaveFailSoft(poolDir, text, saveId, problem, act,
+                            fromGreedy: true, uses: UsesPerSave);
+                        if (wrote)
+                        {
+                            try
+                            {
+                                File.Move(claimPath, marker, overwrite: false);
+                                committed = true;
+                                Interlocked.Increment(ref _importSuccesses);
+                            }
+                            catch (IOException) when (File.Exists(marker))
+                            {
+                                committed = true;
+                                Interlocked.Increment(ref _importSuccesses);
+                            }
+                        }
+                        else
+                        {
+                            Interlocked.Increment(ref _importErrors);
+                        }
                     }
-                    catch { }
+                    catch
+                    {
+                        Interlocked.Increment(ref _importErrors);
+                    }
+                    finally
+                    {
+                        if (!committed)
+                        {
+                            try { if (File.Exists(claimPath)) File.Delete(claimPath); } catch { }
+                        }
+                    }
                 }
             }
         }

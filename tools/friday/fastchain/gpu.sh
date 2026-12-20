@@ -423,11 +423,36 @@ print(active)
     echo "rl6 cpu witness: $RUN/rl6-cpu-witness.json interval=${FC_RL6_CPU_WITNESS_SECONDS:-2.0}s"
   fi
   # An inference death mid-window must end the learner, not let it replay a stale buffer.
+  # Also poll rl6_watch_guard.py periodically to catch entropy collapse / max_steps loops /
+  # greedy stream stalls / KL skip storms before burning hours of GPU budget.
+  WG_INT=${FC_RL6_WATCH_GUARD_INTERVAL_S:-60}
+  WG_GRACE=${FC_RL6_WATCH_GUARD_GRACE_S:-180}
+  WG_T0=$(date +%s)
+  WG_LAST=$WG_T0
   ( while rl6_alive $LP; do
       DEAD=0; for pid in "${IPIDS[@]}"; do rl6_alive "$pid" || DEAD=1; done
       if [ "$DEAD" != 0 ]; then
         echo "an rl6 inference worker died during the learning window $(date -Is)"
         stop_once "service failure: rl6 inference died"; kill -TERM $LP 2>/dev/null; break
+      fi
+      NOW=$(date +%s)
+      if [ "${WG_INT:-0}" -gt 0 ] && [ $(( NOW - WG_T0 )) -ge "${WG_GRACE:-180}" ] && [ $(( NOW - WG_LAST )) -ge "$WG_INT" ]; then
+        WG_LAST=$NOW
+        WG_ARGS=(--enforce-stop)
+        if [ "${FC_RL6_SAVE_STARTS_SHARE:-0}" != "0" ] && [ "${FC_RL6_SAVE_STARTS_SHARE:-0}" != "0.0" ]; then
+          WG_ARGS+=(--expect-save-starts)
+        fi
+        if [ "${FC_RL6_GREEDY_WORKER_FRACTION:-0}" = "0" ] || [ "${FC_RL6_GREEDY_WORKER_FRACTION:-0}" = "0.0" ]; then
+          WG_ARGS+=(--no-expect-greedy)
+        fi
+        $PY -u $H/roles.py rl6-watch-guard "$RUN" "${WG_ARGS[@]}" >> "$RUN/rl6-watch-guard.log" 2>&1
+        WG_RC=$?
+        if [ "$WG_RC" = 2 ] && [ -s "$RUN/STOP" ] && grep -q "rl6_watch_guard" "$RUN/STOP"; then
+          echo "rl6_watch_guard triggered STOP $(date -Is); terminating learner gracefully"
+          kill -TERM $LP 2>/dev/null; break
+        elif [ "$WG_RC" != 0 ] && [ "$WG_RC" != 1 ]; then
+          echo "rl6_watch_guard exited unexpectedly rc=$WG_RC $(date -Is); continuing without killing learner" >> "$RUN/rl6-watch-guard.log"
+        fi
       fi
       sleep 5
     done ) & IWATCH=$!; BG+=($IWATCH)

@@ -64,7 +64,7 @@ ACTION8_SPEC = BucketSpec(
     scene=(31, 48, 64, 96, 128, 192, 256), action=(8, 16, 32, 64))
 FIXTURE_DENSE_SPEC = BucketSpec(scene=(256,), action=(64,))
 FIELDS = (
-    "entity_kind", "entity_def", "entity_zone", "entity_flags",
+    "entity_kind", "entity_def", "entity_aux_def", "entity_zone", "entity_flags",
     "entity_pos", "pos_mask", "scene_valid", "entity_nums",
     "entity_num_mask", "global_nums", "global_mask", "action_kind",
     "action_src_idx", "action_dst_idx", "action_valid", "action_nums",
@@ -85,6 +85,7 @@ def rl6_layout(entities: int, actions: int) -> dict[str, int]:
     specs = [
         ("off_entity_kind", entities * 2),
         ("off_entity_def", entities * 4),
+        ("off_entity_aux_def", entities * 4),
         ("off_entity_zone", entities * 2),
         ("off_entity_flags", entities * 4),
         ("off_entity_pos", entities * 4),
@@ -143,6 +144,9 @@ def build_compact_row(md: dict, fields: dict[str, np.ndarray],
 
     put_u16(layout["off_entity_kind"], fields["entity_kind"][:entities])
     put_u32(layout["off_entity_def"], fields["entity_def"][:entities])
+    aux = fields.get("entity_aux_def")
+    if aux is not None:
+        put_u32(layout["off_entity_aux_def"], aux[:entities])
     put_u16(layout["off_entity_zone"], fields["entity_zone"][:entities])
     put_u32(layout["off_entity_flags"], fields["entity_flags"][:entities])
     put_i32(layout["off_entity_pos"], fields["entity_pos"][:entities])
@@ -196,7 +200,7 @@ def build_compact_row(md: dict, fields: dict[str, np.ndarray],
 def descriptor_crc(desc: ls.Rl6ChunkDescriptor) -> int:
     raw = bytearray(ls.descriptor_bytes(desc))
     raw[56:60] = b"\x00\x00\x00\x00"  # descriptor_crc32 field zeroed
-    return zlib.crc32(bytes(raw[:792])) & 0xFFFFFFFF
+    return zlib.crc32(bytes(raw[:800])) & 0xFFFFFFFF
 
 
 class SyntheticShmRegion:
@@ -669,7 +673,8 @@ def test_t5_bit_exact_ppo_gae_b2_parity(tmp_path: Path) -> None:
         assert np.array_equal(derived.outcome_classes,
                               dataset._arr_outcome_classes)
         assert np.array_equal(derived.hp_valid, dataset._arr_hp_valid)
-        assert derived.advantage_stats == dataset.advantage_stats
+        for key, expected_val in dataset.advantage_stats.items():
+            assert derived.advantage_stats[key] == expected_val, key
         # Dense C++ multi-threaded gather + targets parity per microbatch.
         batches, slot, gather_ms = source.build_microbatches(plan)
         assert len(batches) == 2 and gather_ms >= 0.0

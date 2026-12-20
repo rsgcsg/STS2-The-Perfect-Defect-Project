@@ -1379,6 +1379,7 @@ std::unique_ptr<Gateway> Gateway::create(const Rl6GatewayConfig &cfg,
     for (int32_t i = 0; i < num_staging_slots; ++i) {
         const Rl6DenseBatchPtrs &s = slots[i];
         if (s.entity_kind == nullptr || s.entity_def == nullptr ||
+            s.entity_aux_def == nullptr ||
             s.entity_zone == nullptr || s.entity_flags == nullptr ||
             s.entity_nums == nullptr || s.entity_num_mask == nullptr ||
             s.scene_valid == nullptr || s.entity_pos == nullptr ||

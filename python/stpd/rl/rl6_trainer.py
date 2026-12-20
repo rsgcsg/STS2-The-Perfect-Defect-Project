@@ -340,7 +340,7 @@ class Rl6PpoTargets:
     def policy_mask_or_default(self, batch: Rl6GpuBatch) -> Tensor:
         if self.policy_mask is not None:
             return self.policy_mask
-        return batch.action_valid.any(-1)
+        return batch.action_valid.sum(-1) >= 2
 
     def terminal_mask_or_empty(self, batch: Rl6GpuBatch) -> Tensor:
         return (torch.zeros(batch.batch_size, dtype=torch.bool, device=self.actions.device)
@@ -633,6 +633,9 @@ class _PpoLossState:
     terminal_weight: Tensor
     hp_weight: Tensor
     domain: dict[str, Tensor]
+    entropy_all_sum: Tensor | None = None
+    approx_kl_all_sum: Tensor | None = None
+    all_valid_rows: Tensor | None = None
 
 
 def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
@@ -674,12 +677,12 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
     ratio = log_ratio.exp()
     if prepass is None:
         policy_mask = targets.policy_mask_or_default(batch)
-        policy_rows = policy_mask.sum().clamp_min(1)
+        policy_rows = policy_mask.sum()
         sample_weights = targets.sample_weights
         policy_weight = _term_denominator(policy_mask, sample_weights)
     else:
         policy_mask = prepass.policy_mask
-        policy_rows = prepass.row_counts[0].clamp_min(1)
+        policy_rows = prepass.row_counts[0]
         sample_weights = targets.sample_weights
         policy_weight = prepass.denominators[0]
     if policy_mask.dtype is not torch.bool:
@@ -704,8 +707,9 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
     row_entropy = -(probability * safe_logp).sum(-1)
     valid_count = valid.sum(-1)
     catalog_k = valid_count.clamp_min(2).float()
+    row_entropy_norm = row_entropy / catalog_k.log()
     entropy_nats = (row_entropy * weights).sum()
-    entropy_normalized = ((row_entropy / catalog_k.log()) * weights).sum()
+    entropy_normalized = (row_entropy_norm * weights).sum()
     entropy = (entropy_normalized if config.entropy_normalization == "ln_k"
                else entropy_nats)
     policy_component = policy_loss - config.entropy_coef * entropy
@@ -799,7 +803,12 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
         # Raw sum over policy rows; the DDP gate reduces this numerator and the
         # row count, so ranks with different local batch sizes still average
         # over the true global row count.
-        approx_kl = ((ratio - 1.0 - log_ratio) * policy_mask.float()).sum()
+        row_kl = ratio - 1.0 - log_ratio
+        approx_kl = (row_kl * policy_mask.float()).sum()
+        all_valid_mask = valid_count > 0
+        all_valid_rows = all_valid_mask.sum().float()
+        approx_kl_all_sum = row_kl.masked_fill(~all_valid_mask, 0.0).sum()
+        entropy_all_sum = row_entropy_norm.masked_fill(~all_valid_mask, 0.0).sum()
         labeled = terminal_mask | td_mask
         target_class = classes
         if targets.outcome_soft is not None:
@@ -825,7 +834,11 @@ def _ppo_loss_state(model: Rl6MFast, batch: Rl6GpuBatch, targets: Rl6PpoTargets,
         loss=loss, policy_component=policy_component, policy_loss=policy_loss,
         value_loss=value_loss, terminal_loss=terminal_loss, hp_loss=hp_loss,
         barrier=barrier, ema_kl=ema_kl, entropy_nats=entropy_nats,
-        entropy_normalized=entropy_normalized, approx_kl=approx_kl,
+        entropy_normalized=entropy_normalized,
+        entropy_all_sum=entropy_all_sum,
+        approx_kl=approx_kl,
+        approx_kl_all_sum=approx_kl_all_sum,
+        all_valid_rows=all_valid_rows,
         clipped_low=counts[0], clipped_high=counts[1],
         rare_clipped_high=rare_clipped_high_count,
         rare_policy_rows=rare_policy_rows_count,
@@ -850,7 +863,17 @@ def _ppo_diagnostics(state: _PpoLossState, *, global_policy_rows: float | None,
     packed D2H copy below would immediately read back.
     """
     denom = state.policy_rows.double().clamp_min(1.0)
+    all_denom = (state.all_valid_rows.double().clamp_min(1.0)
+                 if state.all_valid_rows is not None else denom)
     domain = state.domain
+    approx_kl_k2 = (state.approx_kl.double() / denom if approx_kl_value is None
+                    else float(approx_kl_value))
+    entropy_all_val = (state.entropy_all_sum.double() / all_denom
+                       if state.entropy_all_sum is not None
+                       else state.entropy_normalized)
+    approx_kl_all_val = (state.approx_kl_all_sum.double() / all_denom
+                         if state.approx_kl_all_sum is not None
+                         else approx_kl_k2)
     return {
         "loss": state.loss,
         "policy_loss": state.policy_loss,
@@ -861,8 +884,11 @@ def _ppo_diagnostics(state: _PpoLossState, *, global_policy_rows: float | None,
         "ema_kl": state.ema_kl,
         "entropy_nats": state.entropy_nats,
         "entropy_normalized": state.entropy_normalized,
-        "approx_kl": (state.approx_kl.double() / denom if approx_kl_value is None
-                      else float(approx_kl_value)),
+        "entropy_k2": state.entropy_normalized,
+        "entropy_all": entropy_all_val,
+        "approx_kl": approx_kl_k2,
+        "approx_kl_k2": approx_kl_k2,
+        "approx_kl_all": approx_kl_all_val,
         "clip_low_fraction": state.clipped_low.double() / denom,
         "clip_high_fraction": state.clipped_high.double() / denom,
         "rare_clip_high_fraction": (
@@ -962,7 +988,25 @@ def rl6_ppo_step(model: Rl6MFast, optimizer: torch.optim.Optimizer,
         return diagnostics
     rates = config.apply_learning_rates(optimizer, update,
                                         elapsed_seconds=elapsed_seconds)
-    state.loss.backward()
+    world_size = _distributed_world_size()
+    if world_size > 1:
+        global_totals = torch.stack(
+            (state.policy_weight, state.td_weight,
+             state.terminal_weight, state.hp_weight)).detach().clone()
+        torch.distributed.all_reduce(
+            global_totals, op=torch.distributed.ReduceOp.SUM)
+        world_scale = float(world_size)
+        p_scale = (state.policy_weight * world_scale) / global_totals[0].clamp_min(1.0e-12)
+        td_scale = (state.td_weight * world_scale) / global_totals[1].clamp_min(1.0e-12)
+        term_scale = (state.terminal_weight * world_scale) / global_totals[2].clamp_min(1.0e-12)
+        hp_scale = (state.hp_weight * world_scale) / global_totals[3].clamp_min(1.0e-12)
+        backward_loss = (state.policy_component * p_scale
+                         + config.value_coef * state.value_loss * td_scale
+                         + config.terminal_coef * state.terminal_loss * term_scale
+                         + config.hp_coef * state.hp_loss * hp_scale)
+        backward_loss.backward()
+    else:
+        state.loss.backward()
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
     optimizer.step()
     _update_ema(ema, model, float(config.ema_decay))
@@ -1044,10 +1088,27 @@ def rl6_ppo_step_accumulated(
     td_denom = td_total.clamp_min(1.0e-12)
     terminal_denom = terminal_total.clamp_min(1.0e-12)
     hp_denom = hp_total.clamp_min(1.0e-12)
+    world_size = _distributed_world_size()
+    if world_size > 1:
+        global_totals = torch.stack(
+            (policy_total, td_total, terminal_total, hp_total)).detach().clone()
+        torch.distributed.all_reduce(
+            global_totals, op=torch.distributed.ReduceOp.SUM)
+        loss_policy_denom = global_totals[0].clamp_min(1.0e-12)
+        loss_td_denom = global_totals[1].clamp_min(1.0e-12)
+        loss_terminal_denom = global_totals[2].clamp_min(1.0e-12)
+        loss_hp_denom = global_totals[3].clamp_min(1.0e-12)
+        world_scale = float(world_size)
+    else:
+        loss_policy_denom = policy_denom
+        loss_td_denom = td_denom
+        loss_terminal_denom = terminal_denom
+        loss_hp_denom = hp_denom
+        world_scale = 1.0
     optimizer.zero_grad(set_to_none=True)
     diagnostic_sum: Tensor | None = None
     losses: list[Tensor] = []
-    distributed = _distributed_world_size() > 1 and hasattr(model, "no_sync")
+    distributed = world_size > 1 and hasattr(model, "no_sync")
     anchor = ema_anchor if ema_anchor is not None else ema
     for index, (batch, targets) in enumerate(items):
         sync = (model.no_sync() if distributed and index < len(items) - 1
@@ -1059,14 +1120,25 @@ def rl6_ppo_step_accumulated(
                 model, batch, targets, config, validate_batch=validate_batch,
                 validate_targets=validate_targets, value_config=value_config,
                 prepass=term_inputs[index], ema_anchor=anchor)
-            # Each microbatch contributes its share of the whole step's weight.
-            # One fused elementwise launch for the four denominator shares.
+            # Local denominator shares keep rank-local diagnostics on [0, 1] scale;
+            # global denominator shares * world_size make DDP's /world_size exact
+            # even when K>=2 policy rows or terminal/HP counts differ across ranks.
             policy_scale, td_scale, terminal_scale, hp_scale = torch._foreach_div(
                 (state.policy_weight, state.td_weight, state.terminal_weight,
                  state.hp_weight),
                 (policy_denom, td_denom, terminal_denom, hp_denom))
-            # One fused elementwise launch for the six policy-shared
-            # diagnostics and one for the three value-head terms.
+            if world_size > 1:
+                loss_p_scale, loss_td_scale, loss_term_scale, loss_hp_scale = (
+                    torch._foreach_div(
+                        (state.policy_weight * world_scale,
+                         state.td_weight * world_scale,
+                         state.terminal_weight * world_scale,
+                         state.hp_weight * world_scale),
+                        (loss_policy_denom, loss_td_denom,
+                         loss_terminal_denom, loss_hp_denom)))
+            else:
+                loss_p_scale, loss_td_scale, loss_term_scale, loss_hp_scale = (
+                    policy_scale, td_scale, terminal_scale, hp_scale)
             policy_terms = torch._foreach_mul(
                 (state.policy_component, state.policy_loss, state.barrier,
                  state.ema_kl, state.entropy_nats, state.entropy_normalized),
@@ -1074,12 +1146,22 @@ def rl6_ppo_step_accumulated(
             value_terms = torch._foreach_mul(
                 (state.value_loss, state.terminal_loss, state.hp_loss),
                 (td_scale, terminal_scale, hp_scale))
-            loss = (policy_terms[0]
-                    + config.value_coef * state.value_loss * td_scale
-                    + config.terminal_coef * state.terminal_loss * terminal_scale
-                    + config.hp_coef * state.hp_loss * hp_scale)
+            if world_size > 1:
+                loss = (state.policy_component * loss_p_scale
+                        + config.value_coef * state.value_loss * loss_td_scale
+                        + config.terminal_coef * state.terminal_loss * loss_term_scale
+                        + config.hp_coef * state.hp_loss * loss_hp_scale)
+            else:
+                loss = (policy_terms[0]
+                        + config.value_coef * value_terms[0]
+                        + config.terminal_coef * value_terms[1]
+                        + config.hp_coef * value_terms[2])
             loss.backward()
-        losses.append(loss.detach())
+        losses.append((policy_terms[0]
+                       + config.value_coef * value_terms[0]
+                       + config.terminal_coef * value_terms[1]
+                       + config.hp_coef * value_terms[2]).detach()
+                      if world_size > 1 else loss.detach())
         terms = {
             "policy_component": policy_terms[0],
             "policy_loss": policy_terms[1],
@@ -1090,7 +1172,10 @@ def rl6_ppo_step_accumulated(
             "ema_kl": policy_terms[3],
             "entropy_nats": policy_terms[4],
             "entropy_normalized": policy_terms[5],
+            "entropy_all_sum": state.entropy_all_sum,
             "approx_kl": state.approx_kl,
+            "approx_kl_all_sum": state.approx_kl_all_sum,
+            "all_valid_rows": state.all_valid_rows,
             "clipped_low": state.clipped_low,
             "clipped_high": state.clipped_high,
             "rare_clipped_high": state.rare_clipped_high,
@@ -1150,7 +1235,11 @@ def rl6_ppo_step_accumulated(
         barrier=accumulation["barrier"], ema_kl=accumulation["ema_kl"],
         entropy_nats=accumulation["entropy_nats"],
         entropy_normalized=accumulation["entropy_normalized"],
-        approx_kl=accumulation["approx_kl"], clipped_low=accumulation["clipped_low"],
+        entropy_all_sum=accumulation["entropy_all_sum"],
+        approx_kl=accumulation["approx_kl"],
+        approx_kl_all_sum=accumulation["approx_kl_all_sum"],
+        all_valid_rows=accumulation["all_valid_rows"],
+        clipped_low=accumulation["clipped_low"],
         clipped_high=accumulation["clipped_high"],
         rare_clipped_high=accumulation["rare_clipped_high"],
         rare_policy_rows=accumulation["rare_policy_rows"],

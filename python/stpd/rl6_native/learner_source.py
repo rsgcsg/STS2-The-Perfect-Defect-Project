@@ -55,7 +55,7 @@ from stpd.rl6_native.build import load_native_library
 # ABI mirrors (must match python/stpd/rl6_native/core/abi.h exactly)
 
 RL6_NATIVE_MAGIC = 0x303252364C525053
-RL6_NATIVE_ABI_VERSION = 2
+RL6_NATIVE_ABI_VERSION = 3
 RL6_OUTCOME_CLASSES = OUTCOME_CLASSES
 RL6_MAX_CHUNK_ROWS = 32
 WIDE_TAIL_ROWS = 128
@@ -165,8 +165,9 @@ class Rl6ChunkDescriptor(ctypes.Structure):
         ("row_total_bytes", ctypes.c_uint32 * RL6_MAX_CHUNK_ROWS),
         ("boundary_probs", ctypes.c_float * RL6_OUTCOME_CLASSES),
         ("bootstrap_value", ctypes.c_float),
+        ("max_policy_version", ctypes.c_uint64),
         ("episode_id", ctypes.c_char * 64),
-        ("_trailing_pad", ctypes.c_uint8 * 40),
+        ("_trailing_pad", ctypes.c_uint8 * 32),
     ]
 
 
@@ -188,6 +189,7 @@ class Rl6DenseBatchPtrs(ctypes.Structure):
     _fields_ = [
         ("entity_kind", ctypes.c_void_p),
         ("entity_def", ctypes.c_void_p),
+        ("entity_aux_def", ctypes.c_void_p),
         ("entity_zone", ctypes.c_void_p),
         ("entity_flags", ctypes.c_void_p),
         ("entity_nums", ctypes.c_void_p),
@@ -317,6 +319,11 @@ class Rl6ShmChunk:
     @property
     def policy_version(self) -> int:
         return int(self.descriptor.policy_version)
+
+    @property
+    def max_policy_version(self) -> int:
+        return max(int(self.descriptor.policy_version),
+                   int(self.descriptor.max_policy_version))
 
     @property
     def row_count(self) -> int:
@@ -562,6 +569,7 @@ class _MicrobatchBuffers:
         tensors: dict[str, Tensor] = {
             "entity_kind": make((rows_i, s), torch.int64),
             "entity_def": make((rows_i, s), torch.int64),
+            "entity_aux_def": make((rows_i, s), torch.int64),
             "entity_zone": make((rows_i, s), torch.int64),
             "entity_flags": make((rows_i, s), torch.int64),
             "entity_nums": make((rows_i, s, RL6_ENTITY_NUM_DIM), torch.float32),
@@ -590,6 +598,7 @@ class _MicrobatchBuffers:
         self.batch = Rl6GpuBatch(
             entity_kind=tensors["entity_kind"],
             entity_def=tensors["entity_def"],
+            entity_aux_def=tensors["entity_aux_def"],
             entity_zone=tensors["entity_zone"],
             entity_flags=tensors["entity_flags"],
             entity_nums=tensors["entity_nums"],
@@ -1134,10 +1143,32 @@ class Rl6ShmChunkSource:
             arr_blended=arr_blended, arr_outcome_adv=arr_outcome_adv,
             arr_hp_targets=arr_hp_targets, arr_hp_valid=arr_hp_valid,
             arr_soft=arr_soft)
+        arr_policy_k2 = arr_action_count >= 2
         normalized, advantage_stats = normalize_advantages(
             torch.from_numpy(arr_blended), torch.from_numpy(arr_combat),
-            self.advantage_config)
+            self.advantage_config,
+            policy_mask=torch.from_numpy(arr_policy_k2))
         arr_advantages = normalized.numpy().astype(np.float32, copy=True)
+        chunk_lens = np.asarray([c.row_count for c in chunks], dtype=np.float64)
+        version_spans = np.asarray(
+            [max(0, c.max_policy_version - c.policy_version) for c in chunks],
+            dtype=np.float64)
+        traj_lens = np.asarray([len(v) for v in grouped.values()], dtype=np.float64)
+        combat_total = int(arr_combat.sum())
+        combat_hp_valid = int((arr_combat & arr_hp_valid).sum())
+        advantage_stats = dict(advantage_stats)
+        advantage_stats.update({
+            "chunk_len_mean": float(chunk_lens.mean()) if chunk_lens.size else 0.0,
+            "chunk_len_p50": float(np.percentile(chunk_lens, 50)) if chunk_lens.size else 0.0,
+            "chunk_len_p90": float(np.percentile(chunk_lens, 90)) if chunk_lens.size else 0.0,
+            "effective_trajectory_len_mean": float(traj_lens.mean()) if traj_lens.size else 0.0,
+            "chunk_version_span_mean": float(version_spans.mean()) if version_spans.size else 0.0,
+            "chunk_version_span_max": int(version_spans.max()) if version_spans.size else 0,
+            "combat_hp_valid_rate": (
+                float(combat_hp_valid) / float(combat_total) if combat_total > 0 else 1.0),
+            "k2_policy_row_rate": (
+                float(arr_policy_k2.sum()) / float(total_rows) if total_rows > 0 else 0.0),
+        })
         # Row-level trajectory ids in derived order; the dict order is the
         # insertion order of first appearance.
         row_trajectory_ids: list[str] = []
@@ -1267,10 +1298,11 @@ class Rl6ShmChunkSource:
                    required: int | None = None) -> int:
         """Keep complete chunks in publication order, copying only the live prefix."""
         lengths = page["row_count"]
-        versions = page["policy_version"]
+        min_versions = page["policy_version"]
+        max_versions = np.maximum(min_versions, page["max_policy_version"])
         current = self.current_policy_version
-        expired = versions < max(0, current - self.max_policy_lag)
-        future = versions > current
+        expired = min_versions < max(0, current - self.max_policy_lag)
+        future = max_versions > current
         fresh = ~(expired | future)
         if required is not None:
             total = np.cumsum(lengths * fresh)
@@ -1529,11 +1561,12 @@ class Rl6ShmChunkSource:
 
     def validate_plan_freshness(self, plan: Rl6ShmStepPlan,
                                 current_policy_version: int) -> tuple[bool, int]:
-        """True when every chunk obeys ``0 <= lag <= max_policy_lag``."""
+        """True when every chunk obeys ``0 <= lag <= max_policy_lag`` across [min_v, max_v]."""
         stale = 0
+        current = int(current_policy_version)
+        min_allowed = max(0, current - self.max_policy_lag)
         for chunk in plan.chunks:
-            lag = int(current_policy_version) - chunk.policy_version
-            if lag < 0 or lag > self.max_policy_lag:
+            if chunk.policy_version < min_allowed or chunk.max_policy_version > current:
                 stale += 1
         return (stale == 0), stale
 
@@ -1650,7 +1683,7 @@ class Rl6ShmChunkSource:
             outcome_classes=classes,
             hp_targets=torch.from_numpy(np.ascontiguousarray(
                 derived.hp_targets[idx], dtype=np.float32)),
-            policy_mask=action_valid.any(-1),
+            policy_mask=action_valid.sum(-1) >= 2,
             terminal_mask=terminal,
             td_mask=~terminal,
             hp_mask=torch.from_numpy(np.ascontiguousarray(

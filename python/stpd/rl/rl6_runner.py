@@ -940,21 +940,44 @@ def compute_gae_advantages(rewards: Tensor, values: Tensor, terminals: Tensor,
 
 
 def normalize_advantages(advantages: Tensor, combat: Tensor,
-                         config: Rl6AdvantageConfig) -> tuple[Tensor, dict[str, Any]]:
-    """``joint`` or ``by_combat`` normalisation over the learning rows."""
+                         config: Rl6AdvantageConfig, *,
+                         policy_mask: Tensor | None = None
+                         ) -> tuple[Tensor, dict[str, Any]]:
+    """``joint`` or ``by_combat`` normalisation over the learning rows.
+
+    When ``policy_mask`` is supplied (e.g. ``K >= 2`` real decision rows),
+    statistics are computed strictly over masked rows and unmasked rows are
+    zeroed so single-action forced rows never dilute advantage variance or mean.
+    """
     if advantages.ndim != 1 or combat.shape != advantages.shape:
         raise Rl6RunnerError("rl6_invalid_advantage_tensors")
     if advantages.numel() == 0:
         raise Rl6RunnerError("rl6_empty_advantage_batch")
     values = advantages.double()
-    mean = float(values.mean())
-    scale = max(float(values.std(unbiased=False)), 1e-8)
-    normalized = (values - mean) / scale
-    stats: dict[str, Any] = {"rows": int(values.numel()), "mean": mean, "std": scale,
+    if policy_mask is None:
+        active = torch.ones_like(values, dtype=torch.bool)
+    else:
+        if policy_mask.shape != advantages.shape:
+            raise Rl6RunnerError("rl6_invalid_advantage_tensors")
+        active = policy_mask.bool()
+    active_values = values[active]
+    if active_values.numel() == 0:
+        normalized = torch.zeros_like(values)
+        mean = 0.0
+        scale = 1.0
+    else:
+        mean = float(active_values.mean())
+        scale = max(float(active_values.std(unbiased=False)), 1e-8)
+        normalized = torch.where(active, (values - mean) / scale,
+                                 torch.zeros_like(values))
+    stats: dict[str, Any] = {"rows": int(active_values.numel()),
+                             "total_rows": int(values.numel()),
+                             "mean": mean, "std": scale,
                              "normalization": config.norm}
     if config.norm == "by_combat":
         selected = combat.bool()
-        for label, mask in (("combat", selected), ("noncombat", ~selected)):
+        for label, mask in (("combat", selected & active),
+                            ("noncombat", (~selected) & active)):
             group = values[mask]
             entry: dict[str, Any] = {"rows": int(group.numel())}
             if group.numel():
@@ -2651,6 +2674,9 @@ class Rl6ShardDataset:
         arr_hp_valid = np.empty(total_rows, dtype=np.bool_)
         arr_terminal = np.asarray(all_terminal, dtype=np.bool_)[gather]
         arr_combat = np.asarray(all_combat, dtype=np.bool_)[gather]
+        all_action_counts = np.concatenate(
+            [page.row_shape_counts()[:, 1] for page in self._pages])
+        arr_policy_mask = all_action_counts[gather] >= 2
         arr_outcome_classes = np.asarray(
             all_outcome_class, dtype=np.int64)[gather]
         arr_soft = np.empty((total_rows, OUTCOME_CLASSES), dtype=np.float32)
@@ -2672,7 +2698,8 @@ class Rl6ShardDataset:
                 arr_soft=arr_soft)
             normalized, self.advantage_stats = normalize_advantages(
                 torch.from_numpy(arr_blended), torch.from_numpy(arr_combat),
-                self.advantage_config)
+                self.advantage_config,
+                policy_mask=torch.from_numpy(arr_policy_mask))
             norm_np = normalized.numpy().astype(np.float32, copy=True)
             self.outcome_advantage = arr_outcome_adv.tolist()
             self._arr_page_index = arr_page_index
@@ -2854,7 +2881,8 @@ class Rl6ShardDataset:
 
         normalized, self.advantage_stats = normalize_advantages(
             torch.from_numpy(arr_blended), torch.from_numpy(arr_combat),
-            self.advantage_config)
+            self.advantage_config,
+            policy_mask=torch.from_numpy(arr_policy_mask))
         norm_np = normalized.numpy().astype(np.float32, copy=True)
         self.outcome_advantage = arr_outcome_adv.tolist()
         self._arr_page_index = arr_page_index
@@ -3138,7 +3166,7 @@ class Rl6ShardDataset:
             advantages=torch.from_numpy(self._arr_advantages[idx].copy()).to(batch_device),
             outcome_classes=classes,
             hp_targets=torch.from_numpy(self._arr_hp_targets[idx].copy()).to(batch_device),
-            policy_mask=valid.any(-1),
+            policy_mask=valid.sum(-1) >= 2,
             terminal_mask=terminal,
             td_mask=~terminal,
             hp_mask=torch.from_numpy(self._arr_hp_valid[idx].copy()).to(batch_device),
@@ -5834,6 +5862,7 @@ class Rl6LiveTrainer:
             # exact historical first-step value.
             step = float(self.optimizer_step)
             decay = min(decay, (1.0 + step) / (10.0 + step))
+        self._last_ema_decay = float(decay)
         targets = dict(self.ema.named_parameters())
         shadow: list[Tensor] = []
         live: list[Tensor] = []
@@ -6193,6 +6222,8 @@ class Rl6LiveTrainer:
             "weight_decay": float(self.train_config.weight_decay),
             "clip_high": float(self.train_config.effective_clip_high),
             "entropy_ratio": float(diagnostics.get("entropy_normalized", 0.0)),
+            "entropy_k2": float(diagnostics.get("entropy_k2", diagnostics.get("entropy_normalized", 0.0))),
+            "entropy_all": float(diagnostics.get("entropy_all", diagnostics.get("entropy_normalized", 0.0))),
             "entropy_nats": float(diagnostics.get("entropy_nats", 0.0)),
             "outcome_loss": float(diagnostics.get("value_loss", 0.0))
             + float(diagnostics.get("terminal_loss", 0.0)),
@@ -6200,7 +6231,10 @@ class Rl6LiveTrainer:
             "terminal_loss": float(diagnostics.get("terminal_loss", 0.0)),
             "loss": float(diagnostics.get("loss", 0.0)),
             "ema_decay": float(self.train_config.ema_decay),
+            "ema_decay_effective": float(getattr(self, "_last_ema_decay", self.train_config.ema_decay)),
             "approx_kl": float(diagnostics.get("approx_kl", 0.0)),
+            "approx_kl_k2": float(diagnostics.get("approx_kl_k2", diagnostics.get("approx_kl", 0.0))),
+            "approx_kl_all": float(diagnostics.get("approx_kl_all", diagnostics.get("approx_kl", 0.0))),
             "grad_norm": float(diagnostics.get("grad_norm", 0.0)),
             "stepped": bool(diagnostics.get("stepped")),
             "kl_gate_triggered": bool(diagnostics.get("kl_gate_triggered", False)),
@@ -6316,6 +6350,7 @@ class Rl6LiveTrainer:
             batch = Rl6GpuBatch(
                 entity_kind=torch.zeros((rows, s_len), dtype=torch.long, device=self.device),
                 entity_def=torch.ones((rows, s_len), dtype=torch.long, device=self.device),
+                entity_aux_def=torch.zeros((rows, s_len), dtype=torch.long, device=self.device),
                 entity_zone=torch.zeros((rows, s_len), dtype=torch.long, device=self.device),
                 entity_flags=torch.zeros((rows, s_len), dtype=torch.long, device=self.device),
                 entity_nums=torch.zeros((rows, s_len, cfg.num_numeric_features),
@@ -9192,6 +9227,7 @@ def live_config_from_learner(config: Any, work: Path, dataplane: dict[str, Any] 
         head_lr=rl6.get("head_lr", 1.0e-3),
         max_grad_norm=rl6.get("max_grad_norm", 1.0),
         warmup_steps=rl6.get("warmup_steps", 0),
+        warmup_head=bool(rl6.get("warmup_head", False)),
         decay_mode=rl6.get("decay_mode", "none"),
         decay_start_fraction=rl6.get("decay_start_fraction", 0.6),
         decay_min_ratio=rl6.get("decay_min_ratio", 0.1),
@@ -9401,6 +9437,7 @@ def ppo_live_config(args: argparse.Namespace) -> Rl6LiveConfig:
         head_lr=args.head_lr,
         max_grad_norm=args.max_grad_norm,
         warmup_steps=args.warmup_steps,
+        warmup_head=bool(getattr(args, "warmup_head", False)),
         decay_mode=args.decay_mode,
         decay_start_fraction=args.decay_start_fraction,
         decay_min_ratio=args.decay_min_ratio,
@@ -9556,6 +9593,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--target-kl", type=float, default=0.03)
     parser.add_argument("--warmup-steps", type=int, default=0)
+    parser.add_argument("--warmup-head", action="store_true",
+                        help="also warm up the decoupled head_lr group")
     parser.add_argument("--decay-mode", choices=("none", "steps", "time"), default="none")
     parser.add_argument("--decay-start-fraction", type=float, default=0.6)
     parser.add_argument("--decay-min-ratio", type=float, default=0.1)

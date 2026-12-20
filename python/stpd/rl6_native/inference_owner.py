@@ -66,6 +66,7 @@ RL6_MAX_STAGING_SLOTS = 8
 STAGING_PTR_FIELDS: tuple[str, ...] = (
     "entity_kind",
     "entity_def",
+    "entity_aux_def",
     "entity_zone",
     "entity_flags",
     "entity_nums",
@@ -90,6 +91,7 @@ STAGING_PTR_FIELDS: tuple[str, ...] = (
 _STAGING_SPECS: dict[str, tuple[torch.dtype, str, int]] = {
     "entity_kind": (torch.int64, "scene_2d", 1),
     "entity_def": (torch.int64, "scene_2d", 1),
+    "entity_aux_def": (torch.int64, "scene_2d", 1),
     "entity_zone": (torch.int64, "scene_2d", 1),
     "entity_flags": (torch.int64, "scene_2d", 1),
     "entity_nums": (torch.float32, "scene_feat", RL6_ENTITY_NUM_DIM),
@@ -1054,6 +1056,7 @@ class Rl6NativeGpuOwner:
         entity_kind = torch.zeros(
             (rows, scene_len), dtype=long, device=device)
         entity_def = torch.zeros((rows, scene_len), dtype=long, device=device)
+        entity_aux_def = torch.zeros((rows, scene_len), dtype=long, device=device)
         entity_zone = torch.zeros((rows, scene_len), dtype=long, device=device)
         entity_flags = torch.zeros((rows, scene_len), dtype=long, device=device)
         entity_nums = torch.zeros(
@@ -1097,6 +1100,7 @@ class Rl6NativeGpuOwner:
         ascension = torch.zeros(rows, dtype=long, device=device)
         return Rl6GpuBatch(
             entity_kind=entity_kind, entity_def=entity_def,
+            entity_aux_def=entity_aux_def,
             entity_zone=entity_zone, entity_flags=entity_flags,
             entity_nums=entity_nums, entity_num_mask=entity_num_mask,
             scene_valid=scene_valid, entity_pos=entity_pos,

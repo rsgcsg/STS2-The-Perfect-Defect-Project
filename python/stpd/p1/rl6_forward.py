@@ -287,7 +287,7 @@ def graph_plan_candidates(buckets: BucketSpec,
 # this explicit avoids guessing from shapes when ``scene_len == action_len``;
 # tests pin that the three sets cover every dataclass field exactly once.
 _SCENE_FIELDS = frozenset({
-    "entity_kind", "entity_def", "entity_zone", "entity_flags", "entity_nums",
+    "entity_kind", "entity_def", "entity_aux_def", "entity_zone", "entity_flags", "entity_nums",
     "entity_num_mask", "scene_valid", "entity_pos", "pos_mask",
 })
 _ACTION_FIELDS = frozenset({

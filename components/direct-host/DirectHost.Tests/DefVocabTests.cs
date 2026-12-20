@@ -79,9 +79,9 @@ public sealed class DefVocabTests
         Assert.NotNull(fixture);
         var loaded = DefVocab.LoadJson(File.ReadAllBytes(fixture!));
         Assert.True(loaded.IsFrozen);
-        Assert.Equal("ef650f8cf86fe995b82e672a72fc09d02dee4ca4643c6ccd8933d6e6b1b9f3ef",
+        Assert.Equal("d2ea6b6a69d550e5ce700e1bdda7f37ee43ab23da33e1e3ed6a5f441e53227fb",
             loaded.Digest);
-        Assert.Equal(10802288294517237231UL, loaded.VersionToken);
+        Assert.Equal(16523941681556089554UL, loaded.VersionToken);
         Assert.True(loaded.Id("character", "DEFECT") > 0);
         Assert.True(loaded.Id("character", "OVERGROWTH") > 0);
         Assert.True(loaded.Id("card", "STRIKE_DEFECT") > 0);
@@ -93,6 +93,11 @@ public sealed class DefVocabTests
         Assert.True(loaded.Id("intent", "Attack") > 0);
         Assert.True(loaded.Id("action", "combat.play_card") > 0);
         Assert.True(loaded.Id("action", "native.reward_take") > 0);
+        Assert.True(loaded.Id("action", "crystal_sphere.click_big") > 0);
+        Assert.True(loaded.Id("option", "EVENT_PROCEED") > 0);
+        Assert.True(loaded.Id("option", "ABYSSAL_BATHS.pages.INITIAL.options.IMMERSE") > 0);
+        Assert.True(loaded.Id("field", "$.orb.capacity") > 0);
+        Assert.True(loaded.Id("field", "$.reward.gold_amount") > 0);
         Assert.True(loaded.Id("action", "reward.decline_group") > 0);
         Assert.True(loaded.Id("option", "REST_HEAL") > 0);
         Assert.True(loaded.Id("option", "ALT_SKIP") > 0);

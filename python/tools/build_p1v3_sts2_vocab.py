@@ -31,6 +31,7 @@ from stpd.p1.v3.vocab import NAMESPACES, Definition, Vocabulary  # noqa: E402
 
 BASE_VOCAB_PATH = REPO_ROOT / "components" / "direct-host" / "fixtures" / "p1v3_vocab_v1.json"
 PUBLIC_VOCAB_PATH = REPO_ROOT / "python" / "stpd" / "p1" / "public_vocabulary_v1.json"
+PUBLIC_EVENT_OPTIONS_PATH = REPO_ROOT / "python" / "stpd" / "p1" / "public_event_options_v1.json"
 DEFAULT_OUTPUT_PATH = (
     REPO_ROOT / "components" / "direct-host" / "fixtures" / "p1v3_vocab_sts2_v01110.json"
 )
@@ -118,6 +119,8 @@ DIRECT_HOST_ACTIONS: tuple[str, ...] = (
     "native.treasure_skip",
     # M1 append-only additions (preserve all 56 legacy action IDs 1..56)
     "reward.decline_group",
+    # M2-pre append-only additions (preserve all 57 prior action IDs 1..57)
+    "crystal_sphere.click_big",
 )
 
 # Closed-vocab option IDs for rest sites, reward sets, card-reward alternatives,
@@ -152,6 +155,8 @@ OPTION_CANONICAL_IDS: tuple[str, ...] = (
     "CONTROL_CONFIRM_ABANDON",
     "CONTROL_CANCEL_ABANDON",
     *(f"OPT_HASH_{index:03d}" for index in range(512)),
+    # M2-pre append-only canonical event option IDs (no hash collisions)
+    "EVENT_PROCEED",
 )
 
 # STS2 IntentType.ToString() values plus canonical uppercase/lowercase names.
@@ -232,6 +237,24 @@ EXTENSION_FIELDS: tuple[str, ...] = (
     "$.enemy.intent_history.slot1.signature",
     "$.enemy.intent_history.slot2.signature",
     "$.enemy.intent_history.slot3.signature",
+    # M2-pre append-only structured fidelity & Markov fields
+    "$.orb.capacity",
+    "$.orb.queue_index",
+    "$.select.purpose",
+    "$.reward.gold_amount",
+    "$.rest.heal_amount",
+    "$.rest.net_heal_amount",
+    "$.option.hp_delta",
+    "$.option.max_hp_delta",
+    "$.option.gold_delta",
+    "$.option.quantity",
+    "$.option.secondary_quantity",
+    "$.option.group_slot",
+    "$.option.x",
+    "$.option.y",
+    "$.option.was_chosen",
+    "$.event.is_finished",
+    "$.card.group_slot",
 )
 
 
@@ -269,6 +292,13 @@ def build_sts2_vocabulary(preserve_vocab_path: Path | None = None) -> Vocabulary
         item for item in public_doc["ids"]
         if isinstance(item, str) and item and item not in ("[UNK]", "UNKNOWN")
     } | set(_fixture_extra_ids()) | {"ACT_1", "ACT_2", "ACT_3", "ACT_4"})
+    event_option_ids: list[str] = []
+    if PUBLIC_EVENT_OPTIONS_PATH.is_file():
+        event_opt_doc = json.loads(PUBLIC_EVENT_OPTIONS_PATH.read_bytes())
+        event_option_ids = sorted({
+            item for item in event_opt_doc.get("ids", ())
+            if isinstance(item, str) and item
+        })
 
     namespaces: dict[str, list[Definition]] = {}
     for space in NAMESPACES:
@@ -297,6 +327,8 @@ def build_sts2_vocabulary(preserve_vocab_path: Path | None = None) -> Vocabulary
             for item in OPTION_CANONICAL_IDS:
                 add(Definition(item))
             for item in public_ids:
+                add(Definition(item))
+            for item in event_option_ids:
                 add(Definition(item))
         elif space == "action":
             for item in DIRECT_HOST_ACTIONS:

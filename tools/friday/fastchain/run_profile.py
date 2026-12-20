@@ -1018,6 +1018,7 @@ RL6_KEYS: dict[str, Callable[[Any], str | None]] = {
     "poll_seconds": _num(0),
     "target_kl": _num(0),
     "ema_warmup": _bool,
+    "warmup_head": _bool,
     "keep_recent": _int(1),
     "publish_every": _int(1),
     "milestone_every": _int(0),

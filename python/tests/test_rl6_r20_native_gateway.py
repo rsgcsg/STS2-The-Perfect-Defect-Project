@@ -335,9 +335,13 @@ def _verify_chunk(reader: bridge.ShmRegionReader,
                          ) & 0xFFFFFFFF
         assert int(meta.payload_crc32) == crc
         rows.append(info)
+    max_v = max(int(descriptor.policy_version), int(descriptor.max_policy_version))
+    for row in rows:
+        rv = int(row["meta"].policy_version)
+        assert int(descriptor.policy_version) <= rv <= max_v
     for left, right in zip(rows, rows[1:], strict=False):
         assert int(right["meta"].step_index) == int(left["meta"].step_index) + 1
-        assert int(right["meta"].policy_version) == int(left["meta"].policy_version)
+        assert int(right["meta"].policy_version) >= int(left["meta"].policy_version)
     return rows
 
 
@@ -919,6 +923,7 @@ def test_t4_terminal_immediate_no_boundary(tmp_path: Path,
 
 def test_t4_version_switch_contiguous_anchors_and_continues(
         tmp_path: Path, vocabulary: Vocabulary) -> None:
+    """Mixed-version chunks stay contiguous across policy version updates (no artificial cut)."""
     frame = _clean_frame(vocabulary)
     with gateway_env(tmp_path, vocabulary) as env:
         client = env.client()
@@ -932,42 +937,24 @@ def test_t4_version_switch_contiguous_anchors_and_continues(
             _step_ack(client, frame, episode_id=5, step_index=2,
                       snapshot_base=2000, control_token=5)
             with env.reader() as reader:
-                chunks = reader.chunks()
-                assert len(chunks) == 1
-                old = chunks[0]
-                assert old.policy_version == 0
-                assert old.row_count == 2
-                assert old.flags == (
-                    bridge.RL6_CHUNK_FLAG_HAS_BOUNDARY
-                    | bridge.RL6_CHUNK_FLAG_HAS_SNAPSHOT)
-                assert bridge.episode_id_of(old) == (
-                    "r20-c00000001-ep0000000000000005")
-                assert int(old.successor_snapshot_id) == 2002
-                rows = _verify_chunk(reader, old)
-                assert [int(r["meta"].step_index) for r in rows] == [0, 1]
-                assert all(int(r["meta"].policy_version) == 0 for r in rows)
-                assert np.isfinite(old.boundary_probs).all()
-                assert float(old.bootstrap_value) > 0.0
+                # Contiguous step across version change must NOT flush early!
+                assert len(reader.chunks()) == 0
             _step_ack(client, frame, episode_id=5, step_index=3,
                       snapshot_base=2000, control_token=5, terminal=True,
                       outcome_class=48, reward=1.0, hp_target=15.0)
             with env.reader() as reader:
                 chunks = reader.chunks()
-                assert len(chunks) == 2
-                new = chunks[1]
-                assert new.policy_version == 1
-                assert new.row_count == 2
-                assert new.flags == bridge.RL6_CHUNK_FLAG_TERMINAL
-                assert bridge.episode_id_of(new) == (
-                    "r20-c00000001-ep0000000000000005-s1")
-                rows = _verify_chunk(reader, new)
-                assert [int(r["meta"].step_index) for r in rows] == [2, 3]
-                assert all(int(r["meta"].policy_version) == 1 for r in rows)
-                assert np.allclose(old.boundary_probs, rows[0]["outcome_probs"])
-                assert float(rows[0]["meta"].value) == pytest.approx(
-                    float(old.bootstrap_value), abs=1e-6)
-                assert int(rows[0]["meta"].snapshot_id) == int(
-                    old.successor_snapshot_id)
+                assert len(chunks) == 1
+                chunk = chunks[0]
+                assert chunk.policy_version == 0
+                assert chunk.max_policy_version == 1
+                assert chunk.row_count == 4
+                assert chunk.flags == bridge.RL6_CHUNK_FLAG_TERMINAL
+                assert bridge.episode_id_of(chunk) == (
+                    "r20-c00000001-ep0000000000000005")
+                rows = _verify_chunk(reader, chunk)
+                assert [int(r["meta"].step_index) for r in rows] == [0, 1, 2, 3]
+                assert [int(r["meta"].policy_version) for r in rows] == [0, 0, 1, 1]
         finally:
             client.close()
 

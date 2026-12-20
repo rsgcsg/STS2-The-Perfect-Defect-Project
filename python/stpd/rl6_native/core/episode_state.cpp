@@ -273,7 +273,17 @@ bool EpisodeState::emit_chunk(const EpisodeBuffer &buffer,
     Rl6ChunkDescriptor desc{};
     desc.episode_key =
         fnv1a64(buffer.base_episode_id.data(), buffer.base_episode_id.size());
-    desc.policy_version = buffer.version;
+    uint64_t min_version = first_meta.policy_version;
+    uint64_t max_version = first_meta.policy_version;
+    for (size_t i = 1; i < rows.size(); ++i) {
+        Rl6RowMeta rm{};
+        if (read_row_meta(rows[i].row_bytes, rm)) {
+            if (rm.policy_version < min_version) min_version = rm.policy_version;
+            if (rm.policy_version > max_version) max_version = rm.policy_version;
+        }
+    }
+    desc.policy_version = min_version;
+    desc.max_policy_version = max_version;
     desc.first_step = first_meta.step_index;
     desc.created_ns = wall_ns();
     desc.successor_snapshot_id = has_boundary ? successor_snapshot_id : 0;
@@ -307,10 +317,31 @@ bool EpisodeState::emit_chunk(const EpisodeBuffer &buffer,
     }
     desc.source_shard = first_meta.source_shard;
     {
+        /* Never silently truncate a -s<N> continuation suffix past 63 bytes:
+         * hash the base episode id while preserving any continuation suffix
+         * relative to base_episode_id verbatim, so every segment of one long
+         * episode shares the exact same canonical prefix. */
+        std::string bounded = buffer.key;
+        if (bounded.size() >= RL6_MAX_EPISODE_ID_BYTES) {
+            const std::string &base = buffer.base_episode_id.empty()
+                                          ? buffer.key
+                                          : buffer.base_episode_id;
+            std::string suffix;
+            if (buffer.key.size() > base.size() &&
+                buffer.key.compare(0, base.size(), base) == 0 &&
+                buffer.key.size() - base.size() <= 24) {
+                suffix = buffer.key.substr(base.size());
+            }
+            const uint64_t h = fnv1a64(base.data(), base.size());
+            char hex_buf[32];
+            std::snprintf(hex_buf, sizeof(hex_buf), "ep-%016llx",
+                          static_cast<unsigned long long>(h));
+            bounded = std::string(hex_buf) + suffix;
+        }
         const size_t copy_len =
-            std::min(buffer.key.size(),
+            std::min(bounded.size(),
                      static_cast<size_t>(RL6_MAX_EPISODE_ID_BYTES - 1));
-        std::memcpy(desc.episode_id, buffer.key.data(), copy_len);
+        std::memcpy(desc.episode_id, bounded.data(), copy_len);
         desc.episode_id[copy_len] = '\0';
     }
     std::vector<RowBufferPtr> payloads;
@@ -563,80 +594,7 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
     std::string effective = resolve_segment(stripe, base, step,
                                             request.connection_id);
     auto buffer_it = stripe.buffers.find(effective);
-    if (buffer_it != stripe.buffers.end() &&
-        buffer_it->second.version != meta.policy_version) {
-        EpisodeBuffer old = std::move(buffer_it->second);
-        stripe.buffers.erase(buffer_it);
-        const bool contiguous =
-            old.has_next_step && step == old.next_step;
-        bool tail_nonterminal = !old.ordered.empty();
-        if (tail_nonterminal) {
-            Rl6RowMeta tail_meta{};
-            if (read_row_meta(old.ordered.back().row_bytes, tail_meta) &&
-                (tail_meta.flags & RL6_ROW_FLAG_TERMINAL) != 0) {
-                tail_nonterminal = false;
-            }
-        }
-        float arriving_probs[RL6_OUTCOME_CLASSES]{};
-        bool have_probs = false;
-        {
-            CompactRowView view;
-            if (compact_row_view(row_data, request.total_row_bytes, view)) {
-                read_outcome_probs(view, arriving_probs);
-                have_probs = true;
-            }
-        }
-        if (contiguous && tail_nonterminal && have_probs) {
-            while (old.ordered.size() > RL6_MAX_CHUNK_ROWS) {
-                std::vector<RowRef> chunk(
-                    old.ordered.begin(),
-                    old.ordered.begin() + RL6_MAX_CHUNK_ROWS);
-                const RowRef &next = old.ordered[RL6_MAX_CHUNK_ROWS];
-                Rl6RowMeta next_meta{};
-                float next_probs[RL6_OUTCOME_CLASSES]{};
-                CompactRowView next_view;
-                if (read_row_meta(next.row_bytes, next_meta) &&
-                    compact_row_view(next.row_bytes->data(),
-                                     next.total_row_bytes, next_view)) {
-                    read_outcome_probs(next_view, next_probs);
-                    emit_chunk(old, chunk, RL6_CHUNK_FLAG_HAS_BOUNDARY,
-                               true, next_probs, next_meta.value,
-                               next_meta.snapshot_id);
-                } else {
-                    episode_gaps_.fetch_add(1);
-                    unanchored_tail_rows_dropped_.fetch_add(chunk.size());
-                }
-                old.ordered.erase(
-                    old.ordered.begin(),
-                    old.ordered.begin() + RL6_MAX_CHUNK_ROWS);
-                buffered_rows_.fetch_sub(RL6_MAX_CHUNK_ROWS,
-                                         std::memory_order_relaxed);
-            }
-            const size_t rem = old.ordered.size();
-            std::vector<RowRef> remaining = std::move(old.ordered);
-            old.ordered.clear();
-            if (rem > 0) {
-                buffered_rows_.fetch_sub(rem, std::memory_order_relaxed);
-            }
-            emit_chunk(old, remaining, RL6_CHUNK_FLAG_HAS_BOUNDARY,
-                       true, arriving_probs, meta.value, meta.snapshot_id);
-        } else {
-            flush_buffer_force(old);
-            if (old.has_next_step && step != old.next_step) {
-                episode_gaps_.fetch_add(1);
-            }
-        }
-        const std::string new_key = create_continuation_segment(
-            stripe, base, step, request.connection_id);
-        EpisodeBuffer fresh;
-        fresh.key = new_key;
-        fresh.base_episode_id = base;
-        fresh.version = meta.policy_version;
-        fresh.connection_id = request.connection_id;
-        auto inserted = stripe.buffers.emplace(new_key, std::move(fresh));
-        effective = new_key;
-        buffer_it = inserted.first;
-    } else if (buffer_it == stripe.buffers.end()) {
+    if (buffer_it == stripe.buffers.end()) {
         EpisodeBuffer fresh;
         fresh.key = effective;
         fresh.base_episode_id = base;
@@ -644,6 +602,12 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
         fresh.connection_id = request.connection_id;
         auto inserted = stripe.buffers.emplace(effective, std::move(fresh));
         buffer_it = inserted.first;
+    } else if (meta.policy_version < buffer_it->second.version) {
+        /* Mixed-version contiguous chunking: do NOT hard-cut the episode on a
+         * policy_version advance.  Each row carries its exact policy_version
+         * and old_logp; emit_chunk computes exact [min, max] bounds for the
+         * learner's lag/future gate. */
+        buffer_it->second.version = meta.policy_version;
     }
     EpisodeBuffer &buffer = buffer_it->second;
     if (!buffer.has_next_step) {
@@ -658,10 +622,12 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
             emit_terminal_run(buffer);
             stripe.buffers.erase(effective);
             stripe.segments.erase(base);
+            stripe.segment_sequence.erase(base);
         } else if (truncated) {
             flush_buffer_force(buffer);
             stripe.buffers.erase(effective);
             stripe.segments.erase(base);
+            stripe.segment_sequence.erase(base);
         } else {
             while (buffer.ordered.size() >=
                    static_cast<size_t>(chunk_steps_) + 1) {
@@ -711,10 +677,12 @@ CommitResult EpisodeState::apply_commit(const CommitRequest &request) {
             emit_terminal_run(inserted.first->second);
             stripe.buffers.erase(new_key);
             stripe.segments.erase(base);
+            stripe.segment_sequence.erase(base);
         } else if (truncated) {
             flush_buffer_force(inserted.first->second);
             stripe.buffers.erase(new_key);
             stripe.segments.erase(base);
+            stripe.segment_sequence.erase(base);
         }
     } else {
         /* A late/duplicate step cannot rewind or duplicate a segment. */
@@ -751,6 +719,7 @@ void EpisodeState::abort_episode(const std::string &base_episode_id,
     if (seg_it != stripe.segments.end() &&
         seg_it->second.connection_id == connection_id) {
         stripe.segments.erase(seg_it);
+        stripe.segment_sequence.erase(base_episode_id);
     }
 }
 
@@ -773,6 +742,7 @@ void EpisodeState::flush_connection(uint64_t connection_id) {
         }
         for (auto it = stripe.segments.begin(); it != stripe.segments.end();) {
             if (it->second.connection_id == connection_id) {
+                stripe.segment_sequence.erase(it->first);
                 it = stripe.segments.erase(it);
             } else {
                 ++it;
@@ -798,6 +768,7 @@ void EpisodeState::flush_all() {
             stripe.buffers.erase(it);
         }
         stripe.segments.clear();
+        stripe.segment_sequence.clear();
     }
 }
 

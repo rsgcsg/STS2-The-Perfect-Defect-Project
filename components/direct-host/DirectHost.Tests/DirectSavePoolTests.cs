@@ -201,4 +201,50 @@ public sealed class DirectSavePoolTests
         Assert.Equal((ushort)(DirectBinaryProtocol.CommitAckFlags | DirectBinaryProtocol.ControlArmFlag), ackFlags);
         Assert.Equal(DirectBinaryProtocol.CommitAckFlags, ackFlags & DirectBinaryProtocol.MessageTypeMask);
     }
+
+    [Fact]
+    public void TransactionalGreedyImportRetriesAfterTransientCorruptFileAndCommitsOnSuccess()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"rl6-b2-tx-{Guid.NewGuid():N}");
+        var exportDir = Path.Combine(tmp, "export");
+        var poolDir = Path.Combine(tmp, "pool");
+        try
+        {
+            var greedyAct2Dir = Path.Combine(exportDir, "greedy_general", "act2");
+            Directory.CreateDirectory(greedyAct2Dir);
+            var srcFile = Path.Combine(greedyAct2Dir, "s_save123.json");
+            // Attempt 1: truncated/corrupt JSON simulating a transient NFS read error.
+            File.WriteAllText(srcFile, "{\"broken\":");
+
+            var consumer = new DirectSavePool(new DirectSavePool.PoolOptions(
+                Share: 1.0, DiedLaterWeight: 0.0, UsesPerSave: 2, MaxPerBucket: 8,
+                GreedySaveShare: 1.0, PoolDir: poolDir, GreedyExportDir: exportDir,
+                WorkerSlot: 1, IsGreedyWorker: false, RefreshSeconds: 0.0));
+
+            consumer.RefreshFromShared(force: true);
+            Assert.Equal(1, consumer.ImportAttempts);
+            Assert.Equal(0, consumer.ImportSuccesses);
+            Assert.Equal(1, consumer.ImportErrors);
+            // Marker MUST NOT exist after failure, nor any leftover .importing lock.
+            Assert.False(File.Exists(Path.Combine(poolDir, ".imported", "g_2_save123")));
+            Assert.False(File.Exists(Path.Combine(poolDir, ".imported", "g_2_save123.importing")));
+            Assert.False(consumer.TryChoose(out _, new Random(1)));
+
+            // Attempt 2: source file becomes valid JSON -> retry MUST succeed and commit marker!
+            File.WriteAllText(srcFile, "{\"save\":\"valid-act2\",\"floor\":20}");
+            consumer.RefreshFromShared(force: true);
+            Assert.True(consumer.ImportAttempts >= 2);
+            Assert.Equal(1, consumer.ImportSuccesses);
+            Assert.Equal(consumer.ImportAttempts - 1, consumer.ImportErrors);
+            Assert.True(File.Exists(Path.Combine(poolDir, ".imported", "g_2_save123")));
+            Assert.True(consumer.TryChoose(out var entry, new Random(2)));
+            Assert.Contains("valid-act2", entry.Json);
+            Assert.True(entry.FromGreedy);
+            Assert.Equal(2, entry.Act);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
 }

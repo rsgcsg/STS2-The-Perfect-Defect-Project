@@ -12,6 +12,9 @@ gpu_pending_max_seconds = { value = 604800, default = 14400, why = "Retain queue
 hardware = "a100"
 direct_baseline = "normal-sp-all-unlocked-v1"
 env_cores = 496
+workers_per_core = 8
+problem_replay_weight = 1.0
+warmup_head = false
 numa_pinning = false
 benchmark_after_window = true
 gpu_allocation_cap_minutes = 36

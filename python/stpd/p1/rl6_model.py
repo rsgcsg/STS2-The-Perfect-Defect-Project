@@ -204,6 +204,7 @@ class Rl6GpuBatch:
     floor: Tensor | None = None
     bosses_cleared: Tensor | None = None
     ascension: Tensor | None = None
+    entity_aux_def: Tensor | None = None
 
     def to(self, device: torch.device | str) -> Rl6GpuBatch:
         """Move every present tensor, preserving None."""
@@ -286,6 +287,12 @@ class Rl6GpuBatch:
         if bool((self.entity_def < 0).any()) or bool(
                 (self.entity_def >= config.vocab_size).any()):
             raise ValueError("rl6_batch_entity_def_out_of_range")
+        if self.entity_aux_def is not None:
+            if self.entity_aux_def.shape != (batch, scene):
+                raise ValueError("rl6_batch_entity_aux_def_shape")
+            if bool((self.entity_aux_def < 0).any()) or bool(
+                    (self.entity_aux_def >= config.vocab_size).any()):
+                raise ValueError("rl6_batch_entity_aux_def_out_of_range")
         if bool((self.entity_kind < 0).any()) or bool(
                 (self.entity_kind >= config.num_kinds).any()):
             raise ValueError("rl6_batch_entity_kind_out_of_range")
@@ -653,12 +660,15 @@ class Rl6MFast(nn.Module):
         self.flag_bits = nn.Embedding(cfg.num_flag_bits, cfg.d_model)
         self.entity_numbers = _NumericTables(cfg.num_numeric_features, cfg.d_model)
         self.global_base = nn.Parameter(torch.zeros(cfg.d_model))
+        self.aux_def_scale = nn.Parameter(torch.full((cfg.d_model,), 0.25))
         self.global_numbers = _NumericTables(cfg.num_global_features, cfg.d_model)
         self.layers = nn.ModuleList([
             _Rl6Layer(cfg) for _ in range(cfg.n_layers)])
         self.action_kind = nn.Embedding(cfg.num_action_kinds, cfg.d_model)
         self.absent_source = nn.Parameter(torch.zeros(cfg.d_model))
         self.absent_target = nn.Parameter(torch.zeros(cfg.d_model))
+        self.source_role_scale = nn.Parameter(torch.ones(cfg.d_model))
+        self.target_role_scale = nn.Parameter(torch.full((cfg.d_model,), 0.95))
         self.action_numbers = _NumericTables(cfg.num_action_numeric_features, cfg.d_model)
         self.cross_layers = nn.ModuleList([
             _Rl6CrossLayer(cfg) for _ in range(cfg.action_cross_layers)])
@@ -778,6 +788,12 @@ class Rl6MFast(nn.Module):
             self.entity_zone.weight,
         ), dim=0)
         tokens = self.entity_def(batch.entity_def) + (packed_in @ packed_w)
+        if batch.entity_aux_def is not None:
+            tokens = tokens + (
+                self.entity_def(batch.entity_aux_def) * self.aux_def_scale.to(tokens.dtype)
+            )
+        else:
+            tokens = tokens + (self.aux_def_scale.to(tokens.dtype) * 0.0)
         text_ids, text_valid, text_owner = (
             batch.text_ids, batch.text_valid, batch.text_owner)
         if text_ids is not None and text_ids.numel():
@@ -882,9 +898,11 @@ class Rl6MFast(nn.Module):
             self.action_kind.weight,
         ), dim=0)
         action = action + self._gather_roles(
-            entity_hidden, batch.action_src_idx, self.absent_source)
+            entity_hidden, batch.action_src_idx, self.absent_source
+        ) * self.source_role_scale.to(action.dtype)
         action = action + self._gather_roles(
-            entity_hidden, batch.action_dst_idx, self.absent_target)
+            entity_hidden, batch.action_dst_idx, self.absent_target
+        ) * self.target_role_scale.to(action.dtype)
         for layer in self.cross_layers:
             action = layer(action, hidden, scene_valid, attention_mask)
         features = torch.cat((
@@ -957,14 +975,14 @@ def _layer_parameter_count(config: Rl6ModelConfig, width: int, n_heads: int,
 def analytical_parameter_count(config: Rl6ModelConfig) -> int:
     """Parameter count of the module this file builds, term by term."""
     width = config.d_model
-    total = config.vocab_size * width
+    total = config.vocab_size * width + width
     total += config.num_kinds * width + config.num_zones * width
     total += config.num_flag_bits * width
     total += 4 * config.num_numeric_features * width
     total += 4 * config.num_global_features * width + width
     total += config.n_layers * _layer_parameter_count(
         config, width, config.n_heads, config.ffn_dim, config.ffn_type)
-    total += config.num_action_kinds * width + 2 * width
+    total += config.num_action_kinds * width + 4 * width
     total += 4 * config.num_action_numeric_features * width
     total += config.action_cross_layers * _cross_layer_parameter_count(config)
     # Score head: [2d -> action_hidden] then [action_hidden -> 1].

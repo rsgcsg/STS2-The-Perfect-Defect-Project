@@ -260,6 +260,7 @@ _NUMERIC_SOURCES: tuple[tuple[int, str, str, str], ...] = (
     (9, "shop_offers", "price_state", "price"),
     (10, "relics", "counter_state", "counter"),
     (10, "shop_offers", "stock_state", "stock"),
+    (10, "player", "max_potions_state", "max_potions"),
     (11, "orbs", "passive_state", "passive"),
     (12, "orbs", "evoke_state", "evoke"),
     (13, "potions", "charges_state", "charges"),
@@ -996,7 +997,8 @@ def _extension_number(dtype: int, value: int, text: str | None) -> float | None:
     if kind == int(schema.ExtensionDType.BOOL):
         return float(value)
     if kind == int(schema.ExtensionDType.F64):
-        return float(struct.unpack("<d", struct.pack("<Q", value))[0])
+        number = float(struct.unpack("<d", struct.pack("<Q", value))[0])
+        return number if math.isfinite(number) else None
     if kind == int(schema.ExtensionDType.TEXT) and text is not None:
         try:
             number = float(text)
@@ -1197,11 +1199,143 @@ def _apply_intent_history(columns: _RowColumns,
                 sum(kind == "attack" for kind in kinds))
 
 
+def _fnv1a_32_vocab_id(text: str, vocab_size: int) -> int:
+    """Deterministic cross-language (Python/C99) FNV-1a 32-bit id in 1..vocab_size-1."""
+    if vocab_size <= 1:
+        return 0
+    h = 2166136261
+    for byte in text.encode("utf-8"):
+        h = ((h ^ byte) * 16777619) & 0xFFFFFFFF
+    return int(h % (vocab_size - 1)) + 1
+
+
+def _apply_structured_extensions(
+        columns: _RowColumns, row: P1v3Row,
+        entries: list[tuple[str, int, int, int, str | None]],
+        vocab_size: int, event_synth_start: int) -> None:
+    """Project typed P1v3 structured/Markov extension facts into dense slots."""
+    wire_count = row.entities.count
+    orb_capacity: float | None = None
+    event_finished = False
+    for path, owner, dtype, value, text in entries:
+        if path == "$.select.purpose":
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                columns.global_mask[19] = NUM_PRESENT
+                columns.global_numbers[19] = float(num)
+            continue
+        if path == "$.orb.capacity":
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                orb_capacity = float(num)
+            continue
+        if path == "$.event.is_finished":
+            num = _extension_number(dtype, value, text)
+            if num is not None and num != 0.0:
+                event_finished = True
+            continue
+        idx = owner - 1
+        if owner <= 0 or idx >= wire_count:
+            continue
+        if path == "$.card.cost_x":
+            num = _extension_number(dtype, value, text)
+            if num is not None and num != 0.0:
+                columns.flags[idx] |= 1 << 10
+        elif path == "$.card.replay_count":
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                columns.number_mask[idx, 13] = NUM_PRESENT
+                columns.numbers[idx, 13] = float(num)
+                if num > 0.0:
+                    columns.flags[idx] |= 1 << 2
+        elif path == "$.card.affliction_amount":
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                columns.number_mask[idx, 10] = NUM_PRESENT
+                columns.numbers[idx, 10] = float(num)
+        elif path == "$.card.affliction_id":
+            if columns.aux_def[idx] == 0:
+                if int(dtype) == int(schema.ExtensionDType.TEXT) and text:
+                    columns.aux_def[idx] = _fnv1a_32_vocab_id(text, vocab_size)
+                else:
+                    num = _extension_number(dtype, value, text)
+                    if num is not None and 0 < int(num) < vocab_size:
+                        columns.aux_def[idx] = int(num)
+        elif path in ("$.card.group_slot", "$.option.group_slot"):
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                columns.number_mask[idx, 14] = NUM_PRESENT
+                columns.numbers[idx, 14] = float(num)
+        elif path == "$.orb.queue_index":
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                pos = max(0, int(num))
+                columns.position[idx] = pos
+                columns.position_mask[idx] = True
+                columns.number_mask[idx, 14] = NUM_PRESENT
+                columns.numbers[idx, 14] = float(pos)
+        elif path == "$.status.logical_amount":
+            num = _extension_number(dtype, value, text)
+            if num is not None and int(columns.number_mask[idx, 15]) != NUM_PRESENT:
+                columns.number_mask[idx, 15] = NUM_PRESENT
+                columns.numbers[idx, 15] = float(num)
+        elif path in ("$.reward.gold_amount", "$.option.gold_delta"):
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                columns.number_mask[idx, 9] = NUM_PRESENT
+                columns.numbers[idx, 9] = float(num)
+        elif path in ("$.rest.heal_amount", "$.option.hp_delta"):
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                columns.number_mask[idx, 0] = NUM_PRESENT
+                columns.numbers[idx, 0] = float(num)
+        elif path in ("$.rest.net_heal_amount", "$.option.max_hp_delta"):
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                columns.number_mask[idx, 1] = NUM_PRESENT
+                columns.numbers[idx, 1] = float(num)
+        elif path == "$.option.quantity":
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                columns.number_mask[idx, 10] = NUM_PRESENT
+                columns.numbers[idx, 10] = float(num)
+        elif path == "$.option.secondary_quantity":
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                columns.number_mask[idx, 13] = NUM_PRESENT
+                columns.numbers[idx, 13] = float(num)
+        elif path == "$.option.x":
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                columns.number_mask[idx, 28] = NUM_PRESENT
+                columns.numbers[idx, 28] = float(num)
+        elif path == "$.option.y":
+            num = _extension_number(dtype, value, text)
+            if num is not None:
+                columns.number_mask[idx, 29] = NUM_PRESENT
+                columns.numbers[idx, 29] = float(num)
+        elif path == "$.option.was_chosen":
+            num = _extension_number(dtype, value, text)
+            if num is not None and num != 0.0:
+                columns.flags[idx] |= 1 << 5
+    if orb_capacity is not None and row.player.count > 0:
+        player_e = int(row.player.entity_idx[0])
+        if 0 <= player_e < wire_count:
+            columns.number_mask[player_e, 14] = NUM_PRESENT
+            columns.numbers[player_e, 14] = float(orb_capacity)
+            empty_slots = max(0.0, float(orb_capacity) - float(row.orbs.count))
+            columns.number_mask[player_e, 13] = NUM_PRESENT
+            columns.numbers[player_e, 13] = empty_slots
+    if event_finished and row.event.count > 0:
+        for ei in range(row.event.count):
+            columns.flags[event_synth_start + ei] |= 1 << 2
+
+
 class _RowColumns:
     """Per-row dense columns before they are scattered into the batch."""
 
-    __slots__ = ("entities", "kind", "definition", "known", "zone", "flags", "numbers",
-                 "number_mask", "position", "position_mask", "global_numbers",
+    __slots__ = ("entities", "kind", "definition", "aux_def", "known", "zone", "flags",
+                 "numbers", "number_mask", "position", "position_mask", "global_numbers",
                  "global_mask", "floor", "bosses", "ascension", "action_kind",
                  "action_src", "action_dst", "action_numbers", "action_number_mask",
                  "texts", "text_owners")
@@ -1210,6 +1344,7 @@ class _RowColumns:
         self.entities = entities
         self.kind = np.zeros(entities, dtype=np.int64)
         self.definition = np.zeros(entities, dtype=np.int64)
+        self.aux_def = np.zeros(entities, dtype=np.int64)
         self.known = np.ones(entities, dtype=np.bool_)
         self.zone = np.zeros(entities, dtype=np.int64)
         self.flags = np.zeros(entities, dtype=np.int64)
@@ -1276,6 +1411,13 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
         _check_entity_refs("cards.entity_idx", index, count)
         upgraded = (np.asarray(cards.upgraded, dtype=np.int64) != 0).astype(np.int64) << 8
         columns.flags[index] = np.asarray(cards.flags, dtype=np.int64) | upgraded
+        enc_def = np.asarray(cards.enchant_def_id, dtype=np.int64)
+        enc_known = np.asarray(cards.enchant_known, dtype=np.int64) != 0
+        if enc_def.size and (int(enc_def.min()) < 0 or int(enc_def.max()) >= config.vocab_size):
+            raise BridgeError("bridge_definition", "cards.enchant_def_id exceeds vocab_size")
+        has_enc = enc_known & (enc_def > 0)
+        if np.any(has_enc):
+            columns.aux_def[index[has_enc]] = enc_def[has_enc]
     enemies = row.enemies
     if enemies.count:
         index = np.asarray(enemies.entity_idx, dtype=np.int64)
@@ -1284,6 +1426,13 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
                   | (np.asarray(enemies.intent_known, dtype=np.int64) << 8)
                   | (np.asarray(enemies.def_known, dtype=np.int64) << 9))
         columns.flags[index] = intent
+        int_def = np.asarray(enemies.intent_def_id, dtype=np.int64)
+        int_known = np.asarray(enemies.intent_known, dtype=np.int64) != 0
+        if int_def.size and (int(int_def.min()) < 0 or int(int_def.max()) >= config.vocab_size):
+            raise BridgeError("bridge_definition", "enemies.intent_def_id exceeds vocab_size")
+        has_int = int_known & (int_def > 0)
+        if np.any(has_int):
+            columns.aux_def[index[has_int]] = int_def[has_int]
     # Deterministic creature owner-slot binding (bits 12..15) so Status tokens
     # unambiguously bind to Player (0), Enemy (1..15), or Companion (1..15).
     owner_slots = np.zeros(count, dtype=np.int64)
@@ -1322,6 +1471,12 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
             | ((np.asarray(event_options.def_known, dtype=np.int64) != 0).astype(np.int64) << 4)
         )
         columns.flags[index] = opt_flags
+        cons_def = np.asarray(event_options.consequence_def_id, dtype=np.int64)
+        if cons_def.size and (int(cons_def.min()) < 0 or int(cons_def.max()) >= config.vocab_size):
+            raise BridgeError("bridge_definition", "event_options.consequence_def_id exceeds vocab_size")
+        has_cons = cons_def > 0
+        if np.any(has_cons):
+            columns.aux_def[index[has_cons]] = cons_def[has_cons]
     select_candidates = row.select_candidates
     if select_candidates.count:
         index = np.asarray(select_candidates.entity_idx, dtype=np.int64)
@@ -1340,15 +1495,18 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
         _assign_tri(columns.numbers, columns.number_mask, index, feature,
                     _tri_state(table, state_column),
                     np.asarray(getattr(table, value_column), dtype=np.float32))
-    # Propagate linked card stats (upgraded, block, cost, damage, hits) onto card shop offers.
+    # Propagate linked card stats (upgraded/modifier flags, aux_def, block, cost, damage, hits) onto card shop offers.
     if shop_offers.count:
         for i in range(shop_offers.count):
             card_idx = int(shop_offers.card_entity_idx[i])
             if card_idx == wire.NONE_ENTITY or card_idx >= count:
                 continue
             offer_idx = int(shop_offers.entity_idx[i])
-            if int(columns.flags[card_idx]) & (1 << 8):
-                columns.flags[offer_idx] |= (1 << 8)
+            card_mod_bits = int(columns.flags[card_idx]) & ((1 << 3) | (1 << 7) | (1 << 8) | (1 << 10))
+            if card_mod_bits:
+                columns.flags[offer_idx] |= card_mod_bits
+            if int(columns.aux_def[offer_idx]) == 0 and int(columns.aux_def[card_idx]) > 0:
+                columns.aux_def[offer_idx] = columns.aux_def[card_idx]
             for feat in (2, 5, 6, 7):
                 if int(columns.number_mask[offer_idx, feat]) == NUM_NA and int(columns.number_mask[card_idx, feat]) != NUM_NA:
                     columns.number_mask[offer_idx, feat] = columns.number_mask[card_idx, feat]
@@ -1517,7 +1675,7 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
                 s_zone = DENSE_ZONE_STATUS_OTHER
             columns.kind[dest] = DENSE_ENTITY_KIND_STATUS
             columns.definition[dest] = s_def if s_known else 0
-            columns.known[dest] = True
+            columns.known[dest] = s_known
             columns.zone[dest] = s_zone
             columns.flags[dest] = (1 if s_known else 0) | ((int(owner_slots[o_idx]) & 0xF) << 12)
             st_code = int(state[si])
@@ -1540,7 +1698,7 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
                 raise BridgeError("bridge_definition", "run_bosses.def_id exceeds vocab_size")
             columns.kind[dest] = DENSE_ENTITY_KIND_BOSS
             columns.definition[dest] = b_def if b_known else 0
-            columns.known[dest] = True
+            columns.known[dest] = b_known
             columns.zone[dest] = DENSE_ZONE_BOSS
             columns.flags[dest] = 1 if b_known else 0
             columns.number_mask[dest, slot_feature] = NUM_PRESENT
@@ -1548,6 +1706,7 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
         synth_cursor += run_bosses.count
 
     # Synthetic Event identity entity from event table.
+    event_synth_start = synth_cursor
     event_tbl = row.event
     if event_tbl.count:
         if DENSE_ENTITY_KIND_EVENT >= config.num_kinds:
@@ -1560,7 +1719,7 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
                 raise BridgeError("bridge_definition", "event.event_def_id exceeds vocab_size")
             columns.kind[dest] = DENSE_ENTITY_KIND_EVENT
             columns.definition[dest] = e_def if e_known else 0
-            columns.known[dest] = True
+            columns.known[dest] = e_known
             columns.zone[dest] = DENSE_ZONE_EVENT
             columns.flags[dest] = (
                 (1 if e_known else 0)
@@ -1568,6 +1727,38 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
                 | ((int(event_tbl.phase[ei]) & 0xF) << 4)
             )
         synth_cursor += event_tbl.count
+
+    # Run Act biome identity onto Player entity aux_def (distinguishes alternate Acts).
+    if row.run.count and row.player.count:
+        act_def = int(row.run.act_def_id[0])
+        act_known = int(row.run.act_known[0]) != 0
+        if act_def >= config.vocab_size:
+            raise BridgeError("bridge_definition", "run.act_def_id exceeds vocab_size")
+        if act_known and act_def > 0:
+            p_idx = int(row.player.entity_idx[0])
+            if 0 <= p_idx < count:
+                columns.aux_def[p_idx] = act_def
+
+    # Map boots fallback if free_travel extension was not emitted.
+    if row.map.count and int(columns.global_mask[12]) == NUM_NA:
+        if int(row.map.boots_state[0]) == int(TriState.VALUE):
+            columns.global_mask[12] = NUM_PRESENT
+            columns.global_numbers[12] = float(row.map.boots[0])
+
+    # Apply structured fidelity & Markov extensions (orbs, gold, rest, event, card, select).
+    _apply_structured_extensions(columns, row, extensions, config.vocab_size, event_synth_start)
+
+    # Re-propagate card cost_x / affliction_id aux_def onto linked shop offers after extensions.
+    if shop_offers.count:
+        for i in range(shop_offers.count):
+            card_idx = int(shop_offers.card_entity_idx[i])
+            if card_idx == wire.NONE_ENTITY or card_idx >= count:
+                continue
+            offer_idx = int(shop_offers.entity_idx[i])
+            if int(columns.flags[card_idx]) & (1 << 10):
+                columns.flags[offer_idx] |= 1 << 10
+            if int(columns.aux_def[offer_idx]) == 0 and int(columns.aux_def[card_idx]) > 0:
+                columns.aux_def[offer_idx] = columns.aux_def[card_idx]
 
     if columns.flags.size and int(columns.flags.max()) >= (1 << config.num_flag_bits):
         raise BridgeError("bridge_flags", "entity flags exceed num_flag_bits")
@@ -1629,6 +1820,19 @@ def _extract_row(row: P1v3Row, config: Rl6ModelConfig, *,
             columns.position_mask[:count][has] = ordered
     if columns.zone.size and int(columns.zone.max()) >= config.num_zones:
         raise BridgeError("bridge_zone", "view role exceeds num_zones")
+
+    # Defect Orb queue order: preserve exact queue position for RoPE + slot(14).
+    if row.orbs.count:
+        orb_entities = np.asarray(row.orbs.entity_idx, dtype=np.int64)
+        _check_entity_refs("orbs.entity_idx", orb_entities, count)
+        for oi in range(row.orbs.count):
+            oe = int(orb_entities[oi])
+            if not columns.position_mask[oe]:
+                columns.position[oe] = oi
+                columns.position_mask[oe] = True
+            if int(columns.number_mask[oe, 14]) == NUM_NA:
+                columns.number_mask[oe, 14] = NUM_PRESENT
+                columns.numbers[oe, 14] = float(columns.position[oe])
 
     # Unknown definitions keep text; known rows never pay for the text encoder.
     for entity_index in np.flatnonzero(~columns.known[:count]):
@@ -1896,6 +2100,7 @@ def _wire_rows_to_gpu_batch_python(
 
     entity_kind = np.zeros((batch, scene_len), dtype=np.int64)
     entity_def = np.zeros((batch, scene_len), dtype=np.int64)
+    entity_aux_def = np.zeros((batch, scene_len), dtype=np.int64)
     entity_zone = np.zeros((batch, scene_len), dtype=np.int64)
     entity_flags = np.zeros((batch, scene_len), dtype=np.int64)
     entity_nums = np.zeros((batch, scene_len, len(ENTITY_NUMERIC_FEATURES)),
@@ -1924,6 +2129,7 @@ def _wire_rows_to_gpu_batch_python(
         actions = column.action_kind.size
         entity_kind[row_index, :entities] = column.kind
         entity_def[row_index, :entities] = column.definition
+        entity_aux_def[row_index, :entities] = column.aux_def
         entity_zone[row_index, :entities] = column.zone
         entity_flags[row_index, :entities] = column.flags
         entity_nums[row_index, :entities] = column.numbers
@@ -1982,6 +2188,7 @@ def _wire_rows_to_gpu_batch_python(
         floor=torch.from_numpy(floor),
         bosses_cleared=torch.from_numpy(bosses),
         ascension=torch.from_numpy(ascension),
+        entity_aux_def=torch.from_numpy(entity_aux_def),
     )
     if pin_memory and torch.cuda.is_available():
         moved = {name: (None if value is None else value.pin_memory())

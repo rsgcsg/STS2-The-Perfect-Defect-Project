@@ -2390,6 +2390,7 @@ class Rl6InferenceRuntime:
         long = torch.long
         entity_kind = torch.zeros((rows, scene_len), dtype=long, device=device)
         entity_def = torch.zeros((rows, scene_len), dtype=long, device=device)
+        entity_aux_def = torch.zeros((rows, scene_len), dtype=long, device=device)
         entity_zone = torch.zeros((rows, scene_len), dtype=long, device=device)
         entity_flags = torch.zeros((rows, scene_len), dtype=long, device=device)
         entity_nums = torch.zeros((rows, scene_len, config.num_numeric_features),
@@ -2418,7 +2419,8 @@ class Rl6InferenceRuntime:
         bosses = torch.zeros(rows, dtype=long, device=device)
         ascension = torch.zeros(rows, dtype=long, device=device)
         return Rl6GpuBatch(
-            entity_kind=entity_kind, entity_def=entity_def, entity_zone=entity_zone,
+            entity_kind=entity_kind, entity_def=entity_def, entity_aux_def=entity_aux_def,
+            entity_zone=entity_zone,
             entity_flags=entity_flags, entity_nums=entity_nums,
             entity_num_mask=entity_num_mask, scene_valid=scene_valid,
             entity_pos=entity_pos, pos_mask=pos_mask, global_nums=global_nums,

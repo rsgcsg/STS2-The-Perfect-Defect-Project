@@ -629,7 +629,9 @@ def _worker_env(socket_path: Path, vocab: Path, seeds: Sequence[str], *,
         if direct_baseline is not None
         else os.environ.get("STS2_HEADLESS_DIRECT_BASELINE")
     )
-    if baseline:
+    if direct_baseline == "":
+        env.pop("STS2_HEADLESS_DIRECT_BASELINE", None)
+    elif baseline:
         env["STS2_HEADLESS_DIRECT_BASELINE"] = str(baseline)
     return env
 
@@ -778,7 +780,7 @@ def _markdown(report: Mapping[str, Any]) -> str:
     lines = ["# RL6 fixed-seed evaluation", ""]
     lines.append(f"- checkpoint: `{report.get('checkpoint')}`")
     lines.append(f"- weights: `{report.get('weights')}`  ascension: "
-                 f"A{report.get('ascension')}")
+                 f"A{report.get('ascension')}  baseline: `{report.get('direct_baseline', '')}`")
     if report.get("manifest_sha256"):
         lines.append(f"- seed manifest: `{report.get('suite_id')}` "
                      f"sha256 `{report['manifest_sha256']}`")
@@ -841,15 +843,26 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     dll = Path(args.headless_dll)
     if not dll.is_file():
         raise SystemExit(f"headless DLL not found: {dll}")
+    raw_baseline = getattr(args, "direct_baseline", None)
+    if raw_baseline is None:
+        direct_baseline = os.environ.get("STS2_HEADLESS_DIRECT_BASELINE") or "normal-sp-all-unlocked-v1"
+    else:
+        direct_baseline = str(raw_baseline).strip()
+    if not direct_baseline and not bool(getattr(args, "allow_unpinned_baseline", False)):
+        raise SystemExit(
+            "--direct-baseline must be pinned (default: normal-sp-all-unlocked-v1); "
+            "pass --allow-unpinned-baseline only for explicit legacy tests")
+    resolved_args = argparse.Namespace(**{**vars(args), "direct_baseline": direct_baseline})
     variants = ["raw", "ema"] if args.weights == "both" else [args.weights]
     reports: list[dict[str, Any]] = []
     for variant in variants:
-        reports.append(_evaluate_variant(args, seeds, dll, variant, output))
+        reports.append(_evaluate_variant(resolved_args, seeds, dll, variant, output))
     report: dict[str, Any] = {
         "schema": SCHEMA,
         "checkpoint": str(args.checkpoint),
         "ascension": args.ascension,
         "character": args.character,
+        "direct_baseline": direct_baseline,
         "seeds": len(seeds),
         "weights": args.weights,
         "variants": reports,
@@ -1028,8 +1041,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="native per-episode step guard (default 4096; 0 = unlimited)")
     evaluate_parser.add_argument(
         "--direct-baseline",
-        default=os.environ.get("STS2_HEADLESS_DIRECT_BASELINE", ""),
-        help="explicit STS2_HEADLESS_DIRECT_BASELINE (e.g. normal-sp-all-unlocked-v1)")
+        default=(os.environ.get("STS2_HEADLESS_DIRECT_BASELINE")
+                 or "normal-sp-all-unlocked-v1"),
+        help="explicit STS2_HEADLESS_DIRECT_BASELINE (default: normal-sp-all-unlocked-v1)")
+    evaluate_parser.add_argument(
+        "--allow-unpinned-baseline", action="store_true",
+        help="permit empty --direct-baseline only for explicit legacy diagnostics")
     rolling_parser = sub.add_parser("rolling", help="30-minute arm readout")
     rolling_parser.add_argument("--run", default=None,
                                 help="run directory holding rl6-episodes.jsonl")

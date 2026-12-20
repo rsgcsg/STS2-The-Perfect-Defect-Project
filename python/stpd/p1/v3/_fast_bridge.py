@@ -91,6 +91,7 @@ class _Buffers(ctypes.Structure):
     _fields_ = [
         ("entity_kind", ctypes.c_void_p),
         ("entity_def", ctypes.c_void_p),
+        ("entity_aux_def", ctypes.c_void_p),
         ("entity_zone", ctypes.c_void_p),
         ("entity_flags", ctypes.c_void_p),
         ("entity_nums", ctypes.c_void_p),
@@ -169,7 +170,9 @@ def _cache_root() -> Path:
 def _cache_key(source: bytes) -> str:
     hasher = hashlib.sha256()
     hasher.update(source)
-    hasher.update(b"\x00layout-v2-sha-hw-textpool\x00")
+    hasher.update(b"\x00layout-v3-aux-def-fidelity\x00")
+    hasher.update(os.environ.get("CC", "cc").encode())
+    hasher.update(b"\x00")
     hasher.update(sys.platform.encode())
     hasher.update(b"\x00")
     hasher.update(platform.machine().encode())
@@ -596,6 +599,7 @@ def decode_frames_to_numpy(
         # reserves virtual memory here instead of clearing ~2 MB under the GIL.
         entity_kind = np.empty((batch, scene_len), dtype=np.int64)
         entity_def = np.empty((batch, scene_len), dtype=np.int64)
+        entity_aux_def = np.empty((batch, scene_len), dtype=np.int64)
         entity_zone = np.empty((batch, scene_len), dtype=np.int64)
         entity_flags = np.empty((batch, scene_len), dtype=np.int64)
         entity_nums = np.empty((batch, scene_len, 36), dtype=np.float32)
@@ -622,6 +626,7 @@ def decode_frames_to_numpy(
         text_owners = np.empty(capacity, dtype=np.int64) if capacity > 0 else None
         buffers = _Buffers(
             entity_kind=_pointer(entity_kind), entity_def=_pointer(entity_def),
+            entity_aux_def=_pointer(entity_aux_def),
             entity_zone=_pointer(entity_zone), entity_flags=_pointer(entity_flags),
             entity_nums=_pointer(entity_nums), entity_num_mask=_pointer(entity_num_mask),
             scene_valid=_pointer(scene_valid), entity_pos=_pointer(entity_pos),
@@ -693,6 +698,7 @@ def decode_frames_to_numpy(
                 sub_buf = _Buffers(
                     entity_kind=_pointer(entity_kind[lo:hi]),
                     entity_def=_pointer(entity_def[lo:hi]),
+                    entity_aux_def=_pointer(entity_aux_def[lo:hi]),
                     entity_zone=_pointer(entity_zone[lo:hi]),
                     entity_flags=_pointer(entity_flags[lo:hi]),
                     entity_nums=_pointer(entity_nums[lo:hi]),
@@ -801,6 +807,7 @@ def decode_frames_to_numpy(
         return {
             "entity_kind": entity_kind,
             "entity_def": entity_def,
+            "entity_aux_def": entity_aux_def,
             "entity_zone": entity_zone,
             "entity_flags": entity_flags,
             "entity_nums": entity_nums,
@@ -862,6 +869,7 @@ def _split_dense_arrays(batch: int, scene_len: int,
     return {
         "entity_kind": np.empty((batch, scene_len), dtype=np.int64),
         "entity_def": np.empty((batch, scene_len), dtype=np.int64),
+        "entity_aux_def": np.empty((batch, scene_len), dtype=np.int64),
         "entity_zone": np.empty((batch, scene_len), dtype=np.int64),
         "entity_flags": np.empty((batch, scene_len), dtype=np.int64),
         "entity_nums": np.empty((batch, scene_len, 36), dtype=np.float32),
@@ -892,6 +900,7 @@ def _split_buffers(arrays: dict[str, np.ndarray],
     return _Buffers(
         entity_kind=_pointer(arrays["entity_kind"]),
         entity_def=_pointer(arrays["entity_def"]),
+        entity_aux_def=_pointer(arrays["entity_aux_def"]),
         entity_zone=_pointer(arrays["entity_zone"]),
         entity_flags=_pointer(arrays["entity_flags"]),
         entity_nums=_pointer(arrays["entity_nums"]),
@@ -1041,7 +1050,7 @@ def _split_parts(arrays: dict[str, np.ndarray]) -> dict[str, Any]:
     """The public dense names consumed by :func:`_to_batch`."""
     parts: dict[str, Any] = {
         name: arrays[name]
-        for name in ("entity_kind", "entity_def", "entity_zone", "entity_flags",
+        for name in ("entity_kind", "entity_def", "entity_aux_def", "entity_zone", "entity_flags",
                      "entity_nums", "entity_num_mask", "scene_valid",
                      "entity_pos", "pos_mask", "global_nums", "global_mask",
                      "action_kind", "action_nums", "action_num_mask",
@@ -1063,7 +1072,7 @@ def _to_batch(parts: dict[str, Any], *, config: Any, device: str,
     from stpd.p1.rl6_model import Rl6GpuBatch, validate_batch_host, validate_text_host
 
     tensors: dict[str, Any] = {}
-    for name in ("entity_kind", "entity_def", "entity_zone", "entity_flags",
+    for name in ("entity_kind", "entity_def", "entity_aux_def", "entity_zone", "entity_flags",
                  "entity_nums", "entity_num_mask", "scene_valid", "global_nums",
                  "global_mask", "action_kind", "action_src_idx", "action_dst_idx",
                  "action_nums", "action_num_mask", "action_valid", "entity_pos",

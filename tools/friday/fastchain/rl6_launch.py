@@ -151,6 +151,7 @@ LEARNER_FLAGS = {"vocab_path": "--vocab-path", "shard_dir": "--shard-root",
                  "keep_recent": "--keep-recent",
                  "milestone_dir": "--milestone-dir",
                  "ema_warmup": "--ema-warmup",
+                 "warmup_head": "--warmup-head",
                  "checkpoint": "--checkpoint",
                  "problem_replay_weight": "--problem-replay-weight",
                  "output": "--output", "steps": "--steps",
@@ -797,6 +798,8 @@ def learner_execution_flags(rl6: dict[str, Any], mode: str) -> list[str]:
         command += [LEARNER_FLAGS["warmup_steps"], str(warmup_steps)]
     if bool(rl6.get("ema_warmup", False)):
         command.append(LEARNER_FLAGS["ema_warmup"])
+    if bool(rl6.get("warmup_head", False)):
+        command.append(LEARNER_FLAGS["warmup_head"])
     if bool(rl6.get("tight_buckets", False)):
         command.append(LEARNER_FLAGS["tight_buckets"])
     max_policy_lag = int(rl6.get("max_policy_lag", 0))
@@ -1610,6 +1613,7 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_EPISODE_CHUNK_STEPS": int(rl6.get("episode_chunk_steps", 64)),
         "FC_RL6_MILESTONE_DIR": str(rl6.get("milestone_dir") or ""),
         "FC_RL6_EMA_WARMUP": int(bool(rl6.get("ema_warmup", False))),
+        "FC_RL6_WARMUP_HEAD": int(bool(rl6.get("warmup_head", False))),
         "FC_RL6_PUBLISH_DIR": plan["contract"]["publish_dir"],
         "FC_RL6_SOCKET": inference["readiness"].get(
             "endpoint", inference["readiness"].get("path", "")),
@@ -1644,6 +1648,8 @@ def job_env(plan: dict[str, Any]) -> str:
         "FC_RL6_DIRECT_MAX_EPISODES": RL6_DIRECT_MAX_EPISODES,
         "FC_RL6_MAX_STEPS_PER_EPISODE": int(
             rl6.get("max_steps_per_episode", RL6_DIRECT_MAX_STEPS_PER_EPISODE)),
+        "FC_RL6_SAVE_STARTS_SHARE": float(rl6.get("save_starts_share", 0.0)),
+        "FC_RL6_GREEDY_WORKER_FRACTION": float(rl6.get("greedy_worker_fraction", 0.0)),
         "FC_RL6_WORKER_RESTART_MAX": RL6_WORKER_RESTART_MAX,
         "FC_RL6_WORKER_RESTART_BACKOFF_S": RL6_WORKER_RESTART_BACKOFF_S,
         "FC_RL6_ENV_WORKERS_PER_NODE": plan["env_workers_per_node"],

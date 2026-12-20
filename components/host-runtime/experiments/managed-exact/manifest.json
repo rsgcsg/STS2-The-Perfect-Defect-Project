@@ -23,7 +23,7 @@
     "base_source_patch": "patches/sts2-cli-d11aa88-v01110.patch",
     "base_source_patch_sha256": "67afbf315a823d9626e2eb7c271b1c9b24006a06c0bfc588921ee214739ecf02",
     "stack_patch": "patches/sts2-cli-rl6-direct-host-v1.patch",
-    "stack_patch_sha256": "eb23dabbf9dea5b5810d6706e475e85dadde2dc512fbbf446f0cfb5e5ca4a46c",
+    "stack_patch_sha256": "36e4617f0767e60b31b4a768eed05249324ef9a7116a087f7f9e24327ff1c86b",
     "apply_order": [
       "base",
       "stack"

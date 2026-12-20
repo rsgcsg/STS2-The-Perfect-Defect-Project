@@ -12,6 +12,7 @@ namespace rl6 {
 typedef struct P1v3FastBuffers {
     int64_t *entity_kind;
     int64_t *entity_def;
+    int64_t *entity_aux_def;
     int64_t *entity_zone;
     int64_t *entity_flags;
     float *entity_nums;
@@ -127,6 +128,7 @@ void wr_i32(uint8_t *p, int32_t value) {
 struct DecodeScratch {
     std::vector<int64_t> entity_kind;
     std::vector<int64_t> entity_def;
+    std::vector<int64_t> entity_aux_def;
     std::vector<int64_t> entity_zone;
     std::vector<int64_t> entity_flags;
     std::vector<float> entity_nums;
@@ -158,6 +160,7 @@ struct DecodeScratch {
         const size_t a = static_cast<size_t>(actions);
         entity_kind.resize(e);
         entity_def.resize(e);
+        entity_aux_def.resize(e);
         entity_zone.resize(e);
         entity_flags.resize(e);
         entity_nums.resize(e * RL6_ENTITY_NUM_DIM);
@@ -186,6 +189,7 @@ struct DecodeScratch {
         P1v3FastBuffers b{};
         b.entity_kind = entity_kind.data();
         b.entity_def = entity_def.data();
+        b.entity_aux_def = entity_aux_def.data();
         b.entity_zone = entity_zone.data();
         b.entity_flags = entity_flags.data();
         b.entity_nums = entity_nums.data();
@@ -236,6 +240,8 @@ int32_t pack_row_from_scratch(DecodeScratch &scratch,
                static_cast<uint16_t>(scratch.entity_kind[i]));
         wr_u32(payload + layout.off_entity_def + i * 4,
                static_cast<uint32_t>(scratch.entity_def[i]));
+        wr_u32(payload + layout.off_entity_aux_def + i * 4,
+               static_cast<uint32_t>(scratch.entity_aux_def[i]));
         wr_u16(payload + layout.off_entity_zone + i * 2,
                static_cast<uint16_t>(scratch.entity_zone[i]));
         wr_u32(payload + layout.off_entity_flags + i * 4,
@@ -488,6 +494,7 @@ int32_t gather_compact_rows(const CompactRowView *rows,
         return kCompactErrInvalid;
     }
     if (dst.entity_kind == nullptr || dst.entity_def == nullptr ||
+        dst.entity_aux_def == nullptr ||
         dst.entity_zone == nullptr || dst.entity_flags == nullptr ||
         dst.entity_nums == nullptr || dst.entity_num_mask == nullptr ||
         dst.scene_valid == nullptr || dst.entity_pos == nullptr ||
@@ -514,6 +521,7 @@ int32_t gather_compact_rows(const CompactRowView *rows,
         const size_t ai = static_cast<size_t>(r) * A;
         std::memset(dst.entity_kind + si, 0, S * sizeof(int64_t));
         std::memset(dst.entity_def + si, 0, S * sizeof(int64_t));
+        std::memset(dst.entity_aux_def + si, 0, S * sizeof(int64_t));
         std::memset(dst.entity_zone + si, 0, S * sizeof(int64_t));
         std::memset(dst.entity_flags + si, 0, S * sizeof(int64_t));
         std::memset(dst.entity_nums + si * RL6_ENTITY_NUM_DIM, 0,
@@ -554,6 +562,8 @@ int32_t gather_compact_rows(const CompactRowView *rows,
                 static_cast<int64_t>(rd_u16(payload + L.off_entity_kind + i * 2));
             dst.entity_def[si + i] =
                 static_cast<int64_t>(rd_u32(payload + L.off_entity_def + i * 4));
+            dst.entity_aux_def[si + i] =
+                static_cast<int64_t>(rd_u32(payload + L.off_entity_aux_def + i * 4));
             dst.entity_zone[si + i] =
                 static_cast<int64_t>(rd_u16(payload + L.off_entity_zone + i * 2));
             dst.entity_flags[si + i] =

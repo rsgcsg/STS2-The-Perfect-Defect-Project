@@ -29,7 +29,8 @@ from stpd.rl.rl6_trainer import (
 
 SCALAR_KEYS = (
     "loss", "policy_loss", "value_loss", "terminal_loss", "hp_loss",
-    "barrier_loss", "ema_kl", "entropy_nats", "entropy_normalized", "approx_kl",
+    "barrier_loss", "ema_kl", "entropy_nats", "entropy_normalized",
+    "entropy_k2", "entropy_all", "approx_kl", "approx_kl_k2", "approx_kl_all",
     "clip_low_fraction", "clip_high_fraction", "rare_clip_high_fraction",
     "rare_policy_rows", "outcome_accuracy",
     "policy_rows", "combat_top_p_gt_99", "noncombat_top_p_gt_99", "combat_rows",
@@ -81,6 +82,7 @@ def _split(prepared, chunks: int):
                 prepared.batch,
                 entity_kind=cut(prepared.batch.entity_kind),
                 entity_def=cut(prepared.batch.entity_def),
+                entity_aux_def=cut(prepared.batch.entity_aux_def),
                 entity_zone=cut(prepared.batch.entity_zone),
                 entity_flags=cut(prepared.batch.entity_flags),
                 entity_nums=cut(prepared.batch.entity_nums),
@@ -284,17 +286,18 @@ def test_target_kl_zero_skips_the_all_reduce_and_target_kl_positive_keeps_it(
             mock.patch("torch.distributed.all_reduce", counting):
         zero = rl6_ppo_step(trainer.module, trainer.optimizer, None,
                             prepared.batch, prepared.targets, config)
-    assert calls == []
+    assert 2 not in calls
     assert zero["approx_kl"] >= 0.0
     assert zero["kl_sync_skipped_target_zero"] is True
 
+    calls.clear()
     gated = replace(trainer.train_config, target_kl=0.03)
     prepared = _consistent_batch(trainer, fixture_run.dataset(), list(range(8)))
     with mock.patch("stpd.rl.rl6_trainer._distributed_world_size", lambda: 2), \
             mock.patch("torch.distributed.all_reduce", counting):
         checked = rl6_ppo_step(trainer.module, trainer.optimizer, None,
                                prepared.batch, prepared.targets, gated)
-    assert calls == [2]
+    assert calls.count(2) == 1
     assert math.isfinite(checked["approx_kl"])
 
 

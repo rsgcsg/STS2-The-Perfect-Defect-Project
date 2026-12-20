@@ -459,7 +459,7 @@ def test_owner_end_to_end_cpu_forward_staging_and_telemetry() -> None:
 
         ptrs = owner.staging_slot_ptrs()
         assert len(ptrs) == 4
-        assert all(len(slot_ptrs) == 20 for slot_ptrs in ptrs)
+        assert all(len(slot_ptrs) == 21 for slot_ptrs in ptrs)
         assert len({slot_ptrs[0] for slot_ptrs in ptrs}) == 4
         slot0 = owner.staging_pool.slots[0]
         assert tuple(

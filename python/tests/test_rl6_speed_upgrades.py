@@ -147,6 +147,12 @@ def test_mfast_fused_input_gemm_and_hoisted_rope_match_unfused_reference():
             + m.entity_numbers(b.entity_nums, b.entity_num_mask)
             + flags
         )
+        if b.entity_aux_def is not None:
+            tokens = tokens + (
+                m.entity_def(b.entity_aux_def) * m.aux_def_scale.to(tokens.dtype)
+            )
+        else:
+            tokens = tokens + m.aux_def_scale.to(tokens.dtype) * 0.0
         global_token = m.global_base + m.global_numbers(
             b.global_nums, b.global_mask)
         hidden = torch.cat((global_token[:, None], tokens), dim=1)
@@ -175,7 +181,9 @@ def test_mfast_fused_input_gemm_and_hoisted_rope_match_unfused_reference():
             m.action_kind(b.action_kind)
             + m.action_numbers(b.action_nums, b.action_num_mask)
             + m._gather_roles(entity_hidden, b.action_src_idx, m.absent_source)
+            * m.source_role_scale.to(entity_hidden.dtype)
             + m._gather_roles(entity_hidden, b.action_dst_idx, m.absent_target)
+            * m.target_role_scale.to(entity_hidden.dtype)
         )
         for layer in m.cross_layers:
             action = layer(action, hidden, scene_valid, attention_mask)

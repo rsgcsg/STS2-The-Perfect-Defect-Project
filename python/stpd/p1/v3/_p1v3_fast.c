@@ -141,6 +141,7 @@ const char *p1v3_error_code(int32_t code) {
 typedef struct {
     int64_t *entity_kind;
     int64_t *entity_def;
+    int64_t *entity_aux_def;
     int64_t *entity_zone;
     int64_t *entity_flags;
     float *entity_nums;
@@ -1558,6 +1559,18 @@ static int p1v3_parse_text_double(const uint8_t *data, size_t length, double *re
 /* Decode an extension payload into a finite-ish double.  Returns 0 when the
  * dtype is non-numeric or the text cannot be parsed; *ok distinguishes a real
  * value from "no value". */
+static int64_t p1v3_fnv1a_32_vocab_id(const uint8_t *data, size_t len,
+                                     int32_t vocab_size) {
+    uint32_t h = 2166136261u;
+    size_t i;
+    if (vocab_size <= 1) return 0;
+    for (i = 0; i < len; i++) {
+        h ^= (uint32_t)data[i];
+        h *= 16777619u;
+    }
+    return (int64_t)(h % (uint32_t)(vocab_size - 1)) + 1;
+}
+
 static int p1v3_extension_number(uint8_t dtype, uint64_t value, const uint8_t *text,
                                  size_t text_length, double *result, int *ok,
                                  int *needs_fallback) {
@@ -1570,6 +1583,8 @@ static int p1v3_extension_number(uint8_t dtype, uint64_t value, const uint8_t *t
         }
         case 2: { /* F64: the extension payload already holds the f64 bits */
             uint64_t bits = value;
+            /* IEEE-754 double is non-finite (Inf or NaN) iff exponent == 0x7FF. */
+            if (((bits >> 52) & 0x7FFULL) == 0x7FFULL) return 1;
             memcpy(result, &bits, sizeof(bits));
             *ok = 1;
             return 1;
@@ -1797,6 +1812,7 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
     int slot;
     int64_t *base_kind = out->entity_kind + (int64_t)row * scene_len;
     int64_t *base_def = out->entity_def + (int64_t)row * scene_len;
+    int64_t *base_aux_def = out->entity_aux_def + (int64_t)row * scene_len;
     int64_t *base_zone = out->entity_zone + (int64_t)row * scene_len;
     int64_t *base_flags = out->entity_flags + (int64_t)row * scene_len;
     float *base_nums = out->entity_nums + (int64_t)row * scene_len *
@@ -1906,8 +1922,11 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
         const uint8_t *cards_entity = payload + layout->off[1][0];
         const uint8_t *cards_upgraded = payload + layout->off[1][4];
         const uint8_t *cards_flags = payload + layout->off[1][5];
+        const uint8_t *cards_enchant_def = payload + layout->off[1][14];
+        const uint8_t *cards_enchant_known = payload + layout->off[1][15];
         const uint8_t *enemies_entity = payload + layout->off[5][0];
         const uint8_t *enemies_intent = payload + layout->off[5][10];
+        const uint8_t *enemies_intent_def = payload + layout->off[5][11];
         const uint8_t *enemies_intent_known = payload + layout->off[5][12];
         const uint8_t *enemies_def_known = payload + layout->off[5][3];
         int64_t row_index;
@@ -1916,14 +1935,24 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
         for (row_index = 0; row_index < layout->count[1]; row_index++) {
             uint16_t entity_index = rd_u16(cards_entity + 2 * row_index);
             int64_t upg = cards_upgraded[row_index] != 0 ? (1ll << 8) : 0;
+            uint16_t enc_def = rd_u16(cards_enchant_def + 2 * row_index);
             base_flags[entity_index] = (int64_t)rd_u16(cards_flags + 2 * row_index) | upg;
+            if ((int64_t)enc_def >= (int64_t)vocab_size) { status = P1V3_ERR_DEFINITION; goto cleanup; }
+            if (cards_enchant_known[row_index] != 0 && enc_def > 0) {
+                base_aux_def[entity_index] = (int64_t)enc_def;
+            }
         }
         for (row_index = 0; row_index < layout->count[5]; row_index++) {
             uint16_t entity_index = rd_u16(enemies_entity + 2 * row_index);
             int64_t value = (int64_t)enemies_intent[row_index] |
                             ((int64_t)enemies_intent_known[row_index] << 8) |
                             ((int64_t)enemies_def_known[row_index] << 9);
+            uint16_t int_def = rd_u16(enemies_intent_def + 2 * row_index);
             base_flags[entity_index] = value;
+            if ((int64_t)int_def >= (int64_t)vocab_size) { status = P1V3_ERR_DEFINITION; goto cleanup; }
+            if (enemies_intent_known[row_index] != 0 && int_def > 0) {
+                base_aux_def[entity_index] = (int64_t)int_def;
+            }
         }
         for (entity = 0; entity < entities; entity++) {
             if (base_kind[entity] == 2) { /* ENEMY */
@@ -1950,22 +1979,26 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
                 base_flags[entity_index] = f;
             }
         }
-        /* event_options flags */
+        /* event_options flags + consequence_def_id */
         if (layout->count[17] > 0) {
             const uint8_t *opt_entity = payload + layout->off[17][0];
             const uint8_t *opt_known = payload + layout->off[17][2];
             const uint8_t *opt_enabled = payload + layout->off[17][3];
             const uint8_t *opt_locked = payload + layout->off[17][4];
+            const uint8_t *opt_cons = payload + layout->off[17][5];
             const uint8_t *opt_cont = payload + layout->off[17][6];
             for (row_index = 0; row_index < layout->count[17]; row_index++) {
                 uint16_t entity_index = rd_u16(opt_entity + 2 * row_index);
                 uint8_t c = opt_cont[row_index];
+                uint16_t cons_def = rd_u16(opt_cons + 2 * row_index);
                 int64_t f = (opt_enabled[row_index] != 0 ? 1ll : 0ll) |
                             ((opt_locked[row_index] != 0 ? 1ll : 0ll) << 1) |
                             (((c & 1u) != 0 ? 1ll : 0ll) << 2) |
                             (((c & 2u) != 0 ? 1ll : 0ll) << 3) |
                             ((opt_known[row_index] != 0 ? 1ll : 0ll) << 4);
                 base_flags[entity_index] = f;
+                if ((int64_t)cons_def >= (int64_t)vocab_size) { status = P1V3_ERR_DEFINITION; goto cleanup; }
+                if (cons_def > 0) base_aux_def[entity_index] = (int64_t)cons_def;
             }
         }
         /* select_candidates flags */
@@ -2004,6 +2037,7 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
             {9, 15, 5, 6, 2},  /* shop_offers price i32 */
             {10, 10, 4, 5, 0}, /* relics counter */
             {10, 15, 7, 8, 0}, /* shop_offers stock i16 */
+            {10, 9, 10, 11, 3}, /* player max_potions u8 */
             {11, 7, 4, 5, 0},  /* orbs passive */
             {12, 7, 6, 7, 0},  /* orbs evoke */
             {13, 11, 6, 7, 0}, /* potions charges */
@@ -2056,7 +2090,14 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
             unsigned fi;
             if (card_idx == P1V3_NONE_ENTITY || (int64_t)card_idx >= entities) continue;
             offer_idx = rd_u16(offer_entity + 2 * row_index);
-            if (base_flags[card_idx] & (1ll << 8)) base_flags[offer_idx] |= (1ll << 8);
+            {
+                int64_t mod_bits = base_flags[card_idx] &
+                    ((1ll << 3) | (1ll << 7) | (1ll << 8) | (1ll << 10));
+                if (mod_bits) base_flags[offer_idx] |= mod_bits;
+                if (base_aux_def[offer_idx] == 0 && base_aux_def[card_idx] > 0) {
+                    base_aux_def[offer_idx] = base_aux_def[card_idx];
+                }
+            }
             for (fi = 0; fi < 4; fi++) {
                 int64_t off_offer = (int64_t)offer_idx * P1V3_NUM_ENTITY_FEATURES + card_feats[fi];
                 int64_t off_card = (int64_t)card_idx * P1V3_NUM_ENTITY_FEATURES + card_feats[fi];
@@ -2574,6 +2615,223 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
             }
             synth_cursor += layout->count[16];
         }
+        /* Run Act biome identity onto Player entity aux_def. */
+        if (layout->count[12] > 0 && layout->count[9] > 0) {
+            uint16_t act_def = rd_u16(payload + layout->off[12][6]);
+            uint8_t act_known = payload[layout->off[12][7]];
+            uint16_t p_idx = rd_u16(payload + layout->off[9][0]);
+            if ((int64_t)act_def >= (int64_t)vocab_size) { status = P1V3_ERR_DEFINITION; goto cleanup; }
+            if (act_known != 0 && act_def > 0 && (int64_t)p_idx < entities) {
+                base_aux_def[p_idx] = (int64_t)act_def;
+            }
+        }
+        /* Map boots fallback if free_travel extension was not emitted. */
+        if (layout->count[20] > 0 && global_mask[12] == 0) {
+            if (payload[layout->off[20][1]] == 2) {
+                global_mask[12] = 1;
+                global_nums[12] = (float)payload[layout->off[20][2]];
+            }
+        }
+        /* Structured fidelity & Markov extensions (exact mirror of batch.py). */
+        if (layout->count[27] > 0) {
+            const uint8_t *ext_field_id = payload + layout->off[27][0];
+            const uint8_t *ext_field_ref = payload + layout->off[27][1];
+            const uint8_t *ext_owner = payload + layout->off[27][2];
+            const uint8_t *ext_dtype = payload + layout->off[27][3];
+            const uint8_t *ext_value = payload + layout->off[27][4];
+            const uint8_t *ext_text_ref = payload + layout->off[27][5];
+            int64_t ext_i;
+            int has_orb_cap = 0;
+            float orb_cap_val = 0.0f;
+            int event_finished_ext = 0;
+            int64_t event_synth_start = synth_cursor - layout->count[16];
+            for (ext_i = 0; ext_i < layout->count[27]; ext_i++) {
+                uint16_t ow = rd_u16(ext_owner + 2 * ext_i);
+                uint16_t fid = rd_u16(ext_field_id + 2 * ext_i);
+                uint32_t fref = rd_u32(ext_field_ref + 4 * ext_i);
+                uint8_t dt = ext_dtype[ext_i];
+                uint64_t val = rd_u64(ext_value + 8 * ext_i);
+                uint32_t tref = rd_u32(ext_text_ref + 4 * ext_i);
+                const uint8_t *path = NULL;
+                size_t path_len = 0;
+                const uint8_t *txt = NULL;
+                size_t txt_len = 0;
+                double parsed = 0.0;
+                int parsed_ok = 0;
+                int dummy_fb = 0;
+                if (fid != 0) {
+                    if (field_paths != NULL && fid < (uint32_t)field_path_count &&
+                        field_paths[fid] != NULL) {
+                        path = (const uint8_t *)field_paths[fid];
+                        path_len = strlen(field_paths[fid]);
+                    }
+                } else if (fref != 0 && (int64_t)fref < text_count) {
+                    int64_t s0 = (int64_t)rd_u32(text_offsets + 4 * fref);
+                    int64_t e0 = (int64_t)rd_u32(text_offsets + 4 * (fref + 1));
+                    if (e0 >= s0) { path = text_blob + s0; path_len = (size_t)(e0 - s0); }
+                }
+                if (path == NULL || path_len == 0) continue;
+                if (tref != 0 && (int64_t)tref < text_count) {
+                    int64_t s1 = (int64_t)rd_u32(text_offsets + 4 * tref);
+                    int64_t e1 = (int64_t)rd_u32(text_offsets + 4 * (tref + 1));
+                    if (e1 >= s1) { txt = text_blob + s1; txt_len = (size_t)(e1 - s1); }
+                }
+                if (p1v3_equals(path, path_len, "$.select.purpose")) {
+                    p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                    if (parsed_ok) {
+                        global_mask[19] = 1;
+                        global_nums[19] = (float)parsed;
+                    }
+                    continue;
+                }
+                if (p1v3_equals(path, path_len, "$.orb.capacity")) {
+                    p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                    if (parsed_ok) { has_orb_cap = 1; orb_cap_val = (float)parsed; }
+                    continue;
+                }
+                if (p1v3_equals(path, path_len, "$.event.is_finished")) {
+                    p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                    if (parsed_ok && parsed != 0.0) event_finished_ext = 1;
+                    continue;
+                }
+                if (ow == 0 || (int64_t)(ow - 1) >= entities) continue;
+                {
+                    int64_t idx = (int64_t)(ow - 1);
+                    if (p1v3_equals(path, path_len, "$.card.cost_x")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok && parsed != 0.0) base_flags[idx] |= (1ll << 10);
+                    } else if (p1v3_equals(path, path_len, "$.card.replay_count")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 13] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 13] = (float)parsed;
+                            if (parsed > 0.0) base_flags[idx] |= (1ll << 2);
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.card.affliction_amount")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 10] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 10] = (float)parsed;
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.card.affliction_id")) {
+                        if (base_aux_def[idx] == 0) {
+                            if (dt == 4 && txt != NULL && txt_len > 0) {
+                                base_aux_def[idx] = p1v3_fnv1a_32_vocab_id(txt, txt_len, vocab_size);
+                            } else {
+                                p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                                if (parsed_ok && (int64_t)parsed > 0 && (int64_t)parsed < (int64_t)vocab_size) {
+                                    base_aux_def[idx] = (int64_t)parsed;
+                                }
+                            }
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.card.group_slot") ||
+                               p1v3_equals(path, path_len, "$.option.group_slot")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 14] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 14] = (float)parsed;
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.orb.queue_index")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok) {
+                            int64_t opos = (int64_t)parsed;
+                            if (opos < 0) opos = 0;
+                            base_pos[idx] = opos;
+                            base_pos_mask[idx] = 1;
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 14] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 14] = (float)opos;
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.status.logical_amount")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok && base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 15] != 1) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 15] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 15] = (float)parsed;
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.reward.gold_amount") ||
+                               p1v3_equals(path, path_len, "$.option.gold_delta")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 9] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 9] = (float)parsed;
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.rest.heal_amount") ||
+                               p1v3_equals(path, path_len, "$.option.hp_delta")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 0] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 0] = (float)parsed;
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.rest.net_heal_amount") ||
+                               p1v3_equals(path, path_len, "$.option.max_hp_delta")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 1] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 1] = (float)parsed;
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.option.quantity")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 10] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 10] = (float)parsed;
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.option.secondary_quantity")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 13] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 13] = (float)parsed;
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.option.x")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 28] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 28] = (float)parsed;
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.option.y")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok) {
+                            base_mask[idx * P1V3_NUM_ENTITY_FEATURES + 29] = 1;
+                            base_nums[idx * P1V3_NUM_ENTITY_FEATURES + 29] = (float)parsed;
+                        }
+                    } else if (p1v3_equals(path, path_len, "$.option.was_chosen")) {
+                        p1v3_extension_number(dt, val, txt, txt_len, &parsed, &parsed_ok, &dummy_fb);
+                        if (parsed_ok && parsed != 0.0) base_flags[idx] |= (1ll << 5);
+                    }
+                }
+            }
+            if (has_orb_cap && layout->count[9] > 0) {
+                uint16_t p_idx = rd_u16(payload + layout->off[9][0]);
+                if ((int64_t)p_idx < entities) {
+                    float empty_slots = orb_cap_val - (float)layout->count[7];
+                    if (empty_slots < 0.0f) empty_slots = 0.0f;
+                    base_mask[(int64_t)p_idx * P1V3_NUM_ENTITY_FEATURES + 14] = 1;
+                    base_nums[(int64_t)p_idx * P1V3_NUM_ENTITY_FEATURES + 14] = orb_cap_val;
+                    base_mask[(int64_t)p_idx * P1V3_NUM_ENTITY_FEATURES + 13] = 1;
+                    base_nums[(int64_t)p_idx * P1V3_NUM_ENTITY_FEATURES + 13] = empty_slots;
+                }
+            }
+            if (event_finished_ext && layout->count[16] > 0) {
+                int64_t ei;
+                for (ei = 0; ei < layout->count[16]; ei++) {
+                    base_flags[event_synth_start + ei] |= (1ll << 2);
+                }
+            }
+        }
+        /* Re-propagate card cost_x / affliction aux_def onto linked shop offers. */
+        if (layout->count[15] > 0) {
+            const uint8_t *offer_entity = payload + layout->off[15][0];
+            const uint8_t *card_entity = payload + layout->off[15][1];
+            int64_t row_index;
+            for (row_index = 0; row_index < layout->count[15]; row_index++) {
+                uint16_t card_idx = rd_u16(card_entity + 2 * row_index);
+                uint16_t offer_idx;
+                if (card_idx == P1V3_NONE_ENTITY || (int64_t)card_idx >= entities) continue;
+                offer_idx = rd_u16(offer_entity + 2 * row_index);
+                if (base_flags[card_idx] & (1ll << 10)) base_flags[offer_idx] |= (1ll << 10);
+                if (base_aux_def[offer_idx] == 0 && base_aux_def[card_idx] > 0) {
+                    base_aux_def[offer_idx] = base_aux_def[card_idx];
+                }
+            }
+        }
         /* Validate all entity flags fit within num_flag_bits. */
         {
             int64_t max_flags = 0;
@@ -2645,6 +2903,23 @@ static int32_t p1v3_fill_row(const uint8_t *data, const P1v3Header *header,
             base_pos[entity] = (int64_t)rd_u16(order + 2 * selected);
             base_pos_mask[entity] = (uint8_t)p1v3_view_ordered(role[selected]);
             if (base_zone[entity] >= num_zones) { status = P1V3_ERR_ZONE; goto cleanup; }
+        }
+    }
+    /* -- Defect Orb queue order: preserve RoPE position + slot(14) ----- */
+    if (layout->count[7] > 0) {
+        const uint8_t *orb_entity = payload + layout->off[7][0];
+        int64_t oi;
+        for (oi = 0; oi < layout->count[7]; oi++) {
+            uint16_t oe = rd_u16(orb_entity + 2 * oi);
+            int64_t slot_off = (int64_t)oe * P1V3_NUM_ENTITY_FEATURES + 14;
+            if (!base_pos_mask[oe]) {
+                base_pos[oe] = oi;
+                base_pos_mask[oe] = 1;
+            }
+            if (base_mask[slot_off] == 0) {
+                base_mask[slot_off] = 1;
+                base_nums[slot_off] = (float)base_pos[oe];
+            }
         }
     }
 
@@ -3079,6 +3354,7 @@ static int32_t p1v3_zero_dense_buffers(P1v3FastBuffers *out, int32_t rows,
     }
     if (rows == 0) return P1V3_OK;
     if (out->entity_kind == NULL || out->entity_def == NULL ||
+        out->entity_aux_def == NULL ||
         out->entity_zone == NULL || out->entity_flags == NULL ||
         out->entity_nums == NULL || out->entity_num_mask == NULL ||
         out->scene_valid == NULL || out->entity_pos == NULL ||
@@ -3102,6 +3378,7 @@ static int32_t p1v3_zero_dense_buffers(P1v3FastBuffers *out, int32_t rows,
     action_cells = row_count * action;
     memset(out->entity_kind, 0, scene_cells * sizeof(int64_t));
     memset(out->entity_def, 0, scene_cells * sizeof(int64_t));
+    memset(out->entity_aux_def, 0, scene_cells * sizeof(int64_t));
     memset(out->entity_zone, 0, scene_cells * sizeof(int64_t));
     memset(out->entity_flags, 0, scene_cells * sizeof(int64_t));
     memset(out->entity_nums, 0, scene_cells * P1V3_NUM_ENTITY_FEATURES *

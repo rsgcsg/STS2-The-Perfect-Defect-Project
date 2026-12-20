@@ -78,6 +78,7 @@ learning_rate = 3.0e-4
 head_lr = 8.0e-4
 weight_decay = 0.0
 warmup_steps = 64
+warmup_head = false
 target_kl = 0.03
 clip = 0.20
 clip_high = 0.26

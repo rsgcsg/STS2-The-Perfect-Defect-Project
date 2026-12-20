@@ -108,8 +108,9 @@ class Rl6ChunkDescriptor(ctypes.Structure):
         ("row_total_bytes", ctypes.c_uint32 * 32),
         ("boundary_probs", ctypes.c_float * 53),
         ("bootstrap_value", ctypes.c_float),
+        ("max_policy_version", ctypes.c_uint64),
         ("episode_id", ctypes.c_char * 64),
-        ("_trailing_pad", ctypes.c_uint8 * 40),
+        ("_trailing_pad", ctypes.c_uint8 * 32),
     ]
 
 
@@ -117,6 +118,7 @@ class Rl6DenseBatchPtrs(ctypes.Structure):
     _fields_ = [
         ("entity_kind", ctypes.c_void_p),
         ("entity_def", ctypes.c_void_p),
+        ("entity_aux_def", ctypes.c_void_p),
         ("entity_zone", ctypes.c_void_p),
         ("entity_flags", ctypes.c_void_p),
         ("entity_nums", ctypes.c_void_p),
@@ -270,7 +272,7 @@ class Rl6NativeScoreRow(ctypes.Structure):
 RL6_NATIVE_MAGIC = 0x303252364C525053
 RL6_DHR1_FLAG_GREEDY_ARM = 0x0004
 RL6_DHR1_FLAG_CONTROL_ARM = 0x0008
-RL6_NATIVE_ABI_VERSION = 2
+RL6_NATIVE_ABI_VERSION = 3
 RL6_MAX_CHUNK_ROWS = 32
 RL6_OUTCOME_CLASSES = 53
 RL6_MAX_EPISODE_ID_BYTES = 64
@@ -422,6 +424,7 @@ def native_abi_version() -> int:
 class CompactLayout:
     off_entity_kind: int
     off_entity_def: int
+    off_entity_aux_def: int
     off_entity_zone: int
     off_entity_flags: int
     off_entity_pos: int
@@ -459,6 +462,7 @@ def compact_layout(entities: int, actions: int) -> CompactLayout:
     a = actions
     off_entity_kind = put(e * 2)
     off_entity_def = put(e * 4)
+    off_entity_aux_def = put(e * 4)
     off_entity_zone = put(e * 2)
     off_entity_flags = put(e * 4)
     off_entity_pos = put(e * 4)
@@ -476,7 +480,7 @@ def compact_layout(entities: int, actions: int) -> CompactLayout:
     off_action_num_mask = put(a * 15 * 1)
     off_outcome_probs = put(53 * 4)
     return CompactLayout(
-        off_entity_kind, off_entity_def, off_entity_zone, off_entity_flags,
+        off_entity_kind, off_entity_def, off_entity_aux_def, off_entity_zone, off_entity_flags,
         off_entity_pos, off_pos_mask, off_scene_valid, off_entity_nums,
         off_entity_num_mask, off_global_nums, off_global_mask, off_action_kind,
         off_action_src, off_action_dst, off_action_valid, off_action_nums,
@@ -524,6 +528,7 @@ def parse_compact_row(raw: bytes | bytearray | memoryview) -> dict[str, Any]:
         "payload": payload,
         "entity_kind": u16(layout.off_entity_kind, e),
         "entity_def": u32(layout.off_entity_def, e),
+        "entity_aux_def": u32(layout.off_entity_aux_def, e),
         "entity_zone": u16(layout.off_entity_zone, e),
         "entity_flags": u32(layout.off_entity_flags, e),
         "entity_pos": i32(layout.off_entity_pos, e),
@@ -649,6 +654,7 @@ def _alloc_dense_arrays(
     return {
         "entity_kind": np.zeros((padded_rows, scene_len), dtype=np.int64),
         "entity_def": np.zeros((padded_rows, scene_len), dtype=np.int64),
+        "entity_aux_def": np.zeros((padded_rows, scene_len), dtype=np.int64),
         "entity_zone": np.zeros((padded_rows, scene_len), dtype=np.int64),
         "entity_flags": np.zeros((padded_rows, scene_len), dtype=np.int64),
         "entity_nums": np.zeros((padded_rows, scene_len, 36), dtype=np.float32),
@@ -999,9 +1005,12 @@ class Gateway:
         self._slot_structs = (Rl6DenseBatchPtrs * self.num_staging_slots)()
         if external_slot_ptrs is not None:
             self.slots: list[StagingSlot] = []
+            expected_ptrs = len(Rl6DenseBatchPtrs._fields_)
             for i, ptrs in enumerate(external_slot_ptrs):
-                if len(ptrs) != 20:
-                    raise ValueError("external_slot_ptrs must provide 20 pointers per slot")
+                if len(ptrs) != expected_ptrs:
+                    raise ValueError(
+                        f"external_slot_ptrs must provide {expected_ptrs} pointers per slot"
+                    )
                 self._slot_structs[i] = Rl6DenseBatchPtrs(*[int(p) for p in ptrs])
         else:
             self.slots = [

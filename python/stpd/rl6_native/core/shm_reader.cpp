@@ -113,6 +113,7 @@ bool dense_ptrs_complete(const Rl6DenseBatchPtrs *ptrs) {
         return false;
     }
     return ptrs->entity_kind != nullptr && ptrs->entity_def != nullptr &&
+           ptrs->entity_aux_def != nullptr &&
            ptrs->entity_zone != nullptr && ptrs->entity_flags != nullptr &&
            ptrs->entity_nums != nullptr && ptrs->entity_num_mask != nullptr &&
            ptrs->scene_valid != nullptr && ptrs->entity_pos != nullptr &&
@@ -317,6 +318,7 @@ int32_t gather_one_row(ShmReaderHandle *handle,
 
     std::memset(out.entity_kind + sb, 0, S * sizeof(int64_t));
     std::memset(out.entity_def + sb, 0, S * sizeof(int64_t));
+    std::memset(out.entity_aux_def + sb, 0, S * sizeof(int64_t));
     std::memset(out.entity_zone + sb, 0, S * sizeof(int64_t));
     std::memset(out.entity_flags + sb, 0, S * sizeof(int64_t));
     std::memset(out.entity_nums + sb * RL6_ENTITY_NUM_DIM, 0,
@@ -346,6 +348,8 @@ int32_t gather_one_row(ShmReaderHandle *handle,
             rd_u16(payload + layout.off_entity_kind + i * 2));
         out.entity_def[sb + i] = static_cast<int64_t>(
             rd_u32(payload + layout.off_entity_def + i * 4));
+        out.entity_aux_def[sb + i] = static_cast<int64_t>(
+            rd_u32(payload + layout.off_entity_aux_def + i * 4));
         out.entity_zone[sb + i] = static_cast<int64_t>(
             rd_u16(payload + layout.off_entity_zone + i * 2));
         out.entity_flags[sb + i] = static_cast<int64_t>(
@@ -620,6 +624,20 @@ extern "C" int32_t rl6_shm_reader_extract_chunk_rows(
                                      std::to_string(c) + ":" +
                                      std::to_string(r));
                     return;
+                }
+                {
+                    const uint64_t chunk_max_v =
+                        chunk.max_policy_version >= chunk.policy_version
+                            ? chunk.max_policy_version
+                            : chunk.policy_version;
+                    if (meta.policy_version < chunk.policy_version ||
+                        meta.policy_version > chunk_max_v) {
+                        record_error(RL6_SHM_ERR_CORRUPT_ROW,
+                                     "rl6_shm_reader_extract_row_version_out_of_chunk_range:" +
+                                         std::to_string(c) + ":" +
+                                         std::to_string(r));
+                        return;
+                    }
                 }
                 if (meta.outcome_class >= RL6_OUTCOME_CLASSES ||
                     meta.ascension > 10) {

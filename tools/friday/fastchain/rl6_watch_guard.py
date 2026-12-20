@@ -104,7 +104,7 @@ class WatchHealthReport:
 
 
 def _extract_entropy(row: dict[str, Any]) -> float | None:
-    for key in ("choice_entropy_ratio", "entropy_ratio", "ent", "entropy"):
+    for key in ("entropy_k2", "choice_entropy_ratio", "entropy_ratio", "ent", "entropy"):
         val = row.get(key)
         if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
             return float(val)
@@ -411,12 +411,23 @@ def evaluate_training_health(
     return WatchHealthReport(verdict=verdict, triggers=triggers, metrics=metrics)
 
 
-def _read_jsonl(path: Path) -> tuple[list[dict[str, Any]], bool]:
-    """Return ``(rows, exists_and_readable)`` safely ignoring partial tail lines."""
+def _read_jsonl(path: Path, *, max_bytes: int = 8 * 1024 * 1024) -> tuple[list[dict[str, Any]], bool]:
+    """Return ``(rows, exists_and_readable)`` with O(1) tail-bounded reads for huge logs."""
     if not path.exists():
         return [], False
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        size = path.stat().st_size
+        if max_bytes > 0 and size > max_bytes:
+            with path.open("rb") as fh:
+                fh.seek(size - max_bytes)
+                raw = fh.read()
+            # Drop the likely truncated first line when seeking into the middle.
+            nl = raw.find(b"\n")
+            if nl >= 0:
+                raw = raw[nl + 1:]
+            text = raw.decode("utf-8", errors="replace")
+        else:
+            text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return [], False
     out: list[dict[str, Any]] = []
@@ -488,20 +499,39 @@ def evaluate_run_directory(
         now_epoch_seconds=now_epoch_seconds,
         missing_inputs=missing,
     )
+    try:
+        latest_tmp = run_dir / f".rl6-watch-guard.{os.getpid()}.tmp"
+        latest_tmp.write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(latest_tmp, run_dir / "rl6-watch-guard-latest.json")
+    except OSError:
+        pass
     if enforce_stop and report.verdict == "STOP":
         write_stop_sentinel(run_dir, report)
     return report
 
 
 def write_stop_sentinel(run_dir: Path, report: WatchHealthReport) -> Path:
-    """Atomically write ``run_dir/STOP`` in the format expected by ``supervise.py``."""
+    """Atomically write ``run_dir/STOP`` (no-clobber) in ``supervise.py`` format."""
+    target = run_dir / "STOP"
+    if target.exists():
+        return target
     stop_reasons = [t.message for t in report.triggers if t.severity == "STOP"]
     summary = "; ".join(stop_reasons) if stop_reasons else "behavioral_guard_stop"
     body = f"service stop: rl6_watch_guard: {summary}\n"
-    target = run_dir / "STOP"
-    tmp = run_dir / f".STOP.guard.{os.getpid()}.tmp"
-    tmp.write_text(body, encoding="utf-8")
-    os.replace(tmp, target)
+    tmp = run_dir / f".STOP.guard.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        with tmp.open("x", encoding="utf-8") as handle:
+            handle.write(body)
+            handle.flush()
+        try:
+            os.link(tmp, target)
+        except FileExistsError:
+            pass
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return target
 
 

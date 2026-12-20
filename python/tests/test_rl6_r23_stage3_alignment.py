@@ -431,6 +431,7 @@ def test_b4_soft_cooling_fork_init_from_ema_reset_optimizer_and_ema_kl(fixture_r
                     p.batch,
                     entity_kind=p.batch.entity_kind[sl],
                     entity_def=p.batch.entity_def[sl],
+                    entity_aux_def=_cut(p.batch.entity_aux_def, sl),
                     entity_zone=p.batch.entity_zone[sl],
                     entity_flags=p.batch.entity_flags[sl],
                     entity_nums=p.batch.entity_nums[sl],

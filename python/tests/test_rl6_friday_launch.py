@@ -2237,7 +2237,7 @@ def test_handoff(tmp_path, monkeypatch, device, cores, peak):
 
     p = device_plan(tmp_path, device)
     assert all(c["ok"] for c in p["checks"])
-    assert p["env_cores"] == 496 and p["env_workers"] == 7936
+    assert p["env_cores"] == 496 and p["env_workers"] == 3968
     assert p["gpu_minutes"] == 36 and p["job_mem_g"] == 208
     assert f"--gres=gpu:{device}:3" in p["commands"]["gpu"]
     assert f"--cpus-per-task={cores}" in p["commands"]["gpu"]

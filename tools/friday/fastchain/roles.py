@@ -1056,6 +1056,8 @@ def rl6_learner() -> int:
         argv += ["--milestone-dir", milestone_dir]
     if rl6_int("FC_RL6_EMA_WARMUP", int(bool(config.get("ema_warmup", False)))):
         argv.append("--ema-warmup")
+    if rl6_int("FC_RL6_WARMUP_HEAD", int(bool(config.get("warmup_head", False)))):
+        argv.append("--warmup-head")
     learner_config_effective = dict(config)
     if os.environ.get("FC_RL6_TIGHT_BUCKETS") not in (None, ""):
         learner_config_effective["tight_buckets"] = bool(
@@ -1647,6 +1649,14 @@ def rl6_benchmark() -> int:
     return rl6_forwarded(argv, RUN / "rl6-benchmark-rc")
 
 
+def rl6_watch_guard(extra_args: list[str]) -> int:
+    """Run ``rl6_watch_guard.main`` lazily so RL5 harness stays untouched."""
+    import importlib
+
+    mod = importlib.import_module("rl6_watch_guard")
+    return int(mod.main(["--run-dir", str(RUN), *extra_args]))
+
+
 if __name__ == "__main__":
     if MODE in ("rl6-inference", "rl6_inference"):
         sys.exit(rl6_inference())
@@ -1664,6 +1674,8 @@ if __name__ == "__main__":
                                        Path(sys.argv[5])))
     if MODE in ("rl6-benchmark", "rl6_benchmark"):
         sys.exit(rl6_benchmark())
+    if MODE in ("rl6-watch-guard", "rl6_watch_guard"):
+        sys.exit(rl6_watch_guard(list(sys.argv[3:])))
     if MODE in ("rl6-env-sampler", "rl6_env_sampler"):
         if len(sys.argv) < 6:
             raise SystemExit(f"{MODE} RUN NODE_INDEX PID_SOURCE OUTPUT")

@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 #define RL6_NATIVE_MAGIC          0x303252364C525053ULL /* "SPRL6R20" LE */
-#define RL6_NATIVE_ABI_VERSION    2U
+#define RL6_NATIVE_ABI_VERSION    3U
 
 #define RL6_MAX_CHUNK_ROWS        32U
 #define RL6_OUTCOME_CLASSES       53U
@@ -185,6 +185,7 @@ static inline size_t rl6_align8(size_t n) {
 typedef struct Rl6CompactLayout {
     size_t off_entity_kind;
     size_t off_entity_def;
+    size_t off_entity_aux_def;
     size_t off_entity_zone;
     size_t off_entity_flags;
     size_t off_entity_pos;
@@ -213,6 +214,7 @@ static inline Rl6CompactLayout rl6_compact_layout(uint16_t E, uint16_t A) {
 
     L.off_entity_kind     = cur; cur = rl6_align8(cur + e * sizeof(uint16_t));
     L.off_entity_def      = cur; cur = rl6_align8(cur + e * sizeof(uint32_t));
+    L.off_entity_aux_def  = cur; cur = rl6_align8(cur + e * sizeof(uint32_t));
     L.off_entity_zone     = cur; cur = rl6_align8(cur + e * sizeof(uint16_t));
     L.off_entity_flags    = cur; cur = rl6_align8(cur + e * sizeof(uint32_t));
     L.off_entity_pos      = cur; cur = rl6_align8(cur + e * sizeof(int32_t));
@@ -266,6 +268,7 @@ Rl6ChunkDescriptor {
 
     float boundary_probs[RL6_OUTCOME_CLASSES];
     float bootstrap_value;
+    uint64_t max_policy_version;                  /* max row policy_version in mixed-version chunk (policy_version = min) */
 
     char episode_id[RL6_MAX_EPISODE_ID_BYTES];    /* NUL-terminated exact trajectory_id */
 } Rl6ChunkDescriptor;
@@ -277,6 +280,7 @@ Rl6ChunkDescriptor {
 typedef struct Rl6DenseBatchPtrs {
     int64_t *entity_kind;       /* [B, S] */
     int64_t *entity_def;        /* [B, S] */
+    int64_t *entity_aux_def;    /* [B, S] */
     int64_t *entity_zone;       /* [B, S] */
     int64_t *entity_flags;      /* [B, S] */
     float   *entity_nums;       /* [B, S, 36] */
