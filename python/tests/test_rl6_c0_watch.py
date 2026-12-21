@@ -88,3 +88,33 @@ def test_dead_inference_forces_bounded_shutdown(tmp_path):
     assert result.returncode == 143
     assert b"killing" in result.stdout
     assert "inference died" in (tmp_path / "STOP").read_text()
+
+
+@pytest.mark.parametrize("admit", [True, False])
+def test_native_guard_starts_at_admission(tmp_path, admit):
+    loop = SHELL[SHELL.index("  WG_INT="):SHELL.index(" ) & IWATCH=")]
+    driver = DRIVER.split("( for mode", 1)[0]
+    driver += """
+R20=1; LIMIT=600; IPIDS=($LP)
+FC_RL6_READY_FILE="$RUN/admission"
+now=0
+date() { echo "$now"; }
+sleep() {
+    now=$((now+60))
+    if [ "$MODE" = admit ] && [ "$now" = 420 ]; then touch "$FC_RL6_READY_FILE"; fi
+    if [ "$now" -gt 660 ]; then kill -TERM "$$"; exit 9; fi
+}
+rl6_watch_check() { echo "$now" > "$RUN/checked"; return 1; }
+""" + loop + ' ) & child=$!\nwait "$child"\n'
+    result = subprocess.run(
+        ["bash", "-uc", driver], timeout=10, check=False, capture_output=True,
+        env=dict(os.environ, RUN=str(tmp_path), MODE="admit" if admit else "timeout",
+                 FC_RL6_TERM_GRACE_S="2", FC_RL6_WATCH_GUARD_INTERVAL_S="60",
+                 FC_RL6_WATCH_GUARD_GRACE_S="180"))
+    if admit:
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "checked").read_text().strip() == "600"
+    else:
+        assert result.returncode == 143, result.stderr
+        assert not (tmp_path / "checked").exists()
+        assert "admission timeout" in (tmp_path / "STOP").read_text()

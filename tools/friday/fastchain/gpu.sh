@@ -483,6 +483,9 @@ PYGUARD
   WG_GRACE=${FC_RL6_WATCH_GUARD_GRACE_S:-180}
   WG_T0=$(date +%s)
   WG_LAST=$WG_T0
+  # Native ranks compile before admitting environments. Until admission,
+  # enforce the startup timeout and worker liveness, not episode health.
+  WG_WAITING=${R20:-0}
   ( while rl6_alive $LP; do
       DEAD=0; for pid in "${IPIDS[@]}"; do rl6_alive "$pid" || DEAD=1; done
       if [ "$DEAD" != 0 ]; then
@@ -490,6 +493,16 @@ PYGUARD
         stop_once "service failure: rl6 inference died"; kill -TERM "$$"; break
       fi
       NOW=$(date +%s)
+      if [ "$WG_WAITING" = 1 ]; then
+        if [ -e "$FC_RL6_READY_FILE" ]; then
+          WG_WAITING=0; WG_T0=$NOW; WG_LAST=$NOW
+        elif [ $(( NOW - WG_T0 )) -ge "$LIMIT" ]; then
+          stop_once "service failure: rl6 learner admission timeout"
+          kill -TERM "$$"; break
+        else
+          sleep 5; continue
+        fi
+      fi
       if [ "${WG_INT:-0}" -gt 0 ] && [ $(( NOW - WG_T0 )) -ge "${WG_GRACE:-180}" ] && [ $(( NOW - WG_LAST )) -ge "$WG_INT" ]; then
         WG_LAST=$NOW
         WG_ARGS=(--enforce-stop)
