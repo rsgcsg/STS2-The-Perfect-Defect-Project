@@ -180,6 +180,20 @@ if [ "${FC_RL6:-0}" = 1 ]; then
   rl6_all_inf_alive() { local pid; [ "${#IPIDS[@]}" -gt 0 ] || return 1; for pid in "${IPIDS[@]}"; do rl6_alive "$pid" || return 1; done; return 0; }
   MPS=0
   rl6_cleanup() { rc=$?; echo $rc > "$RUN/gpu-rc"; kill "${BG[@]}" 2>/dev/null;
+    # Do not remove the shared handoff underneath workers that are draining.
+    local child left attempt
+    for attempt in {1..10}; do
+      left=0
+      for child in "${BG[@]}"; do
+        if rl6_alive "$child"; then left=1; fi
+      done
+      [ "$left" = 0 ] && break
+      sleep 1
+    done
+    for child in "${BG[@]}"; do
+      if rl6_alive "$child"; then kill -KILL "$child" 2>/dev/null || true; fi
+      wait "$child" 2>/dev/null || true
+    done
     if [ "${MPS:-0}" = 1 ]; then echo quit | nvidia-cuda-mps-control >/dev/null 2>&1 || true; fi
     if [ "${R20:-0}" = 1 ] && [ -n "${R20_SHM_NAME:-}" ]; then rm -f -- "$R20_SHM_NAME" 2>/dev/null || true; fi
     [ -n "${RL6_LOCAL_SHARD_DIR:-}" ] && rm -rf "$RL6_LOCAL_SHARD_DIR"
@@ -473,7 +487,7 @@ PYGUARD
       DEAD=0; for pid in "${IPIDS[@]}"; do rl6_alive "$pid" || DEAD=1; done
       if [ "$DEAD" != 0 ]; then
         echo "an rl6 inference worker died during the learning window $(date -Is)"
-        stop_once "service failure: rl6 inference died"; kill -TERM $LP 2>/dev/null; break
+        stop_once "service failure: rl6 inference died"; kill -TERM "$$"; break
       fi
       NOW=$(date +%s)
       if [ "${WG_INT:-0}" -gt 0 ] && [ $(( NOW - WG_T0 )) -ge "${WG_GRACE:-180}" ] && [ $(( NOW - WG_LAST )) -ge "$WG_INT" ]; then

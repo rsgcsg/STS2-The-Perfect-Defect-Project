@@ -1,4 +1,5 @@
 """Exercise the deployed shell decision and TERM path without a scheduler."""
+import json
 import os
 import subprocess
 import sys
@@ -63,3 +64,27 @@ def test_first_reason_and_recovery(tmp_path):
     (tmp_path / "STOP").write_text("earlier")
     assert run_guard(tmp_path, "STOP") == 143
     assert (tmp_path / "STOP").read_text() == "earlier"
+
+def test_real_guard_stop(tmp_path):
+    (tmp_path / "rl6-steps-rank0.jsonl").write_text("".join(
+        json.dumps({"step": i, "entropy_k2": 0.01, "stepped": True}) + "\n"
+        for i in range(950)))
+    (tmp_path / "rl6-episodes.jsonl").write_text("".join(
+        json.dumps({"t": 1000 + i, "arm": "greedy", "termination_reason": "death"}) + "\n"
+        for i in range(100)))
+    assert run_guard(tmp_path, "guard", real=True) == 143
+    assert "rl6_watch_guard" in (tmp_path / "STOP").read_text()
+    assert (tmp_path / "saved").exists()
+
+
+def test_dead_inference_forces_bounded_shutdown(tmp_path):
+    text = SHELL.split("( while rl6_alive $LP; do", 1)[1].split("NOW=$(date", 1)[0]
+    driver = DRIVER.split("( for mode", 1)[0].replace(
+        """trap 'echo saved > "$RUN/saved"; exit 0' TERM""", "trap '' TERM")
+    driver += 'IPIDS=(99999999)\n( while rl6_alive $LP; do' + text + 'done ) &\nwait "$LP"'
+    result = subprocess.run(
+        ["bash", "-uc", driver], timeout=10, check=False, capture_output=True,
+        env=dict(os.environ, RUN=str(tmp_path), FC_RL6_TERM_GRACE_S="1"))
+    assert result.returncode == 143
+    assert b"killing" in result.stdout
+    assert "inference died" in (tmp_path / "STOP").read_text()
