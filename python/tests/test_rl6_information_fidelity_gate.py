@@ -1219,5 +1219,3 @@ def test_gate_linked_reward_group_slot_three_way_decoder_parity() -> None:
     assert float(b_linked.entity_nums[0, relic_mask, 14].max().item()) == pytest.approx(1.0)
     assert float(b_unlinked.entity_nums[0, relic_mask, 14].max().item()) == pytest.approx(0.0)
     _assert_model_sensitive(model, b_linked, b_unlinked, "linked_reward_relic_group_slot")
-
-
