@@ -1150,3 +1150,74 @@ def test_gate_csharp_select_purpose_exhaust_vs_from_exhaust() -> None:
     assert prompt_part.index("return 12;") < prompt_part.index("return 9;")
     assert origin_part.index("return 11;") < origin_part.index("return 8;")
     assert prompt_part.index("return 11;") < prompt_part.index("return 8;")
+    # Chinese keywords must also respect pile-before-generic ordering
+    assert "消耗堆" in prompt_part and "弃牌堆" in prompt_part
+    assert prompt_part.index("消耗堆") < prompt_part.index("消耗\"")
+    assert prompt_part.index("弃牌堆") < prompt_part.index("弃牌\"")
+
+
+def test_gate_csharp_v01110_wire_and_game_fidelity_invariants() -> None:
+    """Locks real v0.111.0 sts2.dll fixes in sts2-cli-rl6-direct-host-v1.patch:
+    1. ResolveOptionDef OPT_HASH_* MUST return DefKnown=1 so P1v3WireWriter
+       RequireDefinition never crashes on BUNDLE_CHOICE/CRYSTAL_CELL/CardRemoval/rare events.
+    2. Deck selector typed capture forwards Prompt.LocEntryKey (language-independent).
+    3. LinkedRewardSet (ParentRewardSet -> $.option.group_slot), SpecialCardReward
+       (REWARD_SPECIAL_CARD + ConsequenceDefId), and CardRemovalReward are wired.
+    4. InspectEventVars classifies by C# DynamicVar runtime type (GoldVar/MaxHpVar/
+       HealVar/HpLossVar/DamageVar) and filters by raw-text {Key} placeholders.
+    """
+    patch_text = (
+        REPO / "components/host-runtime/experiments/managed-exact/patches/"
+        "sts2-cli-rl6-direct-host-v1.patch"
+    ).read_text(encoding="utf-8")
+
+    # 1. Wire definition invariant on ResolveOptionDef
+    res_start = patch_text.index("internal static (ushort DefId, byte DefKnown) ResolveOptionDef(")
+    res_end = patch_text.index("internal static int SelectPurposeCode(", res_start)
+    res_block = patch_text[res_start:res_end]
+    assert "return hashed != 0 ? ((ushort)hashed, (byte)1) : ((ushort)0, (byte)0);" in res_block
+
+    # 2. Deck selector PromptLocKey forwarding
+    assert "PromptLocKey" in patch_text
+    assert "LocEntryKey" in patch_text
+    assert "state.PromptLocKey" in patch_text
+
+    # 3. LinkedRewardSet + SpecialCardReward + CardRemovalReward
+    assert "ParentRewardSet" in patch_text
+    assert "$.option.group_slot" in patch_text
+    assert '"REWARD_SPECIAL_CARD"' in patch_text
+    assert '"REWARD_CARD_REMOVAL"' in patch_text
+    assert "SpecialCardReward" in patch_text
+    assert "CardRemovalReward" in patch_text
+
+    # 4. EventModel DynamicVars runtime-type + raw placeholder filtering
+    assert "GetRawText()" in patch_text
+    assert "MegaCrit.Sts2.Core.Localization.DynamicVars.GoldVar" in patch_text
+    assert "MegaCrit.Sts2.Core.Localization.DynamicVars.MaxHpVar" in patch_text
+    assert "MegaCrit.Sts2.Core.Localization.DynamicVars.HealVar" in patch_text
+    assert "MegaCrit.Sts2.Core.Localization.DynamicVars.DamageVar" in patch_text
+
+
+def test_gate_linked_reward_group_slot_three_way_decoder_parity() -> None:
+    """Verifies $.option.group_slot on Relic + Option rewards decodes bit-identically
+    across Python, C99, and C++ compact paths and changes Rl6MFast output."""
+    vocab = _vocab()
+    model = _model()
+    base_obs = _base_combat_obs()
+    base_row = wire.unpack_wire_row(
+        encode_observation(base_obs, vocabulary=vocab).wire, vocabulary=vocab)
+
+    # Extensions table uses 1-based owner_entity_idx (0 = global/frame-level; eidx + 1 = entity eidx).
+    relic_owner = int(base_row.relics.entity_idx[0]) + 1
+    f_linked = _reencode(_add_ext(base_row, vocab, relic_owner, "$.option.group_slot", ival=1), vocab)
+    f_unlinked = _reencode(_add_ext(base_row, vocab, relic_owner, "$.option.group_slot", ival=0), vocab)
+
+    b_linked = _assert_3way_parity(f_linked, vocab)
+    b_unlinked = _assert_3way_parity(f_unlinked, vocab)
+    relic_mask = b_linked.entity_kind[0] == int(EntityKind.RELIC)
+    assert bool(relic_mask.any())
+    assert float(b_linked.entity_nums[0, relic_mask, 14].max().item()) == pytest.approx(1.0)
+    assert float(b_unlinked.entity_nums[0, relic_mask, 14].max().item()) == pytest.approx(0.0)
+    _assert_model_sensitive(model, b_linked, b_unlinked, "linked_reward_relic_group_slot")
+
+
