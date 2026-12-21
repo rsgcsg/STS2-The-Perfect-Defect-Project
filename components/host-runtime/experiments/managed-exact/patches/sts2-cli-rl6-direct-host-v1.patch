@@ -2089,10 +2089,10 @@ index 0000000..e5cb907
 +}
 diff --git a/src/Sts2Headless/NativeDirectProjection.cs b/src/Sts2Headless/NativeDirectProjection.cs
 new file mode 100644
-index 0000000..d6dad04
+index 0000000..58eb2ac
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectProjection.cs
-@@ -0,0 +1,2335 @@
+@@ -0,0 +1,2344 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Collections.Generic;
@@ -3182,7 +3182,10 @@ index 0000000..d6dad04
 +        var canCancelPreview = Bool(state.GetValueOrDefault("can_cancel_preview"));
 +        var canCancelSelection = Bool(state.GetValueOrDefault("can_cancel_selection"));
 +        var cards = Dicts(state.GetValueOrDefault("cards")).Select(Dict).ToArray();
-+        var anySelectable = cards.Any(c => Bool(c.GetValueOrDefault("is_selectable")));
++        var selection = new ForwardSelection(selectedList.Count, Int(state.GetValueOrDefault("max_select")));
++        bool CanPick(Dictionary<string, object?> c) => selection.CanPick(
++            Bool(c.GetValueOrDefault("is_selectable")), Bool(c.GetValueOrDefault("is_selected")));
++        var anySelectable = cards.Any(CanPick);
 +        var forwardReachable = canConfirm || anySelectable;
 +        builder.AddSelect(new SelectRow
 +        {
@@ -3203,7 +3206,7 @@ index 0000000..d6dad04
 +            var reference = Str(card.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference)) continue;
 +            var draft = AddCard(builder, vocab, card, reference, "Select", capture, add, cardDrafts);
-+            var isSelectable = Bool(card.GetValueOrDefault("is_selectable"));
++            var isSelectable = CanPick(card);
 +            var isSelected = Bool(card.GetValueOrDefault("is_selected"));
 +            builder.AddSelectCandidate(new SelectCandidateRow
 +            {
@@ -3289,7 +3292,10 @@ index 0000000..d6dad04
 +        var canCancelPreview = Bool(state.GetValueOrDefault("can_cancel_preview"));
 +        var canCancelSelection = Bool(state.GetValueOrDefault("can_cancel_selection"));
 +        var cards = Dicts(state.GetValueOrDefault("cards")).Select(Dict).ToArray();
-+        var anySelectable = cards.Any(c => Bool(c.GetValueOrDefault("is_selectable")));
++        var selection = new ForwardSelection(selectedList.Count, Int(state.GetValueOrDefault("max_select")));
++        bool CanPick(Dictionary<string, object?> c) => selection.CanPick(
++            Bool(c.GetValueOrDefault("is_selectable")), Bool(c.GetValueOrDefault("is_selected")));
++        var anySelectable = cards.Any(CanPick);
 +        var forwardReachable = canConfirm || canPreview || anySelectable;
 +        var mode = origin switch
 +        {
@@ -3317,7 +3323,7 @@ index 0000000..d6dad04
 +            var reference = Str(card.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference)) continue;
 +            var draft = AddCard(builder, vocab, card, reference, "Select", capture, add, cardDrafts);
-+            var isSelectable = Bool(card.GetValueOrDefault("is_selectable"));
++            var isSelectable = CanPick(card);
 +            var isSelected = Bool(card.GetValueOrDefault("is_selected"));
 +            builder.AddSelectCandidate(new SelectCandidateRow
 +            {
@@ -4023,7 +4029,10 @@ index 0000000..d6dad04
 +        var selectedList = Strings(state.GetValueOrDefault("selected_refs"));
 +        var canConfirm = Bool(state.GetValueOrDefault("can_confirm"));
 +        var canSkip = Bool(state.GetValueOrDefault("can_skip"));
-+        var anySelectable = candidates.Any(c => Bool(c.GetValueOrDefault("is_selectable")));
++        var selection = new ForwardSelection(selectedList.Count, Int(state.GetValueOrDefault("max_select")));
++        bool CanPick(Dictionary<string, object?> c) => selection.CanPick(
++            Bool(c.GetValueOrDefault("is_selectable")), Bool(c.GetValueOrDefault("is_selected")));
++        var anySelectable = candidates.Any(CanPick);
 +        var forwardReachable = canConfirm || canSkip || anySelectable;
 +        var mode = decision == "native_hand_select" ? SelectMode.PileSelect : SelectMode.CardSelect;
 +        builder.AddSelect(new SelectRow
@@ -4046,7 +4055,7 @@ index 0000000..d6dad04
 +            var reference = Str(candidate.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(reference)) continue;
 +            var draft = AddCard(builder, vocab, candidate, reference, "Select", capture, add, cardDrafts);
-+            var isSelectable = Bool(candidate.GetValueOrDefault("is_selectable"));
++            var isSelectable = CanPick(candidate);
 +            var isSelected = Bool(candidate.GetValueOrDefault("is_selected"));
 +            builder.AddSelectCandidate(new SelectCandidateRow
 +            {
@@ -5599,10 +5608,10 @@ index 0000000..a5214f1
 +}
 diff --git a/src/Sts2Headless/NativeDirectTypedProjection.cs b/src/Sts2Headless/NativeDirectTypedProjection.cs
 new file mode 100644
-index 0000000..9428843
+index 0000000..8c10276
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectTypedProjection.cs
-@@ -0,0 +1,1103 @@
+@@ -0,0 +1,1106 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Collections.Generic;
@@ -6515,7 +6524,8 @@ index 0000000..9428843
 +            throw new P1ActionLoweringException(state.Decision + "_identity",
 +                state.Decision + " has no selector_ref");
 +        var selectedRefs = string.Join(",", state.SelectedRefs);
-+        var anySelectable = state.Candidates.Any(c => c.IsSelectable);
++        var selection = new ForwardSelection(state.SelectedRefs.Count, state.MaxSelect);
++        var anySelectable = state.Candidates.Any(c => selection.CanPick(c.IsSelectable, c.IsSelected));
 +        if (state.Decision == "deck_upgrade_select")
 +        {
 +            var forwardReachable = state.CanConfirm || anySelectable;
@@ -6538,15 +6548,16 @@ index 0000000..9428843
 +                if (string.IsNullOrEmpty(card.Ref)) continue;
 +                var draft = NativeTypedProjector.AddCard(builder, vocab, card,
 +                    "Select", Add, cardDrafts, emitMarkovFacts: state.EmitCardMarkovFacts);
++                var canPick = selection.CanPick(card.IsSelectable, card.IsSelected);
 +                builder.AddSelectCandidate(new SelectCandidateRow
 +                {
 +                    EntityIdx = (ushort)draft,
 +                    Selected = (byte)(card.IsSelected ? 1 : 0),
-+                    Available = (byte)(card.IsSelectable ? 1 : 0),
++                    Available = (byte)(canPick ? 1 : 0),
 +                    OrderIndex = (ushort)orderIdx,
 +                });
 +                builder.AddView(ViewRole.Select, draft, orderIdx++);
-+                if (card.IsSelectable)
++                if (canPick)
 +                    NativeDirectProjector.AddPlan(plans, entries, "select_upgrade_card",
 +                        "upgrade.choose", NativeActionOpcode.SelectPick, draft, -1,
 +                        Array.Empty<int>(), Array.Empty<NativePreview>(),
@@ -6623,15 +6634,16 @@ index 0000000..9428843
 +                if (string.IsNullOrEmpty(card.Ref)) continue;
 +                var draft = NativeTypedProjector.AddCard(builder, vocab, card,
 +                    "Select", Add, cardDrafts, emitMarkovFacts: state.EmitCardMarkovFacts);
++                var canPick = selection.CanPick(card.IsSelectable, card.IsSelected);
 +                builder.AddSelectCandidate(new SelectCandidateRow
 +                {
 +                    EntityIdx = (ushort)draft,
 +                    Selected = (byte)(card.IsSelected ? 1 : 0),
-+                    Available = (byte)(card.IsSelectable ? 1 : 0),
++                    Available = (byte)(canPick ? 1 : 0),
 +                    OrderIndex = (ushort)orderIdx,
 +                });
 +                builder.AddView(ViewRole.Select, draft, orderIdx++);
-+                if (card.IsSelectable)
++                if (canPick)
 +                    NativeDirectProjector.AddPlan(plans, entries, "select_deck_card",
 +                        "deck.select_card", NativeActionOpcode.SelectPick, draft, -1,
 +                        Array.Empty<int>(), Array.Empty<NativePreview>(),
