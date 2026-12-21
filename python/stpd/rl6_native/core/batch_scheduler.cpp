@@ -255,15 +255,14 @@ int32_t BatchScheduler::add_row(const SchedulerRow &row) {
             }
         }
         if (chosen < 0) {
-            if (static_cast<int32_t>(buckets_.size()) >=
-                static_cast<int32_t>(RL6_MAX_BUCKETS)) {
-                return -1;
-            }
             Bucket bucket;
             bucket.scene_len = scene;
             bucket.action_len = action;
-            bucket.stat_index = static_cast<int32_t>(buckets_.size());
-            bucket.priority = bucket.stat_index;
+            // Legal shapes are bounded by the configured dense slots. The
+            // fixed ABI counters aggregate the long tail in their last bin.
+            bucket.priority = static_cast<int32_t>(buckets_.size());
+            bucket.stat_index = std::min(bucket.priority,
+                                         static_cast<int32_t>(RL6_MAX_BUCKETS) - 1);
             bucket.hot = false;
             bucket.max_wait_ms = config_.cold_max_wait_ms;
             CanonicalShape shape{scene, action, false, true};

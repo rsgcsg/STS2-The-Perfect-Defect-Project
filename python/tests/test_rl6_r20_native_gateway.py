@@ -2152,3 +2152,27 @@ def test_r24_transient_backpressure_stays_retryable_not_aborted(
                        ) == after["decides_refused"]
         finally:
             client.close()
+
+
+def test_live_overflow_shapes_outnumber_telemetry_slots(
+        tmp_path: Path, vocabulary: Vocabulary) -> None:
+    """Distinct legal widths must stay deliverable after all stat slots fill."""
+    widths = [*range(65, 82), 242, 65]
+    with gateway_env(tmp_path, vocabulary, max_action=256,
+                     episode_chunk_steps=1) as env:
+        client = env.client()
+        try:
+            for i, width in enumerate(widths):
+                frame = _clean_frame(vocabulary, cards=4, actions=width)
+                reply = client.decide(frame, snapshot_id=900+i, control_token=13)
+                assert reply.status is T.DirectReceiptStatus.Delivered, width
+                assert 0 <= reply.action_index < width
+                ack = client.ack(reply.receipt_id, episode_id=500+i, step_index=0,
+                                 terminal=True, outcome_class=49, reward=1.0,
+                                 hp_target=20.0, control_token=13)
+                assert ack.status is T.DirectReceiptStatus.Delivered
+        finally:
+            client.close()
+        stats = env.stats()
+        assert stats["refused_scheduler"] == 0
+        assert sum(stats["bucket_row_counts"]) == len(widths)
