@@ -28,9 +28,11 @@ import platform
 import re
 import struct
 import sys
+import tomllib
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SOURCE_MVID = "57785517-0b16-42b9-8b36-bad6fb28384b"
@@ -225,13 +227,39 @@ def patch_headless_mvid(
     return counts
 
 
+def target_game(managed: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Select the actual runtime platform, never a historical candidate by version alone."""
+    machine = platform.machine().lower()
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"}.get(machine, machine)
+    game = managed["exact_game"]
+    if (sys.platform, arch) == (game["platform"], game["architecture"]):
+        return game, DEFAULT_SOURCE_MVID
+    candidates = [
+        row for row in managed["platform_baselines"]
+        if row["exact_game"]["platform"] == sys.platform
+        and row["exact_game"]["architecture"] == arch
+        and row["exact_game"]["commit"] == game["commit"]
+        and row.get("source_patch_mvid", {}).get("from") == DEFAULT_SOURCE_MVID
+        and not row["status"].startswith("historical")
+    ]
+    if len(candidates) != 1:
+        raise ValueError(f"no unique managed direct-host target for {sys.platform}/{arch}")
+    row = candidates[0]
+    return row["exact_game"], row["source_patch_mvid"]["to"]
+
+
+def training_baseline(repo_root: Path) -> str:
+    with (repo_root / "tools/friday/fastchain/rl6-r25.toml").open("rb") as stream:
+        return str(tomllib.load(stream)["rl6"]["direct_baseline"])
+
+
 def build_manifest(
     *,
     sts2_dll: Path | None,
-    game_version: str,
+    game_version: str | None = None,
     headless_dll: Path | None = None,
     native_so: Path | None = None,
-    direct_baseline: str = "normal-sp-all-unlocked-v1",
+    direct_baseline: str | None = None,
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     sys.path.insert(0, str(repo_root / "python"))
@@ -249,18 +277,25 @@ def build_manifest(
     base_patch = me_dir / direct["base_source_patch"]
     stack_patch = me_dir / direct["stack_patch"]
 
+    target, mvid = target_game(me_manifest)
+    if game_version is not None and game_version != target["version"]:
+        raise ValueError("game.game_version conflicts with managed target")
+    baseline = training_baseline(repo_root)
+    if direct_baseline is not None and direct_baseline != baseline:
+        raise ValueError("adapter.direct_baseline conflicts with frozen training profile")
     dll_info: dict[str, Any] = {
-        "game_version": game_version,
+        "game_version": target["version"],
         "platform": sys.platform,
         "machine": platform.machine(),
         "dll_verified_from_disk": sts2_dll is not None,
+        "sts2_dll_sha256": target["sts2_dll_sha256"],
+        "sts2_mvid": mvid,
     }
     if sts2_dll is not None:
-        dll_info["sts2_dll_sha256"] = sha256_file(sts2_dll)
-        dll_info["sts2_mvid"] = extract_cli_mvid(sts2_dll)
-    else:
-        dll_info["sts2_dll_sha256"] = me_manifest["exact_game"]["sts2_dll_sha256"]
-        dll_info["sts2_mvid"] = DEFAULT_SOURCE_MVID
+        if sha256_file(sts2_dll) != target["sts2_dll_sha256"]:
+            raise ValueError("game.sts2_dll_sha256 conflicts with managed target")
+        if extract_cli_mvid(sts2_dll) != mvid:
+            raise ValueError("game.sts2_mvid conflicts with managed target")
 
     adapter: dict[str, Any] = {
         "protocol_rev": "p1-v3-wire-1/m1-unblindfolded",
@@ -273,7 +308,7 @@ def build_manifest(
         "global_num_dim": int(native_ls.RL6_GLOBAL_NUM_DIM),
         "base_patch_sha256": sha256_file(base_patch),
         "stack_patch_sha256": sha256_file(stack_patch),
-        "direct_baseline": direct_baseline,
+        "direct_baseline": baseline,
     }
     if headless_dll is not None:
         adapter["headless_dll_sha256"] = sha256_file(headless_dll)
@@ -311,36 +346,27 @@ def verify_manifest(
     if expected_game_version is not None:
         rec_ver = recorded.get("game", {}).get("game_version")
         if rec_ver != expected_game_version:
-            errors.append(f"game.game_version: manifest={rec_ver!r} != expected={expected_game_version!r}")
+            errors.append(f"game.game_version: {rec_ver!r} != {expected_game_version!r}")
 
-    rec_baseline = str(recorded.get("adapter", {}).get("direct_baseline", "normal-sp-all-unlocked-v1"))
-    current = build_manifest(
-        sts2_dll=sts2_dll,
-        game_version=str(recorded.get("game", {}).get("game_version", "")),
-        headless_dll=headless_dll,
-        native_so=native_so,
-        direct_baseline=rec_baseline,
-        repo_root=repo_root,
-    )
+    try:
+        current = build_manifest(
+            sts2_dll=sts2_dll, game_version=expected_game_version,
+            headless_dll=headless_dll, native_so=native_so, repo_root=repo_root,
+        )
+    except ValueError as exc:
+        return [str(exc)]
     if recorded.get("schema") != "stpd/rl6-3d-build-manifest-2":
         errors.append(f"unexpected schema: {recorded.get('schema')!r}")
-    for section in ("adapter", "vocab"):
+    for section in ("game", "adapter", "vocab"):
         rec_s = recorded.get(section, {})
         cur_s = current[section]
         for key, expected in cur_s.items():
             if rec_s.get(key) != expected:
                 errors.append(f"{section}.{key}: manifest={rec_s.get(key)!r} != repo={expected!r}")
     if "headless_dll_sha256" in recorded.get("adapter", {}) and headless_dll is None:
-        errors.append("adapter.headless_dll_sha256 recorded in manifest but --headless-dll not provided")
+        errors.append("adapter.headless_dll_sha256 recorded but --headless-dll not provided")
     if "native_so_sha256" in recorded.get("adapter", {}) and native_so is None:
         errors.append("adapter.native_so_sha256 recorded in manifest but --native-so not provided")
-    if sts2_dll is not None:
-        for key in ("sts2_dll_sha256", "sts2_mvid"):
-            if recorded.get("game", {}).get(key) != current["game"][key]:
-                errors.append(
-                    f"game.{key}: manifest={recorded.get('game', {}).get(key)!r} "
-                    f"!= dll={current['game'][key]!r}"
-                )
     return errors
 
 
@@ -361,8 +387,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_emit.add_argument("--sts2-dll", type=Path, default=None)
     p_emit.add_argument("--headless-dll", type=Path, default=None)
     p_emit.add_argument("--native-so", type=Path, default=None)
-    p_emit.add_argument("--game-version", default="v0.111.0")
-    p_emit.add_argument("--direct-baseline", default="normal-sp-all-unlocked-v1")
+    p_emit.add_argument("--game-version", default=None)
+    p_emit.add_argument("--direct-baseline", default=None)
     p_emit.add_argument("--out", type=Path, default=None)
 
     p_ver = sub.add_parser("verify-manifest")
@@ -422,4 +448,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except ValueError as exc:
+        raise SystemExit(f"manifest rejected: {exc}") from exc

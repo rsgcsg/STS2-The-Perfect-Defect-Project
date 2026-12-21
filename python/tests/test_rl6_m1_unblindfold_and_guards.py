@@ -673,3 +673,41 @@ def test_codex_p0_01_04_05_p1_08_09_12_regressions(tmp_path: Path) -> None:
         assert torch.equal(fast_b.entity_num_mask, py_b.entity_num_mask)
         assert torch.equal(fast_b.global_nums, py_b.global_nums)
         assert torch.equal(fast_b.global_mask, py_b.global_mask)
+
+
+def test_c0_independent_identity_and_runtime(tmp_path, monkeypatch):
+    import runpy
+
+    monkeypatch.setattr(sys, "argv", ["roles.py", "rl6-watch-guard", str(tmp_path)])
+    resolve = runpy.run_module("roles")["resolve_direct_baseline"]
+    pinned = bm.training_baseline(REPO)
+    config = {"direct_baseline": pinned}
+    assert resolve(config, {}) == pinned
+    with pytest.raises(ValueError, match="direct_baseline"):
+        resolve(config, {"STS2_HEADLESS_DIRECT_BASELINE_JSON": "unplanned.json"})
+    for key in ("FC_RL6_DIRECT_BASELINE", "STS2_HEADLESS_DIRECT_BASELINE"):
+        assert resolve(config, {key: pinned}) == pinned
+        with pytest.raises(ValueError, match="direct_baseline"):
+            resolve(config, {key: "fresh"})
+    with pytest.raises(ValueError, match="direct_baseline"):
+        bm.build_manifest(sts2_dll=None, direct_baseline="wrong")
+    with pytest.raises(ValueError, match="game_version"):
+        bm.build_manifest(sts2_dll=None, game_version="unqualified")
+
+    for platform_name, machine in [("linux", "x86_64"), ("darwin", "arm64")]:
+        monkeypatch.setattr(sys, "platform", platform_name)
+        monkeypatch.setattr(bm.platform, "machine", lambda arch=machine: arch)
+        doc = bm.build_manifest(sts2_dll=None)
+        assert doc["game"]["platform"] == platform_name
+        manifest = tmp_path / "manifest.json"
+        for section, key in [("adapter", "direct_baseline"), ("game", "platform"),
+                             ("game", "game_version"), ("game", "sts2_mvid")]:
+            bad = json.loads(json.dumps(doc))
+            bad[section][key] = "wrong"
+            manifest.write_text(json.dumps(bad))
+            assert any(key in error for error in bm.verify_manifest(
+                manifest, allow_no_dll_local_only=True))
+        fake = tmp_path / "other.dll"
+        fake.write_bytes(b"wrong")
+        with pytest.raises(ValueError, match="sts2_dll_sha256"):
+            bm.build_manifest(sts2_dll=fake)

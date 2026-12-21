@@ -425,6 +425,46 @@ print(active)
   # An inference death mid-window must end the learner, not let it replay a stale buffer.
   # Also poll rl6_watch_guard.py periodically to catch entropy collapse / max_steps loops /
   # greedy stream stalls / KL skip storms before burning hours of GPU budget.
+  # Run the real guard with a deadline. Only a consistent report and exit
+  # status constitute a verdict. The caller owns the consecutive failure count.
+  rl6_watch_check() {
+    local out="$RUN/.rl6-watch-guard-last.out" verdict
+    verdict=$("$PY" - "$out" "${FC_RL6_WATCH_GUARD_TIMEOUT_S:-120}" "$H/roles.py" rl6-watch-guard "$RUN" "$@" <<'PYGUARD'
+import json, subprocess, sys
+with open(sys.argv[1], "w+") as output:
+    try:
+        result = subprocess.run([sys.executable, "-u", *sys.argv[3:]],
+                                stdout=output, timeout=float(sys.argv[2]))
+    except subprocess.TimeoutExpired:
+        print("timeout")
+    else:
+        output.seek(0)
+        try:
+            report = json.load(output)
+            verdict = report.get("verdict") if isinstance(report, dict) else None
+        except ValueError:
+            verdict = None
+        expected = {"OK": 0, "WARN": 0, "STOP": 2, "DATA_MISSING": 3}
+        print(verdict if expected.get(verdict) == result.returncode
+              else f"invalid rc={result.returncode}")
+PYGUARD
+    ) || verdict=failed
+    cat "$out" >> "$RUN/rl6-watch-guard.log" 2>/dev/null || true
+    case "$verdict" in
+      OK|WARN) WG_MISSES=0; return 0 ;;
+      STOP) stop_once "service failure: rl6_watch_guard STOP" ;;
+      *)
+        WG_MISSES=$(( WG_MISSES + 1 ))
+        echo "guard unavailable: $verdict ($WG_MISSES/3)" | tee -a "$RUN/rl6-watch-guard.log" > "$RUN/rl6-watch-guard-error"
+        if [ "$WG_MISSES" -lt 3 ]; then return 0; fi
+        stop_once "service failure: rl6_watch_guard unavailable ($verdict)"
+        ;;
+    esac
+    echo "rl6_watch_guard triggered STOP; requesting bounded checkpoint shutdown"
+    kill -TERM "$$"  # parent batch shell owns rl6_on_term and its grace timeout
+    return 1
+  }
+  WG_MISSES=0
   WG_INT=${FC_RL6_WATCH_GUARD_INTERVAL_S:-60}
   WG_GRACE=${FC_RL6_WATCH_GUARD_GRACE_S:-180}
   WG_T0=$(date +%s)
@@ -445,20 +485,7 @@ print(active)
         if [ "${FC_RL6_GREEDY_WORKER_FRACTION:-0}" = "0" ] || [ "${FC_RL6_GREEDY_WORKER_FRACTION:-0}" = "0.0" ]; then
           WG_ARGS+=(--no-expect-greedy)
         fi
-        WG_OUT="$RUN/.rl6-watch-guard-last.out"
-        $PY -u $H/roles.py rl6-watch-guard "$RUN" "${WG_ARGS[@]}" > "$WG_OUT" 2>&1
-        WG_RC=$?
-        cat "$WG_OUT" >> "$RUN/rl6-watch-guard.log" 2>/dev/null || true
-        if [ "$WG_RC" = 2 ] && [ -s "$RUN/STOP" ] && grep -q "rl6_watch_guard" "$RUN/STOP"; then
-          echo "rl6_watch_guard triggered STOP $(date -Is); terminating learner gracefully"
-          kill -TERM $LP 2>/dev/null; break
-        elif [ "$WG_RC" = 0 ] || [ "$WG_RC" = 3 ]; then
-          :
-        elif [ "$WG_RC" = 1 ] && grep -q '"verdict": "WARN"' "$WG_OUT" 2>/dev/null; then
-          :
-        else
-          echo "rl6_watch_guard exited unexpectedly rc=$WG_RC $(date -Is); continuing without killing learner" | tee -a "$RUN/rl6-watch-guard.log" > "$RUN/rl6-watch-guard-error"
-        fi
+        rl6_watch_check "${WG_ARGS[@]}" || break
       fi
       sleep 5
     done ) & IWATCH=$!; BG+=($IWATCH)

@@ -1,0 +1,65 @@
+"""Exercise the deployed shell decision and TERM path without a scheduler."""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+HARNESS = Path(__file__).resolve().parents[2] / "tools" / "friday" / "fastchain"
+SHELL = (HARNESS / "gpu.sh").read_text()
+CHECK = SHELL[SHELL.index("  rl6_watch_check()"):SHELL.index("  WG_INT=")]
+STOP = next(line for line in SHELL.splitlines() if line.startswith("stop_once()"))
+ALIVE = next(line for line in SHELL.splitlines() if "rl6_alive() {" in line)
+TERM = SHELL[SHELL.index("  rl6_on_term()"):SHELL.index("  trap rl6_on_term TERM")]
+DRIVER = "\n".join([STOP, ALIVE, TERM, CHECK, """
+trap rl6_on_term TERM
+trap 'kill "$LP" 2>/dev/null || true' EXIT
+( trap 'echo saved > "$RUN/saved"; exit 0' TERM
+  touch "$RUN/ready"
+  while true; do sleep 0.05; done ) & LP=$!
+while [ ! -e "$RUN/ready" ]; do sleep 0.02; done
+( for mode in "$@"; do
+    export MODE=$mode
+    rl6_watch_check --enforce-stop || break
+  done ) & child=$!
+wait "$child"
+"""])
+FIXTURE = """
+import json, os, sys, time
+mode = os.environ['MODE']
+if mode == 'hang':
+    time.sleep(10)
+if mode == 'broken':
+    sys.exit(4)
+print(json.dumps({'verdict': mode}))
+sys.exit({'STOP':2, 'DATA_MISSING':3}.get(mode, 0))
+"""
+
+
+def run_guard(tmp_path, *modes, real=False):
+    if not real:
+        (tmp_path / "roles.py").write_text(FIXTURE)
+    return subprocess.run(
+        ["bash", "-uc", DRIVER, "test", *modes], timeout=15, check=False,
+        env=dict(os.environ, PY=sys.executable, RUN=str(tmp_path),
+                 H=str(HARNESS if real else tmp_path), FC_RL6_TERM_GRACE_S="3",
+                 FC_RL6_WATCH_GUARD_TIMEOUT_S="5" if real else "0.5"),
+    ).returncode
+
+
+@pytest.mark.parametrize("modes", [
+    ["missing"] * 3, ["broken", "hang", "bogus"], ["STOP"],
+])
+def test_guard_bounded_term(tmp_path, modes):
+    assert run_guard(tmp_path, *modes, real=modes[0] == "missing") == 143
+    assert "rl6_watch_guard" in (tmp_path / "STOP").read_text()
+    assert (tmp_path / "saved").is_file()
+
+
+def test_first_reason_and_recovery(tmp_path):
+    assert run_guard(tmp_path, "broken", "broken", "OK", "broken", "WARN") == 0
+    assert not (tmp_path / "STOP").exists()
+    (tmp_path / "STOP").write_text("earlier")
+    assert run_guard(tmp_path, "STOP") == 143
+    assert (tmp_path / "STOP").read_text() == "earlier"

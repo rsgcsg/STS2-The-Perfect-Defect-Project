@@ -1145,6 +1145,20 @@ def rl6_learner() -> int:
     return 0
 
 
+def resolve_direct_baseline(config, environ):
+    """Do not let inherited variables silently change a pinned initial state."""
+    baseline = str(config.get("direct_baseline") or "").strip()
+    if baseline and environ.get("STS2_HEADLESS_DIRECT_BASELINE_JSON", "").strip():
+        raise ValueError("explicit progress JSON conflicts with direct_baseline")
+    for key in ("FC_RL6_DIRECT_BASELINE", "STS2_HEADLESS_DIRECT_BASELINE"):
+        supplied = environ.get(key, "").strip()
+        if supplied:
+            if baseline and supplied != baseline:
+                raise ValueError(f"{key} conflicts with direct_baseline")
+            baseline = supplied
+    return baseline
+
+
 def rl6_direct_env(node_index: int, worker: int) -> None:
     """One pinned `Sts2Headless` DHR1 worker: no Node.js anywhere on this path.
 
@@ -1305,11 +1319,7 @@ def rl6_direct_env(node_index: int, worker: int) -> None:
     if transport == "tcp":
         # The optional local reset/load listener accepts a Unix path only.
         env["STS2_HEADLESS_DIRECT_NO_CONTROL"] = "1"
-    direct_baseline = (
-        os.environ.get("FC_RL6_DIRECT_BASELINE")
-        or os.environ.get("STS2_HEADLESS_DIRECT_BASELINE")
-        or str(config.get("direct_baseline") or "")
-    ).strip()
+    direct_baseline = resolve_direct_baseline(config, os.environ)
     if direct_baseline:
         env["STS2_HEADLESS_DIRECT_BASELINE"] = direct_baseline
     command = [str(dotnet), str(dll)]
