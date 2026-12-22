@@ -594,9 +594,9 @@ def test_r20_audit_p0_action8_false_and_weights_startup(tmp_path: Path) -> None:
     assert proc.returncode == 0
 
 
-@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("wide,scene", [(False, 210), (True, 210), (False, 336)])
 def test_r20_large_scene_gt128_overflow_bucket_and_learner_shm(
-        tmp_path: Path, wide: bool) -> None:
+        tmp_path: Path, wide: bool, scene: int) -> None:
     """Locks late-game Defect >128-entity frames (seen in R19 production-shapes.jsonl).
 
     Verifies that a 140-entity observation flows cleanly through the C++17
@@ -608,7 +608,7 @@ def test_r20_large_scene_gt128_overflow_bucket_and_learner_shm(
     if wide:
         obs["catalog"] = [dict(obs["catalog"][i % 4], choice_id=f"a{i}") for i in range(242)]
     frame_140 = encode_observation(obs, vocabulary=vocab).wire
-    frame_210 = encode_observation(_make_obs(210, seed=2101), vocabulary=vocab).wire
+    second_frame = encode_observation(_make_obs(scene, seed=2101), vocabulary=vocab).wire
 
     shm_path = tmp_path / "r20_big_scene.shm"
     owner, backend, _pool = create_native_inference_stack(
@@ -633,7 +633,7 @@ def test_r20_large_scene_gt128_overflow_bucket_and_learner_shm(
         port = backend.bound_port()
         sock = socket.create_connection(("127.0.0.1", port), timeout=10.0)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        for step, wire in enumerate((frame_140, frame_210)):
+        for step, wire in enumerate((frame_140, second_frame)):
             sock.sendall(encode_request(wire, snapshot_id=step + 1, control_token=77))
             hdr = _recv_exact(sock, RESPONSE_HEADER.size)
             _, _, status, _, _, _, rid, dlen = RESPONSE_HEADER.unpack_from(hdr, 0)
@@ -686,6 +686,8 @@ def test_r20_large_scene_gt128_overflow_bucket_and_learner_shm(
             assert len(mbs) == 1
             assert mbs[0].rows == 2
             assert mbs[0].batch.scene_len >= 192
+            if scene > 256:
+                assert mbs[0].batch.scene_len == rep["max_entity_count"] > 256
             if wide:
                 assert mbs[0].batch.action_len == 242
                 assert sorted(mbs[0].batch.action_valid.sum(1).tolist()) == [4, 242]

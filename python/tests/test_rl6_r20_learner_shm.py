@@ -1744,3 +1744,21 @@ def test_wide_tail_keeps_row_order_and_only_pads_last_slice(tmp_path):
         dense, shapes, *_ = src._group_rows(data, seed=0, step=0, epoch=0, required_rows=4096)
         assert list(map(len, dense)) == [2048, 2048]
         assert shapes[-1] == (192, 242)
+
+
+def test_wide_scene_with_narrow_actions_stays_in_tail(tmp_path):
+    path = tmp_path / "scene-tail"
+    _simple_region(path)
+    with ls.Rl6ShmChunkSource(
+            str(path), rank=0, world_size=1, microbatch_rows=2048, grad_accum_steps=2,
+            compiled=True, short_scenes=True, action_bucket_8=True, pin_memory=False) as src:
+        scenes, actions = np.full(4096, 85), np.full(4096, 16)
+        scenes[0], actions[0] = 336, 1
+        data = ls.Rl6ShmDerivedStep(rows=4096, entity_counts=scenes, action_counts=actions)
+        groups, shapes, dropped, local, _ = src._group_rows(
+            data, seed=0, step=0, epoch=0, required_rows=4096)
+        assert (dropped, local) == (0, 4096)
+        assert list(map(len, groups)) == [2048, 1920, 128]
+        assert shapes == [(96, 16), (96, 16), (336, 16)]
+        assert groups[-1][-1] == 0
+        assert sorted(i for group in groups for i in group) == list(range(4096))

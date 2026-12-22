@@ -97,6 +97,9 @@ class NativeGatewayBackend:
 # The 11 x 11 crystal board exposes two choices per tile. Exact widths
 # beyond the graph buckets use the existing eager path.
 NATIVE_ACTION_CAPACITY = 256
+# Combat frames reached 336 rows including synthetic statuses and bosses.
+# Keep static graphs unchanged and admit the long tail at exact width.
+NATIVE_SCENE_CAPACITY = 384
 
 
 def create_native_inference_stack(
@@ -117,7 +120,7 @@ def create_native_inference_stack(
     reuse_graph_shapes: bool = True,
     share_graph_pool: bool = True,
     max_batch_rows: int = 256,
-    max_scene: int = 256,
+    max_scene: int = NATIVE_SCENE_CAPACITY,
     max_action: int = NATIVE_ACTION_CAPACITY,
     num_slots: int = 4,
     max_inflight_gpu_batches: int = 3,

@@ -2176,3 +2176,27 @@ def test_live_overflow_shapes_outnumber_telemetry_slots(
         stats = env.stats()
         assert stats["refused_scheduler"] == 0
         assert sum(stats["bucket_row_counts"]) == len(widths)
+
+
+def test_live_scene_tail_and_capacity(tmp_path, vocabulary):
+    from stpd.rl6_native.service import NATIVE_SCENE_CAPACITY
+
+    offset = _decoded_shape(vocabulary, _clean_frame(vocabulary, cards=80))[0] - 80
+    with gateway_env(tmp_path, vocabulary, max_scene=NATIVE_SCENE_CAPACITY,
+                     episode_chunk_steps=1) as env:
+        client = env.client()
+        try:
+            for width in (256, 257, 336, 384, 385):
+                frame = _clean_frame(vocabulary, cards=width-offset)
+                assert _decoded_shape(vocabulary, frame)[0] == width
+                if width <= 384:
+                    _step_ack(client, frame, episode_id=width, step_index=0,
+                              snapshot_base=width, terminal=True, control_token=11)
+                else:
+                    reply = client.decide(frame, snapshot_id=width, control_token=11)
+                    assert reply.status is T.DirectReceiptStatus.EnvCrash
+                    assert "entities=385 max_scene=384" in reply.detail
+        finally:
+            client.close()
+        assert env.stats()["trained_commits_acked"] == 4
+        assert env.stats()["refused_oversize_entities"] == 1

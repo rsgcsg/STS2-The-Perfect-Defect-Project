@@ -659,6 +659,9 @@ def _group_short_scenes_arrays(local: Sequence[int], rows_per_step: int,
             actions <= 8, 0, np.where(actions <= 16, 1, 2)).astype(np.int64)
     else:
         action_tier = (actions > 16).astype(np.int64)
+    # Exact scene widths bypass the static graphs. Keep these rows at
+    # the end even when their action catalog is narrow.
+    tier = np.where(scenes > 256, 3, tier)
     order = np.lexsort((action_tier, tier), axis=1)
     return np.take_along_axis(indices, order, axis=1).ravel()
 
@@ -1261,8 +1264,9 @@ class Rl6ShmChunkSource:
             groups = []
             packed_shapes = []
             for group, shape in zip(matrix, shapes, strict=True):
-                if (self.grad_accum_steps > 1 and shape[1] > 64
+                if (self.grad_accum_steps > 1 and (shape[0] > 256 or shape[1] > 64)
                         and len(group) > WIDE_TAIL_ROWS
+                        and entity_counts[group[:-WIDE_TAIL_ROWS]].max() <= 256
                         and action_counts[group[:-WIDE_TAIL_ROWS]].max() <= 64):
                     for part in (group[:-WIDE_TAIL_ROWS], group[-WIDE_TAIL_ROWS:]):
                         groups.append(part.tolist())

@@ -23,7 +23,7 @@ from stpd.rl.rl6_runner import (
     write_fixture_run,
 )
 from stpd.rl6_native.learner_source import WIDE_TAIL_ROWS
-from stpd.rl6_native.service import NATIVE_ACTION_CAPACITY
+from stpd.rl6_native.service import NATIVE_ACTION_CAPACITY, NATIVE_SCENE_CAPACITY
 
 
 def trace(root: Path):
@@ -71,7 +71,8 @@ def trace(root: Path):
             if (
                 rec["rows"] != 32768
                 or any(
-                    s not in buckets.scene or (n not in buckets.action
+                    (s not in buckets.scene and not buckets.scene[-1] < s <= NATIVE_SCENE_CAPACITY)
+                    or (n not in buckets.action
                         and not buckets.action[-1] < n <= NATIVE_ACTION_CAPACITY)
                     for s, n in shapes
                 )
@@ -86,10 +87,10 @@ def trace(root: Path):
             remaining = 0
             for (s, a), rows in zip(shapes, sizes, strict=True):
                 if remaining:
-                    if rows != remaining or a <= 64:
+                    if rows != remaining or (a <= 64 and s <= 256):
                         raise ValueError("invalid wide tail")
                     remaining = 0
-                elif rows == 2048 - WIDE_TAIL_ROWS and a <= 64:
+                elif rows == 2048 - WIDE_TAIL_ROWS and a <= 64 and s <= 256:
                     remaining = WIDE_TAIL_ROWS
                 elif rows != 2048:
                     raise ValueError("invalid group size")
