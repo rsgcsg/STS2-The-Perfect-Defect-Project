@@ -7033,7 +7033,7 @@ index 4e289df..6ee6c61 100644
  
          string? line;
 diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
-index 22c69d3..ed7fecc 100644
+index 22c69d3..e8ee887 100644
 --- a/src/Sts2Headless/RunSimulator.cs
 +++ b/src/Sts2Headless/RunSimulator.cs
 @@ -3,6 +3,7 @@ using System.Reflection;
@@ -9257,9 +9257,9 @@ index 22c69d3..ed7fecc 100644
 +            _directBaselineSha256 = ManagedInitialProgress.Sha(_directBaselineProgressJson);
 +        }
 +
-+        // Clear accumulated in-memory .run history files to prevent unbounded
-+        // heap growth across thousands of episodes, then reload the exact
-+        // verified baseline Progress snapshot before starting or loading a save.
++        // The mock records entire WriteFile payloads, even after file removal.
++        // Retire the previous episode's trace before restoring its clean baseline.
++        store.Calls.Clear();
 +        var filesField = typeof(MegaCrit.Sts2.Core.Saves.Test.MockGodotFileIo)
 +            .GetField("_files", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
 +        if (filesField?.GetValue(store) is System.Collections.IDictionary fileMap)
