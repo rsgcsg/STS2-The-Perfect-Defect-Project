@@ -9650,10 +9650,10 @@ index 967a609..ff7262c 100644
  </Project>
 diff --git a/src/Sts2Headless/Sts2NativeBridge.cs b/src/Sts2Headless/Sts2NativeBridge.cs
 new file mode 100644
-index 0000000..a26b314
+index 0000000..215feac
 --- /dev/null
 +++ b/src/Sts2Headless/Sts2NativeBridge.cs
-@@ -0,0 +1,640 @@
+@@ -0,0 +1,650 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Buffers.Binary;
@@ -9754,7 +9754,17 @@ index 0000000..a26b314
 +        NativeCardDetailCache.BeginFrame();
 +        NativeCardProjectionMemo.BeginFrame();
 +        long captureStarted = NativeDirectMode.Profile ? Stopwatch.GetTimestamp() : 0;
-+        var capture = _sim.CaptureNativeDirectDecision();
++        NativeDirectCapture capture;
++        try
++        {
++            capture = _sim.CaptureNativeDirectDecision();
++        }
++        catch (Exception error) when (error is not DirectHostSessionException
++            and not P1ActionLoweringException and not OutOfMemoryException)
++        {
++            throw new DirectHostSessionException("native_capture",
++                error.GetType().Name + ": " + error.Message);
++        }
 +        if (string.Equals(capture.Decision, "map_select", StringComparison.Ordinal))
 +            NativeDirectMode.CaptureMapBoundary(_sim, capture.Typed?.Act ?? 0);
 +        _profile?.Add(DirectProfilePhase.Markov, _sim.LastMarkovTicks);

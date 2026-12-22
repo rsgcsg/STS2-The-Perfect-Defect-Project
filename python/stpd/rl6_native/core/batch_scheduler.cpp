@@ -141,6 +141,9 @@ BatchScheduler::BatchScheduler(ShmArena *arena,
     if (config_.max_batch_rows <= 0) {
         config_.max_batch_rows = 256;
     }
+    if (config_.max_rows > 0) {
+        config_.max_batch_rows = std::min(config_.max_batch_rows, config_.max_rows);
+    }
     if (config_.hot_target_rows <= 0) {
         config_.hot_target_rows = 192;
     }
@@ -233,7 +236,9 @@ int32_t BatchScheduler::add_row(const SchedulerRow &row) {
         int32_t best_action = 0;
         for (size_t i = 0; i < static_cast<size_t>(canonical_count_); ++i) {
             const Bucket &b = buckets_[i];
-            if (b.scene_len < row.entity_count ||
+            if ((config_.max_scene > 0 && b.scene_len > config_.max_scene) ||
+                (config_.max_action > 0 && b.action_len > config_.max_action) ||
+                b.scene_len < row.entity_count ||
                 b.action_len < row.action_count) {
                 continue;
             }

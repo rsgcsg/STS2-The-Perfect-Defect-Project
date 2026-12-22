@@ -2200,3 +2200,18 @@ def test_live_scene_tail_and_capacity(tmp_path, vocabulary):
             client.close()
         assert env.stats()["trained_commits_acked"] == 7
         assert env.stats()["refused_oversize_entities"] == 1
+
+
+def test_long_shape_obeys_physical_rows_before_padding(tmp_path, vocabulary):
+    offset = _decoded_shape(vocabulary, _clean_frame(vocabulary, cards=80))[0] - 80
+    with gateway_env(tmp_path, vocabulary, max_rows=16, max_batch_rows=256,
+                     max_scene=2048, episode_chunk_steps=1) as env:
+        client = env.client()
+        try:
+            frame = _clean_frame(vocabulary, cards=1024-offset)
+            assert _decoded_shape(vocabulary, frame)[0] == 1024
+            _step_ack(client, frame, episode_id=1, step_index=0, snapshot_base=1,
+                      terminal=True, control_token=11)
+            assert env.stats()["total_padded_rows_forwarded"] == 4
+        finally:
+            client.close()
