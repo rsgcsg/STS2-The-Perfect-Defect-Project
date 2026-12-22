@@ -1742,7 +1742,8 @@ def test_wide_tail_keeps_row_order_and_only_pads_last_slice(tmp_path):
         assert groups[1] + groups[2] == regular[1]
         actions[-129:] = 242
         dense, shapes, *_ = src._group_rows(data, seed=0, step=0, epoch=0, required_rows=4096)
-        assert list(map(len, dense)) == [2048, 2048]
+        assert list(map(len, dense)) == [2048, 1792, 128, 128]
+        assert sorted(i for g in dense for i in g) == list(range(4096))
         assert shapes[-1] == (192, 242)
 
 
@@ -1762,3 +1763,28 @@ def test_wide_scene_with_narrow_actions_stays_in_tail(tmp_path):
         assert shapes == [(96, 16), (96, 16), (336, 16)]
         assert groups[-1][-1] == 0
         assert sorted(i for group in groups for i in group) == list(range(4096))
+
+
+@pytest.mark.parametrize("compiled", [True, False])
+def test_scattered_long_rows_preserve_one_step(tmp_path, compiled):
+    path = tmp_path / "scattered"
+    _simple_region(path)
+    with ls.Rl6ShmChunkSource(
+            str(path), rank=0, world_size=1, microbatch_rows=2048, grad_accum_steps=1,
+            compiled=compiled, short_scenes=False, pin_memory=False) as src:
+        scenes = np.full(2048, 85)
+        actions = np.full(2048, 16)
+        data = ls.Rl6ShmDerivedStep(rows=2048, entity_counts=scenes, action_counts=actions)
+        args = dict(seed=4, step=0, epoch=0, required_rows=2048)
+        (original,), *_ = src._group_rows(data, **args)
+        scenes[original[6]] = 2048
+        actions[original[955]] = 1024
+        scenes[original[-1]] = 385
+        groups, shapes, dropped, local, _ = src._group_rows(data, **args)
+        assert (dropped, local) == (0, 2048)
+        assert [i for group in groups for i in group] == original
+        assert len(groups[0]) == 4 and len(groups[-1]) == 64
+        for group, (scene, action) in zip(groups, shapes, strict=True):
+            assert scene >= scenes[group].max() and action >= actions[group].max()
+            if scene > 256 or action > 64:
+                assert len(group) * max(scene, action)**2 <= 128 * 384**2

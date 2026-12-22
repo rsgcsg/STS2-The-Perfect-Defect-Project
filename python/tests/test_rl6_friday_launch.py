@@ -2390,7 +2390,15 @@ def test_trace_pairing(tmp_path, monkeypatch):
     path.write_text("\n".join(map(json.dumps, records)))
     with pytest.raises(ValueError, match="group size"):
         rl6_replay.trace(tmp_path)
-    for invalid in ("48x257", "48x63", "385x8", "255x8"):
+    record["shm_microbatch_shapes"][-2:] = ["128x32"] + ["1024x8"] * 8
+    record["shm_microbatch_rows"][-2:] = [1920] + [16] * 8
+    path.write_text("\n".join(map(json.dumps, records)))
+    assert rl6_replay.trace(tmp_path)[0][1][-8:] == [(1024, 8, 16)] * 8
+    for oversized in ("48x257", "385x8"):
+        write(1, [1, 121, 841], oversized)
+        with pytest.raises(ValueError, match="group size"):
+            rl6_replay.trace(tmp_path)
+    for invalid in ("48x2049", "48x63", "2049x8", "255x8"):
         write(1, [1, 121, 841], invalid)
         with pytest.raises(ValueError, match="unexpected bucket"):
             rl6_replay.trace(tmp_path)

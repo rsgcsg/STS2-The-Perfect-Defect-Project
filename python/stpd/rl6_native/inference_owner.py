@@ -397,7 +397,11 @@ class Rl6StagingSlot:
             spec = _STAGING_SPECS[name]
             capacity = _capacity_for(
                 spec, max_batch_rows=self.max_batch_rows,
-                max_scene=self.max_scene, max_action=self.max_action)
+                max_scene=min(self.max_scene, 256), max_action=min(self.max_action, 256))
+            # Same flat budget as BatchScheduler, with space for one full row.
+            capacity = max(capacity, _capacity_for(
+                spec, max_batch_rows=1, max_scene=self.max_scene,
+                max_action=self.max_action))
             # Pinned page-locked host memory on CUDA; contiguous CPU tensors on
             # the portable/local path.  Flat prefix views are O(1) afterwards.
             self.host[name] = torch.zeros(
@@ -453,7 +457,8 @@ class Rl6StagingSlot:
         batch = self._build_batch(
             tensors, padded_rows=padded_rows, scene_len=scene_len,
             action_len=action_len)
-        cache[key] = batch
+        if scene_len <= 256 and action_len <= 64:
+            cache[key] = batch
         return batch
 
     def transfer_plan(
@@ -478,7 +483,8 @@ class Rl6StagingSlot:
                 self.gpu[name], name, rows=padded_rows, scene_len=scene_len,
                 action_len=action_len))
         plan = tuple(grouped.values())
-        self._transfer_cache[key] = plan
+        if scene_len <= 256 and action_len <= 64:
+            self._transfer_cache[key] = plan
         return plan
 
     def write_batch(self, batch: Rl6GpuBatch) -> None:
@@ -632,6 +638,11 @@ class _OutputSlot:
         if type(width) is not int or width <= 0:
             raise ValueError("rl6_output_slot_width_out_of_range")
         if width not in self.scores_by_width:
+            # One in-flight batch per slot. Keep only the latest eager width.
+            if width > 64:
+                for previous in tuple(self.scores_by_width):
+                    if previous > 64:
+                        del self.scores_by_width[previous]
             self.scores_by_width[width] = torch.empty(
                 self.max_batch_rows * width, dtype=torch.float32,
                 device="cpu", pin_memory=self.pin)
@@ -653,7 +664,8 @@ class _OutputSlot:
                 valid_rows, self.outcome_classes)
         hp = self.hp[:valid_rows]
         views = (scores, logits, hp)
-        self._views[key] = views
+        if width <= 64:
+            self._views[key] = views
         return views
 
     def pointers(self, width: int) -> tuple[int, int, int]:

@@ -269,9 +269,31 @@ int32_t BatchScheduler::add_row(const SchedulerRow &row) {
             bucket.tiers = filter_tiers(
                 tier_list(shape, config_.action_bucket_8 != 0),
                 config_.max_batch_rows, config_.max_rows);
+            // Flat slots hold 256 columns per configured row (or one
+            // complete decision). Bound padded attention work as well.
+            const int64_t width = std::max(scene, action);
+            if (width > 256) {
+                const int64_t flat = int64_t(config_.max_batch_rows) * 256 / width;
+                const int64_t attention = 2048LL * 2048 / (width * width);
+                const int32_t limit = static_cast<int32_t>(
+                    std::max<int64_t>(1, std::min(flat, attention)));
+                bucket.tiers = filter_tiers(bucket.tiers, limit, config_.max_rows);
+            }
             bucket.target_rows = bucket.tiers.back();
-            buckets_.push_back(std::move(bucket));
-            chosen = static_cast<int32_t>(buckets_.size() - 1);
+            // Recycle idle exact shapes. Dispatch owns its rows and dimensions
+            // before releasing the lock. Keep the named statistics bins stable.
+            for (size_t i = RL6_MAX_BUCKETS; i < buckets_.size(); ++i) {
+                if (buckets_[i].rows.empty()) {
+                    bucket.priority = static_cast<int32_t>(i);
+                    chosen = bucket.priority;
+                    buckets_[i] = std::move(bucket);
+                    break;
+                }
+            }
+            if (chosen < 0) {
+                buckets_.push_back(std::move(bucket));
+                chosen = static_cast<int32_t>(buckets_.size() - 1);
+            }
         }
     }
     if (chosen < 0 || chosen >= static_cast<int32_t>(buckets_.size())) {

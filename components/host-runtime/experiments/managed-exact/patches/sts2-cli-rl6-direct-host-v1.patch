@@ -2094,10 +2094,10 @@ index 0000000..1b5c4da
 +}
 diff --git a/src/Sts2Headless/NativeDirectProjection.cs b/src/Sts2Headless/NativeDirectProjection.cs
 new file mode 100644
-index 0000000..46238a5
+index 0000000..0b29f4b
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectProjection.cs
-@@ -0,0 +1,2343 @@
+@@ -0,0 +1,2352 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Collections.Generic;
@@ -3982,6 +3982,15 @@ index 0000000..46238a5
 +        Func<EntityKind, string?, string, int> add, Dictionary<string, int> cardDrafts,
 +        string decision)
 +    {
++        // Validate the same presentation that the native commit requires.
++        // Do not issue a policy action for an already incomplete selector.
++        if (decision is "native_hand_select" or "native_card_select")
++        {
++            var prefix = decision == "native_hand_select" ? "native_hand" : "native_selector";
++            if (state.GetValueOrDefault(prefix + "_complete") is not true)
++                throw new P1ActionLoweringException("selector_incomplete", decision + ": " +
++                    string.Join(",", Strings(state.GetValueOrDefault(prefix + "_missing"))));
++        }
 +        var candidates = Dicts(state.GetValueOrDefault("cards")).Select(Dict).ToArray();
 +        if (decision == "card_select")
 +        {
@@ -7038,7 +7047,7 @@ index 4e289df..6ee6c61 100644
  
          string? line;
 diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
-index 22c69d3..e8ee887 100644
+index 22c69d3..0ff91a9 100644
 --- a/src/Sts2Headless/RunSimulator.cs
 +++ b/src/Sts2Headless/RunSimulator.cs
 @@ -3,6 +3,7 @@ using System.Reflection;
@@ -8758,7 +8767,7 @@ index 22c69d3..e8ee887 100644
          }
          if (executor.IsRunning)
              throw new TimeoutException("The previous run ActionExecutor did not stop during cleanup.");
-@@ -5421,9 +6030,851 @@ public class RunSimulator
+@@ -5421,9 +6030,866 @@ public class RunSimulator
          _combatHandlersAttached = false;
      }
  
@@ -9062,6 +9071,21 @@ index 22c69d3..e8ee887 100644
 +
 +    internal NativeDirectCapture CaptureNativeDirectDecision()
 +    {
++        if (NativeDirectMode.Enabled && !NativeDirectMode.LegacyOracleActive)
++        {
++            // The native room exit may complete unclaimed rewards after the
++            // map vote. Wake the old waiter before either projection reads it.
++            if (_rewardsSelector.IsAwaitingAction && _rewardsSelector.PendingSet is { } pending
++                && RunManager.Instance.RewardsSetSynchronizer.IsRewardsSetCompleted(pending))
++            {
++                _rewardsSelector.NotifyStateChanged();
++                AdvancePendingHostOperation();
++            }
++            // A purchase can finish between the nested selector and capture.
++            // Observe its result (including faults) before publishing the shop.
++            if (_pendingHostOperation != null && _runState?.CurrentRoom is MerchantRoom)
++                AdvancePendingHostOperation();
++        }
 +        if (NativeDirectMode.Enabled && !NativeDirectMode.LegacyOracleActive
 +            && TryCaptureNativeTyped() is { } typed)
 +        {

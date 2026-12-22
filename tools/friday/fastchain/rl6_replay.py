@@ -22,7 +22,7 @@ from stpd.rl.rl6_runner import (
     ppo_live_config,
     write_fixture_run,
 )
-from stpd.rl6_native.learner_source import WIDE_TAIL_ROWS
+from stpd.rl6_native.learner_source import WIDE_TAIL_ROWS, eager_row_limit
 from stpd.rl6_native.service import NATIVE_ACTION_CAPACITY, NATIVE_SCENE_CAPACITY
 
 
@@ -84,19 +84,32 @@ def trace(root: Path):
                     or any(type(n) is not int for n in sizes) or sum(sizes) != rec["rows"]):
                 raise ValueError("unexpected group sizes")
             entries = []
-            remaining = 0
+            offset = 0
+            tile = []
+            regular = False
             for (s, a), rows in zip(shapes, sizes, strict=True):
-                if remaining:
-                    if rows != remaining or (a <= 64 and s <= 256):
-                        raise ValueError("invalid wide tail")
-                    remaining = 0
-                elif rows == 2048 - WIDE_TAIL_ROWS and a <= 64 and s <= 256:
-                    remaining = WIDE_TAIL_ROWS
-                elif rows != 2048:
+                if not 0 < rows <= 2048 - offset % 2048:
                     raise ValueError("invalid group size")
+                # Preserve historical unsplit traces up to the old capacities.
+                legacy = rows == 2048 and s <= 384 and a <= 256
+                narrow = s <= 256 and a <= 64
+                if regular and narrow and rows >= WIDE_TAIL_ROWS:
+                    raise ValueError("invalid group size")
+                if rows >= WIDE_TAIL_ROWS:
+                    if tile or rows % WIDE_TAIL_ROWS or (
+                            not legacy and not narrow and rows > eager_row_limit(s, a)):
+                        raise ValueError("invalid group size")
+                else:
+                    tile.append((s, a, rows))
+                    if (offset + rows) % WIDE_TAIL_ROWS == 0:
+                        limit = eager_row_limit(max(x for x, _, _ in tile),
+                                                max(y for _, y, _ in tile))
+                        if any(n != limit for _, _, n in tile):
+                            raise ValueError("invalid group size")
+                        tile.clear()
+                offset += rows
+                regular = narrow and rows >= WIDE_TAIL_ROWS and offset % 2048 != 0
                 entries.append((s, a) if rows == 2048 else (s, a, rows))
-            if remaining:
-                raise ValueError("missing wide tail")
             pair.append(entries)
         paired.append(pair)
     if len(paired) < 2 or last - start < 720:

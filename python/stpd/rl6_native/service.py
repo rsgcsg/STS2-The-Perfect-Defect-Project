@@ -94,12 +94,9 @@ class NativeGatewayBackend:
         self.gateway.destroy()
 
 
-# The 11 x 11 crystal board exposes two choices per tile. Exact widths
-# beyond the graph buckets use the existing eager path.
-NATIVE_ACTION_CAPACITY = 256
-# Combat frames reached 336 rows including synthetic statuses and bosses.
-# Keep static graphs unchanged and admit the long tail at exact width.
-NATIVE_SCENE_CAPACITY = 384
+# One decision may consume the entire eager attention budget. No clipping.
+NATIVE_SCENE_CAPACITY = 2048
+NATIVE_ACTION_CAPACITY = 2048
 
 
 def create_native_inference_stack(

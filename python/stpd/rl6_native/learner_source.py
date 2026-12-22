@@ -59,6 +59,16 @@ RL6_NATIVE_ABI_VERSION = 3
 RL6_OUTCOME_CLASSES = OUTCOME_CLASSES
 RL6_MAX_CHUNK_ROWS = 32
 WIDE_TAIL_ROWS = 128
+
+
+def eager_row_limit(scene: int, action: int) -> int:
+    # One 128-row tile at width 384, halved until attention fits.
+    rows = WIDE_TAIL_ROWS
+    while rows > 1 and rows * max(scene, action)**2 > WIDE_TAIL_ROWS * 384**2:
+        rows //= 2
+    return rows
+
+
 RL6_ENTITY_NUM_DIM = 36
 RL6_GLOBAL_NUM_DIM = 22
 RL6_ACTION_NUM_DIM = 15
@@ -1255,27 +1265,7 @@ class Rl6ShmChunkSource:
                 local_static = local_static[:rows_per_step]
                 dropped_tail_rows += extra
             matrix = local_static.reshape(self.grad_accum_steps, self.microbatch_rows)
-            shapes = [self._bucket_shape(s, a) for s, a in zip(
-                entity_counts[matrix].max(axis=1), action_counts[matrix].max(axis=1),
-                strict=True)]
-            # In bucket order a handful of wide catalogs at the end can
-            # force all 2048 rows through a 192 x 242 eager forward. Split
-            # before allocating or gathering. Never reorder or drop rows.
-            groups = []
-            packed_shapes = []
-            for group, shape in zip(matrix, shapes, strict=True):
-                if (self.grad_accum_steps > 1 and (shape[0] > 256 or shape[1] > 64)
-                        and len(group) > WIDE_TAIL_ROWS
-                        and entity_counts[group[:-WIDE_TAIL_ROWS]].max() <= 256
-                        and action_counts[group[:-WIDE_TAIL_ROWS]].max() <= 64):
-                    for part in (group[:-WIDE_TAIL_ROWS], group[-WIDE_TAIL_ROWS:]):
-                        groups.append(part.tolist())
-                        packed_shapes.append(self._bucket_shape(
-                            entity_counts[part].max(), action_counts[part].max()))
-                else:
-                    groups.append(group.tolist())
-                    packed_shapes.append(shape)
-            return groups, packed_shapes, dropped_tail_rows, len(local), use_balanced
+            groups = list(matrix)
         else:
             use_balanced = (total_rows >= self.world_size
                             and (self.world_size == 1 or self.microbatch_rows >= 2))
@@ -1286,16 +1276,34 @@ class Rl6ShmChunkSource:
                 begin = micro * len(local) // common_microbatches
                 end = (micro + 1) * len(local) // common_microbatches
                 groups.append([int(index) for index in local[begin:end]])
+        packed = []
         shapes: list[tuple[int, int]] = []
         for group in groups:
-            if group:
-                group_index = np.asarray(group, dtype=np.int64)
-                scene_len = int(entity_counts[group_index].max())
-                action_len = int(action_counts[group_index].max())
-                shapes.append(self._bucket_shape(scene_len, action_len))
-            else:
-                shapes.append((self.bucket_spec.scene[0],
-                               self.bucket_spec.action[0]))
+            indices = np.asarray(group, dtype=np.int64)
+            scenes, actions = entity_counts[indices], action_counts[indices]
+
+            def append_part(start, stop, indices=indices, scenes=scenes, actions=actions):
+                packed.append(indices[start:stop].tolist())
+                shapes.append(self._bucket_shape(
+                    scenes[start:stop].max(initial=1), actions[start:stop].max(initial=1)))
+
+            # Preserve each rank's optimizer step and exact order. Coalesce
+            # adjacent regular tiles. Only exceptional tiles pay eager costs.
+            start = 0
+            exceptional = np.flatnonzero((scenes > 256) | (actions > 64))
+            for tile in np.unique(exceptional // WIDE_TAIL_ROWS):
+                left = int(tile) * WIDE_TAIL_ROWS
+                right = min(left + WIDE_TAIL_ROWS, len(indices))
+                if start < left:
+                    append_part(start, left)
+                limit = eager_row_limit(int(scenes[left:right].max()),
+                                        int(actions[left:right].max()))
+                for offset in range(left, right, limit):
+                    append_part(offset, min(offset + limit, right))
+                start = right
+            if start < len(indices) or not len(indices):
+                append_part(start, len(indices))
+        groups = packed
         return groups, shapes, dropped_tail_rows, len(local), use_balanced
 
     def _keep_page(self, page: np.ndarray, seqs: np.ndarray, *,
