@@ -2089,10 +2089,10 @@ index 0000000..e5cb907
 +}
 diff --git a/src/Sts2Headless/NativeDirectProjection.cs b/src/Sts2Headless/NativeDirectProjection.cs
 new file mode 100644
-index 0000000..58eb2ac
+index 0000000..46238a5
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectProjection.cs
-@@ -0,0 +1,2344 @@
+@@ -0,0 +1,2343 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Collections.Generic;
@@ -2558,7 +2558,7 @@ index 0000000..58eb2ac
 +        if (fact?.AfflictionAmount is not null || card.GetValueOrDefault("affliction") != null)
 +            flags |= CardFlag.Afflicted;
 +        if (card.TryGetValue("can_play", out var canPlay))
-+            flags |= canPlay is true ? CardFlag.Playable : CardFlag.Unplayable;
++            flags |= CardTargeting.CanPlay(canPlay is true, CardTargets(card)) ? CardFlag.Playable : CardFlag.Unplayable;
 +        var costText = Str(card.GetValueOrDefault("cost"));
 +        var hasCost = int.TryParse(costText, out var cost);
 +        var damage = OptionalFloat(stats.GetValueOrDefault("damage"), out var damageValue);
@@ -2745,6 +2745,9 @@ index 0000000..58eb2ac
 +            AddI64(builder, vocab, 0, "$.map.free_travel_times_used", timesUsed);
 +    }
 +
++    private static IReadOnlyList<string>? CardTargets(Dictionary<string, object?> card) =>
++        card.GetValueOrDefault("valid_target_refs") is { } refs ? Strings(refs) : null;
++
 +    private static void BuildCombatCatalog(P1v3FrameBuilder builder, DefVocab vocab,
 +        Dictionary<string, object?> state, NativeDirectCapture capture, int playerDraft,
 +        Dictionary<string, int> cardDrafts, Dictionary<string, int> enemyDrafts,
@@ -2754,18 +2757,13 @@ index 0000000..58eb2ac
 +        foreach (var cardValue in Dicts(state.GetValueOrDefault("hand")))
 +        {
 +            var card = Dict(cardValue);
-+            if (card.GetValueOrDefault("can_play") is not true) continue;
++            var targetRefs = CardTargets(card);
++            if (!CardTargeting.CanPlay(card.GetValueOrDefault("can_play") is true, targetRefs)) continue;
 +            var cardRef = Str(card.GetValueOrDefault("native_ref"));
 +            if (string.IsNullOrEmpty(cardRef) || !cardDrafts.TryGetValue(cardRef, out var subject))
 +                continue;
 +            capture.Markov.Cards.TryGetValue(cardRef, out var fact);
-+            var targetRefs = Strings(card.GetValueOrDefault("valid_target_refs"))
-+                .Select(Str).Where(value => !string.IsNullOrEmpty(value)).ToArray();
-+            if (targetRefs.Length == 0 && fact is not null)
-+                targetRefs = fact.TargetPreviews
-+                    .Select(preview => preview.TargetRef)
-+                    .Where(value => !string.IsNullOrEmpty(value)).ToArray();
-+            if (targetRefs.Length == 0)
++            if (targetRefs is null)
 +            {
 +                AddPlan(plans, entries, "play_card", "combat.play_card",
 +                    NativeActionOpcode.PlayCard, subject, -1, Array.Empty<int>(),
@@ -2775,6 +2773,7 @@ index 0000000..58eb2ac
 +            }
 +            foreach (var targetRef in targetRefs)
 +            {
++                if (string.IsNullOrEmpty(targetRef)) continue;
 +                var targetDraft = FindTarget(enemyDrafts, cardDrafts, targetRef);
 +                if (targetDraft is null) continue;
 +                AddPlan(plans, entries, "play_card", "combat.play_card",
@@ -5608,10 +5607,10 @@ index 0000000..a5214f1
 +}
 diff --git a/src/Sts2Headless/NativeDirectTypedProjection.cs b/src/Sts2Headless/NativeDirectTypedProjection.cs
 new file mode 100644
-index 0000000..8c10276
+index 0000000..e5d3e8f
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectTypedProjection.cs
-@@ -0,0 +1,1106 @@
+@@ -0,0 +1,1101 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Collections.Generic;
@@ -5864,7 +5863,7 @@ index 0000000..8c10276
 +        if (card.EnchantId is not null) flags |= CardFlag.HasEnchant;
 +        if (card.AfflictionAmount is not null) flags |= CardFlag.Afflicted;
 +        if (card.CanPlay is { } canPlay)
-+            flags |= canPlay ? CardFlag.Playable : CardFlag.Unplayable;
++            flags |= CardTargeting.CanPlay(canPlay, card.ValidTargets) ? CardFlag.Playable : CardFlag.Unplayable;
 +        var defId = NativeDirectProjector.LookupDefId(vocab, "card", card.Id);
 +        var enchantDefId = NativeDirectProjector.LookupDefId(vocab, "enchant", card.EnchantId);
 +        builder.AddCard(new CardRow
@@ -5995,17 +5994,11 @@ index 0000000..8c10276
 +    {
 +        foreach (var card in state.Hand)
 +        {
-+            if (card.CanPlay is not true) continue;
++            if (!CardTargeting.CanPlay(card.CanPlay is true, card.ValidTargets)) continue;
 +            if (string.IsNullOrEmpty(card.Ref)
 +                || !cardDrafts.TryGetValue(card.Ref, out var subject)) continue;
-+            var targetRefs = (card.ValidTargets ?? Array.Empty<string>())
-+                .Where(value => !string.IsNullOrEmpty(value)).ToArray();
-+            if (targetRefs.Length == 0)
-+            {
-+                targetRefs = card.Previews.Select(preview => preview.TargetRef)
-+                    .Where(value => !string.IsNullOrEmpty(value)).ToArray();
-+            }
-+            if (targetRefs.Length == 0)
++            var targetRefs = card.ValidTargets;
++            if (targetRefs is null)
 +            {
 +                NativeDirectProjector.AddPlan(plans, entries, "play_card",
 +                    "combat.play_card", NativeActionOpcode.PlayCard, subject, -1,
@@ -6015,6 +6008,7 @@ index 0000000..8c10276
 +            }
 +            foreach (var targetRef in targetRefs)
 +            {
++                if (string.IsNullOrEmpty(targetRef)) continue;
 +                var targetDraft = FindTarget(enemyDrafts, cardDrafts, targetRef);
 +                if (targetDraft is null) continue;
 +                NativeDirectProjector.AddPlan(plans, entries, "play_card",
