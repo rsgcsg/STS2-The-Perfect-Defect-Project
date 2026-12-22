@@ -1241,10 +1241,10 @@ index 0000000..969322a
 +}
 diff --git a/src/Sts2Headless/NativeDirectMode.cs b/src/Sts2Headless/NativeDirectMode.cs
 new file mode 100644
-index 0000000..e5cb907
+index 0000000..1b5c4da
 --- /dev/null
 +++ b/src/Sts2Headless/NativeDirectMode.cs
-@@ -0,0 +1,842 @@
+@@ -0,0 +1,847 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Diagnostics;
@@ -1552,6 +1552,7 @@ index 0000000..e5cb907
 +                WriteJson(new() { ["type"] = "direct_exit", ["status"] = "env_crash",
 +                    ["unix_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
 +                    ["decision"] = bridge.LastDecision, ["actions"] = bridge.LastActionCount,
++                    ["frame"] = bridge.FailureContext(),
 +                    ["catalog_digest"] = bridge.LastCatalogDigest, ["steps"] = bridge.StepIndex,
 +                    ["episode_id"] = bridge.EpisodeId, ["seed"] = currentSeed,
 +                    ["save_start"] = CurrentEpisodeIsSaveStart,
@@ -1562,6 +1563,8 @@ index 0000000..e5cb907
 +            {
 +                WriteJson(new() { ["type"] = "direct_exit", ["status"] = "session_error",
 +                    ["code"] = error.Code, ["detail"] = error.Message,
++                    ["episode_id"] = bridge.EpisodeId, ["steps"] = bridge.StepIndex,
++                    ["frame"] = bridge.FailureContext(),
 +                    ["profile"] = profile?.Report().ToJsonObject() });
 +                return 3;
 +            }
@@ -1569,6 +1572,8 @@ index 0000000..e5cb907
 +            {
 +                WriteJson(new() { ["type"] = "direct_exit", ["status"] = "session_error",
 +                    ["code"] = error.Code, ["detail"] = error.Message,
++                    ["episode_id"] = bridge.EpisodeId, ["steps"] = bridge.StepIndex,
++                    ["frame"] = bridge.FailureContext(),
 +                    ["profile"] = profile?.Report().ToJsonObject() });
 +                return 3;
 +            }
@@ -9621,10 +9626,10 @@ index 967a609..ff7262c 100644
  </Project>
 diff --git a/src/Sts2Headless/Sts2NativeBridge.cs b/src/Sts2Headless/Sts2NativeBridge.cs
 new file mode 100644
-index 0000000..96db013
+index 0000000..772aa16
 --- /dev/null
 +++ b/src/Sts2Headless/Sts2NativeBridge.cs
-@@ -0,0 +1,623 @@
+@@ -0,0 +1,640 @@
 +#if STS2_DIRECT_HOST
 +using System;
 +using System.Buffers.Binary;
@@ -9692,6 +9697,17 @@ index 0000000..96db013
 +    internal string LastDecision { get; private set; } = "unknown";
 +    internal string LastCatalogDigest { get; private set; } = string.Empty;
 +    internal int LastActionCount { get; private set; }
++    // Keep scalar counts only. The pooled frame is disposed before the caller
++    // handles an exception, and the wire entity table excludes synthetic rows.
++    private (int Entities, int Cards, int Statuses, int Bosses, int Events)? _shape;
++    private string? _attemptedAction;
++    internal object? FailureContext() => _shape is { } s ? new
++    {
++        decision = LastDecision, actions = LastActionCount, catalog_digest = LastCatalogDigest,
++        native_action = _attemptedAction, entities = s.Entities, cards = s.Cards,
++        statuses = s.Statuses, run_bosses = s.Bosses, events = s.Events
++    } : null;
++
 +    internal long Frames => _frames;
 +    internal ShadowParityChecker Parity => _parity;
 +    internal NativeDirectCommitFacts LastCommitFacts => _lastFacts;
@@ -9705,6 +9721,8 @@ index 0000000..96db013
 +
 +    public P1v3Frame BuildFrame(P1v3FrameBuilder builder, DefVocab vocab)
 +    {
++        _shape = null;
++        _attemptedAction = null;
 +        ArgumentNullException.ThrowIfNull(builder);
 +        if (!ReferenceEquals(vocab, _vocab))
 +            throw new DirectHostSessionException("vocab_owner",
@@ -9733,6 +9751,9 @@ index 0000000..96db013
 +        LastDecision = capture.Decision;
 +        LastCatalogDigest = projection.CatalogDigest;
 +        LastActionCount = projection.Frame.Actions.Length;
++        var frame = projection.Frame;
++        _shape = (frame.EntityCount, frame.Cards.Length, frame.Statuses.Length,
++            frame.RunBosses.Length, frame.Event.Length);
 +        var sampled = _parity.ShouldSampleNext;
 +        _frames++;
 +        if (_shadow)
@@ -9957,6 +9978,7 @@ index 0000000..96db013
 +        NativeDirectMode.SuppressSuccessorProjection = true;
 +        try
 +        {
++            _attemptedAction = plan.Action;
 +            result = _sim.ExecuteNativeDirectAction(plan.Action, plan.Args);
 +        }
 +        catch (Exception error)
