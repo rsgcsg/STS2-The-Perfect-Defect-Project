@@ -9626,7 +9626,7 @@ index 967a609..ff7262c 100644
  </Project>
 diff --git a/src/Sts2Headless/Sts2NativeBridge.cs b/src/Sts2Headless/Sts2NativeBridge.cs
 new file mode 100644
-index 0000000..772aa16
+index 0000000..a26b314
 --- /dev/null
 +++ b/src/Sts2Headless/Sts2NativeBridge.cs
 @@ -0,0 +1,640 @@
@@ -9699,11 +9699,11 @@ index 0000000..772aa16
 +    internal int LastActionCount { get; private set; }
 +    // Keep scalar counts only. The pooled frame is disposed before the caller
 +    // handles an exception, and the wire entity table excludes synthetic rows.
-+    private (int Entities, int Cards, int Statuses, int Bosses, int Events)? _shape;
++    private (string Decision, int Entities, int Cards, int Statuses, int Bosses, int Events)? _shape;
 +    private string? _attemptedAction;
 +    internal object? FailureContext() => _shape is { } s ? new
 +    {
-+        decision = LastDecision, actions = LastActionCount, catalog_digest = LastCatalogDigest,
++        decision = s.Decision, actions = LastActionCount, catalog_digest = LastCatalogDigest,
 +        native_action = _attemptedAction, entities = s.Entities, cards = s.Cards,
 +        statuses = s.Statuses, run_bosses = s.Bosses, events = s.Events
 +    } : null;
@@ -9752,7 +9752,7 @@ index 0000000..772aa16
 +        LastCatalogDigest = projection.CatalogDigest;
 +        LastActionCount = projection.Frame.Actions.Length;
 +        var frame = projection.Frame;
-+        _shape = (frame.EntityCount, frame.Cards.Length, frame.Statuses.Length,
++        _shape = (capture.Decision, frame.EntityCount, frame.Cards.Length, frame.Statuses.Length,
 +            frame.RunBosses.Length, frame.Event.Length);
 +        var sampled = _parity.ShouldSampleNext;
 +        _frames++;
