@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/..'))=/_/spire</PathMap>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <Version>0.2.0</Version>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreSources>$(MSBuildProjectDirectory)</RestoreSources>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Route)' == 'true'">
+    <Version>0.4.0</Version>
+    <DefineConstants>$(DefineConstants);ROUTE</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Combat)' == 'true'">
+    <Version>0.10.2</Version>
+    <DefineConstants>$(DefineConstants);ROUTE;COMBAT</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(ProjectorDir)' != ''">
+    <Version>0.11.0</Version>
+    <DefineConstants>$(DefineConstants);STS2_DIRECT_HOST;TRANSFER</DefineConstants>
+    <PathMap>$(PathMap),$(ProjectorDir)=/_/writer</PathMap>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(ProjectorDir)' != ''">
+    <Compile Include="$(ProjectorDir)/writer/**/*.cs" />
+    <EmbeddedResource Include="$(ProjectorDir)/definitions/vocab.json" LogicalName="DirectHost.Core.P1v3Vocab.json" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../native115/TreasureOffer.cs"/>
+    <Reference Include="sts2" HintPath="$(GameDir)/sts2.dll" Private="false"/>
+    <Reference Include="GodotSharp" HintPath="$(GameDir)/GodotSharp.dll" Private="false"/>
+  </ItemGroup>
+</Project>

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>GodotSharp</AssemblyName>
+    <Version>4.5.1</Version>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreSources>$(MSBuildProjectDirectory)</RestoreSources>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="offline/**/*.cs"/>
+    <Compile Include="../../native115/*.cs"/>
+    <ProjectReference Include="offline/Offline.csproj"/>
+    <Reference Include="sts2" HintPath="$(GameAssembly)" Private="false"/>
+  </ItemGroup>
+</Project>
